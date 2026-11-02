@@ -151,6 +151,17 @@ impl<M: TargetMachine> JitLoader<M> {
   经 `bind_ref_mut` 写 `a=42`。
 - 仍待：按值聚合、`plan_jit_abi`、`Out` 隐藏返回。
 
+## 4.3.2 M2-b：win64 大聚合按值形参（2026-11-02）
+
+- `JitCallSignature::abi` 在 **win64** 上把 `Struct/Union` 且 `size > 8` 的形参
+  投影成 `Ptr`：C ABI 本来就是“按引用传”，绑定层不复制、不猜字段偏移。
+- 类型侧用显式 `unsafe impl JitValue`（示例给 `size=16, align=8`）；JIT 函数参数
+  仍声明为聚合类型，合法化后就是 ptr。
+- demo `tests/jit_byval_agg.rs`（Windows）：`#[repr(C)] Pair{1,9}` 按值传入，
+  JIT 读两个字段，返回 `10`。
+- 边界：只覆盖 **win64、>8B、形参**；小聚合、聚合返回、sysv64 按值仍
+  `UnsupportedAbi`，不静默猜。
+
 ## 4.4 M1b：i128 by-ref 入口 + XMM0 返回（2026-11-01）
 
 - win64 C ABI 的 `i128` 形参是**按引用**传（`cross_abi.rs` 已由 LLVM 对拍证实：
@@ -185,7 +196,7 @@ impl<M: TargetMachine> JitLoader<M> {
 | 里程碑 | 内容 | 验收 |
 | --- | --- | --- |
 | M1b | 128 位入口/返回 ABI：`wide_split` 入口拆分、返回配对/sret；`plan_jit_abi` 初版；`rustc-abi-cross` 对拍 | i128/u128 by-value 真执行；三 ISA 编译。**进展**：win64 by-ref `i128` 形参 + XMM0 返回已真执行（`2+3=5`、`7→7`），安全 bind 双向可用；sysv64 入口/返回整数对已编译，调用侧实参拆分仍待做 |
-| M2 | `#[derive(JitValue)]`、聚合/数组/向量、`ByVal`/`ByRef`/`Out`、sret/by-ref；完整 `plan_jit_abi`；转换 12 处 unchecked 指针站点 | win64/sysv64 聚合真执行；三 ISA；demo 聚合。**进展**：`bind_ref`/`bind_ref_mut` 按引用安全调用已真执行；按值布局/`plan_jit_abi` 仍待做 |
+| M2 | `#[derive(JitValue)]`、聚合/数组/向量、`ByVal`/`ByRef`/`Out`、sret/by-ref；完整 `plan_jit_abi`；转换 12 处 unchecked 指针站点 | win64/sysv64 聚合真执行；三 ISA；demo 聚合。**进展**：`bind_ref`/`bind_ref_mut` 按引用安全调用；win64 >8B 聚合按值形参真执行（`Pair{1,9}=10`）；小聚合/聚合返回/sysv 仍待做 |
 | M3 | ~~`bind_variadic`~~（已落地）、~~counted~~、~~sentinel~~、~~format~~、`add_function` 变参 fail-closed、**Bevy 标量 `JitReflect` 已接**（聚合因 Bevy 无布局信息仍 `UnsupportedAbi`）、函数指针 JIT 回调 demo、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
 
 ## 6. 边界

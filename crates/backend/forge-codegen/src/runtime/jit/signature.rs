@@ -257,13 +257,21 @@ pub unsafe trait JitCallSignature: Copy + 'static {
     fn abi(target: &JitTarget) -> JitSigShape;
 }
 
-/// 形参 ABI：win64 的 i128 按引用传（ptr）；其余沿用 `to_abi`。
+/// 形参 ABI：win64 的 i128 按引用传（ptr）；win64 上 >8B 聚合也按引用传；
+/// 其余沿用 `to_abi`。
 fn abi_param(t: JitType) -> JitType {
     if matches!(t, JitType::Int { bits: 128 }) {
-        JitType::Ptr { addr_space: 0 }
-    } else {
-        t.to_abi()
+        return JitType::Ptr { addr_space: 0 };
     }
+    if cfg!(windows)
+        && matches!(
+            t,
+            JitType::Struct { size, .. } | JitType::Union { size, .. } if size > 8
+        )
+    {
+        return JitType::Ptr { addr_space: 0 };
+    }
+    t.to_abi()
 }
 
 /// 返回 ABI：win64 的 i128 走 XMM0（`<2 x i64>` 向量）；其余沿用 `to_abi`。
