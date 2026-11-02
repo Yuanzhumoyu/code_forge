@@ -2,6 +2,9 @@
 
 > 状态：**[progress]**（2026-11-01 立项；M1 已落地）
 >
+> 2026-11-02：counted/sentinel/format 三种变参截止、Bevy 标量适配、riscv64 spill `bytes`
+> 宽度落地；全量门禁 **54/54**（`CARGO_BUILD_JOBS=1`，宿主链接内存约束）。
+>
 > 目标：把 `runtime/jit/signature.rs` 从“宿主编译期的 `TypeId` 常量表”改成
 > **目标感知的调用绑定层**：`usize`/指针/`bool`/函数指针/128 位/聚合/变参全部由
 > 产物自己的 `JitTarget` 解析；`bind` 在装载期校验，返回带生命周期的 `JitFn`。
