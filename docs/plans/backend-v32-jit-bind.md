@@ -204,9 +204,10 @@ impl<M: TargetMachine> JitLoader<M> {
   `AggCall` 拆两段，JIT 内部调用返回收窄 i64；`tests/i128_sysv_call.rs`
   得 `2+3=5`。宿主用 `get_unchecked` 调 sysv `main`（无参、i64 返回的形状在
   win64/sysv 上寄存器相同；类型化 `get` 仍拒绝非 C 约定）。
-- **跨 conv 调用仍是错值风险**：win64 caller → sysv callee 的同一用例实测返回
-  垃圾（调用点按 caller 约定发参，callee 按 sysv 收参）；当前**尚未 fail-closed**。
-  混合约定的模块不要这样调；下一步应在编译入口拒绝跨 conv 直接调用。
+- **跨 conv 调用已 fail-closed**：`compile_module` 入口扫描所有直接 `Call`，比较
+  caller/callee 约定（`C` 按宿主解析为 win64 或 sysv64），不同则拒绝并点名双方；
+  `tests/cross_conv_call_guard.rs` 钉住 `main(C) → callee(SysV64)` 的拒绝。
+  混合约定模块不再静默错值；要互调请统一约定或经 C shim。
 - **i128 结果调用**：callee 返回 i128 时仍受 `Call` 宽结果泄漏守卫限制；
   需要同时拆实参与结果。
 
@@ -214,7 +215,7 @@ impl<M: TargetMachine> JitLoader<M> {
 
 | 里程碑 | 内容 | 验收 |
 | --- | --- | --- |
-| M1b | 128 位入口/返回 ABI：`wide_split` 入口拆分、返回配对/sret；`plan_jit_abi` 初版；`rustc-abi-cross` 对拍 | i128/u128 by-value 真执行；三 ISA 编译。**进展**：win64 by-ref `i128` 形参 + XMM0 返回已真执行（`2+3=5`、`7→7`）；sysv64 入口/返回编译，同 conv i128 调用真执行（`2+3=5`）；跨 conv 调用待 fail-closed |
+| M1b | 128 位入口/返回 ABI：`wide_split` 入口拆分、返回配对/sret；`plan_jit_abi` 初版；`rustc-abi-cross` 对拍 | i128/u128 by-value 真执行；三 ISA 编译。**进展**：win64 by-ref `i128` 形参 + XMM0 返回已真执行（`2+3=5`、`7→7`）；sysv64 入口/返回编译，同 conv i128 调用真执行（`2+3=5`）；跨 conv 直接调用已 fail-closed |
 | M2 | `#[derive(JitValue)]`、聚合/数组/向量、`ByVal`/`ByRef`/`Out`、sret/by-ref；完整 `plan_jit_abi`；转换 12 处 unchecked 指针站点 | win64/sysv64 聚合真执行；三 ISA；demo 聚合。**进展**：`bind_ref`/`bind_ref_mut`、win64 >8B 按值形参、`bind_out` 聚合输出均已真执行；显式按值返回/小聚合仍待 legalize |
 | M3 | ~~`bind_variadic`~~（已落地）、~~counted~~、~~sentinel~~、~~format~~、`add_function` 变参 fail-closed、**Bevy 标量 `JitReflect` 已接**（聚合因 Bevy 无布局信息仍 `UnsupportedAbi`）、函数指针 JIT 回调 demo、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
 

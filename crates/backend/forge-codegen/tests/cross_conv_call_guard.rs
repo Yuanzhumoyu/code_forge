@@ -1,5 +1,4 @@
-//! v32 M1b：sysv64 i128 的 JIT 内部调用**尚未打通**——call 实参仍按宽聚合物化，
-//! 缺少“把 i128 实参拆成两个 i64 传入”的调用侧路径。本测试钉住 fail-closed。
+//! v32：跨调用约定直接调用必须 fail-closed（调用点只按 caller 约定发参）。
 use forge_codegen::jit::JitLoader;
 use forge_codegen::x86;
 use forge_ir::ir::builder::FunctionBuilder;
@@ -7,7 +6,7 @@ use forge_ir::ir::types::{FunctionSignature, TypeContext};
 use forge_ir::{CallConvId, ConvName, Module, TypeId};
 
 #[test]
-fn i128_sysv_call_fail_closed() {
+fn cross_conv_call_rejected() {
     x86::ensure_registered();
     let i128 = TypeId::I128;
     let i64 = TypeId::I64;
@@ -24,7 +23,7 @@ fn i128_sysv_call_fail_closed() {
     let mut module = Module::new();
     let cref = module.add_function(c.finish().expect("callee"));
 
-    // main 用默认 C（win64）调用 sysv callee；宿主只以 win64 调 main。
+    // main 默认 C（win64），callee 显式 sysv64；必须拒绝，不能静默错值。
     let sig_m = FunctionSignature::new(&[], &[i64]);
     let mut m = FunctionBuilder::new("main", TypeContext::new(), sig_m);
     let (me, _) = m.create_block_with_params(&[]);
@@ -38,11 +37,11 @@ fn i128_sysv_call_fail_closed() {
 
     let err = jit
         .compile_module(&module)
-        .expect_err("sysv i128 调用侧尚未实现，应 fail-closed");
+        .expect_err("跨约定调用必须 fail-closed");
     let msg = format!("{err}");
     assert!(
-        msg.contains("AGG_ARG_INSERTVALUE_CHAIN"),
-        "应明确指向调用实参拆段缺口：{msg}"
+        msg.contains("跨调用约定"),
+        "应明确拒绝跨约定直接调用：{msg}"
     );
-    println!("sysv i128 call fail-closed: {msg}");
+    println!("cross conv call rejected: {msg}");
 }

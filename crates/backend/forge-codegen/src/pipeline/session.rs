@@ -22,7 +22,66 @@ use crate::pipeline::stage::Stage;
 use crate::{CompiledFunction, IrError};
 use forge_ir::ir::function::Function;
 use forge_ir::ir::types::FunctionSignature;
-use forge_ir::{FuncRef, ImmStr, Module, ModuleSigs};
+use forge_ir::{CallConvId, ConvName, FuncRef, ImmStr, Immediate, Module, ModuleSigs, Opcode};
+
+/// 直接调用必须同约定：调用点只按 caller 的约定发参，callee 若用另一套约定
+/// 会静默错值。`C` 是平台别名（Windows=win64，其它=x86_64 sysv64），按宿主解析。
+fn reject_cross_conv_calls(module: &Module) -> Result<(), IrError> {
+    #[allow(dead_code)]
+    fn is_c(c: &CallConvId) -> bool {
+        matches!(c, CallConvId::Builtin(ConvName::C))
+    }
+    #[allow(dead_code)]
+    fn is_win(c: &CallConvId) -> bool {
+        matches!(c, CallConvId::Builtin(ConvName::Win64))
+    }
+    #[allow(dead_code)]
+    fn is_sysv(c: &CallConvId) -> bool {
+        matches!(c, CallConvId::Builtin(ConvName::SysV64))
+    }
+    fn equivalent(a: &CallConvId, b: &CallConvId) -> bool {
+        if a == b {
+            return true;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            return (is_c(a) && is_win(b)) || (is_win(a) && is_c(b));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            return (is_c(a) && is_sysv(b)) || (is_sysv(a) && is_c(b));
+        }
+        #[allow(unreachable_code)]
+        false
+    }
+    for caller in module.iter_functions() {
+        for (_b, bd) in caller.dfg.blocks() {
+            for &ii in bd.inst_order.iter() {
+                let inst = caller.dfg.inst_data(ii);
+                if inst.opcode != Opcode::Call {
+                    continue;
+                }
+                let Some(fr) = inst.immediates.iter().find_map(|im| match im {
+                    Immediate::Func(fr) => Some(*fr),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let callee = module.get_function(fr);
+                if equivalent(&caller.calling_convention, &callee.calling_convention) {
+                    continue;
+                }
+                return Err(IrError::Unsupported(format!(
+                    "跨调用约定直接调用：`{}`（{:?}）→ `{}`（{:?}）；\
+                     调用点只按 caller 约定发参，callee 会按另一套约定收参（静默错值）。\
+                     请统一约定或经 C shim 调用。",
+                    caller.name, caller.calling_convention, callee.name, callee.calling_convention
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// 一个产物函数：机器码 + 源码签名（JIT 装载器按 `FuncRef` 序安装）。
 pub struct CompiledUnit {
@@ -237,6 +296,7 @@ impl<M: TargetMachine> CompileSession<M> {
         }
 
         // ② 签名表与逐函数编译（并行策略由选项决定；各函数互不共享可变状态）。
+        reject_cross_conv_calls(module).map_err(CompileError::module)?;
         let sigs = Arc::new(module.signature_table());
         let functions =
             compile_functions(self.machine_arc(), &sigs, module, self.options().parallel())?;
