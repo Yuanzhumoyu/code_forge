@@ -91,7 +91,84 @@ pub(crate) fn expand_large_agg_call_results(
             .make_value(TypeId::I64, ValueDef::Inst(job.inst, 1));
         let inst = func.dfg.inst_mut(job.inst);
         inst.results = smallvec::smallvec![r0, r1];
-        // 旧结果使用处重写
+        // sysv64 的 i128 返回是 RAX:RDX 整数对：把两段写回 16B 缓冲，再 load i128。
+        // 这样旧 i128 结果的使用处仍是一个可被 wide_split 拆肢的 `load i128`，
+        // 不会留下 “Call 宽结果泄漏”。win64 的 i128 返回走 XMM0，暂不在此处理。
+        if job.ty == TypeId::I128
+            && matches!(
+                func.calling_convention,
+                CallConvId::Builtin(ConvName::SysV64)
+            )
+        {
+            let size = 16usize;
+            let (alloca, buf) =
+                crate::pipeline::legalize::common::place_addr_of_slot(func, job.block, size);
+            // alloca 必须先于 call
+            {
+                let order = &mut func.dfg.block_mut(job.block).inst_order;
+                let ni = order.pop().expect("刚 push 的 Alloca");
+                order.insert(job.pos, ni);
+            }
+            let _ = alloca;
+            let s0 = func.make_inst(
+                Opcode::Store,
+                job.block,
+                smallvec::smallvec![r0, buf],
+                smallvec::smallvec![],
+                &[],
+                InstFlags::NONE,
+            );
+            let c8 = func.constants.intern_int(8, 64);
+            let c8v = func.make_inst(
+                Opcode::Iconst,
+                job.block,
+                smallvec::smallvec![],
+                smallvec::smallvec![Immediate::Const(c8)],
+                &[TypeId::I64],
+                InstFlags::NONE,
+            );
+            let c8val = func.dfg.inst_data(c8v).results[0];
+            let p1 = func.make_inst(
+                Opcode::Iadd,
+                job.block,
+                smallvec::smallvec![buf, c8val],
+                smallvec::smallvec![],
+                &[TypeId::PTR],
+                InstFlags::NONE,
+            );
+            let p1val = func.dfg.inst_data(p1).results[0];
+            let s1 = func.make_inst(
+                Opcode::Store,
+                job.block,
+                smallvec::smallvec![r1, p1val],
+                smallvec::smallvec![],
+                &[],
+                InstFlags::NONE,
+            );
+            let ld = func.make_inst(
+                Opcode::Load,
+                job.block,
+                smallvec::smallvec![buf],
+                smallvec::smallvec![],
+                &[TypeId::I128],
+                InstFlags::NONE,
+            );
+            let ldv = func.dfg.inst_data(ld).results[0];
+            func.replace_all_uses(job.old_r, ldv);
+            // 把 call 后追加的 5 条指令按顺序挪到 call 之后
+            let mut moved = Vec::new();
+            for _ in 0..5 {
+                moved.push(func.dfg.block_mut(job.block).inst_order.pop().unwrap());
+            }
+            moved.reverse();
+            for (k, ni) in moved.iter().enumerate() {
+                func.dfg
+                    .block_mut(job.block)
+                    .inst_order
+                    .insert(job.pos + 2 + k, *ni);
+            }
+            let _ = (s0, s1, ld);
+        }
     }
     Ok(())
 }
