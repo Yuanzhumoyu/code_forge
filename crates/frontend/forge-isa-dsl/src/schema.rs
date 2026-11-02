@@ -421,10 +421,10 @@ pub const SECTIONS: &[Section] = &[
         path: "[machine.spill.<模板名>]",
         model: "MachineSpill",
         required: &["class", "load", "store"],
-        optional: &["base", "when", "offset_base"],
+        optional: &["base", "when", "offset_base", "bytes"],
         flatten: &[],
         additional: false,
-        doc: "溢出/回填模板（表头 = 模板名，`class` = 它服务的寄存器类；`{N}` = 寄存器序号占位符；`offset_base` = `fp`/`sp` 偏移口径）",
+        doc: "溢出/回填模板（表头 = 模板名，`class` = 它服务的寄存器类；`{N}` = 寄存器序号占位符；`offset_base` = `fp`/`sp` 偏移口径；`bytes` = 显式槽宽，覆盖类宽）",
     },
     Section {
         path: "roles 的条目（内联表）",

@@ -338,10 +338,16 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
                     ));
                 }
             };
+            if body.bytes == Some(0) {
+                return Err(format!(
+                    "[machine.spill.{name}].bytes: 槽宽必须是正整数（字节），得到 0"
+                ));
+            }
             model.spill.insert(
                 name,
                 crate::dsl::model::SpillTemplate {
                     class,
+                    bytes: body.bytes,
                     load: body.load,
                     store: body.store,
                     base: body.base,

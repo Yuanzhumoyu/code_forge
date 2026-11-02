@@ -1696,6 +1696,21 @@ load = "LD {0}, X8, {1}"
 store = "SD {0}, X8, {1}"
 base = "X8"
 
+# 浮点 spill：值池是 fpr32(4B)，FLD/FSD 是 64 位载体。
+# 同一 fpr32 类给两档：4B（f32）与 8B（f64，bytes 显式覆盖类宽）。
+[machine.spill.fpr]
+class = "fpr32"
+load = "FLD {0}, X8, {1}"
+store = "FSD {0}, X8, {1}"
+base = "X8"
+
+[machine.spill.fpr8]
+class = "fpr32"
+bytes = 8
+load = "FLD {0}, X8, {1}"
+store = "FSD {0}, X8, {1}"
+base = "X8"
+
 [machine.text]
 align_pad = 0
 # return block 经 emit_epilogue_jump（jal x0, epilogue_label）跳到统一尾声：

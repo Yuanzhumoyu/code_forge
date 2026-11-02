@@ -4519,6 +4519,11 @@ pub struct MachineSpill {
     /// 基址寄存器名（"RBP"）。
     #[serde(default)]
     pub base: Option<String>,
+    /// **显式槽宽（字节）**：模板服务的值宽度，覆盖由 `class` 推出的类宽。
+    /// 用于同一寄存器类存两种宽度（如 riscv `fpr32` 值池里的 f32/f64，
+    /// FLD/FSD 都是 64 位载体）；不写 = 沿用类宽。
+    #[serde(default, alias = "width", alias = "word_size")]
+    pub bytes: Option<u16>,
     /// **只在给定参数取值下存在**（v19 V5）——见 [`variants_keep`]。
     #[serde(default)]
     pub when: Option<VariantGate>,
@@ -4537,6 +4542,9 @@ pub struct MachineSpill {
 pub struct SpillTemplate {
     /// 该模板服务的**寄存器类**（v21 W9 起由 `class` 声明；分派按它的族与宽度）。
     pub class: RegClass,
+    /// 显式槽宽（字节）；`Some` 时覆盖 `class` 推出的类宽（见 [`MachineSpill::bytes`]）。
+    #[serde(default)]
+    pub bytes: Option<u16>,
     /// 加载指令模板（`{0}` = 目标寄存器，`{1}` = 帧偏移——spill 生成时替换）。
     pub load: String,
     /// 存储指令模板（`{0}` = 源寄存器，`{1}` = 帧偏移）。

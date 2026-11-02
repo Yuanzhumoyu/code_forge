@@ -252,7 +252,7 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 | `[machine.frame]` | `sp` | `fp` `layout` `fp_push_bytes` `alloc_neg` `stack_probe` | 帧形状：栈指针/帧指针寄存器名 + 布局模式 + 帧指针保存槽 + 栈探测（唯一位置；`[abi.frame]` 已删除） |
 | `[machine.frame.stack_probe]` | `symbol` `sym_inst` `sym_reg` `size_inst` `size_reg` `call_reg_inst` `call_reg` | `threshold` | 栈探测（v27 M6-78/M6-80）：帧超过 `threshold`（缺省 4096）时，序言在**帧分配之前**发 `sym_inst`（把 `symbol` 的**绝对地址**装进 `sym_reg`）+ `size_inst`（把帧大小放进 `size_reg`）+ `call_reg_inst`（经 `call_reg` 间接调用）。Windows 上单条 `sub rsp, 帧大小` 会跳过 guard page ⇒ 随机 AV，必须逐页探测（`__chkstk` 从 RAX 取分配量、自身不改 RSP）。用绝对地址而非 rel32 是因为 JIT 代码页与可执行文件可能相距远超 ±2GB |
 | `[machine.text]` | — | `align_pad` `epilogue_label` | 代码对齐填充与尾声标签（从 `[emit]` 迁入；序/尾声由生成器按约定生成，谱里不再写） |
-| `[machine.spill.<模板名>]` | `class` `load` `store` | `base` `when` `offset_base` | 溢出/回填模板（表头 = 模板名，`class` = 它服务的寄存器类；`{N}` = 寄存器序号占位符；`offset_base` = `fp`/`sp` 偏移口径） |
+| `[machine.spill.<模板名>]` | `class` `load` `store` | `base` `when` `offset_base` `bytes` | 溢出/回填模板（表头 = 模板名，`class` = 它服务的寄存器类；`{N}` = 寄存器序号占位符；`offset_base` = `fp`/`sp` 偏移口径；`bytes` = 显式槽宽，覆盖类宽） |
 | `roles 的条目（内联表）` | `role` | `class` | `roles = [ {{ role = …, class = … }}, … ]`：语义角色声明（生成器按角色查指令，取代旧的 `*_inst` 名指针）；无宽度语义的角色全 ISA 唯一，有宽度语义的按 (角色, 位宽) 唯一 |
 | `[[vectors]]` | — | `asm` `bytes` `error` `partial` `comment` | 数据化测试向量：`{asm, bytes}` 正向 / `{asm, error}` 汇编错误 / `{bytes, error = "DECODE", partial}` 解码错误 / `{bytes}` 解码正向 |
 | `enc / vex / evex / modrm（内联子表）` | — | `reg` `rm` | `modrm = { reg = <名\|整数>, rm = <名\|"[base]"> }` |
@@ -2027,7 +2027,11 @@ push 机制 = `push fp` → `frame_set` → 逐 `push` → **收参** → `frame
 callee-saved 保存/恢复与寄存器溢出用的 load/store 指令 + 基址寄存器。**表头 = 模板名**
 （任意名字），`class` 说清它**服务**哪个寄存器类（已声明 `[reg.<名>]` 的组名，或
 `[meta].vector_tiers` 里的向量档如 `vec512`）——生成器按 class 的**族与宽度**分派
-（GPR 族取一份；浮点/向量族按宽度分档）。两种写法形态：
+（GPR 族取一份；浮点/向量族按宽度分档）。可选 `bytes` 显式给出槽宽（字节），
+**覆盖由 class 推出的类宽**：同一寄存器类需要多档时写多条（例如 riscv `fpr32` 值池
+用 `bytes = 8` 的 FLD/FSD 档覆盖 f64），不必再造一个同名寄存器组。
+
+两种写法形态：
 
 ```toml
 # x86 式（Mem 槽）：

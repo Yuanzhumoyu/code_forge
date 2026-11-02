@@ -1974,12 +1974,12 @@ fn gen_fpr_spill_dispatch(
     is_load: bool,
     default_base: &str,
 ) -> Result<TokenStream, String> {
-    // v21 W9：按 `class` 的族与宽度分派（不再按模板键名里的字节数）。
-    let width_of = |c: &RegClass| -> u16 {
-        match c {
+    // v21 W9：按 `class` 的族与宽度分派；模板显式 `bytes` 优先（同一类多宽度）。
+    let width_of = |t: &SpillTemplate| -> u16 {
+        t.bytes.unwrap_or(match t.class {
             RegClass::FPR(b) | RegClass::VEC(b) => b.div_ceil(8),
             _ => 0,
-        }
+        })
     };
     let scalar_max = match model.value_fpr_class()? {
         Some(c) => c.bytes(),
@@ -1990,7 +1990,7 @@ fn gen_fpr_spill_dispatch(
         .spill
         .iter()
         .filter(|(_, t)| matches!(t.class, RegClass::FPR(_) | RegClass::VEC(_)))
-        .map(|(k, t)| (k, t, width_of(&t.class)))
+        .map(|(k, t)| (k, t, width_of(t)))
         .collect();
     let default_tpl = fpr_tpls
         .iter()
