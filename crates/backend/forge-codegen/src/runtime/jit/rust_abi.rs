@@ -1,18 +1,138 @@
-//! `jit_rust_abi` feature 的反射边界（v32 §7）。
+//! `jit_rust_abi` feature 的 Bevy `Reflect` 适配边界（v32 §7）。
 //!
-//! 目标：Rust 类型**不必** `#[repr(C)]`，反射读取逻辑字段/变体后生成 C ABI 线格式
-//! 与适配器。当前环境 registry 未 vendor `bevy_reflect`，所以这里先固定边界：
-//! 反射来源（Bevy `Reflect`，或官方反射稳定后替换）实现 [`JitReflect`]，核心
-//! `JitType`/`bind` 不依赖任何反射库。
+//! **重要事实**：Bevy `Reflect` 的 `TypeInfo` 只描述字段/变体的**逻辑形状**，不暴露
+//! 字段偏移、字段大小或 `repr`；因此它**不能**单独生成可用的 C ABI 布局。这里先提供：
 //!
-//! **不在核心 crate 里硬编码 Bevy**：启用 `jit_rust_abi` 时才编译本模块；适配器
-//! 只把 `ReflectKind`（Struct/TupleStruct/Enum/Value/…）投影成 [`JitType`]，
-//! 带字段枚举/union 的按值走 tag+payload 线格式，Rust 侧无需 C 布局。
+//! - 标量的 `JitReflect` 投影；
+//! - `bevy_jit_type::<T>()` 对聚合类型明确返回 `UnsupportedAbi`，不猜布局；
+//! - 真正的 Rust ABI↔C 线格式仍需 M2 的 `#[derive(JitValue)]`/显式布局信息。
+//!
+//! 启用 `jit_rust_abi` 时才编译本模块；核心 `JitType`/`bind` 不依赖 Bevy。
 
 use crate::pipeline::signature::JitType;
+use bevy_reflect::{Reflect, TypeInfo, Typed};
 
 /// Rust 类型的反射投影（Bevy `Reflect` 适配器实现点）。
+///
+/// 规范：只能返回**已知布局**的标量；聚合类型返回 `UnsupportedAbi`，绝不猜字段偏移。
 pub trait JitReflect {
-    /// 逻辑布局描述；`JitType::Enum/Union` 由反射字段/变体生成。
     fn jit_type() -> JitType;
+}
+
+macro_rules! scalar_impls {
+    ($($ty:ty => $bits:expr),* $(,)?) => {
+        $(
+            impl JitReflect for $ty {
+                fn jit_type() -> JitType {
+                    JitType::Int { bits: $bits }
+                }
+            }
+        )*
+    };
+}
+
+scalar_impls!(
+    i8 => 8, i16 => 16, i32 => 32, i64 => 64, i128 => 128,
+    u8 => 8, u16 => 16, u32 => 32, u64 => 64, u128 => 128,
+);
+
+impl JitReflect for bool {
+    fn jit_type() -> JitType {
+        JitType::Bool
+    }
+}
+
+impl JitReflect for char {
+    fn jit_type() -> JitType {
+        JitType::Int { bits: 32 }
+    }
+}
+
+impl JitReflect for f32 {
+    fn jit_type() -> JitType {
+        JitType::Float { bits: 32 }
+    }
+}
+
+impl JitReflect for f64 {
+    fn jit_type() -> JitType {
+        JitType::Float { bits: 64 }
+    }
+}
+
+/// Bevy `Reflect` 类型 → `JitType`。聚合类型 fail-closed（Bevy 不提供字段布局）。
+pub fn bevy_jit_type<T: Reflect + Typed + 'static>() -> JitType {
+    let tid = std::any::TypeId::of::<T>();
+    if tid == std::any::TypeId::of::<i8>() {
+        return JitType::Int { bits: 8 };
+    }
+    if tid == std::any::TypeId::of::<i16>() {
+        return JitType::Int { bits: 16 };
+    }
+    if tid == std::any::TypeId::of::<i32>() {
+        return JitType::Int { bits: 32 };
+    }
+    if tid == std::any::TypeId::of::<i64>() {
+        return JitType::Int { bits: 64 };
+    }
+    if tid == std::any::TypeId::of::<i128>() {
+        return JitType::Int { bits: 128 };
+    }
+    if tid == std::any::TypeId::of::<u8>() {
+        return JitType::Int { bits: 8 };
+    }
+    if tid == std::any::TypeId::of::<u16>() {
+        return JitType::Int { bits: 16 };
+    }
+    if tid == std::any::TypeId::of::<u32>() {
+        return JitType::Int { bits: 32 };
+    }
+    if tid == std::any::TypeId::of::<u64>() {
+        return JitType::Int { bits: 64 };
+    }
+    if tid == std::any::TypeId::of::<u128>() {
+        return JitType::Int { bits: 128 };
+    }
+    if tid == std::any::TypeId::of::<bool>() {
+        return JitType::Bool;
+    }
+    if tid == std::any::TypeId::of::<char>() {
+        return JitType::Int { bits: 32 };
+    }
+    if tid == std::any::TypeId::of::<f32>() {
+        return JitType::Float { bits: 32 };
+    }
+    if tid == std::any::TypeId::of::<f64>() {
+        return JitType::Float { bits: 64 };
+    }
+    match T::type_info() {
+        TypeInfo::Struct(_) | TypeInfo::TupleStruct(_) => JitType::UnsupportedAbi(
+            "bevy_reflect 不暴露字段偏移/大小；聚合需 M2 #[derive(JitValue)] 或 repr(C)",
+        ),
+        TypeInfo::Enum(_) => JitType::UnsupportedAbi(
+            "bevy_reflect EnumInfo 不暴露 repr/discriminant 布局；需显式 repr 或 M2",
+        ),
+        _ => JitType::UnsupportedAbi("bevy_reflect 该形态没有可验证的 C ABI 布局"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scalar_projection_is_exact() {
+        assert_eq!(<i32 as JitReflect>::jit_type(), JitType::Int { bits: 32 });
+        assert_eq!(<u128 as JitReflect>::jit_type(), JitType::Int { bits: 128 });
+        assert_eq!(<bool as JitReflect>::jit_type(), JitType::Bool);
+        assert_eq!(<f64 as JitReflect>::jit_type(), JitType::Float { bits: 64 });
+    }
+
+    #[test]
+    fn bevy_struct_is_explicitly_unsupported() {
+        assert!(matches!(
+            bevy_jit_type::<Vec<i32>>(),
+            JitType::UnsupportedAbi(_)
+        ));
+    }
 }

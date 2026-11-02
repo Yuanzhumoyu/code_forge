@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 + `JitLoader::bind/bind_source/bind_raw` + `JitFn`（0–16 元数）+ `JitBindError`（形参下标/hint）；`bind` 按 ABI 校验，`bind_source` 只校验源码，`bind_raw` 显式逃生。
 + `JitValue`/`JitCallSignature` 覆盖整数/浮点/`bool`/`char`/`usize`/`isize`/指针/可空指针/`NonNull`/函数指针/`i128`/`u128`（类型层）。
 + `JitType` 新增 `Enum`/`Union`：无字段枚举按 `repr` 整数进 C ABI；带字段枚举/union 按值显式 `UnsupportedAbi`（M2 planner / M3 `jit_rust_abi` 反射桥），不静默猜布局。
-+ Cargo feature `jit_rust_abi`（默认关，不另建 crate）固定 `JitReflect` 边界：Rust 类型无需 `repr(C)`，反射生成 tag+payload 线格式与 C ABI shim；当前 registry 未 vendor `bevy_reflect`，先稳定 C ABI。
++ Cargo feature `jit_rust_abi`（默认关，不另建 crate）接入可选 `bevy_reflect 0.20`：标量 `JitReflect`/`bevy_jit_type` 已实现；Bevy `TypeInfo` 不暴露字段偏移/大小/repr，聚合类型仍显式 `UnsupportedAbi`，真正 Rust ABI↔C 线格式需 M2 显式布局。
 + `bind_variadic::<unsafe extern "C" fn(fixed..., ...) -> R>`（**unsafe**）：校验固定前缀与变参标志，`raw()` 调用；demo `variadic_sum(1,2,3)=7`。当前 callee 不保存外部调用者参数寄存器，host 直接 `va_arg` 仍不支持（模块/JIT caller 路径正常）。
 + v32 M1b 部分：win64 C ABI 的 `i128` 形参按引用传入时，直接 IR 入口可编译并真执行（`(i128,i128)->i64`，`2+3=5`）；`i128` 返回经 16B 栈缓冲打包成 `<2 x i64>` 走 XMM0，`widen(i64)->i128` 真执行 `7→7`；`JitCallSignature::abi` 对 i128 做 Ptr/`<2 x i64>` 投影，安全 `bind` 双向可用。sysv64 的 i128 入口/返回按整数对拆成两个 i64（编译验证）；调用侧 i128 实参仍 fail-closed（`AGG_ARG_INSERTVALUE_CHAIN`，已加 guard）。
 + 变参截止契约演示：`vsum_n(n, ...)` 用 `n` 驱动 IR 循环，`variadic_counted(3,10,20,30)=60`；哨兵版 `variadic_sentinel(10,20,30,0)=60`；format 版扫描 `"iii\0"` → `variadic_format(iii,10,20,30)=60`；C `...` 无自动计数，必须由 n/sentinel/format 约定。`add_function` 的 host 直接变参 callee 改为 fail-closed（`HOST_VARIADIC_CALLEE`），模块路径正常。

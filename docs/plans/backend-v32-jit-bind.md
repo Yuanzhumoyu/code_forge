@@ -89,12 +89,13 @@ impl<M: TargetMachine> JitLoader<M> {
 - `JitType` 新增 `Enum { repr, variants }` 与 `Union { size, align, fields }`；
   无字段枚举按 `repr.to_abi()`（C 无字段枚举就是整数）；带字段枚举/union 按值
   返回 `UnsupportedAbi`（M2 planner / M3 反射桥），不静默猜布局。
-- `forge-codegen` 增加 Cargo feature `jit_rust_abi`（默认关，不另建 crate）；
-  `runtime/jit/rust_abi.rs` 固定 `JitReflect` 边界。当前 registry 未 vendor
-  `bevy_reflect`，因此**先稳定 C ABI**，Bevy 适配器在依赖可用时实现同一 trait；
-  不在核心 crate 硬编码 Bevy。
-- 目标：Rust 类型不必 `repr(C)`，反射读取字段/变体后生成 tag+payload 线格式 +
-  `extern "C"` shim，实现 Rust ABI ↔ C ABI；官方反射稳定后只换反射来源。
+- `forge-codegen` 增加 Cargo feature `jit_rust_abi`（默认关，不另建 crate），
+  可选依赖 `bevy_reflect 0.20`；核心 `JitType`/`bind` 不依赖 Bevy。
+- `runtime/jit/rust_abi.rs` 已实现**标量** `JitReflect` 与 `bevy_jit_type::<T>()`。
+  **重要限制**：Bevy `TypeInfo` 只给字段/变体的逻辑形状，**不暴露字段偏移、大小或
+  repr**，所以结构体/枚举/union 一律显式 `UnsupportedAbi`，不猜布局。
+- 真正的 Rust ABI↔C 线格式（tag+payload / `extern "C"` shim）仍需 M2 的
+  `#[derive(JitValue)]` 或显式 `repr(C)` 布局；不能把 Bevy 反射当成自动布局来源。
 
 ## 4.2 M3-a：变参绑定（2026-11-01）
 
@@ -169,7 +170,7 @@ impl<M: TargetMachine> JitLoader<M> {
 | --- | --- | --- |
 | M1b | 128 位入口/返回 ABI：`wide_split` 入口拆分、返回配对/sret；`plan_jit_abi` 初版；`rustc-abi-cross` 对拍 | i128/u128 by-value 真执行；三 ISA 编译。**进展**：win64 by-ref `i128` 形参 + XMM0 返回已真执行（`2+3=5`、`7→7`），安全 bind 双向可用；sysv64 入口/返回整数对已编译，调用侧实参拆分仍待做 |
 | M2 | `#[derive(JitValue)]`、聚合/数组/向量、`ByVal`/`ByRef`/`Out`、sret/by-ref；完整 `plan_jit_abi`；转换 12 处 unchecked 指针站点 | win64/sysv64 聚合真执行；三 ISA；demo 聚合 |
-| M3 | ~~`bind_variadic`~~（已落地）、~~counted loop~~（已落地）、~~sentinel~~（已落地）、~~format loop~~（已落地）、`add_function` 变参改为 fail-closed、`jit_rust_abi` 的 Bevy `Reflect` 适配器、函数指针 JIT 回调 demo、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
+| M3 | ~~`bind_variadic`~~（已落地）、~~counted~~、~~sentinel~~、~~format~~、`add_function` 变参 fail-closed、**Bevy 标量 `JitReflect` 已接**（聚合因 Bevy 无布局信息仍 `UnsupportedAbi`）、函数指针 JIT 回调 demo、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
 
 ## 6. 边界
 
@@ -184,15 +185,15 @@ impl<M: TargetMachine> JitLoader<M> {
 > 官方反射稳定后只替换反射来源，不动 `JitType`/`bind`。
 
 - **不另建 crate**：`forge-codegen` 的 Cargo feature `jit_rust_abi`（默认关）启用
-  `bevy_reflect` 适配层；核心 `JitType`/`bind` 不依赖 Bevy。
-- 类型映射：`ReflectKind::Struct/TupleStruct` → `Struct`；`ReflectKind::Enum`
-  → `Enum`（字段变体保留 payload）；union 由 `Reflect` 的 opaque/bytes + 手工
-  `JitReflect` 提供 `Union` 描述（Bevy 没有 union kind）；`Value` 标量按位宽映射。
+  可选 `bevy_reflect` 依赖；核心 `JitType`/`bind` 不依赖 Bevy。
+- **当前能力**：标量通过 `JitReflect`/`bevy_jit_type` 精确映射；`Struct/TupleStruct/
+  Enum/List` 等聚合返回 `UnsupportedAbi`。原因不是没接反射，而是 Bevy `TypeInfo`
+  **没有布局信息**（字段偏移/大小/repr），无法安全生成 C ABI 线格式。
 - **C ABI 先稳定**：无字段枚举按 `repr` 整数传值；`Union` 先按引用；带字段枚举/
-  union 的按值走 M2 的 `plan_jit_abi`，M3 的反射桥生成 tag+payload 线布局 +
-  `extern "C"` shim（把 Rust 值展开成线布局、调用、再收回来），Rust 侧无需 C 布局。
-- **交换格式**：反射桥只产出 `JitType::Enum/Union` 与 ABI 槽，`bind`/`JitFn`
-  不感知 Bevy；后续官方反射通过同一 `JitReflect` trait 接入。
+  union 的按值需要 M2 `plan_jit_abi` + 显式布局（derive 或 `repr(C)`），不是 Bevy
+  反射能单独补上的。
+- **交换格式**：反射桥只产出 `JitType`，`bind`/`JitFn` 不感知 Bevy；官方反射若暴露
+  布局信息，再通过同一 `JitReflect` trait 接入。
 - **当前环境**：registry 未 vendor `bevy_reflect`，所以先落地 Enum/Union 描述与
   C ABI 规则（fieldless enum、union by-ref），feature 骨架与依赖在可用时接入；
   不把未编译的反射 API 伪装成已支持。
