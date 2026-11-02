@@ -107,7 +107,8 @@ impl<M: TargetMachine> JitLoader<M> {
   调用会 `va_arg` 的变参 JIT 函数会读垃圾。修复 callee 保存前只能 `unsafe` 使用。
 - demo：`vsum(i64, ...)` 返回常量 7，`raw()(1,2,3)` → `variadic_sum(1,2,3)=7`；
   `vsum_n(n, ...)` 用 `n` 驱动循环 → `variadic_counted(3,10,20,30)=60`；
-  哨兵版扫描到 0 → `variadic_sentinel(10,20,30,0)=60`。
+  哨兵版扫描到 0 → `variadic_sentinel(10,20,30,0)=60`；
+  format 版扫描 `"iii\0"`，每个 `i` 读一个 `va_arg` → `variadic_format(iii,10,20,30)=60`。
 - **截止契约（M3-b）**：C/Rust 的 `...` 本身**没有计数**；IR 的 `VaArg` 只取一个值，
   无法从 ABI 推断调用者传了几个。必须由固定参数 `n`、sentinel 或 format 约定；
   demo `vsum_n(n, ...)` 用 `n` 驱动 IR 循环，`vsum_n(3,10,20,30)=60`（模块路径，
@@ -165,7 +166,7 @@ impl<M: TargetMachine> JitLoader<M> {
 | --- | --- | --- |
 | M1b | 128 位入口/返回 ABI：`wide_split` 入口拆分、返回配对/sret；`plan_jit_abi` 初版；`rustc-abi-cross` 对拍 | i128/u128 by-value 真执行；三 ISA 编译。**进展**：win64 by-ref `i128` 形参 + XMM0 返回已真执行（`2+3=5`、`7→7`），安全 bind 双向可用；sysv64 入口/返回整数对已编译，调用侧实参拆分仍待做 |
 | M2 | `#[derive(JitValue)]`、聚合/数组/向量、`ByVal`/`ByRef`/`Out`、sret/by-ref；完整 `plan_jit_abi`；转换 12 处 unchecked 指针站点 | win64/sysv64 聚合真执行；三 ISA；demo 聚合 |
-| M3 | ~~`bind_variadic`~~（已落地）、~~counted loop~~（已落地，`n` 驱动循环）、sentinel/format 截止约定、`add_function` 直接变参调用修复、`jit_rust_abi` 的 Bevy `Reflect` 适配器、函数指针 JIT 回调 demo、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
+| M3 | ~~`bind_variadic`~~（已落地）、~~counted loop~~（已落地）、~~sentinel~~（已落地）、~~format loop~~（已落地，`"iii\0"`）、`add_function` 直接变参调用修复、`jit_rust_abi` 的 Bevy `Reflect` 适配器、函数指针 JIT 回调 demo、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
 
 ## 6. 边界
 
