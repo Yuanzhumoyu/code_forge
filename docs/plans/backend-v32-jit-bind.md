@@ -200,18 +200,21 @@ impl<M: TargetMachine> JitLoader<M> {
 - **sysv64 入口/返回已编译**：`wide_split` 对非 by-ref 的入口宽值拆分 entry 块参数 +
   函数签名（i128 → 两个 i64）；返回按 `RetLoc::RegPair` 写成两个 i64 返回值。
   `tests/i128_sysv_entry.rs` 两项编译通过（宿主是 win64，不能直接以 sysv ABI 调用）。
-- **sysv64 调用侧仍 fail-closed**：i128 实参仍被 `AggCall` 当宽聚合物化，
-  guard `i128_sysv_call_fail_closed` 钉住 `AGG_ARG_INSERTVALUE_CHAIN`；下一步需在
-  调用点把 i128 实参拆成两个 i64（与入口拆分对称）。
-- **进一步诊断（2026-11-02）**：把实参改成 `load` 来源可绕过上一条，但 `Call` 的
-  i128 **结果**仍留在 IR，`wide_split` 泄漏守卫报 `WIDE_INT_SHAPE`。所以调用侧要
-  **同时拆实参与结果**（或让 callee 返回时已配对），不能只修实参。
+- **sysv64 同 conv 调用已真执行**：main 与 callee 都是 sysv64 时，i128 实参经
+  `AggCall` 拆两段，JIT 内部调用返回收窄 i64；`tests/i128_sysv_call.rs`
+  得 `2+3=5`。宿主用 `get_unchecked` 调 sysv `main`（无参、i64 返回的形状在
+  win64/sysv 上寄存器相同；类型化 `get` 仍拒绝非 C 约定）。
+- **跨 conv 调用仍是错值风险**：win64 caller → sysv callee 的同一用例实测返回
+  垃圾（调用点按 caller 约定发参，callee 按 sysv 收参）；当前**尚未 fail-closed**。
+  混合约定的模块不要这样调；下一步应在编译入口拒绝跨 conv 直接调用。
+- **i128 结果调用**：callee 返回 i128 时仍受 `Call` 宽结果泄漏守卫限制；
+  需要同时拆实参与结果。
 
 ## 5. 未完成（M1b / M2 / M3）
 
 | 里程碑 | 内容 | 验收 |
 | --- | --- | --- |
-| M1b | 128 位入口/返回 ABI：`wide_split` 入口拆分、返回配对/sret；`plan_jit_abi` 初版；`rustc-abi-cross` 对拍 | i128/u128 by-value 真执行；三 ISA 编译。**进展**：win64 by-ref `i128` 形参 + XMM0 返回已真执行（`2+3=5`、`7→7`），安全 bind 双向可用；sysv64 入口/返回整数对已编译，调用侧实参拆分仍待做 |
+| M1b | 128 位入口/返回 ABI：`wide_split` 入口拆分、返回配对/sret；`plan_jit_abi` 初版；`rustc-abi-cross` 对拍 | i128/u128 by-value 真执行；三 ISA 编译。**进展**：win64 by-ref `i128` 形参 + XMM0 返回已真执行（`2+3=5`、`7→7`）；sysv64 入口/返回编译，同 conv i128 调用真执行（`2+3=5`）；跨 conv 调用待 fail-closed |
 | M2 | `#[derive(JitValue)]`、聚合/数组/向量、`ByVal`/`ByRef`/`Out`、sret/by-ref；完整 `plan_jit_abi`；转换 12 处 unchecked 指针站点 | win64/sysv64 聚合真执行；三 ISA；demo 聚合。**进展**：`bind_ref`/`bind_ref_mut`、win64 >8B 按值形参、`bind_out` 聚合输出均已真执行；显式按值返回/小聚合仍待 legalize |
 | M3 | ~~`bind_variadic`~~（已落地）、~~counted~~、~~sentinel~~、~~format~~、`add_function` 变参 fail-closed、**Bevy 标量 `JitReflect` 已接**（聚合因 Bevy 无布局信息仍 `UnsupportedAbi`）、函数指针 JIT 回调 demo、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
 
