@@ -178,6 +178,14 @@ impl<M: TargetMachine> JitLoader<M> {
 - 这是 **Out/隐藏返回指针** 的安全形态；真正 host Rust `extern "C" fn()->T`
   的按值返回仍受上面 sret/`insertvalue` legalize 缺口限制。
 
+## 4.3.4 M3：函数指针 JIT 回调（2026-11-03）
+
+- JIT 函数 `apply(cb: ptr, x: i64)` 用 `call_indirect` 调宿主函数指针；
+- Rust 侧 `bind::<extern "C" fn(Cb, i64) -> i64>`（`Cb = extern "C" fn(i64)->i64`），
+  函数指针按 `JitType::Function → Ptr` 投影；
+- demo `tests/jit_callback_demo.rs`：宿主 `double`，JIT 调用得
+  `jit_callback(double, 21)=42`。
+
 ## 4.4 M1b：i128 by-ref 入口 + XMM0 返回（2026-11-01）
 
 - win64 C ABI 的 `i128` 形参是**按引用**传（`cross_abi.rs` 已由 LLVM 对拍证实：
@@ -219,7 +227,7 @@ impl<M: TargetMachine> JitLoader<M> {
 | --- | --- | --- |
 | M1b | 128 位入口/返回 ABI：`wide_split` 入口拆分、返回配对/sret；`plan_jit_abi` 初版；`rustc-abi-cross` 对拍 | i128/u128 by-value 真执行；三 ISA 编译。**进展**：win64 by-ref `i128` 形参 + XMM0 返回已真执行（`2+3=5`、`7→7`）；sysv64 入口/返回编译，同 conv i128 调用（收窄与宽结果）均真执行（`2+3=5`）；跨 conv 直接调用已 fail-closed |
 | M2 | `#[derive(JitValue)]`、聚合/数组/向量、`ByVal`/`ByRef`/`Out`、sret/by-ref；完整 `plan_jit_abi`；转换 12 处 unchecked 指针站点 | win64/sysv64 聚合真执行；三 ISA；demo 聚合。**进展**：`bind_ref`/`bind_ref_mut`、win64 >8B 按值形参、`bind_out` 聚合输出均已真执行；显式按值返回/小聚合仍待 legalize |
-| M3 | ~~`bind_variadic`~~（已落地）、~~counted~~、~~sentinel~~、~~format~~、`add_function` 变参 fail-closed、**Bevy 标量 `JitReflect` 已接**（聚合因 Bevy 无布局信息仍 `UnsupportedAbi`）、函数指针 JIT 回调 demo、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
+| M3 | ~~`bind_variadic`~~（已落地）、~~counted~~、~~sentinel~~、~~format~~、`add_function` 变参 fail-closed、**Bevy 标量 `JitReflect` 已接**（聚合因 Bevy 无布局信息仍 `UnsupportedAbi`）、~~函数指针 JIT 回调 demo~~（已落地）、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
 
 ## 6. 边界
 
