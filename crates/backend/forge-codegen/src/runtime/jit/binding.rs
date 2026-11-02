@@ -366,6 +366,31 @@ impl<T, R> JitOutFn<'_, T, R> {
     }
 }
 
+/// 带一个输入的聚合**输出**绑定：JIT 函数签名 `(a: A, out: *mut T) -> R`。
+pub struct JitOutWithFn<'a, A, T, R> {
+    inner: JitFn<'a, extern "C" fn(A, *mut T) -> R>,
+}
+
+impl<A, T, R> JitOutWithFn<'_, A, T, R> {
+    /// 调 JIT：`f(a, out_ptr)`；返回 `(T, R)`。
+    ///
+    /// 契约同 [`JitOutFn::call`]：JIT 必须写满 `T` 的全部字节。
+    pub fn call(&self, a: A) -> (T, R) {
+        let mut out = std::mem::MaybeUninit::<T>::uninit();
+        let r = self.inner.call(a, out.as_mut_ptr());
+        // SAFETY: 由 JIT 函数的输出指针契约保证写满 T。
+        (unsafe { out.assume_init() }, r)
+    }
+
+    pub fn is_host_compatible(&self) -> bool {
+        self.inner.is_host_compatible()
+    }
+
+    pub fn abi(&self) -> Option<&JitSigShape> {
+        self.inner.abi()
+    }
+}
+
 impl<M: TargetMachine> JitLoader<M> {
     /// v32 M2-a：按引用传聚合（只读）——绑定 `(ptr: *const T) -> R`。
     ///
@@ -400,6 +425,16 @@ impl<M: TargetMachine> JitLoader<M> {
     ) -> Result<JitOutFn<'_, T, R>, JitBindError> {
         let inner = self.bind::<extern "C" fn(*mut T) -> R>(name)?;
         Ok(JitOutFn { inner })
+    }
+
+    /// v32 M2-c2：带一个输入的聚合输出——绑定 `(a: A, out: *mut T) -> R`。
+    #[allow(clippy::result_large_err)]
+    pub fn bind_out_with<A: JitValue, T: 'static, R: JitValue>(
+        &self,
+        name: &str,
+    ) -> Result<JitOutWithFn<'_, A, T, R>, JitBindError> {
+        let inner = self.bind::<extern "C" fn(A, *mut T) -> R>(name)?;
+        Ok(JitOutWithFn { inner })
     }
 
     /// v32：安全版变参——绑定 `(ptr, len)` ABI 的 JIT 函数，调用传 `&[T]`。
