@@ -161,6 +161,11 @@ impl<M: TargetMachine> JitLoader<M> {
   JIT 读两个字段，返回 `10`。
 - 边界：只覆盖 **win64、>8B、形参**；小聚合、聚合返回、sysv64 按值仍
   `UnsupportedAbi`，不静默猜。
+- **M2-c 探针（2026-11-03）**：16B 聚合返回用 `insertvalue` 构造时，合法化 sret
+  路径产出非法 IR（`LoadAddrNotPointer`、`UndefinedValue`、`TypeMismatch`）；
+  8B 聚合形参 + `extractvalue` 则缺 DSL lowering（`SPEC_LOWERING_RULE_MISSING`）。
+  因此 M2-c 需要先补 legalize 的 `insertvalue`/sret 处理与小聚合取值 lowering，
+  本批不写半套 ABI 映射。
 
 ## 4.4 M1b：i128 by-ref 入口 + XMM0 返回（2026-11-01）
 
