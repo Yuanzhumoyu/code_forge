@@ -71,7 +71,7 @@ fn reject_cross_conv_calls(module: &Module) -> Result<(), IrError> {
                 if equivalent(&caller.calling_convention, &callee.calling_convention) {
                     continue;
                 }
-                return Err(IrError::Unsupported(format!(
+                return Err(IrError::Semantic(format!(
                     "跨调用约定直接调用：`{}`（{:?}）→ `{}`（{:?}）；\
                      调用点只按 caller 约定发参，callee 会按另一套约定收参（静默错值）。\
                      请统一约定或经 C shim 调用。",
