@@ -119,6 +119,9 @@ impl<M: TargetMachine> JitLoader<M> {
 - **host 直接变参现在 fail-closed**：`add_function` 遇到 `variadic` 签名直接返回
   `HOST_VARIADIC_CALLEE`（callee 不保存外部参数寄存器）；模块路径 / JIT caller 正常，
   `bind_variadic` 仍是 unsafe 逃生口。
+- **反证（2026-11-02）**：用**全新** `JitLoader` + 单变参 `add_function` 仍读到
+  `0x7ff…` 垃圾，排除了 module sigs 索引/前序函数干扰；确认根因就是 callee 入口
+  未保存外部调用者参数寄存器。
 
 ## 4.3 M3-d：安全 `ptr+len` 变参替代（2026-11-01）
 
