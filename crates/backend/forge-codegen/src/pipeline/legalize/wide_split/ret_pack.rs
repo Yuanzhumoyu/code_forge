@@ -1,18 +1,19 @@
-//! win64 i128 返回打包（从 `wide_split` 拆出，控制在文件规模棘轮内）。
+//! i128 返回打包（从 `wide_split` 拆出，控制在文件规模棘轮内）。
 //!
-//! C ABI 把 16 字节返回值放 XMM0；IR 侧把两个肢 store 进 16B 栈缓冲，再
-//! load `<2 x i64>`。不用 `Vinsert`：x86 的 `rd≤128` 规则恒写低 lane，忽略
-//! lane 立即数，插高肢会覆盖低肢。
+//! - win64：16 字节返回值放 XMM0；两个肢 store 进 16B 栈缓冲，再 load `<2 x i64>`。
+//!   不用 `Vinsert`：x86 的 `rd≤128` 规则恒写低 lane，插高肢会覆盖低肢。
+//! - sysv64：返回值是 RAX:RDX 整数对；直接把两个肢作为两个返回值。
 
 use super::*;
 use forge_ir::entity::map::SecondaryMap;
 
-pub(super) fn pack_win64_i128_return(
+pub(super) fn pack_i128_return(
     e: &mut LimbEmitter<'_>,
     parts: &SecondaryMap<Value, Limbs>,
     ret_xmm: bool,
+    ret_pair: bool,
 ) -> Result<(), IrError> {
-    if !ret_xmm {
+    if !ret_xmm && !ret_pair {
         return Ok(());
     }
     let mut jobs: Vec<(Block, Value)> = Vec::new();
@@ -26,6 +27,32 @@ pub(super) fn pack_win64_i128_return(
         }
     }
     if jobs.is_empty() {
+        return Ok(());
+    }
+
+    if ret_pair {
+        for (b, old) in jobs {
+            let limbs = parts.get(old).cloned().unwrap_or_default();
+            if limbs.len() != 2 {
+                return Err(wide_shape_unsupported(
+                    "sysv64 i128 返回：宽值未拆成两个肢，无法配对",
+                ));
+            }
+            e.func.set_return_values(b, [limbs[0], limbs[1]]);
+        }
+        let old_sig = e
+            .func
+            .types
+            .borrow()
+            .get_signature(e.func.signature)
+            .clone();
+        let new_sig = FunctionSignature {
+            params: old_sig.params.clone(),
+            returns: vec![TypeId::I64, TypeId::I64],
+            calling_convention: old_sig.calling_convention,
+            variadic: old_sig.variadic,
+        };
+        e.func.signature = e.func.types.borrow_mut().register_signature(new_sig);
         return Ok(());
     }
 

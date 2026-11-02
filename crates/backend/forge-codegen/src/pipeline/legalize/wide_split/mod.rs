@@ -114,8 +114,13 @@ impl<M: TargetMachine> LegalizePass<M> for WideSplitPass {
                     if matches!(reg.class, forge_ir::RegClass::FPR(128))
             )
         });
+        let ret_pair = matches!(
+            ctx.edges.as_ref().and_then(|e| e.ret.as_ref()),
+            Some(forge_abi::RetLoc::RegPair { .. })
+        );
+        let ret_ok = ret_xmm || ret_pair;
         // ② 可行性：本 pass 不覆盖的形态**明确失败**（绝不静默把宽值留给 isel）
-        if let Err(op) = is_fully_supported(func, &types_ctx, w, ret_xmm) {
+        if let Err(op) = is_fully_supported(func, &types_ctx, w, ret_ok) {
             return Err(wide_shape_unsupported(&format!(
                 "宽值指令形态 {op:?} 未覆盖（操作数或结果是宽整数）"
             )));
@@ -248,7 +253,7 @@ impl<M: TargetMachine> LegalizePass<M> for WideSplitPass {
             }
         }
 
-        ret_pack::pack_win64_i128_return(&mut e, &parts, ret_xmm)?;
+        ret_pack::pack_i128_return(&mut e, &parts, ret_xmm, ret_pair)?;
         // ④ 清理原宽指令（此时已无使用者），再跑泄漏守卫
         for ii in kills {
             e.kill(ii);
@@ -317,13 +322,13 @@ fn is_fully_supported(
     func: &Function,
     types_ctx: &forge_ir::ir::types::TypeContext,
     w: u32,
-    ret_xmm: bool,
+    ret_ok: bool,
 ) -> Result<(), Opcode> {
     let store = types_ctx.borrow();
     for (b, bd) in func.dfg.blocks() {
         // `ret` 的宽操作数不在 `inst.operands`（终结符单独存），必须单独看，
         // 否则会绕过可行性判断、直到泄漏守卫才报（M1b 实测）。
-        if !ret_xmm
+        if !ret_ok
             && let Some(vals) = func.dfg.term_return_values(b)
             && vals
                 .iter()
@@ -363,7 +368,7 @@ fn is_fully_supported(
                 Opcode::Ishl | Opcode::Ushr | Opcode::Sshr => true,
                 // 返回打包用栈缓冲（Alloca/Store/Load），不依赖 Vinsert lane 规则
                 Opcode::Alloca => true,
-                Opcode::Ret => ret_xmm,
+                Opcode::Ret => ret_ok,
                 _ => false, // Div/Rem/Call/… ⇒ 回退
             };
             if !ok {
