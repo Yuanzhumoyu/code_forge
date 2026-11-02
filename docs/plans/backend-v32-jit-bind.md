@@ -155,6 +155,9 @@ impl<M: TargetMachine> JitLoader<M> {
 - **sysv64 调用侧仍 fail-closed**：i128 实参仍被 `AggCall` 当宽聚合物化，
   guard `i128_sysv_call_fail_closed` 钉住 `AGG_ARG_INSERTVALUE_CHAIN`；下一步需在
   调用点把 i128 实参拆成两个 i64（与入口拆分对称）。
+- **进一步诊断（2026-11-02）**：把实参改成 `load` 来源可绕过上一条，但 `Call` 的
+  i128 **结果**仍留在 IR，`wide_split` 泄漏守卫报 `WIDE_INT_SHAPE`。所以调用侧要
+  **同时拆实参与结果**（或让 callee 返回时已配对），不能只修实参。
 
 ## 5. 未完成（M1b / M2 / M3）
 
