@@ -75,13 +75,23 @@ fn bind_scalar_and_bool() {
     // 变参：固定前缀类型化校验，`...` 由 Rust 变参指针调用（M3 切片）。
     let mut variadic_sig = FunctionSignature::new(&[(TypeId::I64, "x")], &[TypeId::I64]);
     variadic_sig.variadic = true;
-    jit.add_function("vsum", &variadic_sig, |b| {
-        let (entry, _p) = b.create_block_with_params(&[(TypeId::I64, "x")]);
-        b.switch_to_block(entry);
-        let seven = b.const_int(7i64, TypeId::I64);
-        b.ret(&[seven]);
-    })
-    .expect("vsum");
+    let mut vmod = Module::new();
+    let mut vb = FunctionBuilder::new("vsum", TypeContext::new(), variadic_sig.clone());
+    let (ve, _vp) = vb.create_block_with_params(&[(TypeId::I64, "x")]);
+    vb.switch_to_block(ve);
+    let seven = vb.const_int(7i64, TypeId::I64);
+    vb.ret(&[seven]);
+    vmod.add_function(vb.finish().expect("vsum"));
+    jit.compile_module(&vmod).expect("vsum module");
+
+    // host 直接 add_function 变参 callee 必须 fail-closed（不保存外部参数寄存器）。
+    let bad = jit
+        .add_function("bad_v", &variadic_sig, |_b| {})
+        .unwrap_err();
+    assert!(
+        format!("{bad}").contains("HOST_VARIADIC_CALLEE"),
+        "应明确拒绝 host 直接变参 callee：{bad}"
+    );
 
     // 非变参 bind 必须拒绝；变参 bind 校验固定前缀后返回 raw 指针。
     assert!(jit.bind::<extern "C" fn(i64) -> i64>("vsum").is_err());
