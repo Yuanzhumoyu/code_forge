@@ -336,6 +336,36 @@ impl<T, R> JitRefMutFn<'_, T, R> {
     }
 }
 
+/// 聚合**输出**安全绑定：JIT 函数签名 `(out: *mut T) -> R`，返回 `T`。
+///
+/// 这是 sret/“隐藏返回指针”的安全形态：宿主提供已分配的 `MaybeUninit<T>`，
+/// JIT 写入整个 `T`；调用返回初始化好的值。`T` 无需 `repr(C)`/`JitValue`。
+pub struct JitOutFn<'a, T, R> {
+    inner: JitFn<'a, extern "C" fn(*mut T) -> R>,
+}
+
+impl<T, R> JitOutFn<'_, T, R> {
+    /// 调 JIT：`f(out_ptr)`；返回 `(T, R)`。
+    ///
+    /// **契约**：JIT 函数必须把 `T` 的全部字节写有效；本方法按此契约
+    /// `assume_init`。不满足时属于 JIT 函数实现错误，和 `bind_slice` 的
+    /// `len` 契约同一类。
+    pub fn call(&self) -> (T, R) {
+        let mut out = std::mem::MaybeUninit::<T>::uninit();
+        let r = self.inner.call(out.as_mut_ptr());
+        // SAFETY: 由 JIT 函数的输出指针契约保证写满 T。
+        (unsafe { out.assume_init() }, r)
+    }
+
+    pub fn is_host_compatible(&self) -> bool {
+        self.inner.is_host_compatible()
+    }
+
+    pub fn abi(&self) -> Option<&JitSigShape> {
+        self.inner.abi()
+    }
+}
+
 impl<M: TargetMachine> JitLoader<M> {
     /// v32 M2-a：按引用传聚合（只读）——绑定 `(ptr: *const T) -> R`。
     ///
@@ -358,6 +388,18 @@ impl<M: TargetMachine> JitLoader<M> {
     ) -> Result<JitRefMutFn<'_, T, R>, JitBindError> {
         let inner = self.bind::<extern "C" fn(*mut T) -> R>(name)?;
         Ok(JitRefMutFn { inner })
+    }
+
+    /// v32 M2-c：聚合输出——绑定 `(out: *mut T) -> R`，调用返回 `(T, R)`。
+    ///
+    /// 这是隐藏返回指针（sret）的安全形态；T 由 JIT 写满。
+    #[allow(clippy::result_large_err)]
+    pub fn bind_out<T: 'static, R: JitValue>(
+        &self,
+        name: &str,
+    ) -> Result<JitOutFn<'_, T, R>, JitBindError> {
+        let inner = self.bind::<extern "C" fn(*mut T) -> R>(name)?;
+        Ok(JitOutFn { inner })
     }
 
     /// v32：安全版变参——绑定 `(ptr, len)` ABI 的 JIT 函数，调用传 `&[T]`。
