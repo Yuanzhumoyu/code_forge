@@ -293,7 +293,73 @@ impl<T, R> JitSliceMutFn<'_, T, R> {
     }
 }
 
+/// 单个聚合值的**按引用**安全绑定：JIT 函数签名 `(ptr: *const T) -> R`。
+///
+/// `T` 不需要 `repr(C)` 或 `JitValue`：绑定层只传指针，字段布局由 JIT 函数与
+/// 宿主共同约定。Rust 侧用 `&T` 调用，借用期覆盖整个调用。
+pub struct JitRefFn<'a, T, R> {
+    inner: JitFn<'a, extern "C" fn(*const T) -> R>,
+}
+
+impl<T, R> JitRefFn<'_, T, R> {
+    /// 调 JIT：`f(&value as *const T)`。
+    pub fn call(&self, value: &T) -> R {
+        self.inner.call(value as *const T)
+    }
+
+    pub fn is_host_compatible(&self) -> bool {
+        self.inner.is_host_compatible()
+    }
+
+    pub fn abi(&self) -> Option<&JitSigShape> {
+        self.inner.abi()
+    }
+}
+
+/// 单个聚合值的**可变按引用**安全绑定：JIT 函数签名 `(ptr: *mut T) -> R`。
+pub struct JitRefMutFn<'a, T, R> {
+    inner: JitFn<'a, extern "C" fn(*mut T) -> R>,
+}
+
+impl<T, R> JitRefMutFn<'_, T, R> {
+    /// 调 JIT：`f(&mut value as *mut T)`。
+    pub fn call(&self, value: &mut T) -> R {
+        self.inner.call(value as *mut T)
+    }
+
+    pub fn is_host_compatible(&self) -> bool {
+        self.inner.is_host_compatible()
+    }
+
+    pub fn abi(&self) -> Option<&JitSigShape> {
+        self.inner.abi()
+    }
+}
+
 impl<M: TargetMachine> JitLoader<M> {
+    /// v32 M2-a：按引用传聚合（只读）——绑定 `(ptr: *const T) -> R`。
+    ///
+    /// 这是聚合 ABI 的第一步：不需要知道字段偏移，指针就是 ABI；`T` 可为任意
+    /// `'static` 类型。按值聚合留给后续 `plan_jit_abi`。
+    #[allow(clippy::result_large_err)]
+    pub fn bind_ref<T: 'static, R: JitValue>(
+        &self,
+        name: &str,
+    ) -> Result<JitRefFn<'_, T, R>, JitBindError> {
+        let inner = self.bind::<extern "C" fn(*const T) -> R>(name)?;
+        Ok(JitRefFn { inner })
+    }
+
+    /// v32 M2-a：按引用传聚合（可写）——绑定 `(ptr: *mut T) -> R`。
+    #[allow(clippy::result_large_err)]
+    pub fn bind_ref_mut<T: 'static, R: JitValue>(
+        &self,
+        name: &str,
+    ) -> Result<JitRefMutFn<'_, T, R>, JitBindError> {
+        let inner = self.bind::<extern "C" fn(*mut T) -> R>(name)?;
+        Ok(JitRefMutFn { inner })
+    }
+
     /// v32：安全版变参——绑定 `(ptr, len)` ABI 的 JIT 函数，调用传 `&[T]`。
     ///
     /// 这是“用户决定长度怎么处理”的安全形态：长度显式、运行时可变，不需要 C `...`。
