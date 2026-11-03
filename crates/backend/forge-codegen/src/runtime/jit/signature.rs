@@ -286,6 +286,29 @@ fn abi_return(t: JitType) -> JitType {
     }
 }
 
+/// 把 source 形状投影成 ABI 形状；win64 上 >8B 聚合返回走隐藏 sret 指针：
+/// ABI 参数**最前面**多一个 ptr，返回值清空（与 host `extern "C" fn()->T` 一致）。
+fn abi_shape(src: JitSigShape) -> JitSigShape {
+    let sret = cfg!(windows)
+        && src.returns.len() == 1
+        && matches!(
+            src.returns[0],
+            JitType::Struct { size, .. } | JitType::Union { size, .. } if size > 8
+        );
+    let mut params: Vec<JitType> = src.params.into_iter().map(abi_param).collect();
+    let returns = if sret {
+        params.insert(0, JitType::Ptr { addr_space: 0 });
+        Vec::new()
+    } else {
+        src.returns.into_iter().map(abi_return).collect()
+    };
+    JitSigShape {
+        params,
+        returns,
+        variadic: src.variadic,
+    }
+}
+
 macro_rules! call_signature {
     ($($p:ident),*) => {
         unsafe impl<$($p: JitValue,)* R: JitValue> JitCallSignature for extern "C" fn($($p),*) -> R {
@@ -302,12 +325,7 @@ macro_rules! call_signature {
             }
 
             fn abi(target: &JitTarget) -> JitSigShape {
-                let src = Self::source(target);
-                JitSigShape {
-                    params: src.params.into_iter().map(abi_param).collect(),
-                    returns: src.returns.into_iter().map(abi_return).collect(),
-                    variadic: false,
-                }
+                abi_shape(Self::source(target))
             }
         }
     };
@@ -398,12 +416,7 @@ unsafe impl<R: JitValue> JitCallSignature for unsafe extern "C" fn(...) -> R {
     }
 
     fn abi(target: &JitTarget) -> JitSigShape {
-        let src = Self::source(target);
-        JitSigShape {
-            params: src.params.into_iter().map(abi_param).collect(),
-            returns: src.returns.into_iter().map(abi_return).collect(),
-            variadic: true,
-        }
+        abi_shape(Self::source(target))
     }
 }
 
@@ -425,12 +438,7 @@ macro_rules! variadic_call_signature {
             }
 
             fn abi(target: &JitTarget) -> JitSigShape {
-                let src = Self::source(target);
-                JitSigShape {
-                    params: src.params.into_iter().map(abi_param).collect(),
-                    returns: src.returns.into_iter().map(abi_return).collect(),
-                    variadic: true,
-                }
+                abi_shape(Self::source(target))
             }
         }
     };

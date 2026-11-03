@@ -347,6 +347,40 @@ impl Function {
         self.types.get_signature(self.signature).param_types()
     }
 
+    /// 在**第 0 个位置**插入一个形参（签名 + entry 块参数 + Param 下标整体后移）。
+    ///
+    /// sret 缓冲指针在 C ABI 上就是**首个**整数槽；IR 形参顺序必须与它一致，
+    /// 否则调用方与 callee 对“第 0 个整参”的理解相反（host 直接调用会 AV）。
+    pub fn prepend_param(
+        &mut self,
+        ty: TypeId,
+        name: &str,
+        attrs: crate::ir::function::ParamAttributes,
+    ) -> Value {
+        let entry = self.entry();
+        let old_sig = self.types.borrow().get_signature(self.signature).clone();
+        let mut params = old_sig.params.clone();
+        params.insert(0, (ty, ImmStr::from(name)));
+        let new_sig = FunctionSignature {
+            params,
+            returns: old_sig.returns.clone(),
+            calling_convention: old_sig.calling_convention,
+            variadic: old_sig.variadic,
+        };
+        self.signature = self.types.borrow_mut().register_signature(new_sig);
+        let old_vals: Vec<Value> = self.dfg.block(entry).param_values.to_vec();
+        for (i, v) in old_vals.iter().enumerate() {
+            self.dfg
+                .set_value_def(*v, ValueDef::Param(entry, (i + 1) as u16));
+        }
+        let v = self.dfg.make_value(ty, ValueDef::Param(entry, 0));
+        let bd = self.dfg.block_mut(entry);
+        bd.params.insert(0, ty);
+        bd.param_values.insert(0, v);
+        self.param_attrs.insert(0, attrs);
+        v
+    }
+
     /// 返回类型（来自权威签名）。
     pub fn return_types(&self) -> Vec<TypeId> {
         self.types.get_signature(self.signature).returns.clone()

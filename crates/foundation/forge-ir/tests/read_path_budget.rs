@@ -84,9 +84,8 @@ const BUDGETS: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/backend/forge-codegen/src/pipeline/legalize/common.rs",
-        1,
-        "落点分类（`Classifier`，v25 M1 起是唯一入口）：入口取一次锁（v23 M6 批次 4 从 \
-         compiler.rs 迁出）",
+        0,
+        "共享件不再取类型锁（sret 形参改由 Function::prepend_param 前插；append_param 已删除）",
     ),
     (
         "crates/backend/forge-codegen/src/pipeline/legalize/agg_call/mod.rs",

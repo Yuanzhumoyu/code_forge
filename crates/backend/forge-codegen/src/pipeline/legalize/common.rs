@@ -3,7 +3,6 @@
 //! 这些原本住在 `compiler.rs`、由迁出的 pass 反向 `use` 回来——方向是反的：它们只服务
 //! 合法化，与编译管线的其余部分无关。搬到这里之后 `compiler.rs` 不再被 legalize 依赖。
 
-use crate::IrError;
 use crate::pipeline::agg_expand::{UseJob, UseKind};
 use forge_ir::*;
 
@@ -11,40 +10,7 @@ use forge_ir::*;
 // `legalize/classify.rs` 的 `Classifier`（返回 `forge-abi-model` 的规范类型
 // `Placement`/`RetLoc`，并按类型去重）。
 
-/// 给函数**追加**一个形参（签名 + entry 块同步），返回该形参的值。
-///
-/// 追加而不是前插：sret 形参的**位置**不影响落点（引擎把它收进约定的隐藏槽
-/// ——首个整数槽，正是调用方把缓冲指针放在第 0 个实参里的那个位置），
-/// 而前插要让所有已有 `ValueDef::Param(entry, i)` 的下标整体搬家。
-pub(crate) fn append_param(
-    func: &mut Function,
-    ty: TypeId,
-    name: &str,
-    attrs: forge_ir::ir::function::ParamAttributes,
-) -> Result<Value, IrError> {
-    let entry = func.entry();
-    let old_sig = func.types.borrow().get_signature(func.signature).clone();
-    let mut params = old_sig.params.clone();
-    params.push((ty, ImmStr::from(name)));
-    let new_sig = FunctionSignature {
-        params,
-        returns: old_sig.returns.clone(),
-        calling_convention: old_sig.calling_convention,
-        variadic: old_sig.variadic,
-    };
-    func.signature = func.types.borrow_mut().register_signature(new_sig);
-    let bd = func.dfg.block(entry);
-    let idx = bd.param_values.len() as u16;
-    let v = func.dfg.make_value(ty, ValueDef::Param(entry, idx));
-    let bd = func.dfg.block_mut(entry);
-    bd.params.push(ty);
-    bd.param_values.push(v);
-    while func.param_attrs.len() < idx as usize + 1 {
-        func.param_attrs.push(Default::default());
-    }
-    func.param_attrs[idx as usize] = attrs;
-    Ok(v)
-}
+// sret 形参改由 `Function::prepend_param` 前插（C ABI 要求隐藏返回指针在首个整数槽）。
 
 /// 大聚合 load 使用展开任务（S1：UseJob 提升为模块级——collect_extract_jobs 复用）
 /// S1：收集新登记聚合值（嵌套提取中间值）的 extractvalue 使用，追加到展开

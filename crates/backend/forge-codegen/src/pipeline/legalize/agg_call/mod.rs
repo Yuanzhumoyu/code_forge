@@ -3,10 +3,9 @@
 //! 从 `compiler.rs` 迁出（v23 M6 批次 2）——pass 体不再住在调用点旁边，
 //! 由 `legalize::LegalizeDriver` 定序调用。
 use crate::IrError;
-use crate::pipeline::legalize::common::append_param;
 use forge_ir::*;
 
-/// （`plan.ret = Indirect`，即 sret）时，给函数**追加**一个带 `sret` 属性的 `ptr` 形参，
+/// （`plan.ret = Indirect`，即 sret）时，给函数**前插**一个 `ptr` 形参，
 /// 并把签名的返回清空——值写进缓冲由 [`expand_large_agg_ret`] 完成。
 ///
 /// **必须先于其它聚合展开**：那些展开（形参/实参/call 结果）会把返回值重写或登记进
@@ -25,7 +24,7 @@ pub(crate) fn expand_sret_return(
     // （值为寄存器语义）——那样形参拿到的是**缓冲里的内容**而不是缓冲地址。
     // 按约定，sret 缓冲指针本来就落在**首个整数槽**（win64 = RCX、sysv64 = RDI），
     // 与"一个普通的第 0 个指针实参"完全同形 ⇒ 直接用普通 `ptr` 形参，调用方把它当实参 0 传。
-    let p = append_param(func, TypeId::PTR, "<sret>", Default::default())?;
+    let p = func.prepend_param(TypeId::PTR, "<sret>", Default::default());
     // 签名返回清空：缓冲由 sret 形参承载（引擎把它收进约定的隐藏返回槽）
     let old_sig = func.types.borrow().get_signature(func.signature).clone();
     let new_sig = FunctionSignature {
