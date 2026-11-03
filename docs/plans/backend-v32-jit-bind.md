@@ -190,23 +190,29 @@ impl<M: TargetMachine> JitLoader<M> {
   `Ptr`、返回清空；与 host `extern "C" fn(i64)->Pair` 的隐藏 sret 一致。
 - demo `tests/jit_byval_ret2.rs`：JIT 从栈 `load Pair` 后 `ret`，宿主
   `bind::<extern "C" fn(i64)->Pair>` 得 `Pair { a: 11, b: 7 }`。
-- 边界：`insertvalue` 链构造的返回仍会产生非法 IR（materialize/sret 的 SSA 重写
-  未完成）；≤8B 小聚合返回见 §4.3.6，形参仍待。
+- 边界：`insertvalue` 链构造的返回由早期改写 pass 处理（§4.3.8）；≤8B 小聚合见 §4.3.6。
 
 ## 4.3.6 M2：win64 ≤8B 小聚合按值返回（2026-11-03）
 
 - `JitType::to_abi` 把 `Struct` 的 1/2/4/8B 映射成对应整数（win64 小聚合走 GPR）；
 - JIT 从栈 `load Small` 后 `ret`，`bind::<extern "C" fn()->Small>` 真执行；
 - demo `tests/jit_small_ret.rs`：`Small { v: 33 }`。
-- 边界：小聚合**形参**见 §4.3.7（store/load 路径可用；`extractvalue` lowering 仍缺）；
-  `insertvalue` 链构造仍待。
+- 边界：小聚合 `extractvalue` 直接取字段仍缺 DSL lowering；`insertvalue` 链见 §4.3.8。
+
+## 4.3.8 M2：`insertvalue` 链早期改写（2026-11-03）
+
+- 新 pass `InsertValuePass` 排在 ABI/物化之前：把 `insertvalue` 改写成
+  `alloca + store(字段) + load(聚合)`，替换结果使用并墓碑化原指令；
+- 后续 `materialize/leftover` 不再看到 `insertvalue`，避免把链中聚合值当地址；
+- demo `tests/jit_ins_pass.rs`：`insertvalue` 构造 `Pair` 后按值返回，
+  `bind::<extern "C" fn(i64)->Pair>` 得 `Pair { a: 11, b: 7 }`。
 
 ## 4.3.7 M2：win64 ≤8B 小聚合按值形参（2026-11-03）
 
 - 小聚合形参在 ABI 上就是整数（`to_abi` 1/2/4/8B → Int）；
 - JIT 把参数 `store` 进栈槽再按字段 `load`，绕过缺失的 `extractvalue` lowering；
 - demo `tests/jit_small_param.rs`：`bind::<extern "C" fn(Small)->i64>` 得 `33`。
-- 边界：`extractvalue` 直接取字段仍缺 DSL lowering；`insertvalue` 链仍待。
+- 边界：`extractvalue` 直接取字段仍缺 DSL lowering；`insertvalue` 链见 §4.3.8。
 
 ## 4.3.4 M3：函数指针 JIT 回调（2026-11-03）
 

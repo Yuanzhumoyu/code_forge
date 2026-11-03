@@ -20,6 +20,7 @@ pub(crate) mod agg_store;
 pub(crate) mod classify;
 pub(crate) mod common;
 pub(crate) mod gep;
+pub(crate) mod insertvalue;
 pub(crate) mod int_width;
 pub(crate) mod materialize;
 pub(crate) mod narrow_overflow;
@@ -321,6 +322,9 @@ impl<M: TargetMachine> LegalizeDriver<M> {
                 self.pass_names()
             );
         }
+        // `insertvalue` 在任何 pass 之前先降成 alloca/store/load；后续 ABI/物化
+        // 不再看到链中聚合值（否则会被当地址用）。
+        insertvalue::expand_insertvalues(func)?;
         let mut total = ChangeSet::default();
         for pass in &self.passes {
             let c = pass.run(func, ctx)?;
