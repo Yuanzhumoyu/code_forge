@@ -147,8 +147,14 @@ impl JitType {
             // 这里不再把 Vector 一律标 Unsupported——否则合法化后的 `<2 x i64>` 返回
             // 会让整个 ABI 签名变成 None（i128 XMM0 返回无法 bind）。
             JitType::Vector { elem, lanes } => JitType::Vector { elem, lanes },
+            // 小聚合（1/2/4/8B）在整数返回/参数槽里就是整数；>8B 由目标约定
+            // 投影成 ptr/sret（win64）或仍 Unsupported。
+            JitType::Struct { size: 1, .. } => JitType::Int { bits: 8 },
+            JitType::Struct { size: 2, .. } => JitType::Int { bits: 16 },
+            JitType::Struct { size: 4, .. } => JitType::Int { bits: 32 },
+            JitType::Struct { size: 8, .. } => JitType::Int { bits: 64 },
             JitType::Struct { .. } | JitType::Array { .. } => {
-                JitType::UnsupportedAbi("聚合/数组的 ABI 展开需 plan_jit_abi（M2）")
+                JitType::UnsupportedAbi("大聚合/数组的 ABI 展开需 plan_jit_abi（M2）")
             }
             JitType::Int { bits } if bits > 64 => {
                 JitType::UnsupportedAbi("128 位入口 ABI 需 M1b（wide_split 拆分/重组）")
