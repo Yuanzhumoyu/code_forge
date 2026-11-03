@@ -84,15 +84,6 @@ fn bind_scalar_and_bool() {
     vmod.add_function(vb.finish().expect("vsum"));
     jit.compile_module(&vmod).expect("vsum module");
 
-    // host 直接 add_function 变参 callee 必须 fail-closed（不保存外部参数寄存器）。
-    let bad = jit
-        .add_function("bad_v", &variadic_sig, |_b| {})
-        .unwrap_err();
-    assert!(
-        format!("{bad}").contains("HOST_VARIADIC_CALLEE"),
-        "应明确拒绝 host 直接变参 callee：{bad}"
-    );
-
     // 非变参 bind 必须拒绝；变参 bind 校验固定前缀后返回 raw 指针。
     assert!(jit.bind::<extern "C" fn(i64) -> i64>("vsum").is_err());
     let vsum = unsafe { jit.bind_variadic::<unsafe extern "C" fn(i64, ...) -> i64>("vsum") }

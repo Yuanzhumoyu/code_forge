@@ -2767,7 +2767,7 @@ ret_int = ["RAX"]
 /// ③ JIT 真跑一遍，确认"按变参布局往传出区写实参"这条路径不崩、返回值正确。
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn test_jit_variadic_unnamed_args_go_to_stack() {
+fn test_jit_variadic_unnamed_args_use_registers() {
     use forge_ir::{FunctionSignature, TypeId};
 
     ensure_registered();
@@ -2807,9 +2807,8 @@ fn test_jit_variadic_unnamed_args_go_to_stack() {
         .expect("不装表编译")
         .1;
     assert_eq!(
-        with_sigs.stack_arg_bytes,
-        32 + 2 * 8,
-        "变参：未命名实参走栈 ⇒ 传出区 = shadow(32) + 2 槽"
+        with_sigs.stack_arg_bytes, 0,
+        "变参：未命名实参在 Win64 寄存器保存区 ⇒ 传出栈区为 0"
     );
     assert_eq!(
         without_sigs.stack_arg_bytes, 0,

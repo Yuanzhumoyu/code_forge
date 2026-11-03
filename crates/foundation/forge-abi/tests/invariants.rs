@@ -412,8 +412,8 @@ fn variadic_unnamed_arguments_follow_the_convention() {
     );
     for a in &p.args[1..] {
         assert!(
-            matches!(a.place, Placement::Stack { .. }),
-            "win64 的未命名实参必须走栈：{a:?}"
+            matches!(a.place, Placement::Reg { .. }),
+            "win64 的未命名实参应进寄存器：{a:?}"
         );
     }
     assert!(p.va_area.is_some(), "变参应有 va_area");
@@ -1165,7 +1165,17 @@ fn va_object_layout_matches_the_psabi_numbers() {
         Vec<&str>,
         Option<(u32, u32, usize, usize, u32, u32)>,
     ); 4] = [
-        ("win64", "x86_64", vec!["cursor@0+8"], None),
+        (
+            "win64",
+            "x86_64",
+            vec![
+                "gp_offset@0+4",
+                "fp_offset@4+4",
+                "overflow_arg_area@8+8",
+                "reg_save_area@16+8",
+            ],
+            Some((96, 16, 4, 4, 8, 16)),
+        ),
         (
             "sysv64",
             "x86_64",

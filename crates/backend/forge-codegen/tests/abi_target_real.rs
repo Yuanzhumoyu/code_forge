@@ -1263,7 +1263,8 @@ fn call_site_variadic_hint_decides_unnamed_argument_placement() {
         Some(Placement::Reg { .. })
     ));
 
-    // ② 给了变参提示（被调方是变参、命名 1 个）：第 2/3 个实参改判到**栈**。
+    // ② 给了变参提示（被调方是变参、命名 1 个）：Win64 现在走寄存器保存区，
+    //    未命名实参仍在寄存器（RDX/R8…）。
     let hinted = plan_for_shapes(
         &tm,
         &reg,
@@ -1273,14 +1274,14 @@ fn call_site_variadic_hint_decides_unnamed_argument_placement() {
     assert!(
         hinted.args[1..]
             .iter()
-            .all(|a| matches!(a.place, forge_abi::Placement::Stack { .. })),
-        "win64 的未命名实参必须走栈：{:?}",
+            .all(|a| matches!(a.place, forge_abi::Placement::Reg { .. })),
+        "win64 的未命名实参应进寄存器：{:?}",
         hinted.args
     );
     let hinted_layout = hinted.clone();
     assert!(matches!(
         hinted_layout.arg(1).map(|a| &a.place),
-        Some(Placement::Stack { .. })
+        Some(Placement::Reg { .. })
     ));
 
     // ③ 被调方视角：同一个三实参调用，签名路径（`.variadic(1)`）与 ② 一致 —— 说明**提示
@@ -1374,32 +1375,32 @@ fn call_layout_mirrors_the_variadic_shape() {
     .variadic(2); // 两个形参都是**命名**的（未命名实参由调用方多传 ⇒ 不在签名里）
     let plan = plan_for_signature(&tm, &reg, "win64", &sig).expect("win64 变参 plan");
     let va = forge_codegen::pipeline::abi_target::va_info(&plan, &tm).expect("变参必有 va 信息");
-    assert_eq!(va.shape.as_deref(), Some("win64_stack"));
-    assert_eq!((va.size, va.align), (8, 8));
-    assert!(va.stack_only, "win64 的未命名实参只走栈");
+    assert_eq!(va.shape.as_deref(), Some("win64_reg_save"));
+    assert_eq!((va.size, va.align), (24, 8));
+    assert!(!va.stack_only, "win64 变参现在走寄存器保存区");
     assert_eq!(
-        (va.arg_rules.int.base, va.arg_rules.int.overflow),
-        (None, None),
-        "win64 的游标就是栈上实参的地址（没有基址、没有溢出区）"
+        (
+            va.arg_rules.int.base.is_some(),
+            va.arg_rules.int.overflow.is_some()
+        ),
+        (true, true),
+        "win64 的整数游标有保存区基址与溢出区"
     );
     assert_eq!(va.arg_rules.int.step, 8, "推进一个槽");
-    // 字段布局与保存区也跟着镜像（v20 V3）：win64 对象只有 1 个游标字段、不需要保存区。
     assert_eq!(
         va.fields
             .iter()
             .map(|f| (f.offset, f.size))
             .collect::<Vec<_>>(),
-        vec![(0, 8)],
-        "win64 的 va_list 对象 = 1 个指针字段"
+        vec![(0, 4), (4, 4), (8, 8), (16, 8)],
+        "win64 的 va_list 对象 = gp/fp 游标 + 溢出指针 + 保存区基址"
     );
-    assert!(va.save.is_none(), "win64 栈式不需要寄存器保存区");
     assert_eq!(
-        va.init.as_ref().map(|i| i.fields.clone()),
-        Some(vec![
-            forge_isa_runtime::machine::call_layout::VaInitVal::FrameOff(48)
-        ]),
-        "win64 的对象字段 0 = 未命名实参区地址（first_arg_offset 16 + shadow 32）"
+        va.save.as_ref().map(|s| s.size),
+        Some(96),
+        "4 GP + 4 XMM 槽"
     );
+    assert!(va.init.is_some(), "变参必须有对象字段初值");
 
     // ② sysv64：计数式游标（上界 = 本类保存区字节数）+ 溢出区 + 保存区。
     let plan = plan_for_signature(&tm, &reg, "sysv64", &sig).expect("sysv64 变参 plan");

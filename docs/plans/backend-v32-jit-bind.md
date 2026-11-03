@@ -121,12 +121,10 @@ impl<M: TargetMachine> JitLoader<M> {
 - **长度契约 API**：`VariadicTermination::{Unspecified, Counted{param}, Sentinel, Format}`；
   `bind_variadic_with_termination` 在绑定期校验 `Counted` 的固定参数是整数。
   `Sentinel`/`Format` 只记录契约，callee 负责扫描/解析；不假装 ABI 能自动计数。
-- **host 直接变参现在 fail-closed**：`add_function` 遇到 `variadic` 签名直接返回
-  `HOST_VARIADIC_CALLEE`（callee 不保存外部参数寄存器）；模块路径 / JIT caller 正常，
-  `bind_variadic` 仍是 unsafe 逃生口。
-- **反证（2026-11-02）**：用**全新** `JitLoader` + 单变参 `add_function` 仍读到
-  `0x7ff…` 垃圾，排除了 module sigs 索引/前序函数干扰；确认根因就是 callee 入口
-  未保存外部调用者参数寄存器。
+- **host 直接变参已支持（Win64）**：`win64` 改为 `win64_reg_save`（GP 4×8B +
+  XMM 4×16B + 溢出指针），`add_function` 编译前登记当前签名；host 整数
+  `vsum3(3,10,20,30)=60`、host 浮点 `vfsum(2,4.5,7.0)=11`，JIT caller 的
+  counted/sentinel/format 与浮点取参同时绿。`bind_variadic` 仍是 unsafe。
 
 ## 4.3 M3-d：安全 `ptr+len` 变参替代（2026-11-01）
 
@@ -270,7 +268,7 @@ impl<M: TargetMachine> JitLoader<M> {
 | --- | --- | --- |
 | M1b | 128 位入口/返回 ABI：`wide_split` 入口拆分、返回配对/sret；`plan_jit_abi` 初版；`rustc-abi-cross` 对拍 | i128/u128 by-value 真执行；三 ISA 编译。**进展**：win64 by-ref `i128` 形参 + XMM0 返回已真执行（`2+3=5`、`7→7`）；sysv64 入口/返回编译，同 conv i128 调用（收窄与宽结果）均真执行（`2+3=5`）；跨 conv 直接调用已 fail-closed |
 | M2 | `#[derive(JitValue)]`、聚合/数组/向量、`ByVal`/`ByRef`/`Out`、sret/by-ref；完整 `plan_jit_abi`；转换 12 处 unchecked 指针站点 | win64/sysv64 聚合真执行；三 ISA；demo 聚合。**进展**：按引用、win64 >8B 按值形参、Out（含输入）、>8B sret 返回、≤8B 小聚合返回/形参、`insertvalue`/`extractvalue` 早期改写均已真执行；sysv 聚合仍待 |
-| M3 | ~~`bind_variadic`~~（已落地）、~~counted~~、~~sentinel~~、~~format~~、`add_function` 变参 fail-closed、**Bevy 标量 `JitReflect` 已接**（聚合因 Bevy 无布局信息仍 `UnsupportedAbi`）、~~函数指针 JIT 回调 demo~~（已落地）、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
+| M3 | ~~`bind_variadic`~~、~~counted~~、~~sentinel~~、~~format~~、~~host 直接变参 callee~~（Win64 寄存器保存区，整数/浮点）、**Bevy 标量 `JitReflect` 已接**（聚合因 Bevy 无布局信息仍 `UnsupportedAbi`）、~~函数指针 JIT 回调 demo~~、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
 
 ## 6. 边界
 

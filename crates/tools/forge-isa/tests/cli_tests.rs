@@ -424,7 +424,7 @@ fn abi_check_reports_gaps_without_failing() {
 }
 
 /// **变参状态如实上报**（v20 V5/V6）：`abi check` 除了代表签名，还要把"这份约定的变参在这台
-/// 机器上处于什么状态"写成一行 `ℹ 变参 …`——按**形状数据**说（`win64` 是栈式游标、
+/// 机器上处于什么状态"写成一行 `ℹ 变参 …`——按**形状数据**说（`win64` 是寄存器保存区、
 /// `sysv64` 是寄存器保存区 + 溢出区），不是按约定名分支。
 ///
 /// 关键：这一行是 `ℹ`（已知状态）而**不是** `⚠ GAP`——它不该改变退出码（缺口语义 =
@@ -434,8 +434,9 @@ fn abi_check_reports_the_variadic_state() {
     let out = run(&["abi", "check", &isa("x86.toml")]);
     assert_eq!(out.code, 0, "stderr={}", out.stderr);
     assert!(
-        out.stdout.contains("ℹ 变参 win64：形状 `win64_stack`") && out.stdout.contains("栈式游标"),
-        "win64 的变参是栈式游标：{}",
+        out.stdout.contains("ℹ 变参 win64：形状 `win64_reg_save`")
+            && out.stdout.contains("寄存器保存区"),
+        "win64 的变参走寄存器保存区：{}",
         out.stdout
     );
     assert!(

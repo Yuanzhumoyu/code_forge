@@ -197,31 +197,55 @@ callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
 clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
 ## va2p1
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=40 byval_area=0 red_zone=None frame_pad=8
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
 variadic true position by_position
 arg fmt size=8 -> reg RCX
 arg n size=4 -> reg RDX
-arg x size=8 -> stack off=48 size=8 align=8
+arg x size=8 -> reg XMM2
 ret reg RAX
 hidden sret=- context=- va_meta=- va_len=-
 callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
 clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
-va_area win64_stack size=8 align=8 stack_only=true
-va_field cursor @0 +8
-va_rule int cursor=0 base=- overflow=- limit=0 signed=false step=8 ov_step=8 origin=0 counts_down=false
-va_rule float cursor=0 base=- overflow=- limit=0 signed=false step=8 ov_step=8 origin=0 counts_down=false
+va_area win64_reg_save size=24 align=8 stack_only=false
+va_field gp_offset @0 +4
+va_field fp_offset @4 +4
+va_field overflow_arg_area @8 +8
+va_field reg_save_area @16 +8
+va_save size=96 align=16
+va_save_slot RCX @0 +8
+va_save_slot RDX @8 +8
+va_save_slot R8 @16 +8
+va_save_slot R9 @24 +8
+va_save_slot XMM0 @32 +16
+va_save_slot XMM1 @48 +16
+va_save_slot XMM2 @64 +16
+va_save_slot XMM3 @80 +16
+va_rule int cursor=0 base=3 overflow=2 limit=32 signed=false step=8 ov_step=8 origin=0 counts_down=false
+va_rule float cursor=1 base=3 overflow=2 limit=96 signed=false step=16 ov_step=8 origin=32 counts_down=false
 ## va0p3
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=56 byval_area=0 red_zone=None frame_pad=8
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
 variadic true position by_position
-arg a size=8 -> stack off=48 size=8 align=8
-arg b size=8 -> stack off=56 size=8 align=8
-arg c size=8 -> stack off=64 size=8 align=8
+arg a size=8 -> reg RCX
+arg b size=8 -> reg XMM1
+arg c size=8 -> reg R8
 ret reg RAX
 hidden sret=- context=- va_meta=- va_len=-
 callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
 clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
-va_area win64_stack size=8 align=8 stack_only=true
-va_field cursor @0 +8
-va_rule int cursor=0 base=- overflow=- limit=0 signed=false step=8 ov_step=8 origin=0 counts_down=false
-va_rule float cursor=0 base=- overflow=- limit=0 signed=false step=8 ov_step=8 origin=0 counts_down=false
+va_area win64_reg_save size=24 align=8 stack_only=false
+va_field gp_offset @0 +4
+va_field fp_offset @4 +4
+va_field overflow_arg_area @8 +8
+va_field reg_save_area @16 +8
+va_save size=96 align=16
+va_save_slot RCX @0 +8
+va_save_slot RDX @8 +8
+va_save_slot R8 @16 +8
+va_save_slot R9 @24 +8
+va_save_slot XMM0 @32 +16
+va_save_slot XMM1 @48 +16
+va_save_slot XMM2 @64 +16
+va_save_slot XMM3 @80 +16
+va_rule int cursor=0 base=3 overflow=2 limit=32 signed=false step=8 ov_step=8 origin=0 counts_down=false
+va_rule float cursor=1 base=3 overflow=2 limit=96 signed=false step=16 ov_step=8 origin=32 counts_down=false

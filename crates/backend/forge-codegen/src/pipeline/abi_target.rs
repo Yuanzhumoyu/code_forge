@@ -204,7 +204,45 @@ pub fn plan_for_shapes<M: TargetMachine>(
     if let Some((true, fixed)) = req.variadic {
         sig = sig.variadic(fixed as usize);
     }
-    plan_for_signature(machine, registry, &req.conv, &sig)
+    let mut plan = plan_for_signature(machine, registry, &req.conv, &sig)?;
+    // Win64 未命名浮点变参：caller 的共享 position 从 XMM1 开始（fmt 占 position 0），
+    // 而 callee 的 `va_list.fp_offset` 从 XMM0 起（host C 变参实测）。把未命名浮点
+    // 实参的 XMM 序号回退“固定参数里非浮点个数”，让 caller/callee 对齐。
+    if cfg!(windows)
+        && let Some((true, fixed)) = req.variadic
+    {
+        let fixed = (fixed as usize).min(plan.args.len());
+        let used_fp = plan.args[..fixed]
+            .iter()
+            .filter(|a| {
+                matches!(&a.place, forge_abi::Placement::Reg { reg, .. }
+                    if matches!(reg.class, forge_ir::RegClass::FPR(_)))
+            })
+            .count() as u32;
+        // 第一个未命名浮点当前落在共享 position 的 XMM 槽；callee 的 fp 起点是
+        // 保存区里的 `used_fp`。把整段回退到该起点。
+        let first_fp = plan.args.iter().skip(fixed).find_map(|a| match &a.place {
+            forge_abi::Placement::Reg { reg, .. }
+                if matches!(reg.class, forge_ir::RegClass::FPR(_)) =>
+            {
+                Some(reg.slot)
+            }
+            _ => None,
+        });
+        if let Some(first) = first_fp {
+            let shift = first.saturating_sub(used_fp);
+            for a in plan.args.iter_mut().skip(fixed) {
+                if let forge_abi::Placement::Reg { reg, .. } = &mut a.place
+                    && matches!(reg.class, forge_ir::RegClass::FPR(_))
+                    && reg.index >= shift
+                {
+                    reg.index -= shift;
+                    reg.slot = reg.slot.saturating_sub(shift);
+                }
+            }
+        }
+    }
+    Ok(plan)
 }
 
 /// **给一台具体机器装调用点布局钩子**（`Box::leak` 到进程生命周期；每个 ISA 一次）。

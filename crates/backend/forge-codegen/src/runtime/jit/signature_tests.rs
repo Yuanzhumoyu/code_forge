@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::arch::x86;
-use forge_ir::ir::types::TypeContext;
 
 fn jit_with_add() -> JitLoader<x86::TargetMachine> {
     x86::ensure_registered();
@@ -54,20 +53,13 @@ fn variadic_function_requires_unchecked() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     let sig = FunctionSignature::new(&[(TypeId::I64, "n")], &[TypeId::I64]).with_variadic(true);
 
-    // host 直接 add_function 变参 callee：fail-closed（不保存外部参数寄存器）。
-    let err = jit
-        .add_function("variadic", &sig, |_b| {})
-        .expect_err("add_function 应拒绝 host 直接变参 callee");
-    assert!(format!("{err}").contains("HOST_VARIADIC_CALLEE"), "{err}");
-
-    // 模块路径的变参函数：get 仍要求 get_unchecked 逃生口。
-    let mut module = Module::new();
-    let mut b = FunctionBuilder::new("variadic", TypeContext::new(), sig);
-    let (blk, p) = b.create_block_with_params(&[(TypeId::I64, "n")]);
-    b.switch_to_block(blk);
-    b.ret(&[p[0]]);
-    module.add_function(b.finish().expect("variadic"));
-    jit.compile_module(&module).expect("module");
+    // host 直接 add_function 变参 callee：现在走 Win64 寄存器保存区。
+    jit.add_function("variadic", &sig, |b| {
+        let (blk, p) = b.create_block_with_params(&[(TypeId::I64, "n")]);
+        b.switch_to_block(blk);
+        b.ret(&[p[0]]);
+    })
+    .expect("variadic");
     let err = jit
         .get::<extern "C" fn(i64) -> i64>("variadic")
         .expect_err("变参必须走 get_unchecked");

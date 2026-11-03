@@ -44,7 +44,7 @@
 
 | 约定 | 形状（`hidden.va_list` 预置名） | size | align | 未命名实参 | `va_meta` 寄存器 |
 | --- | --- | --- | --- | --- | --- |
-| `win64` | `win64_stack` | 8 | 8 | 只走栈 | — |
+| `win64` | `win64_reg_save` | 24 | 8 | 继续用寄存器 | — |
 | `sysv64` | `sysv_reg_save` | 24 | 8 | 继续用寄存器 | `RAX` |
 | `aapcs64` | `aapcs64_struct` | 32 | 8 | 继续用寄存器 | — |
 | `lp64d` | `riscv_save_area` | 8 | 8 | 继续用寄存器 | — |

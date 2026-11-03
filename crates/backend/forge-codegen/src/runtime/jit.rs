@@ -194,29 +194,22 @@ impl<M: TargetMachine> JitLoader<M> {
         signature: &FunctionSignature,
         build_fn: impl FnOnce(&mut FunctionBuilder),
     ) -> Result<(), IrError> {
-        // 变参 callee 的 `va_start` 只初始化 va_list，不保存**外部 C 调用者**的
-        // 参数寄存器；`add_function` 是 host 直接调用入口，会读到垃圾。模块路径
-        // （JIT caller 写保存区）正常，所以这里 fail-closed，指向正确入口。
-        if signature.variadic {
-            return Err(IrError::capability(
-                "HOST_VARIADIC_CALLEE",
-                format!(
-                    "`{name}` 是变参函数：add_function 是 host 直接调用入口，callee 不保存外部参数寄存器；\
-                     请用 compile_module + JIT caller，或 bind_raw 自担 ABI"
-                ),
-            ));
-        }
-        let session =
-            CompileSession::from_arc(Arc::clone(&self.machine)).with_module_sigs(self.sigs.clone());
-        let (compiled, jit_sig) = session
-            .add_function_with_jit_sig(name, signature, build_fn)
-            .map_err(CompileError::into_ir)?;
-        let sig = JitSignatureInfo::from_signature(signature);
-        // 记进累积表：本函数的 `FuncRef` 序即"第几个被 add_function 的函数"。
+        let sigs_before = self.sigs.clone();
         self.sigs.push(FuncSigEntry {
             variadic: signature.variadic,
             fixed_args: signature.params.len() as u32,
         });
+        let session =
+            CompileSession::from_arc(Arc::clone(&self.machine)).with_module_sigs(self.sigs.clone());
+        let (compiled, jit_sig) = match session.add_function_with_jit_sig(name, signature, build_fn)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                self.sigs = sigs_before;
+                return Err(CompileError::into_ir(e));
+            }
+        };
+        let sig = JitSignatureInfo::from_signature(signature);
         // **`@N` 符号别名必须一起注册**（FuncRef 序 = 添加序）：生成物的跨函数
         // `Call`/`Jmp` 用 `@N` 形式的符号发重定位（`RelocKind::CALL`）。只有
         // `install`（模块路径）注册过它，`add_function` 这条路径此前**不注册**

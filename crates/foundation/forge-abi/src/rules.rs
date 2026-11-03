@@ -357,6 +357,45 @@ pub fn preset_va_shape(name: &str) -> Option<&'static VaListShape> {
                 overflow_step: None,
             };
         vec![
+            // Win64 寄存器保存区：GP 4×8B + XMM 4×16B，gp/fp 两个游标 + 溢出指针。
+            (
+                "win64_reg_save".to_string(),
+                VaListShape {
+                    size: 24,
+                    align: 8,
+                    fields: vec![
+                        f("gp_offset", 0, 4),
+                        f("fp_offset", 4, 4),
+                        f("overflow_arg_area", 8, 8),
+                        f("reg_save_area", 16, 8),
+                    ],
+                    save: Some(VaSaveDecl {
+                        int_slot: 8,
+                        float_slot: 16,
+                        contiguous: false,
+                    }),
+                    int_arg: a(
+                        "gp_offset",
+                        Some("reg_save_area"),
+                        Some("overflow_arg_area"),
+                        false,
+                    ),
+                    float_arg: a(
+                        "fp_offset",
+                        Some("reg_save_area"),
+                        Some("overflow_arg_area"),
+                        false,
+                    ),
+                    aggregate_arg: Some(a(
+                        "gp_offset",
+                        Some("reg_save_area"),
+                        Some("overflow_arg_area"),
+                        false,
+                    )),
+                    aggregate_indirect: true,
+                    aggregate_indirect_size_gt: 8,
+                },
+            ),
             // Win64：`va_list` = 一个指向栈上实参槽的游标（没有保存区、没有溢出支）。
             (
                 "win64_stack".to_string(),

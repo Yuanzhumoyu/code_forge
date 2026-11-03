@@ -80,9 +80,9 @@ ret_classify = [
   { when = { kind = "aggregate" },               do = { direct = { pool = "ret_int" } } },
   { when = { kind = "scalar" },                  do = { direct = { pool = "ret_int" } } },
 ]
-hidden = { sret_pool = "int", sret_slot = 0, va_list = "win64_stack" }
+hidden = { sret_pool = "int", sret_slot = 0, va_list = "win64_reg_save" }
 callee_saved = { mechanism = "push", pools = ["cs_gpr"], includes_fp = true }
-variadic_stack_only = true
+variadic_stack_only = false
 extensions = { callee_ignores_upper_bits = true }
 tail_calls = { allowed = true, must_match_stack = true }
 note = "使用者的 C 兼容约定之一；寄存器名/编号由 AbiBinding 给出（见 conventions/win64-x86_64.toml）"
