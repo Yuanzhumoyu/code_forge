@@ -197,7 +197,7 @@ impl<M: TargetMachine> JitLoader<M> {
 - `JitType::to_abi` 把 `Struct` 的 1/2/4/8B 映射成对应整数（win64 小聚合走 GPR）；
 - JIT 从栈 `load Small` 后 `ret`，`bind::<extern "C" fn()->Small>` 真执行；
 - demo `tests/jit_small_ret.rs`：`Small { v: 33 }`。
-- 边界：小聚合 `extractvalue` 直接取字段仍缺 DSL lowering；`insertvalue` 链见 §4.3.8。
+- 边界：小聚合 `extractvalue` 直接取字段见 §4.3.9；`insertvalue` 链见 §4.3.8。
 
 ## 4.3.8 M2：`insertvalue` 链早期改写（2026-11-03）
 
@@ -206,6 +206,13 @@ impl<M: TargetMachine> JitLoader<M> {
 - 后续 `materialize/leftover` 不再看到 `insertvalue`，避免把链中聚合值当地址；
 - demo `tests/jit_ins_pass.rs`：`insertvalue` 构造 `Pair` 后按值返回，
   `bind::<extern "C" fn(i64)->Pair>` 得 `Pair { a: 11, b: 7 }`。
+
+## 4.3.9 M2：`extractvalue` 早期改写（2026-11-03）
+
+- 同一 driver 前置阶段把 `extractvalue` 降成 `alloca + store(聚合) + load(字段)`，
+  结果使用替换、原指令墓碑化；
+- 小聚合字段提取不再依赖缺失的 DSL `ExtractValue` lowering；
+- demo `tests/jit_extract_pass.rs`：`Small{v:33}` 形参直接 `extractvalue` 取字段，`33`。
 
 ## 4.3.7 M2：win64 ≤8B 小聚合按值形参（2026-11-03）
 
@@ -262,7 +269,7 @@ impl<M: TargetMachine> JitLoader<M> {
 | 里程碑 | 内容 | 验收 |
 | --- | --- | --- |
 | M1b | 128 位入口/返回 ABI：`wide_split` 入口拆分、返回配对/sret；`plan_jit_abi` 初版；`rustc-abi-cross` 对拍 | i128/u128 by-value 真执行；三 ISA 编译。**进展**：win64 by-ref `i128` 形参 + XMM0 返回已真执行（`2+3=5`、`7→7`）；sysv64 入口/返回编译，同 conv i128 调用（收窄与宽结果）均真执行（`2+3=5`）；跨 conv 直接调用已 fail-closed |
-| M2 | `#[derive(JitValue)]`、聚合/数组/向量、`ByVal`/`ByRef`/`Out`、sret/by-ref；完整 `plan_jit_abi`；转换 12 处 unchecked 指针站点 | win64/sysv64 聚合真执行；三 ISA；demo 聚合。**进展**：按引用、win64 >8B 按值形参、Out（含输入）、>8B sret 返回、≤8B 小聚合返回/形参（store/load）均已真执行；`extractvalue`/`insertvalue` 链仍待 |
+| M2 | `#[derive(JitValue)]`、聚合/数组/向量、`ByVal`/`ByRef`/`Out`、sret/by-ref；完整 `plan_jit_abi`；转换 12 处 unchecked 指针站点 | win64/sysv64 聚合真执行；三 ISA；demo 聚合。**进展**：按引用、win64 >8B 按值形参、Out（含输入）、>8B sret 返回、≤8B 小聚合返回/形参、`insertvalue`/`extractvalue` 早期改写均已真执行；sysv 聚合仍待 |
 | M3 | ~~`bind_variadic`~~（已落地）、~~counted~~、~~sentinel~~、~~format~~、`add_function` 变参 fail-closed、**Bevy 标量 `JitReflect` 已接**（聚合因 Bevy 无布局信息仍 `UnsupportedAbi`）、~~函数指针 JIT 回调 demo~~（已落地）、跨目标 bind/call 测试、错误文档 | 变参 demo；带字段枚举/union 真执行；错误带下标；54/54 |
 
 ## 6. 边界

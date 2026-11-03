@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 + v32 M2-a：`JitLoader::bind_ref::<T,R>` / `bind_ref_mut::<T,R>` 按 `(ptr: *const T/*mut T) -> R` 安全绑定聚合引用；`call(&T)`/`call(&mut T)` 的借用期覆盖调用，`T` 无需 `repr(C)` 或 `JitValue`。demo `jit_ref_demo`：读 `Pair.b=9`、写 `Pair.a=42`。按值聚合与 `plan_jit_abi` 仍待做。
 + v32 M2-b：win64 上 `Struct/Union` 且 `size > 8` 的**形参**按 C ABI 投影为 `Ptr`（机器按引用）；显式 `JitValue` 声明 `size/align`。demo `jit_byval_agg`：`Pair{1,9}` 按值传入返回 `10`。小聚合/聚合返回/sysv64 仍显式 `UnsupportedAbi`。
 + v32 M2-c：`JitLoader::bind_out::<T,R>` 绑定 `(out: *mut T) -> R`，`call() -> (T,R)` 用 `MaybeUninit<T>` 提供输出槽；JIT 写满 T 后安全读回。demo `jit_out_demo`：`Pair{11,7}`。`bind_out_with::<A,T,R>` 支持 `(a, out)`，demo `jit_out_with_demo`：`Pair{11,7}`。显式 host 按值返回仍受 sret/`insertvalue` legalize 缺口限制。
-+ v32 M2：`insertvalue` 链返回打通——新增早期 `InsertValuePass`（ABI/物化之前），把链改写成 `alloca + store + load`，替换结果使用并墓碑化原指令；`insertvalue` 构造 `Pair` 后按值返回 `Pair{11,7}`。`extractvalue` 直接取字段仍待。
++ v32 M2：`insertvalue`/`extractvalue` 早期改写——driver 前置阶段把两者降成 `alloca + store + load`，替换使用并墓碑化；`insertvalue` 构造 `Pair` 返回 `Pair{11,7}`，`extractvalue` 取 `Small` 字段得 `33`。
 + v32 M2：win64 ≤8B 小聚合按值返回/形参打通——`Struct` 1/2/4/8B 的 ABI 投影为整数；`jit_small_ret` 得 `Small{v:33}`，`jit_small_param` 得 `33`。
 + v32 M2：win64 >8B 聚合**按值返回**打通——`Function::prepend_param` 把 sret 指针放到 IR 形参第 0 位（C ABI 首个整数槽），`JitCallSignature::abi` 同投影；`bind::<extern "C" fn(i64)->Pair>` 从栈 load 后返回 `Pair{11,7}`；`insertvalue` 链由早期 pass 改写（见上一条）。
 + v32 M3：函数指针 JIT 回调 demo——JIT `apply(cb, x)` 经 `call_indirect` 调宿主 `double`，`bind::<extern "C" fn(Cb,i64)->i64>`，`jit_callback(double,21)=42`。
