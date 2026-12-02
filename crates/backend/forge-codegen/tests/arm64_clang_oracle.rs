@@ -148,7 +148,8 @@ fn a64_dit_barriers_and_neon_narrow_match_clang() {
             reference.extend(lines.iter().map(String::as_str));
             let bytes = clang_text_bytes(&oracle_dir(), "dit-barriers-neon-narrow", &reference);
             assert_eq!(bytes.len(), 4 * lines.len());
-            for (line, expected) in lines.iter().zip(bytes.chunks_exact(4)) {
+            for (line, expected) in lines.iter().zip(bytes.as_chunks::<4>().0) {
+                let expected = &expected[..];
                 let inst = assemble(line).unwrap_or_else(|e| panic!("{line}: {e}"));
                 let features: &[&str] = if line.starts_with("msr ") || line.starts_with("mrs ") {
                     &["dit"]

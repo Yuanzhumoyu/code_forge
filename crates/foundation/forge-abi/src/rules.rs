@@ -63,16 +63,15 @@ pub struct TyPred {
 impl TyPred {
     /// 字段谓词匹配的是已经展平的叶字段，不能再嵌套字段模式或使用未知族名。
     fn validate_fields(&self) -> Result<(), String> {
-        if let Some(v) = &self.homogeneous_vectors {
-            if self.kind.as_deref().is_some_and(|k| k != "aggregate")
+        if let Some(v) = &self.homogeneous_vectors
+            && (self.kind.as_deref().is_some_and(|k| k != "aggregate")
                 || v.max_members == 0
                 || v.member_bytes.is_empty()
-                || !crate::TyView::valid_vector_widths(&v.member_bytes)
-            {
-                return Err(
-                    "when.homogeneous_vectors 要求聚合、非零成员上限与不同的有效对象字节数".into(),
-                );
-            }
+                || !crate::TyView::valid_vector_widths(&v.member_bytes))
+        {
+            return Err(
+                "when.homogeneous_vectors 要求聚合、非零成员上限与不同的有效对象字节数".into(),
+            );
         }
         let Some(fields) = &self.fields else {
             return Ok(());

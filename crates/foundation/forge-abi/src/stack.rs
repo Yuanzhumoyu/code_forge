@@ -121,7 +121,7 @@ pub(crate) fn carrier_alignment(
         .placement
         .payload_offset(true, slot.unit.max(slot.bytes), slot.bytes)?;
     let coordinates = sp_align | start | start.checked_add(bias)?;
-    Some(coordinates & coordinates.wrapping_neg())
+    Some(coordinates.isolate_lowest_one())
 }
 
 /// 从调用点坐标转换到被调方帧坐标，检查区域末尾，避免后续逐字段偏移才溢出。
