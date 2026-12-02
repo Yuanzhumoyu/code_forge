@@ -14,12 +14,13 @@
 | `reference/isa-dsl-errors.md` | ISA-DSL 错误码目录（诊断格式、节级错误码、常见修法；含多文件组合与 `parts` 的加载期/编译期错误） | active |
 | `reference/aarch64-encoding-ref.md` | A64 整数核心指令编码参考（isa 表/golden 测试依据，尾节含 arm64 实现状态） | active |
 | `reference/imm_str.md` | ImmStr 不可变字符串类型设计（已实现，forge-ir 代码注释引用） | active |
+| `reference/plugin-protocol.md` | 动态 ISA 插件 v36：普通地址身份、GOT页基准、TLS 位置与指令寻址基准、声明感知隐藏结果地址与 InReg 分类、FnAbi consecutive 分组、产物对象链接契约、逻辑重定位位段、实例运行时名字空间、结果实例编码、动态库与执行资源保活、完整编译响应、精确源契约与实际 ABI 计划、产物目标记录、请求 ABI 快照、重定位字段端序、函数入口 CFI 契约、代码入口对齐、结构化符号引用、实际栈对象位置、显式优化与诊断配置、单次结果句柄、错误与释放、初始化事务和原生库信任边界 | active |
 | `reference/calling-conventions.md` | **调用约定层（`forge-abi`，v20 A1/A2）**：三层数据（规则/绑定/计划）+ 通用引擎、IR 侧 `CallConvId`（`Builtin`/`Named`/`Index`，未注册即 fail-closed）、内置四份约定与参考绑定、`AbiTarget` 能力视图、`AbiHooks`、`forge-isa abi list\|check\|plan`、已知缺口与"加自己的约定" | active |
-| `reference/binary-format.md` | forge-ir 二进制格式（IR bitcode **v2**：段体压缩 + 段表 `raw_len`）规范：容器/段/原语/各段细节/压缩/确定性/版本策略/验证基线/消费者/已知限制 | active |
+| `reference/binary-format.md` | forge-ir 二进制格式（IR bitcode **v20**：TLS 地址模型与 FnAbi consecutive 分组；旧版本直接拒绝）规范：容器/段/编码/压缩/确定性/版本策略/验证边界 | active |
 | `reference/backend-pipeline.md` | **后端编译管线契约**（现行；v24 建立，v28/v29 后仍适用）：编译入口（`CompileSession`/`CompiledModule`/`JitLoader`）、**管线阶段表**（由守卫与 `pipeline::STAGES` 集合相等钉住）、**合法化两相**（计划只读 + 物化单遍）与 pass 合并次序、聚合/变参表示契约、**值描述单一来源**、能力缺口与观测开关的台账指针 | active |
 | `reference/backend-gaps.md` | **后端能力缺口台账**（v24 M3 建）：逐行给出"谁在什么条件下撞到 / 决策（已实现·数据层·不做·待做）/ 钉住它的守卫或数据条件"（条数以台账本身为准）；失败信息带 `[cap:ID]`，守卫 `capability_gaps_guard` 与源码缺口集合**双向逐一相等** | active |
 | `reference/jit-memory.md` | **JIT 可执行内存**：W^X、Windows RX/RW dual mapping、guard pages、64 KiB 块 + 64 B 子页分配器、`query`/`shrink`/`reset`、icache；参考 pager-lang / jit-allocator2 | active |
-| `reference/known-defects.md` | **已知缺陷索引（2026-10-28 建）**：把不会被门禁报红的失败项收口成 KD 条目（当前仅 KD-11 观察项；JIT 两条历史失败已在 v28 复核转正）、默认关闭的门禁豁免、无守卫的探针缺口 | active |
+| `reference/known-defects.md` | **已知缺陷索引（2026-10-28 建）**：KD-11 观察项，以及默认关闭的门禁豁免与探针缺口；忽略项不计入验证通过，关闭记录见 CHANGELOG | active |
 | `reference/generality-audit.md` | **通用性审计（v28 M0）**：把“写死/未接线”的结构性问题编号（GEN-01…GEN-08），逐条给文件:行证据、严重度、决策与去向（占位符表、ISA 接入、插件、rustc 宽度、动态产物、分配器缺陷、文档腐化） | active |
 | `reference/ir-int-semantics.md` | **IR 整数/浮点位宽语义（v27 M5 建）**：整数是"无符号位图 + 任意位宽"（符号性由 opcode 表达）、逐运算语义（含移位量 ≥ 位宽的定值行为）、常量按位宽规范化、浮点按 **(阶码, 尾数)** 建模（符号恒 1 位，覆盖 f16/bf16/f8 变体/自定义格式）、**补位规则 R1–R4**（精确 → 就近升位 → 分字展开 → 死规则）与规模公式 | active |
 | `reference/constants.md` | **常量层（v28 建）**：`BitValue`（整数与浮点合并为位模式 + 位宽，种类由使用点决定）、`ConstId` 四元枚举（`Bits/Big/Vector/Agg`，tag 铺满 ⇒ `raw`/`from_raw` 全域）、`ConstantPool` 四条 interner 通道（无预置槽、端序进键）、读取视图与 `as_i64`/`as_big` 的**原位宽补码**语义、`AsConst` 常量糖、失败模式与回归网 | active |
@@ -30,6 +31,7 @@
 
 | 文件 | 内容 | 状态 |
 | --- | --- | --- |
+| [项目缺陷审查与破坏性重构方案](plans/project-audit-redesign-2026-11.md) | **2026-11 项目审查**：原 A01–A14／M1–M5 验收条件、当前终态证据与剩余工作；逐轮历史另存 archive，专项通过不关闭整体审计 | progress |
 | `plans/backend-v31-verification.md` | **后端 v31 合法化后全量 IR 校验**：`CompileOptions::verify`、合法化后完整 `Verifier`、25 条不变量违例清零、三 ISA 校验矩阵 | progress |
 | `plans/backend-v32-jit-bind.md` | **后端 v32 JIT 调用绑定**：`JitType`/`JitTarget`、`bind`/`bind_source`/`bind_raw`、`JitFn` 0–16；M1 已落地，M1b/M2/M3（128 位/聚合/变参）进行中 | progress |
 | [`archive/backend-v30-ergonomics.md`](archive/backend-v30-ergonomics.md) | **后端 v30 人体工学重构**（破坏性 · 无兼容层）：`CompileOptions`/`CompileError`、`Stage` 枚举、JIT 拆文件与类型安全调用；硬判据 = 重构前后机器码逐字节相同 | archive |
@@ -66,9 +68,14 @@
 | `guides/isa-dsl-tutorial.md` | ISA-DSL 教程：30 分钟接入一个小 ISA（骨架 → 操作数槽 → 指令 → 模板 → 生成期自测 → CLI 自查） |
 | `guides/coverage.md` | cargo-llvm-cov 覆盖率工作流（CI Coverage job 现行方法） |
 | `guides/lint.md` | markdownlint 检查命令/豁免形式/存量基线（写文档后自查） |
+| [门禁清单与执行证据](guides/verification.md) | 本地与 CI 共用配置、开放平台约束、libtest 与矩阵逐项证据、仅编译及缺测状态、当前验证边界 |
+| [开发缓存与磁盘整理](guides/development-storage.md) | Cargo 中间缓存与最终产物分离、低占用开发配置、完整调试入口、占用统计与缓存清理 |
 | `guides/testing-notes.md` | **测试与夹具笔记**（v26 M5 从 `CLAUDE.md` 搬出的约 300 行：JIT 矩阵/汇编三档/生成物落盘/谱内向量/工具链 lint 档/宽度元数据/…） |
 
 ## archive/ — 历史归档（⚠️ 先看 ARCHIVED 头）
+
+项目审计的[逐轮实施历史](archive/project-audit-redesign-2026-11-history.md)逐字保留旧记录；
+原验收条件与当前状态继续维护在上面的活跃计划，归档历史不表示目标已完成。
 
 | 文件 | 内容（归档原因） |
 | --- | --- |

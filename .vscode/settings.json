@@ -1,3 +1,7 @@
 {
-    "commentTranslate.hover.enabled": false
+    "commentTranslate.hover.enabled": false,
+    "rust-analyzer.check.allTargets": false,
+    "rust-analyzer.cargo.extraEnv": {
+        "CARGO_HOME": "${workspaceFolder}/target/cargo-home"
+    }
 }

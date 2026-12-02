@@ -6,20 +6,53 @@
 
 use crate::machine::lowering::TargetLowering;
 use crate::machine::pattern::{
-    PatTerm, PatternSpec, eval_pat_pred, type_elem_id, type_vec_bytes, type_width_bits,
+    PatternSpec, eval_pat_pred, type_elem_id, type_vec_bytes, type_width_bits,
 };
 use crate::pipeline::clobbers;
-use crate::pipeline::compiler::{CompileState, atomic_op_from_u64};
+use crate::pipeline::compiler::CompileState;
 use forge_ir::entity::map::SecondaryMap;
 use forge_ir::*;
 use std::collections::HashSet;
 
+mod call_regs;
+mod frame;
+mod pattern;
+mod symbols;
+use pattern::match_pat_term;
+
 impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
+    /// 值的操作宽度与计算位置分开。窄标量仍占后端声明的完整计算视图，
+    /// 使宽写指令和溢出暂存具有同一写入边界；向量及更宽的地址保留实际类。
+    pub(crate) fn value_reg_class(&self, ty: TypeId) -> RegClass {
+        let class = self.ctx.reg_class_for(&ty);
+        if self
+            .ctx
+            .type_store
+            .as_ref()
+            .is_some_and(|s| s.is_vector(ty) || s.is_scalable_vector(ty))
+        {
+            return class;
+        }
+        let pool = if class.is_int() {
+            self.ctx.value_gpr_class
+        } else if class.is_fp() {
+            self.ctx.value_fpr_class
+        } else {
+            return class;
+        };
+        if class.bits() < pool.bits() {
+            pool
+        } else {
+            class
+        }
+    }
+
     // ── Stage 1: Block Mapping ──
 
     pub(crate) fn create_blocks(&mut self, func: &Function) {
-        for (i, _) in func.dfg.block_data_iter().enumerate() {
-            let block_id = Block::new(i as u32);
+        // 块编号只标识实体；合法化会在已有块之间插入新块，实际降级/发射
+        // 顺序必须跟随 Layout。按 arena 顺序会先处理使用块，再处理其定义。
+        for &block_id in &func.layout.block_order {
             let vblock_id = self.vcode.create_block(block_id);
             self.block_map.insert(block_id, vblock_id);
         }
@@ -32,9 +65,9 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             let entry = func.dfg.block(entry_id);
             let param_values = func.dfg.block_param_values(entry_id);
             for (i, param_ty) in entry.params.iter().enumerate() {
-                // 按类型分派到多宽度类（I32→GPR(4) 池、F32/F64→FPR(8) 池、
-                // 动态 vector → 位宽感知 VEC）
-                let class = self.ctx.reg_class_for(param_ty);
+                // 标量计算位置使用目标值池；操作宽度仍由值描述决定。
+                // 向量和宽于值池的类型保留目标声明的实际类。
+                let class = self.value_reg_class(*param_ty);
                 let xreg = self.ctx.alloc_xreg_with_width(class);
                 self.ctx.set_value_desc(xreg, *param_ty);
 
@@ -44,18 +77,15 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 }
             }
         }
+        self.prepare_sret_value(func);
     }
 
     pub(crate) fn pre_allocate_phi_vregs(&mut self, func: &Function) {
         for (block, _) in func.dfg.blocks() {
             for inst in func.dfg.block_inst_iter(block) {
                 if matches!(inst.opcode, Opcode::Copy) {
-                    // operands 已有映射（参数/收参寄存器）时复用——否则（phi
-                    // 回填路径）分配新寄存器并把 operands 一起映射（Copy 无
-                    // 机器指令——同寄存器语义）。分配类按 result 类型（f64
-                    // 位模式链——bitcast 结果 → Copy → 下游 Freg 字段——用
-                    // GPR64 会与 FPR 物理编码别名冲突：r15 与 xmm15 的 reg
-                    // 位相同，regalloc 跨池无法检测别名）。
+                    // Copy 复用已有操作数映射；前向使用则预分配同一身份。
+                    // 类别取结果类型，避免把浮点值误当整数寄存器编号。
                     // 值 XReg 保持**池宽**（int→GPR64、fp→FPR64）；类由元数据
                     // 提供（`value_gpr_class`/`value_fpr_class`：x86 = GPR(8)/FPR(8)，
                     // 1 字节寄存器 ISA = GPR(1)）。宽度只在 set_reg_field 回填多类槽
@@ -65,13 +95,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                         .results
                         .first()
                         .and_then(|v| func.dfg.value_type(*v))
-                        .map(|t| {
-                            if self.ctx.reg_class_for(&t).is_fp() {
-                                self.ctx.value_fpr_class
-                            } else {
-                                self.ctx.value_gpr_class
-                            }
-                        })
+                        .map(|t| self.value_reg_class(t))
                         .unwrap_or(self.ctx.value_gpr_class);
                     let xreg = inst
                         .operands
@@ -93,36 +117,6 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         }
     }
 
-    pub(crate) fn map_terminator_args_to_params(
-        &mut self,
-        dfg: &forge_ir::DataFlowGraph,
-        pred: Block,
-        target: Block,
-        param_xregs: &mut [XReg],
-        param_tys: &[TypeId],
-    ) {
-        // 统一经 `term_args_to` 提取传向 target 的参数（Jump/Branch/Switch/
-        // Invoke 全覆盖）。
-        let args = dfg.term_args_to(pred, target);
-        {
-            for (i, &arg) in args.iter().enumerate() {
-                if i < param_xregs.len() {
-                    // 传参寄存器复用：若 arg 已有映射（典型场景：循环中块参数
-                    // value 作为跳转 arg，如 loop 的 i 传给 body），直接复用其
-                    // 寄存器——避免 insert 覆盖导致源块对该 value 的读取错位
-                    // （write_bytes 内联循环的 count/循环变量寄存器被覆盖 bug，
-                    // [WA-14]）。arg 未映射时保持 param_xregs 原值（行为不变）。
-                    if let Some(&existing) = self.value_to_xreg.get(arg) {
-                        param_xregs[i] = existing;
-                    }
-                    self.value_to_xreg.insert(arg, param_xregs[i]);
-                    let ty = param_tys.get(i).copied().unwrap_or(TypeId::VOID);
-                    self.ctx.set_value_desc(param_xregs[i], ty);
-                }
-            }
-        }
-    }
-
     // ── Stage 4: Instruction Selection ──
 
     pub(crate) fn lower_all_blocks(
@@ -130,45 +124,14 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         func: &Function,
         lowering: &dyn TargetLowering<Inst = I>,
     ) -> Result<(), IrError> {
-        // 预扫描：StackAddr 最大槽深 + Alloca 帧槽分配。
-        // Alloca 槽从 StackAddr 区之下（更负）连续分配（**槽单位**对齐 = 元数据
-        // `TargetRegInfo::slot_bytes`，x86/riscv64/arm64/demo = 8），避免与前段
-        // 固定的 StackAddr 偏移（Immediate::Int，-4/-8...）重叠。
-        let slot_unit = self.ctx.slot_bytes.max(1) as i64;
-        // **前端局部槽的预扫描**（唯一实现，见 `pipeline/frame_slots.rs`）：`StackAddr` 区深度
-        // 与 `Alloca` 槽。变参的 ABI 槽（保存区/对象）也用同一份结果排版，两边不会漂移。
-        let types = self.ctx.type_store.clone();
-        let slots = crate::pipeline::frame_slots::scan_frontend_slots(
-            func,
-            self.ctx.slot_bytes as u32,
-            |t| {
-                types
-                    .as_ref()
-                    .map(|s| s.size_bytes(t))
-                    .unwrap_or(self.ctx.slot_bytes as u32)
-            },
-        );
-        let stackaddr_depth = slots.stackaddr_depth;
-        // Iadd 模式那部分虽不在逐指令循环里，也要计入 locals 帧需求。
-        self.ctx.max_stack_bytes = self.ctx.max_stack_bytes.max(stackaddr_depth.max(0) as u32);
-        let allocas = slots.allocas.clone();
-        // 槽偏移从 -(stackaddr 区底 + 槽单位) 起递减；总帧需求并入 max_stack_bytes。
-        let has_allocas = !allocas.is_empty();
-        let mut slot = -(stackaddr_depth + slot_unit);
-        for (ii, bytes) in allocas {
-            self.alloca_offsets.insert(ii, slot);
-            // 槽单位对齐（stable 算术）：x86 = 8 字节。
-            slot -= (((bytes as i64) + slot_unit - 1) / slot_unit) * slot_unit;
-        }
-        if has_allocas {
-            let alloca_region = (-slot - stackaddr_depth - slot_unit) as u32;
-            self.ctx.max_stack_bytes = self.ctx.max_stack_bytes.max(alloca_region);
-        }
-
-        for (i, block_data) in func.dfg.block_data_iter().enumerate() {
+        for &block in &func.layout.block_order {
+            if func.entry_block == Some(block) {
+                self.vcode.switch_to_block(self.block_map[block]);
+                self.capture_implicit_sret()?;
+            }
             self.lower_block(
-                Block::new(i as u32),
-                block_data,
+                block,
+                func.dfg.block(block),
                 &func.dfg,
                 &func.use_lists,
                 lowering,
@@ -221,10 +184,70 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     // 与 results/参数分派一致：按类型映射多宽度类（I32→GPR(4)，
                     // 动态 vector → VEC），避免同一 value 因首次出现上下文不同
                     // 而落入不同宽度类。
-                    let class = self.ctx.reg_class_for(&ty);
+                    let class = self.value_reg_class(ty);
                     self.get_or_alloc_xreg(*v, class)
                 })
                 .collect();
+
+            // 同宽整数寄存器中的位重解释可直接复用值，包括小聚合 ABI 载体。
+            // 只在目标寄存器确实容纳整个对象时成立；跨类必须显式搬运。
+            if inst.opcode == Opcode::Bitcast
+                && let (Some(&src), Some(&dst), Some(&reg)) =
+                    (inst.operands.first(), inst.results.first(), args.first())
+                && let (Some(src_ty), Some(dst_ty), Some(store)) = (
+                    dfg.value_type(src),
+                    dfg.value_type(dst),
+                    self.ctx.type_store.as_ref(),
+                )
+                && store.size_bytes(src_ty) == store.size_bytes(dst_ty)
+                && u64::from(store.size_bytes(dst_ty)) * 8
+                    <= u64::from(self.ctx.value_gpr_class.bits())
+                && self.ctx.reg_class_for(&src_ty).is_int()
+                && self.ctx.reg_class_for(&dst_ty).is_int()
+            {
+                // 后布局块中的定义可能已有前向使用。已有身份时发普通搬移，
+                // 不能重绑成源寄存器，使此前使用者变成永远没有定义的值。
+                if let Some(existing) = self.value_to_xreg.get(dst).copied() {
+                    if existing != reg {
+                        self.push_move(existing, reg, self.ctx.value_gpr_class)?;
+                    }
+                    self.ctx.set_value_desc(existing, dst_ty);
+                } else {
+                    self.value_to_xreg.insert(dst, reg);
+                    self.ctx.set_value_desc(reg, dst_ty);
+                }
+                continue;
+            }
+
+            // 标量位重解释传递实际有效位；寄存器池可更宽，指针布局也可不同。
+            // 两端保留各自值身份，复用机器声明的搬运能力，不按 ISA 或浮点格式选指令。
+            if inst.opcode == Opcode::Bitcast
+                && let (Some(&src), Some(&dst), Some(&source)) =
+                    (inst.operands.first(), inst.results.first(), args.first())
+                && let (Some(src_ty), Some(dst_ty), Some(store)) = (
+                    dfg.value_type(src),
+                    dfg.value_type(dst),
+                    self.ctx.type_store.as_ref(),
+                )
+                && let (Some(src_bits), Some(dst_bits)) =
+                    (store.scalar_bits(src_ty), store.scalar_bits(dst_ty))
+                && src_bits != 0
+                && src_bits == dst_bits
+            {
+                let bits = u16::try_from(dst_bits).map_err(|_| {
+                    IrError::capability(
+                        "SPEC_MOVE_TABLE_GAP",
+                        "bitcast value width exceeds move representation",
+                    )
+                })?;
+                let destination_class = self.value_reg_class(dst_ty);
+                let destination = self.get_or_alloc_xreg(dst, destination_class);
+                self.ctx.set_value_desc(destination, dst_ty);
+                if destination != source {
+                    self.push_move_bits(destination, source, bits)?;
+                }
+                continue;
+            }
 
             let result = if matches!(inst.opcode, Opcode::Copy) {
                 // Phi/Copy 不生成机器指令（同寄存器语义）：result 必须指向
@@ -237,7 +260,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     .and_then(|v| self.value_to_xreg.get(*v).copied())
                     .or_else(|| Some(self.ctx.alloc_xreg(self.ctx.value_gpr_class)));
                 if let (Some(xr), Some(r)) = (x, inst.results.first()) {
-                    if crate::pipeline::trace::knob("FORGE_TRACE_LOWER") {
+                    if self.diagnostics.enabled(crate::Trace::Lower) {
                         eprintln!(
                             "[copy] result={r:?} -> xreg={xr:?} op0={:?}",
                             inst.operands.first()
@@ -250,30 +273,10 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 inst.results.first().copied().map(|v| {
                     self.value_to_xreg.get(v).copied().unwrap_or_else(|| {
                         let result_ty = dfg.value_type(v).unwrap_or(TypeId::VOID);
-                        // 值 XReg 保持池宽（int→GPR64、fp→FPR64）——spill/ABI/
-                        // ScalarPair 打包等下游按 64 位 GPR 值约定工作（按类型
-                        // 窄分配会破坏，e2e slice/vec 迭代回归实证）。宽度只在
-                        // set_reg_field 回填多类槽（gprx）时从值描述查
-                        // IR 类型推导（见 compiler.rs 回填处——WA-35 DSL 修复）。
-                        //
-                        // **向量例外（2026-09-26 实测）**：>8 字节的向量值不能保持
-                        // 池宽——`XReg::width()` 就是它的类宽，而 spill/reload 的
-                        // load/store 宽度、ABI 回读宽度都取自它：V128 拿 FPR(8) 会
-                        // 只搬 8 字节，lane2/3 在"值被 spill"时静默丢（实测
-                        // `test_jit_v128_byval_return_lane3` 在 XMM0-15 全 volatile
-                        // 时返回 0）。向量按**真实字节数**成类（VEC(16/32/64)，同一份
-                        // `reg_class_for` 的档位表），标量仍走池宽。
-                        let rc = self.ctx.reg_class_for(&result_ty);
-                        let is_vec = self.ctx.type_store.as_ref().is_some_and(|s| {
-                            s.is_vector(result_ty) || s.is_scalable_vector(result_ty)
-                        });
-                        let class = if is_vec {
-                            rc
-                        } else if rc.is_fp() {
-                            self.ctx.value_fpr_class
-                        } else {
-                            self.ctx.value_gpr_class
-                        };
+                        // 标量使用目标值池宽，指令操作宽度另由值的 IR 类型推导。
+                        // 向量使用真实类宽：spill/reload 按 XReg 的类宽搬运，
+                        // 若套用较窄的标量池，会丢失向量高位。
+                        let class = self.value_reg_class(result_ty);
                         let xreg = self.ctx.alloc_xreg(class);
                         self.value_to_xreg.insert(v, xreg);
                         self.ctx.set_value_desc(xreg, result_ty);
@@ -288,7 +291,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             }
 
             // v27 M2.5/S1：内联汇编——文本交本 ISA 汇编器展开（实现见 `pipeline/inline_asm.rs`）。
-            if self.expand_inline_asm(inst)? {
+            if self.expand_inline_asm(inst, dfg)? {
                 continue;
             }
 
@@ -310,16 +313,14 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 // 1 字节寄存器 ISA = 8 位）——不再是 x86 的常量 64。
                 None => self.ctx.value_gpr_class.bits() as u8,
             };
-            // Load/Store 用真实内存宽度：opsize_from_type 对 <4 字节类型返回 32 是寄存器安全
-            // 折中，但按 32 位读写会越界（u8 读 4 字节得到 0xABABABAB；写 4×8 次破坏相邻槽）。
-            // Load 用结果类型（读入宽度）、Store 用被存值（操作数 0）宽度。
+            // 访存宽度独立于寄存器池：Load 取结果类型，Store 取被存值类型，避免越界。
             // mem_opsize_for：聚合类型（bits()=0）走 TypeStore::size_bytes，
             // 否则 {i32,i32} store 宽度为 0（机器码缺陷 → 执行 SEGV）。
-            if matches!(inst.opcode, Opcode::Load) {
+            if matches!(inst.opcode, Opcode::Load | Opcode::AtomicLoad) {
                 if let Some(ty) = inst.results.first().and_then(|v| dfg.value_type(*v)) {
                     self.ctx.default_opsize = self.ctx.mem_opsize_for(&ty);
                 }
-            } else if matches!(inst.opcode, Opcode::Store)
+            } else if matches!(inst.opcode, Opcode::Store | Opcode::AtomicStore)
                 && let Some(v) = inst.operands.first()
                 && let Some(ty) = dfg.value_type(*v)
             {
@@ -356,11 +357,9 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             // 取用；平移 callee-saved 区与 StackAddr 的 current_offset 一致——
             // lea 基准 rbp - callee_saved_bytes）。
             if matches!(inst.opcode, Opcode::Alloca) {
-                let off = self
-                    .alloca_offsets
-                    .get(ii)
-                    .copied()
-                    .unwrap_or(-(self.ctx.slot_bytes.max(1) as i64));
+                let off = self.alloca_offsets.get(ii).copied().ok_or_else(|| {
+                    IrError::Internal("alloca missing preallocated frame slot".into())
+                })?;
                 self.ctx.current_alloca_offset = off - self.ctx.stack_slot_shift as i64;
             }
 
@@ -393,12 +392,14 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     Immediate::Block(_) | Immediate::Type(_) | Immediate::String(_) => 0,
                 })
                 .collect();
-            if let Some(Immediate::Func(f)) = inst.immediates.first() {
-                self.ctx.current_func_ref = Some(*f);
-            }
+            self.ctx.current_func_ref = match inst.immediates.first() {
+                Some(Immediate::Func(f)) => Some(*f),
+                _ => None,
+            };
             // 逐实参声明属性快照（2026-10-08）：生成的 lowering 读不到指令本身，
             // 而调用点的**形状**要靠 `byval(聚合类型)`（见 `LowerCtx::current_param_attrs`）。
             self.ctx.current_param_attrs = inst.param_attrs.to_vec();
+            self.ctx.conv.current_inst = Some(ii);
             // Vextract/Vinsert：idx 从操作数注入（LLVM idx 是 i32 操作数——
             // 常量折叠为立即数供 target 模板使用；变量 idx 折叠为 0）
             if matches!(inst.opcode, Opcode::Vextract | Opcode::Vinsert)
@@ -429,7 +430,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     }
                 })();
                 self.ctx.current_immediates.insert(0, fold_idx.unwrap_or(0));
-                if crate::pipeline::trace::knob("FORGE_TRACE_LOWER") {
+                if self.diagnostics.enabled(crate::Trace::Lower) {
                     let dbg = dfg.value_data_opt(idx_v).map(|v| &v.def);
                     let idbg = dfg
                         .inst_data_opt(forge_ir::Inst::new(1))
@@ -440,24 +441,32 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     );
                 }
             }
-            if let Some(Immediate::Global(g)) = inst.immediates.first() {
-                self.ctx.current_global = Some(*g);
-            }
-            if let Some(Immediate::Int(v)) = inst.immediates.first() {
-                // StackAddr 偏移平移：lea 基准从 rbp 改为 rbp - 栈槽平移
-                //（stack_slot_shift：x86 = callee_saved_bytes；riscv =
-                // fp_push_bytes），避免局部变量写在 callee-saved push 槽上
-                //（覆盖调用者寄存器保存值）。
-                // v 是负数（-4, -8, ...），槽深 = -v + 槽宽（8 字节对齐）；记录
-                // 最大需求供 calculate_frame_size 分配（否则槽落在 rsp 之下）。
-                if crate::pipeline::trace::knob("FORGE_TRACE_STACK") {
+            symbols::address_context(&mut self.ctx, inst, dfg)?;
+            if inst.opcode == Opcode::StackAddr
+                && let Some(Immediate::Int(v)) = inst.immediates.first()
+            {
+                // 只有 StackAddr 的立即数描述局部地址。普通指令的负立即数
+                // 不得扩大帧；地址验证必须先于 trace 中的算术。
+                let bounds = crate::pipeline::frame_bounds::FrameBounds::new(
+                    self.ctx
+                        .type_store
+                        .as_ref()
+                        .ok_or_else(|| IrError::Internal("missing frame type layout".into()))?
+                        .data_layout
+                        .pointer_size(0),
+                )?;
+                self.ctx.current_offset = bounds.offset(
+                    v.checked_sub(i64::from(self.ctx.stack_slot_shift))
+                        .ok_or_else(|| {
+                            crate::pipeline::frame_bounds::invalid("stack address overflow")
+                        })?,
+                )?;
+                if self.diagnostics.enabled(crate::Trace::Stack) {
                     eprintln!(
-                        "[forge] StackAddr v={v} shift={} -> lea rbp{:+}",
-                        self.ctx.stack_slot_shift,
-                        v - self.ctx.stack_slot_shift as i64
+                        "[forge] StackAddr v={v} shift={} -> fp{:+}",
+                        self.ctx.stack_slot_shift, self.ctx.current_offset
                     );
                 }
-                self.ctx.current_offset = *v - self.ctx.stack_slot_shift as i64;
                 // 正偏移（rbp 上方）不是本函数局部变量槽，不参与 locals 帧计算；
                 // 负偏移槽深 = -v + 槽单位（元数据 `slot_bytes`）。直接 (-v as u32)
                 // 对正偏移会下溢成巨大值导致帧大小溢出崩溃
@@ -465,7 +474,10 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 let depth = if *v >= 0 {
                     0
                 } else {
-                    (-*v as u32).saturating_add(self.ctx.slot_bytes.max(1) as u32)
+                    bounds.add(
+                        bounds.value(v.unsigned_abs())?,
+                        u32::from(self.ctx.slot_bytes),
+                    )?
                 };
                 self.ctx.max_stack_bytes = self.ctx.max_stack_bytes.max(depth);
             }
@@ -480,13 +492,25 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             if inst.opcode == Opcode::VaStart
                 && let Some(va) = self.ctx.conv.va.as_ref()
             {
-                let align = i64::from(va.align.max(1));
-                let size = i64::from(va.size.max(1));
-                let base = (i64::from(self.ctx.max_stack_bytes) + align - 1) / align * align;
-                let depth = base.saturating_add(size);
-                self.ctx.current_offset = -depth - self.ctx.stack_slot_shift as i64;
-                self.ctx.max_stack_bytes = self.ctx.max_stack_bytes.max(depth as u32);
-                if crate::pipeline::trace::knob("FORGE_TRACE_STACK") {
+                let bounds = crate::pipeline::frame_bounds::FrameBounds::new(
+                    self.ctx
+                        .type_store
+                        .as_ref()
+                        .ok_or_else(|| IrError::Internal("missing frame type layout".into()))?
+                        .data_layout
+                        .pointer_size(0),
+                )?;
+                let (size, align) = (va.size, va.align);
+                let depth = bounds.object(
+                    self.ctx.max_stack_bytes,
+                    size,
+                    align,
+                    self.ctx.stack_slot_shift as u32,
+                    self.frame_base,
+                )?;
+                self.ctx.current_offset = -i64::from(depth) - i64::from(self.ctx.stack_slot_shift);
+                self.ctx.max_stack_bytes = depth;
+                if self.diagnostics.enabled(crate::Trace::Stack) {
                     eprintln!(
                         "[forge] VaStart 对象槽：size={size} align={align} depth={depth} \
                          -> lea rbp{:+}",
@@ -494,12 +518,11 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     );
                 }
             }
-            // AtomicRmw: immediates[0] = op (Uint(op as u64)), [1] = ordering
-            if matches!(inst.opcode, Opcode::AtomicRmw)
-                && let Some(Immediate::Uint(v)) = inst.immediates.first()
-            {
-                self.ctx.current_atomic_op = Some(atomic_op_from_u64(*v));
-            }
+            // 即使关闭可选 Verifier，坏内存序/未知运算也不能进入机器指令选择。
+            // 各 ISA 通过统一视图读取属性，不复制立即数槽位或使用宿主位宽。
+            self.ctx.current_atomic = inst
+                .atomic_info()
+                .map_err(|e| IrError::Semantic(format!("invalid atomic instruction: {e}")))?;
 
             // 全部结果映射（多结果 op——如溢出 op 的 (result, flag)）
             let results: smallvec::SmallVec<[XReg; 8]> = inst
@@ -510,7 +533,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                         let result_ty = dfg.value_type(*v).unwrap_or(TypeId::VOID);
                         // 按类型分派到多宽度类（I32→GPR(4) 池、F32/F64→FPR(8) 池、
                         // 动态 vector → VEC）
-                        let xreg = self.ctx.alloc_xreg(self.ctx.reg_class_for(&result_ty));
+                        let xreg = self.ctx.alloc_xreg(self.value_reg_class(result_ty));
                         self.value_to_xreg.insert(*v, xreg);
                         self.ctx.set_value_desc(xreg, result_ty);
                         xreg
@@ -518,7 +541,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 })
                 .collect();
 
-            if crate::pipeline::trace::knob("FORGE_TRACE_LOWER") {
+            if self.diagnostics.enabled(crate::Trace::Lower) {
                 eprintln!(
                     "[forge] lower op={:?} operands={:?} args={:?} results={:?}",
                     inst.opcode, inst.operands, args, results
@@ -551,9 +574,9 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     self.ctx.set_value_desc(__x, __ty);
                 }
             }
-            let mut machine_insts = if let Some((name, leaves)) = roots.get(ii) {
+            let machine_insts = if let Some((name, leaves)) = roots.get(ii) {
                 // S6 pattern 命中：叶变量 → XReg（树 DFS 序），根结果 XReg 不变。
-                if crate::pipeline::trace::knob("FORGE_TRACE_LOWER") {
+                if self.diagnostics.enabled(crate::Trace::Lower) {
                     eprintln!(
                         "[forge] pattern name={name} op={:?} leaves={leaves:?} results={results:?}",
                         inst.opcode
@@ -563,7 +586,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     .iter()
                     .map(|v| {
                         let ty = dfg.value_type(*v).unwrap_or(TypeId::VOID);
-                        let class = self.ctx.reg_class_for(&ty);
+                        let class = self.value_reg_class(ty);
                         self.get_or_alloc_xreg(*v, class)
                     })
                     .collect();
@@ -571,34 +594,27 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             } else {
                 lowering.lower_inst(&inst.opcode, &args, &results, &mut self.ctx)?
             };
-            // 展开路径必须与 InstPacket::append 一致：若包内 XRegAllocator 分配过
-            // 临时寄存器（编号从 0 起，与函数级 XReg 编号域重叠），先偏移重映射到
-            // 函数级编号域的续接，再并入 inst_ops——否则包内 XReg 与函数级 XReg
-            // 编号重叠，regalloc 把不同 XReg 当作同一个处理。
-            let base = self.ctx.xregs.next_index();
-            if machine_insts.xregs.next_index() > 0 {
-                machine_insts.remap_internal(base);
-                // 占位分配（仅推进函数级 XReg 编号计数器，类无意义）——用值池类
-                // 以免出现写死宽度。
-                for _ in 0..machine_insts.xregs.next_index() {
-                    self.ctx.alloc_xreg(self.ctx.value_gpr_class);
-                }
-            }
+            // 规则及模式的临时值已由同一LowerCtx分配；指令包只传递身份。
+            // 展开不再重映射或预留编号，结果表大小随真实值数增长。
+            self.protect_call_registers(&machine_insts)?;
             self.inst_ops.extend(machine_insts.inst_ops);
             // 规则级写死寄存器（`ctx.current_clobbers`，每次 lowering 前已 clear）
             // + 调用点的约定级破坏集；包级展开到包内每条指令。
             let mut pack_clobbers = std::mem::take(&mut self.ctx.current_clobbers);
             // 调用点带上约定级破坏集（详见 `pipeline/clobbers.rs`）。
-            clobbers::merge_call_clobbers(&self.ctx.conv, &machine_insts.insts, &mut pack_clobbers);
+            clobbers::merge_call_clobbers(
+                &self.ctx.conv,
+                &machine_insts.insts,
+                &mut pack_clobbers,
+                &self.diagnostics,
+            );
             self.inst_clobbers.extend(std::iter::repeat_n(
                 pack_clobbers,
                 machine_insts.insts.len(),
             ));
-            // B1：同一条 IR 指令展开的多条微指令共享源码行（Instruction.loc
-            // ——forge-rustc 每条 MIR statement 前设 current_loc）。
-            let pack_line = inst.loc.as_ref().and_then(|l| l.line);
+            // 同一 IR 指令展开的机器指令共享完整来源，不能丢弃文件与列。
             for mi in machine_insts.insts {
-                self.vcode.push_inst_line(mi, pack_line);
+                self.vcode.push_inst_loc(mi, inst.loc.clone());
             }
         }
 
@@ -612,29 +628,46 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             ));
         }
         // 块参数拷贝必须在终结符**之前**（跳转一执行，参数寄存器就该是新值）。
-        self.emit_block_arg_copies(dfg, block);
-        let mut term_insts = lowering.lower_terminator(
+        self.emit_block_arg_copies(dfg, block)?;
+        // CFG 的支配顺序不要求等于 Layout：定义块可以排在使用块之后。
+        // 终结符与普通指令一样，先在共享表中保留操作数身份，后续定义必须
+        // 复用它。目标生成器不得私自分配一个无法被定义找回的临时寄存器。
+        let term = dfg.inst_data(dfg.block_terminator(block).unwrap());
+        for &value in &term.operands {
+            let ty = dfg
+                .value_type(value)
+                .ok_or_else(|| IrError::Semantic("untyped terminator input".into()))?;
+            let reg = self.get_or_alloc_xreg(value, self.value_reg_class(ty));
+            self.ctx.set_value_desc(reg, ty);
+        }
+        if let Some(view) = dfg.term_asm_br(block) {
+            for &value in view.inputs {
+                let ty = dfg
+                    .value_type(value)
+                    .ok_or_else(|| IrError::Semantic("untyped asm input".into()))?;
+                let reg = self.get_or_alloc_xreg(value, self.value_reg_class(ty));
+                self.ctx.set_value_desc(reg, ty);
+            }
+            let term = dfg.inst_data(dfg.block_terminator(block).unwrap());
+            self.expand_inline_asm(term, dfg)?;
+        }
+        let term_insts = lowering.lower_terminator(
             dfg,
             block,
             &self.value_to_xreg,
             &self.block_map,
             &mut self.ctx,
         )?;
-        // terminator 包同样做包内 XReg 偏移重映射（与 append 语义一致）
-        let term_base = self.ctx.xregs.next_index();
-        if term_insts.xregs.next_index() > 0 {
-            term_insts.remap_internal(term_base);
-            // 占位分配（仅推进编号计数器）——见上：类无意义，用值池类。
-            for _ in 0..term_insts.xregs.next_index() {
-                self.ctx.alloc_xreg(self.ctx.value_gpr_class);
-            }
-        }
+        // 终结符沿用函数上下文的同一编号域，不建立包级分配或转换。
         self.inst_ops.extend(term_insts.inst_ops);
         let term_clobbers = std::mem::take(&mut self.ctx.current_clobbers);
         self.inst_clobbers
             .extend(std::iter::repeat_n(term_clobbers, term_insts.insts.len()));
+        let term_location = dfg
+            .block_terminator(block)
+            .and_then(|id| dfg.inst_data(id).loc.clone());
         for mi in term_insts.insts {
-            self.vcode.push_inst(mi);
+            self.vcode.push_inst_loc(mi, term_location.clone());
         }
 
         if dfg.term_kind(block) == Some(forge_ir::TermKind::Return)
@@ -659,7 +692,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
     // ── S6: 树型匹配 树匹配（逆序预扫）──
 
     /// 块内逆序预扫：对每条尚未 consumed 的指令，按 `patterns()` 的裁决序
-    /// （Op 节点数降 / when 叶子数降 / 声明序升）试匹配，首个结构 + `when`
+    /// （Op 节点数降 / when 叶子数降 / 声明序升）试匹配，首个结构 + `when` + 扩展条件
     /// 全中者生效。命中后内部节点指令并入 `consumed`（前向循环跳过）、
     /// 根指令 → (模式名, 叶值 DFS 序) 写入 `roots` 供前向循环分发。
     #[allow(clippy::too_many_arguments)]
@@ -679,7 +712,10 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             }
             let inst = &dfg.inst_data(ii);
             for spec in patterns {
-                if spec.op != inst.opcode || inst.operands.len() != spec.args.len() {
+                if spec.op != inst.opcode
+                    || inst.operands.len() != spec.args.len()
+                    || !spec.is_available(&self.ctx.target_features)
+                {
                     continue;
                 }
                 let mut leaves: Vec<Option<Value>> = vec![None; spec.var_count as usize];
@@ -700,6 +736,15 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                         )
                     });
                 if !matched {
+                    continue;
+                }
+                // 结果地址还有返回处的机器级使用，未出现在 IR use-lists 中。
+                // 不能融合掉它的唯一 SSA 定义，让后续回送读取未定义的 XReg。
+                if self.entry_sret_value.is_some_and(|value| {
+                    internals
+                        .iter()
+                        .any(|id| dfg.inst_data(*id).results.contains(&value))
+                }) {
                     continue;
                 }
                 // 根指令派生属性上的 `when`（与 lowering 规则 __attr 语义一致）。
@@ -743,52 +788,6 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             "rs1_vec" => o0.and_then(|t| type_vec_bytes(t, tc)),
             "elem" => r0.map(|t| type_elem_id(t, tc)),
             _ => None,
-        }
-    }
-}
-
-/// S6：递归结构匹配一个 [`PatTerm`] 子树。
-///
-/// `PatTerm::Var(n)` 绑定叶变量；`PatTerm::Op{op,args}` 要求 `value` 由
-/// **同块、单 use** 的同 opcode 指令定义（内部节点），其操作数逐一下沉。
-/// 命中的内部节点指令句柄写入 `internals`（整棵匹配成功后由调用方并入
-/// consumed 集合——失败时不提交任何状态）。
-fn match_pat_term(
-    dfg: &DataFlowGraph,
-    use_lists: &UseLists,
-    block: Block,
-    value: Value,
-    term: &PatTerm,
-    leaves: &mut [Option<Value>],
-    internals: &mut Vec<Inst>,
-) -> bool {
-    match term {
-        PatTerm::Var(n) => {
-            leaves[*n as usize] = Some(value);
-            true
-        }
-        PatTerm::Op { op, args } => {
-            let Some(ValueDef::Inst(def_ii, _)) = dfg.value_def(value).copied() else {
-                return false;
-            };
-            let def = &dfg.inst_data(def_ii);
-            if def.block != block || def.opcode != *op {
-                return false;
-            }
-            // 内部节点强制单 use（否则融合会破坏其它使用点）
-            if use_lists.use_count(value) != 1 {
-                return false;
-            }
-            if def.operands.len() != args.len() {
-                return false;
-            }
-            for (&operand, subterm) in def.operands.iter().zip(args.iter()) {
-                if !match_pat_term(dfg, use_lists, block, operand, subterm, leaves, internals) {
-                    return false;
-                }
-            }
-            internals.push(def_ii);
-            true
         }
     }
 }

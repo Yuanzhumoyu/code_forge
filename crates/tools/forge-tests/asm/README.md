@@ -1,5 +1,7 @@
 # 真实汇编语料测试台（`forge-tests/asm`）
 
+> 状态：`[active]`，2026-11-11。入口与执行契约以本文前半部分为准；后续日期条目为历史调查记录。
+
 用**上游真实汇编语料**检验生成物的汇编器：能不能读真实世界的写法、编出的字节对不对、
 编出来的程序**真跑**得起来吗。三件事各一个测试二进制，缺陷落在哪一档一目了然。
 
@@ -31,9 +33,11 @@ asm/
 | 编码对拍 | `tests/asm_encoding.rs` | `cargo test -p forge-tests --test asm_encoding` | 能解析的那些行，`encode()` 的字节是否与**上游注释里的期望字节**逐字节相等 |
 | 执行 | `tests/asm_exec.rs` | `cargo test -p forge-tests --test asm_exec` | `asm/exec/**` 的小程序汇编→装进 `CompiledFunction`→**真跑**，断言返回值 |
 
-跑一档不够看时加 `-- --nocapture`：`ASM-SUMMARY` / `ASM-ENCODING-SUMMARY` /
-`ASM-EXEC-SUMMARY` / `ASM-*-SKIP` 都在 stdout 上（libtest 只吞**通过**用例的输出，
-所以同时可用 `FORGE_ASM_EVENTS=<文件>` 落盘，见下）。`FORGE_ASM_ENCODING_CASES=1`
+跑一档不够看时加 `-- --nocapture`：`ASM-SUMMARY` / `ASM-ENCODING-SUMMARY`
+给出解析与编码诊断（libtest 只吞**通过**用例的输出，所以同时可用
+`FORGE_ASM_EVENTS=<文件>` 落盘，见下）。执行档无条件输出
+`FORGE-TEST-EVENT` JSON，逐条区分 executed／unsupported／unavailable／failed，
+gate 读取该协议作为实际执行证据。`FORGE_ASM_ENCODING_CASES=1`
 会把编码对拍档**逐条配对结果**（指令文本 = 上游字节 + 判定）打出来——配对规则出错时靠它定位。
 
 ## 解析档：四桶与计数棘轮
@@ -61,6 +65,9 @@ asm/
 门禁 = **计数棘轮**：`asm/ratchet/<isa>.txt` 里的每个计数必须与实测**逐项相等**，
 **两个方向都红**——多一个 = 汇编器出现新缺陷（或换了语料），少一个 = 修好了（该更新棘轮）
 或漏跑了。这样"悄悄变绿"和"悄悄变红"都会拦下。
+
+并行扫描中任一工作线程 panic 都会使调用方失败，不返回缺少该线程语料的部分报告。
+串行与并行路径遵守同一失败契约。
 
 - 确认差异是预期的（例如换了语料）就重新刷棘轮：
 
@@ -93,19 +100,40 @@ case（否则后面的用例会整体错位）。
 
 ## 执行档小程序约定
 
-`asm/exec/<isa>/<名>.s` 是**真语法**汇编，写成各机 ABI 的**叶子函数**（不碰栈）；
+`asm/exec/<isa>/<名>.s` 是**真语法**汇编，写成各机 ABI 的**叶子函数**；
 同名 `.expect` 给 `args = …` / `ret = …`（`#` 开头的整行是注释）。
+
+默认不访问栈内存。专门验证栈指针的 AArch64 用例会保存完整 SP、写入不同的对齐值、
+读回并在返回前恢复；WSP 用例同样保留完整 SP，恢复前不解引用截断后的地址。
+只把原值写回 SP 无法检测错误地将搬移编码成空操作。
 
 | ISA | 实参寄存器 | 返回值 | 结束 | 执行通道 |
 | --- | --- | --- | --- | --- |
 | x86 | `RCX`/`RDX`/`R8`/`R9`（Windows x64） | `RAX` | `ret` | 原生（**仅 windows-x86_64 宿主**） |
-| riscv64 | `x10`…（LP64D） | `x10` | `ret` | QEMU system + semihosting |
-| aarch64 | `x0`…（AAPCS64） | `x0` | `ret` | QEMU system + semihosting |
+| riscv64 | `x10`…（LP64D） | `x10` | `ret` | QEMU system + UART 结果记录 |
+| aarch64 | `x0`…（AAPCS64） | `x0` | `ret` | QEMU system + UART 结果记录 |
 
-QEMU 路径：`$env:QEMU_RISCV64` / `$env:QEMU_AARCH64`，否则用默认安装路径
-（`D:\Program Files\qemu\qemu-system-riscv64.exe` 等）。**缺通道 ⇒ 该 ISA 打印
-`ASM-EXEC-SKIP <原因>` 并只做汇编（仍然要求汇编成功），不假绿**；只有在
-"一条都没真跑成"时用例才红。
+QEMU 路径：`QEMU_RISCV64` / `QEMU_AARCH64` 指定文件路径或命令名，未配置时搜索
+`PATH`；显式配置错误直接报告缺失。缺通道仍检查汇编，但记录
+unavailable 并使对应测试失败；每个选中套件的所有程序都必须实际执行。
+返回后经 UART 发送固定版本头及完整 64 位整数返回寄存器，进程只以状态 0 表示
+工具成功。接收端同时要求成功退出和恰好一条有效记录，工具错误码不能充当客体值。
+两套执行器均限时 15 秒，超时或错误后终止并回收进程，保留有界 stderr 诊断并
+清理本次独占临时文件。记录载荷是小端字节协议，与客体指针位宽和对象端序独立。
+`guest-result-protocol` 检查真实子进程的错误路径；`qemu-result` 通过两个 QEMU
+验证单函数、模块、浮点参数转整数及独立 f64 返回的完整位模式，缺 QEMU 直接失败。
+f64 模式读取 d0／fa0，位搬运后复用 UART；同一函数的整数返回使用不同值，
+回归同时验证两种通道，包含负零与安静／信号 NaN 的载荷保真。
+
+通用 `AssemblyTarget`／`Adapter` 接收汇编器实例、编码与反汇编方法、完整
+`TargetSpec` 和代码对齐；`Channel` 独立交付执行器或缺失原因。没有架构枚举、
+名称分派表或默认 64 位布局。上表只描述仓库语料；实例组装位于
+`tests/common/asm_targets.rs`，第三方后端不必加入该夹具目录。
+`.expect` 的 u64 是当前测试通道位模式，不是客体指针模型；重复键直接拒绝。
+
+Windows x64 使用 `cargo forge gate --step asm-exec`，要求三套矩阵均执行；
+Linux 使用 `cargo forge gate --step asm-exec-qemu`，明确选择两套 QEMU 语料，
+不将 Windows ABI 语料的过滤记录算作已验证。适配器契约由 `asm-adapter` 步骤检查。
 
 ## 边界（明确不做，别当成漏做）
 
@@ -116,7 +144,7 @@ QEMU 路径：`$env:QEMU_RISCV64` / `$env:QEMU_AARCH64`，否则用默认安装�
 - **没有 C 预处理器**：`riscv-tests` / `riscv-arch-test` 的 `.S` 依赖 `cpp` 与子模块
 
   环境（`encoding.h`、`link.ld`、`spike`/`tohost`），**不进解析档**——它们的设计是
-  "整程序 + 自检退出码"，与本 crate 的 QEMU semihosting 通道不是一路；
+  "整程序 + 自检退出码"，与本 crate 的裸机 UART 结果通道不是一路；
 
 - **不做"随机指令逐条执行"smoke**：随机字节大概率是 trap/非法指令，噪声远大于信号；
 
@@ -1484,8 +1512,8 @@ cargo test -p forge-codegen --lib spec_vector_198 -- --nocapture
 
 - **怎么用**：`node crates/tools/forge-tests/asm/fetch.mjs` 拉取（默认裁剪）/ `--keep-all` 量全集；
   `asm/PROVENANCE.md`（逐文件 sha256/字节/行）**仍跟踪** ✓，它是语料身份的单一事实源 ✓。
-- **干净克隆的行为**：`asm/parse` 不存在 ⇒ 三档套件打 **`ASM-CORPUS-MISSING`** 并**显式跳过**（退 0 ✓），
-  绝不假绿（棘轮/PROVENANCE 的比对只在真语料上做 ✓）。判据 = `asm::corpus::corpus_present()`。
+- **干净克隆的行为（2026-11-10 更新）**：解析或编码必需语料不存在、不可读或为空时失败，
+  先按上方命令准备本地缓存。执行档使用独立的 `asm/exec`，不依赖 parse 目录。
 
 ### Investigated (2026-10-07) — 编码 `known` 全集 **157** 条的分类（B4 第一步）
 

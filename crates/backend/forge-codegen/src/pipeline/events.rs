@@ -13,8 +13,8 @@
 //! {"event":"COMPILE-DONE","fn":"main","total_us":8123,"blocks_us":120,...}
 //! ```
 //!
-//! * 出口 = 环境变量 **`FORGE_CODEGEN_EVENTS=<文件>`**（追加写；未设置 ⇒ 零开销返回）；
-//! * **写失败静默**（与 `FORGE_JIT_EVENTS` 同约定）：可见性辅助**不得**影响编译结论；
+//! * 出口来自请求的 DiagnosticOptions::event_path；环境只由 rustc 入口解析一次；
+//! * 写失败通过日志报告，不改变编译结论；关闭输出时不构造 JSON 或打开文件；
 //! * **字段序固定**（调用点给的顺序即输出顺序）⇒ 输出确定、测试可整行比较，不必引入
 //!   JSON 依赖（自带最小转义）。
 //!
@@ -79,16 +79,23 @@ pub static EVENTS: [EventSpec; 9] = [
 /// 转义与落盘只有一份，这里只保留**名字台账**。
 pub use forge_isa_runtime::diagnostics::Field;
 
-/// 发出一个事件（`FORGE_CODEGEN_EVENTS=<文件>` 时追加一行 JSON；写失败静默）。
+/// 按请求路径追加一行 JSON；失败经日志报告，不改变编译结果。
 ///
 /// `fields` 的顺序即输出顺序（确定性）。名字未登记 ⇒ debug 下 panic、release 下照常发出。
-pub fn emit(name: &'static str, fields: &[(&str, Field<'_>)]) {
+pub fn emit(name: &'static str, options: &crate::DiagnosticOptions, fields: &[(&str, Field<'_>)]) {
     debug_assert!(
         EVENTS.iter().any(|e| e.name == name),
         "事件 `{name}` 未登记进 `pipeline::events::EVENTS`（守卫 event_names_are_bijective 会红）"
     );
     // 落盘与转义只有一份实现（v26 M1 下沉到 `forge-isa-runtime::diagnostics`）。
-    forge_isa_runtime::diagnostics::emit("codegen", name, fields);
+    let Some(path) = options.event_path() else {
+        return;
+    };
+    if let Err(error) =
+        forge_isa_runtime::diagnostics::emit_to("codegen", path.as_ref(), name, fields)
+    {
+        log::warn!("写入编译事件 {path:?} 失败：{error}");
+    }
 }
 
 #[cfg(test)]

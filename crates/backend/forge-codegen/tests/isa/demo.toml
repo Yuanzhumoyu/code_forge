@@ -34,14 +34,18 @@ kind = "fixed"
 bits = 32
 
 [reg.gpr16]
+storage = { file = "integer", write = [0, 64] }
 base_index = 0
 names = ["W0", "W1", "W2", "W3", "W4", "W5", "W6", "W7"]
 
 [reg.gpr32]
+storage = { file = "integer", write = [0, 64] }
 base_index = 0
 names = ["R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7"]
 
 [reg.gpr64]
+views = ["gpr8"]
+storage = { file = "integer", write = [0, 64] }
 base_index = 0
 names = ["X0", "X1", "X2", "X3", "X4", "X5", "X6", "X7"]
 
@@ -83,37 +87,37 @@ bits = 16
 [form.R]
 doc = "R 型：三寄存器形态，操作数 {ops}（宽度由槽决定：{dst.slot}）"
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
-  "u3[16:14]:rs2",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
+  "rs2[16:14]",
 ]
 
 [form.RR]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
 ]
 
 [form.RI]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
-  "u16[31:16]:imm16",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
+  "imm16[31:16]",
 ]
 
 [form.B]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[13:11]:rs1",
-  "u16[31:16]:imm16",
+  "opcode[7:0]",
+  "rs1[13:11]",
+  "imm16[31:16]",
 ]
 
 [form.W]
 fields = [
-  "u32[31:0]:opcode",
+  "opcode[31:0]",
 ]
 
 # ─────────────────────────── 指令 ───────────────────────────
@@ -205,7 +209,6 @@ asm = "nop"
 [machine.stack]
 slot = 64       # 位（= 8 字节）
 align = 64      # 位
-fp_save = 64    # 位
 
 # 收参/返回 mov 指令（demo 的 mov 是 dest=op0、src=op1 序；
 # 生成器按角色解析 src/dest，不依赖操作数序）
@@ -213,12 +216,13 @@ fp_save = 64    # 位
 # 参数寄存器：X0-X3（64 位视图，物理 0-3）
 
 [machine]
+int_widths = [16, 32, 64]
 # callee-saved 不再由谱面声明（v21 W9）：唯一来源 = 约定数据（本夹具的约定里也是空的）。
 
 [machine.frame]
 sp = "X7"          # demo 无专用 SP；X7 作栈指针（frame_size=0 时不发射）
 fp = "X6"          # 帧指针占位（B3 最小集不 push）
-fp_push_bytes = 0
+saved = []
 
 [machine.text]
 align_pad = 0

@@ -1,4 +1,4 @@
-﻿//! v28 M5：对象层最小 DLL 链接/导出检查（Windows x64）。
+//! v28 M5：对象层最小 DLL 链接/导出检查（Windows x64）。
 //!
 //! `forge-rustc` 的 `crate-type=cdylib` 仍 fail-closed（需要完整 PIC/GOT/PLT 与
 //! 动态段建模）；这里验证**对象层**能产出可被 `lld-link /DLL` 链接、且导出符号
@@ -29,14 +29,23 @@ fn object_links_into_dll_and_exports_symbol() {
     let v = b.const_int(42i64, TypeId::I64);
     b.ret(&[v]);
     let func = b.finish().expect("IR build");
+    let config = forge_object::TargetConfig::new(
+        forge_object::target::BinaryFormat::Coff,
+        forge_object::target::Architecture::X86_64,
+        forge_object::target::Endianness::Little,
+    )
+    .expect("COFF target");
     let cf = CompileSession::new(forge_codegen::x86::TargetMachine::new())
+        .with_options(
+            forge_codegen::CompileOptions::off()
+                .with_object_target(Some(std::sync::Arc::new(config.clone()))),
+        )
         .compile(&func)
-        .expect("x86 compile");
+        .expect("x86 compile")
+        .function;
     assert!(!cf.code.is_empty());
 
     // 2) 写 COFF 对象。
-    let config =
-        forge_object::TargetConfig::from_triple("x86_64-pc-windows-msvc").expect("win triple");
     let mut writer = forge_object::ObjectWriter::new(&config).expect("writer");
     writer.add_function("f", &cf).expect("add function");
     std::fs::write(&obj, writer.write_to_vec().expect("object bytes")).expect("写对象");

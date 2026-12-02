@@ -61,20 +61,10 @@ pub fn sccp(func: &mut Function) -> Result<PassResult, IrError> {
             let inst = &func.dfg.inst_data(inst_id);
             if let Some(v) = inst.results.first().copied() {
                 let ty = func.dfg.value_data(v).ty;
-                match &inst.opcode {
-                    Opcode::Iconst
-                        if let Some(cid) = inst.immediates.first().and_then(|i| i.as_const())
-                            && let Some(big) = func.constants.as_big(cid) =>
-                    {
-                        lattice.insert(v, LatticeValue::Constant(ConstValue::Int(big, ty)));
-                    }
-                    Opcode::Fconst
-                        if let Some(cid) = inst.immediates.first().and_then(|i| i.as_const())
-                            && let Some(big) = func.constants.as_big(cid) =>
-                    {
-                        lattice.insert(v, LatticeValue::Constant(ConstValue::Float(big, ty)));
-                    }
-                    _ => {}
+                if let Some(cid) = inst.immediates.first().and_then(|i| i.as_const())
+                    && let Some(value) = ConstValue::decode(&func.constants, cid, inst.opcode, ty)
+                {
+                    lattice.insert(v, LatticeValue::Constant(value));
                 }
             }
         }
@@ -137,12 +127,10 @@ pub fn sccp(func: &mut Function) -> Result<PassResult, IrError> {
                     push_reachable!(else_block);
                 }
             }
-        } else if let Some((target, _)) = func.dfg.term_jump(block_id) {
-            push_reachable!(target);
-        } else if let Some(view) = func.dfg.term_switch(block_id) {
-            push_reachable!(view.default_block);
-            for case in &view.cases {
-                push_reachable!(case.target);
+        } else {
+            // 无法证明只走某条边时，所有 CFG 出口都可执行；包括 AsmBr 和 Invoke。
+            for target in func.dfg.block_successors(block_id) {
+                push_reachable!(target);
             }
         }
     }
@@ -160,37 +148,20 @@ pub fn sccp(func: &mut Function) -> Result<PassResult, IrError> {
         let mut rewrites: Vec<(Inst, Opcode, crate::entity::ConstId)> = Vec::new();
         for inst_id in inst_ids {
             let inst = &func.dfg.inst_data(*inst_id);
-            // **已有常量指令不重写**（v27 KD-11 附带修复）：`Iconst`/`Fconst` 的
-            // 立即数已经是权威常量（Bits 通道，保留**浮点位型与值宽**）。lattice
-            // 走的是整数 `Big` 视图（初始化用 `as_big`：f32 0x41200000 ⇒ Big(1092616192)），
-            // 再用 `intern_big` 写回就把"f32 的位型"变成了"整数值 1092616192"的 Big；
-            // arm64 的 `Fconst` 降级用 `{fconst_f*}`（`as_f64_bits`，Big 走
-            // `to_f64().to_bits()`）⇒ 材料化 f64(1092616192) 的位型，`fmov s, w`
-            // 取低 32 位得 **0**。实测：`-C opt-level=2` 下
-            // `f(x) == 10.0f32` 变成"与 0.0 比较"（`1.0 + 9.0` 判不相等 ⇒ 返回 9）。
-            // 这两条指令本来就"已经是常量"，重写没有任何语义收益。
+            // 已有常量保留其原始 Bits；只改写通过带类型数值求值得到的新常量。
             if matches!(inst.opcode, Opcode::Iconst | Opcode::Fconst) {
                 continue;
             }
             if let Some(v) = inst.results.first().copied()
                 && let Some(LatticeValue::Constant(cv)) = lattice.get(v)
+                && let Some((opcode, cid)) = cv.encode(&mut func.constants)
             {
-                match cv {
-                    ConstValue::Int(big, _) | ConstValue::Float(big, _) => {
-                        let cid = func.constants.intern_big(big.clone());
-                        let new_op = match cv {
-                            ConstValue::Int(..) => Opcode::Iconst,
-                            _ => Opcode::Fconst,
-                        };
-                        rewrites.push((*inst_id, new_op, cid));
-                    }
-                    _ => {}
-                }
+                rewrites.push((*inst_id, opcode, cid));
             }
         }
         for (inst_id, new_op, cid) in rewrites {
             // 同步 use-lists：清掉旧 operands 的使用记录再清字段
-            func.use_lists.remove_inst(&func.dfg, inst_id);
+            func.use_lists.remove_inst(inst_id);
             let inst = func.dfg.inst_mut(inst_id);
             inst.opcode = new_op;
             inst.operands.clear();
@@ -224,21 +195,11 @@ pub fn sccp(func: &mut Function) -> Result<PassResult, IrError> {
         }
     }
 
-    // Clear unreachable blocks
-    for bi in 0..func.dfg.block_count() {
-        let block_id = Block::new(bi as u32);
-        if !reachable.contains(&block_id) {
-            // **不要 `inst_order.clear()`**：不可达块里的指令仍可能定义着**可达代码
-            // 正在引用的值**。实测（2026-10-19）：`buf` 的 0 初始化常量指令落在 SCCP
-            // 判为不可达的块里，清掉 inst_order 之后可达的 `store i64 %v1 …` 就引用了
-            // 一个"没有定义的指令"，打印成 `%v1`、后端拿到垃圾 ⇒ `-O` 下读到旧值。
-            // 死指令交给 `dead-code-elim` 按**使用关系**删（它会先确认没人用），
-            // 这里只把块标成不可达。
-            func.unreachable(block_id);
-            result.blocks_removed += 1;
-            result.changed = true;
-        }
-    }
+    // 以实际改写后的 CFG 清理：仍保留的条件分支（例如带参数的出口）不能按
+    // lattice 的单边可达结论清空另一边，也不能只改 terminator 留下悬空指令。
+    let removed = super::dead_code::eliminate_dead_blocks(func);
+    result.blocks_removed += removed;
+    result.changed |= removed > 0;
 
     Ok(result)
 }

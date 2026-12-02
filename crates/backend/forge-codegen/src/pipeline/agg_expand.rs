@@ -1,8 +1,8 @@
 //! 聚合 ABI 展开(Stage 0.5)——从 compiler.rs 分批迁出(第四十一轮)。
 //!
-//! 聚合参数/返回/存储/call 结果 >8 字节的 IR 层展开:
+//! 聚合参数、返回、存储及 call 结果的 IR 层展开。
 //!
-//! - 段值拆分(≤16 字节:寄存器路径;>16 字节 Unsupported)
+//! - 对象字节由目标布局决定；ABI 边界按计划选择寄存器段、按引用或栈副本。
 //! - **触发判据只有一处**（[`needs_agg_expand`]）：保守的"提没提到聚合"，只用于决定
 //!   要不要克隆 IR——`v23 M3` 之前这里是 7 个各扫一种模式的 `has_*`，
 //!   漏一个就**静默少跑一个 pass**（历史事故：`has_large_agg_ret` 曾缺失 ⇒ 大聚合返回
@@ -14,7 +14,6 @@
 
 use forge_ir::entity::map::SecondaryMap;
 use forge_ir::*;
-use smallvec::SmallVec;
 
 /// 一次聚合展开**改动了什么**（v23 M3：由展开驱动自报，取代 7 个 `has_*` 预判）。
 ///
@@ -94,7 +93,7 @@ pub(crate) fn needs_agg_expand(func: &Function) -> bool {
 /// 函数是否含 GEP（GEP 的源元素类型不在 IR 值类型里，必须单独扫）。
 fn has_gep(func: &Function) -> bool {
     for (_, bd) in func.dfg.blocks() {
-        for &ii in &bd.inst_order {
+        for ii in bd.inst_order.iter().copied().chain(bd.terminator_opt()) {
             if func.dfg.inst_data(ii).opcode == Opcode::GetElementPtr {
                 return true;
             }
@@ -108,18 +107,35 @@ fn has_gep(func: &Function) -> bool {
 /// 过近似：任何一处聚合类型出现即真——包括"其实不需要展开"的情形（如纯 `insertvalue`
 /// 链）。代价只是一次克隆。
 fn mentions_aggregate(func: &Function) -> bool {
+    // byval 的对象类型藏在属性里；SSA 值仍是 ptr，也必须进入 ABI 物化。
+    if func.param_attrs.iter().any(|a| a.byval.is_some()) {
+        return true;
+    }
     let ts = func.types.borrow();
-    if func
-        .param_types()
+    // 已持有类型快照，签名也从同一份读取，避免 param_types/return_types 重复取锁。
+    let sig = ts.get_signature(func.signature);
+    if sig
+        .params
         .iter()
-        .chain(func.return_types().iter())
+        .map(|p| &p.0)
+        .chain(sig.returns.iter())
         .any(|t| ts.is_aggregate(*t))
     {
         return true;
     }
     for (_, bd) in func.dfg.blocks() {
-        for &ii in &bd.inst_order {
+        if bd.param_values.iter().any(|v| {
+            func.dfg
+                .value_type(*v)
+                .is_some_and(|ty| ts.is_aggregate(ty))
+        }) {
+            return true;
+        }
+        for ii in bd.inst_order.iter().copied().chain(bd.terminator_opt()) {
             let inst = func.dfg.inst_data(ii);
+            if inst.param_attrs.iter().any(|a| a.byval.is_some()) {
+                return true;
+            }
             let tys = inst
                 .results
                 .iter()
@@ -149,8 +165,6 @@ fn mentions_aggregate(func: &Function) -> bool {
 /// ② 语义更窄——`Mem` 只表示"值住在这些字节里"，不再兼职"槽类型"（类型从值的 IR 类型取）。
 #[derive(Debug, Clone)]
 pub(crate) enum Place {
-    /// 段值：住在 `n` 个 `i64` 值里（`n = ceil(size/8)`）——寄存器档的 ABI 边界。
-    Segs(SmallVec<[Value; 2]>),
     /// 内存：住在某个 `Ptr` 值指向的字节里（帧槽 / 调用方副本 / `[fp + offset]`）。
     Mem(Value),
 }
@@ -191,193 +205,9 @@ impl Places {
     /// 这是旧代码里 `agg_slots.get(v).map(|&(a, _)| a)` 的**唯一替代**——把"取地址"这件事
     /// 收成一个访问器，免得各处再各写一遍模式匹配。
     pub fn addr(&self, v: Value) -> Option<Value> {
-        match self.map.get(v) {
-            Some(Place::Mem(a)) => Some(*a),
-            _ => None,
-        }
+        self.map.get(v).map(|Place::Mem(a)| *a)
     }
 }
-
-/// 使用位置（重写任务队列条目——block/pos/inst 定位使用指令）。
-pub(crate) struct UsePos {
-    pub block: Block,
-    pub inst: Inst,
-}
-
-/// 聚合值使用种类（rewrite 分派）。
-pub(crate) enum UseKind {
-    CopyStore(Value), // store 目标地址
-    Extract(u32),     // extractvalue 字段索引
-}
-
-/// 聚合 load 使用展开任务（S1：UseJob 提升为模块级——collect_extract_jobs 复用）。
-pub(crate) struct UseJob {
-    pub block: Block,
-    pub pos: usize,
-    pub inst: Inst,
-    pub kind: UseKind,
-    pub load: usize, // loads 索引
-}
-
-// rewrite 族（第四十四轮记录的"第三批"）已于那轮迁入：memoryize_from_segs /
-// 旧的三件：按地址内存化、按值驱动的就地改写、以及"生成后搬到使用点前"。
-// **v23 M6 批次 2+3+4 之后，`expand_*` 执行族与共享件也全部迁出 `compiler.rs`**——现在住在
-// `pipeline/legalize/`（`agg_call.rs`/`agg_store.rs`/`agg_param.rs`/`gep.rs` + `common.rs`），
-// 由 `LegalizeDriver` 定序调用；`compiler.rs` 只留调用点。
-
-/// 聚合值使用处重写（helper）：`old_v`（聚合值，段值在 `segs`——每段 i64）
-/// 的所有使用按指令语义替换（生成的辅助指令即时移动到使用指令前）：
-/// - ExtractValue：字段 idx → 段值（off/8 段 + off%8 移位）——extractvalue 改 Copy；
-/// - Store：逐段 store 段值（地址推进）——原 store 标 Nop；
-/// - Call/CallIndirect 参数：替换为段值列表（多参数插入）；
-/// - 其余（InsertValue 等）：Unsupported。
-///
-/// Return values 重写（terminator）。
-/// 聚合值 → 内存槽地址映射（S1 嵌套聚合字段提取）：value → (PTR 地址, 槽类型)。
-/// 后续 extractvalue 命中该映射时走 GEP+load 地址语义（标量字段直接 load；
-/// 聚合字段继续登记子地址）。
-/// S1：嵌套聚合字段提取——从段值内存化。
-/// 分配 alloca 槽、把字段覆盖的 64 位段逐段 store 进槽、结果 value 登记
-/// agg_slots（(槽地址, 槽类型)）；原 extractvalue 改 Nop。段对齐时间盒口径：
-/// off % 8 != 0（字段跨段且非对齐）保持 Unsupported。
-pub(crate) fn memoryize_from_segs(
-    func: &mut Function,
-    use_pos: &UsePos,
-    seg_ty: TypeId,
-    off: usize,
-    segs: &[Value],
-    agg_slots: &mut Places,
-) -> Result<(), IrError> {
-    // 取一次读锁（v3 S3 读路径纪律）：本函数只读类型，内部不再逐次取锁。
-    // 先从 func.types clone 出 TypeContext（Arc，O(1)）再取锁——守卫借的是这个局部，
-    // 不与 func 的 &mut 借用冲突。
-    let types_ctx = func.types.clone();
-    let store = types_ctx.borrow();
-    // **非对齐字段**（`off % 8 != 0`）现在也支持（v23 M6 缺口泛化）：段值先按 `off % 8`
-    // 字节**移位拼接**再写槽——以前直接 `Unsupported`（"off={off} 暂不支持"），于是
-    // `{i8, {i32}}` 这类字段偏移不是 8 倍数的聚合根本展开不了。
-    let shift_bytes = (off % 8) as u32;
-    let size = store.size_bytes(seg_ty) as usize;
-    let n_segs = size.div_ceil(8);
-    let start = off / 8;
-    if start + n_segs > segs.len() {
-        return Err(IrError::Internal("嵌套聚合字段提取：段值不足".into()));
-    }
-    // 1) 分配帧槽（Alloca 指令——预扫描分配帧偏移，lowering 经 lea_off 取址）
-    // **immediate 必须是规范形态** `Type(elem) + Uint(count)`：帧槽预扫描
-    //（`frame_slots.rs`）只按这两个 immediate 算字节数，写 `Const(池 id)` 会让这个
-    // Alloca **不进槽表** ⇒ 没有帧偏移 ⇒ 地址是垃圾（实测：往那儿写 24 字节会毁帧崩溃）。
-    // v23 M6：规范 immediate 形态的唯一出口（`legalize::common::place_addr_of_slot`）。
-    let (_alloca, slot) =
-        crate::pipeline::legalize::common::place_addr_of_slot(func, use_pos.block, size);
-    // 2) 段值 → 槽：对齐时逐段直存；非对齐时每段先拼好再存。
-    //
-    // 拼接用**移位 + 加法**（`(lo >> 8r) + (hi << (64-8r))`）：两半位域不相交 ⇒ 加法与
-    // 按位或等价，而 `Ior` 在三份谱里都没有 lowering（`Ishl`/`Ushr` x86 与 riscv64 都有）。
-    // 取 `hi` 时严格按"这一段的字节是否落在字段内"判，越界/超出字段就补 0（不读别人的字节）。
-    let mut cur = slot;
-    let const_i64 = |func: &mut Function, v: i64| -> Value {
-        let cid = func.constants.intern_int(i128::from(v), 64);
-        let ci = func.make_inst(
-            Opcode::Iconst,
-            use_pos.block,
-            smallvec::smallvec![],
-            smallvec::smallvec![Immediate::Const(cid)],
-            &[TypeId::I64],
-            InstFlags::NONE,
-        );
-        func.dfg.inst_data(ci).results[0]
-    };
-    for i in 0..n_segs {
-        let lo_src = segs[start + i];
-        let stored = if shift_bytes == 0 {
-            lo_src
-        } else {
-            let sh = u64::from(shift_bytes * 8);
-            let lo_k = const_i64(func, sh as i64);
-            let lo = func.make_inst(
-                Opcode::Ushr,
-                use_pos.block,
-                smallvec::smallvec![lo_src, lo_k],
-                smallvec::smallvec![],
-                &[TypeId::I64],
-                InstFlags::NONE,
-            );
-            let lo_v = func.dfg.inst_data(lo).results[0];
-            // 这一段还要别人的高位吗？字段覆盖到第 i+1 段才要。
-            let hi_v = if (i + 1) * 8 < shift_bytes as usize + size {
-                let hi_src = match segs.get(start + i + 1) {
-                    Some(v) => *v,
-                    // 字段末端就在这一段内 ⇒ 高位补 0（不读相邻聚合成员的字节）。
-                    None => const_i64(func, 0),
-                };
-                let inv_k = const_i64(func, (64 - sh) as i64);
-                let hi = func.make_inst(
-                    Opcode::Ishl,
-                    use_pos.block,
-                    smallvec::smallvec![hi_src, inv_k],
-                    smallvec::smallvec![],
-                    &[TypeId::I64],
-                    InstFlags::NONE,
-                );
-                func.dfg.inst_data(hi).results[0]
-            } else {
-                const_i64(func, 0)
-            };
-            let add = func.make_inst(
-                Opcode::Iadd,
-                use_pos.block,
-                smallvec::smallvec![lo_v, hi_v],
-                smallvec::smallvec![],
-                &[TypeId::I64],
-                InstFlags::NONE,
-            );
-            func.dfg.inst_data(add).results[0]
-        };
-        func.make_inst(
-            Opcode::Store,
-            use_pos.block,
-            smallvec::smallvec![stored, cur],
-            smallvec::smallvec![],
-            &[],
-            InstFlags::SIDE_EFFECT,
-        );
-        if i + 1 < n_segs {
-            // 先把常量塞进池（`func.make_inst` 会借整个 func，参数里不能再借 constants）
-            let c8 = func.constants.intern_int(8, 64);
-            let ci = func.make_inst(
-                Opcode::Iconst,
-                use_pos.block,
-                smallvec::smallvec![],
-                smallvec::smallvec![Immediate::Const(c8)],
-                &[TypeId::I64],
-                InstFlags::NONE,
-            );
-            let cv = func.dfg.inst_data(ci).results[0];
-            let add = func.make_inst(
-                Opcode::Iadd,
-                use_pos.block,
-                smallvec::smallvec![cur, cv],
-                smallvec::smallvec![],
-                &[TypeId::PTR],
-                InstFlags::NONE,
-            );
-            cur = func.dfg.inst_data(add).results[0];
-        }
-    }
-    // 3) 原指令 Nop + 登记（槽填充 store 只执行一次——后续提取命中映射）
-    let __tomb = use_pos.inst;
-    func.tombstone_inst(__tomb);
-    agg_slots.set(func.dfg.inst_data(__tomb).results[0], Place::Mem(slot));
-    let _ = seg_ty;
-    Ok(())
-}
-
-// 旧的就地改写三件套已随 v24 M1 **退场**（删除清单与证据见 docs/plans/backend-v24-plan.md）：
-// 使用处改写现在由 `legalize::materialize` 按指令序**单遍**完成——它自己构造块内指令序
-// 一次写回，生成指令天生排在消费者之前，因此不需要"生成到块尾再搬"（那个"漏搬一次"
-// 正是 v23 收尾 use-before-def 真凶的形状）。
-// `memoryize_from_segs` 留着：段值档的嵌套聚合字段没有地址，仍需要它开槽写入。
 
 #[cfg(test)]
 mod tests {
@@ -446,59 +276,6 @@ mod tests {
         assert_eq!((cs.new_insts, cs.new_values, cs.new_consts), (4, 0, 2));
         assert!(cs.sret);
         assert_eq!(cs.total(), 7, "总数 = 3 项增量 + sret 的 1");
-    }
-
-    /// **非对齐嵌套字段**（`off % 8 != 0`）现在能展开（v23 M6 缺口泛化）。
-    ///
-    /// 以前这里直接 `Unsupported`（"非对齐字段暂不支持"）⇒ `{i8, {i32,i32}}` 这类字段偏移
-    /// 不是 8 倍数的聚合整类编译不了。现在段值先按 `off % 8` 字节移位拼接再写槽。
-    /// 这条用例钉两件事：① 不再报错；② **确实生成了移位拼接**——否则就是"悄悄按对齐处理"，
-    /// 数据会整体错位，那比报错更糟。
-    #[test]
-    fn unaligned_nested_field_is_repacked_with_shifts() {
-        use super::{Places, UsePos};
-        use forge_ir::{Opcode, TypeId};
-
-        let ctx = TypeContext::new();
-        // 内层聚合：{i32, i32}（8 字节），外层把它放在偏移 4（非 8 倍数）。
-        let inner = ctx
-            .borrow_mut()
-            .struct_anon(vec![TypeId::I32, TypeId::I32], false);
-        let sig = FunctionSignature::new(&[(TypeId::I64, "a")], &[inner]);
-        let mut b = FunctionBuilder::new("unaligned_nested", ctx, sig);
-        let (e, params) = b.create_block_with_params(&[(TypeId::I64, "a")]);
-        b.switch_to_block(e);
-        // 两个段值（i64）与一个"提取点"指令（有结果——函数会把它墓碑化并登记结果值）。
-        let s0 = params[0];
-        let one = b.constant(1i64);
-        let s1 = b.iadd(s0, one);
-        let _extract = b.iadd(s0, s1);
-        b.ret(&[s0]); // 每个块必须有终结符（builder 的契约）
-        let mut f = b.finish().expect("build");
-        // "提取点"必须是**有结果**的指令（函数会把它的 results[0] 登记进 agg_slots）；
-        // `ret` 没有结果，所以按结果非空挑最后一条。
-        let inst = f
-            .dfg
-            .insts()
-            .filter(|(_, d)| !d.results.is_empty())
-            .map(|(i, _)| i)
-            .last()
-            .expect("至少有一条带结果的指令");
-
-        let use_pos = UsePos { block: e, inst };
-        let mut agg_slots = Places::default();
-        super::memoryize_from_segs(&mut f, &use_pos, inner, 4, &[s0, s1], &mut agg_slots)
-            .expect("非对齐嵌套字段必须能展开（以前是 Unsupported）");
-
-        let ops: Vec<Opcode> = f.dfg.insts().map(|(_, d)| d.opcode).collect();
-        assert!(
-            ops.contains(&Opcode::Ushr),
-            "非对齐路径必须生成右移拼接（否则是按对齐直存 ⇒ 数据错位）：{ops:?}"
-        );
-        assert!(
-            ops.contains(&Opcode::Ishl),
-            "非对齐路径必须生成左移拼接：{ops:?}"
-        );
     }
 
     /// **`va_arg` 产生的聚合必须让"要不要合法化"为真**（v23 收尾 M7 实测抓到）：

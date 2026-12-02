@@ -9,7 +9,16 @@ description = "Forge Tests: generic integration test framework for ISA backends 
 [dependencies]
 # 执行测试依赖 JitCompiler——显式启用 jit feature（默认构建即含）
 code-forge = { path = "../../..", features = ["jit"] }
+forge-test-model = { path = "../../foundation/forge-test-model" }
+sha2 = "=0.10.9"
+forge-abi = { path = "../../foundation/forge-abi" }
 forge-rustc = { path = "../forge-rustc", optional = true }
+object = { workspace = true }
+
+[dev-dependencies]
+# 独立 LLVM 产物使用成熟 ELF 读取器核对目标、入口及装载对齐，不手写宿主布局解析。
+# ABI 对照交付正式对象文件；不为每种指令集另写调用重定位的汇编替身。
+forge-object = { path = "../forge-object" }
 
 [features]
 default = []

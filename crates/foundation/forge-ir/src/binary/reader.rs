@@ -491,17 +491,13 @@ mod tests {
     /// 造夹具"）：算法相同，但这里手写，可用它交叉验证布局。段体一律未压缩
     /// （`raw_len = 0`）；要造压缩段用 [`build_stream_raw`]。
     fn build_stream(version: u64, producer: &str, sections: &[(u8, Vec<u8>)]) -> Vec<u8> {
-        let sections: Vec<(u8, Vec<u8>, usize)> =
+        let sections: Vec<(u8, Vec<u8>, u64)> =
             sections.iter().map(|(id, b)| (*id, b.clone(), 0)).collect();
         build_stream_raw(version, producer, &sections)
     }
 
-    /// 同上，但每条段表条目可携带 `raw_len`（`> 0` = 段体是压缩体）。
-    fn build_stream_raw(
-        version: u64,
-        producer: &str,
-        sections: &[(u8, Vec<u8>, usize)],
-    ) -> Vec<u8> {
+    /// 声明长度使用线格式的 u64，损坏输入也不能随宿主指针宽度截断。
+    fn build_stream_raw(version: u64, producer: &str, sections: &[(u8, Vec<u8>, u64)]) -> Vec<u8> {
         let mut header_len = 0usize;
         let mut offsets = vec![0u64; sections.len()];
         loop {
@@ -514,10 +510,7 @@ mod tests {
             for (i, (_, body, raw_len)) in sections.iter().enumerate() {
                 offsets[i] = off;
                 // 条目 = id(1) + offset + len + raw_len
-                size += 1
-                    + varint_len(off)
-                    + varint_len(body.len() as u64)
-                    + varint_len(*raw_len as u64);
+                size += 1 + varint_len(off) + varint_len(body.len() as u64) + varint_len(*raw_len);
                 off += body.len() as u64;
             }
             if size == header_len {
@@ -534,7 +527,7 @@ mod tests {
             put_u8(&mut out, *id);
             put_varint(&mut out, offsets[i]);
             put_varint(&mut out, body.len() as u64);
-            put_varint(&mut out, *raw_len as u64);
+            put_varint(&mut out, *raw_len);
         }
         assert_eq!(out.len(), header_len, "夹具头部长度推算");
         for (_, body, _) in sections {
@@ -801,7 +794,7 @@ mod tests {
             "test 0.0.0",
             &[
                 (SectionId::Compat.as_u8(), vec![0x00], 0),
-                (SectionId::Strings.as_u8(), packed, raw.len()),
+                (SectionId::Strings.as_u8(), packed, raw.len() as u64),
             ],
         );
         let reader = Reader::parse(&stream).expect("压缩段必须可解");
@@ -828,7 +821,11 @@ mod tests {
             "test 0.0.0",
             &[
                 (SectionId::Compat.as_u8(), vec![0x00], 0),
-                (SectionId::Strings.as_u8(), packed.clone(), raw.len() - 1),
+                (
+                    SectionId::Strings.as_u8(),
+                    packed.clone(),
+                    (raw.len() - 1) as u64,
+                ),
             ],
         );
         let e = Reader::parse(&stream).expect_err("raw_len 不符必须错");
@@ -837,17 +834,20 @@ mod tests {
             "必须是有偏移的解码错误：{e:?}"
         );
         // (b) 声明 4 GiB：超过单段上限，连解压都不该开始
+        let packed_len = packed.len();
         let stream = build_stream_raw(
             u64::from(IR_FORMAT_VERSION),
             "test 0.0.0",
             &[
                 (SectionId::Compat.as_u8(), vec![0x00], 0),
-                (SectionId::Strings.as_u8(), packed, 4 << 30),
+                (SectionId::Strings.as_u8(), packed, 4u64 << 30),
             ],
         );
         let e = Reader::parse(&stream).expect_err("解压炸弹必须错");
+        // 32位可在长度转换时拒绝，64位由段上限拒绝；两者必须指向同一声明字段。
+        let raw_len_at = stream.len() - packed_len - 1 - varint_len(4u64 << 30);
         match e {
-            IrError::BinaryDecode { msg, .. } => assert!(msg.contains("raw_len"), "消息：{msg}"),
+            IrError::BinaryDecode { offset, .. } => assert_eq!(offset, raw_len_at),
             other => panic!("错误类型错误：{other:?}"),
         }
     }

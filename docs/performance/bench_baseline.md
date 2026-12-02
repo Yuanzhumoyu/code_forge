@@ -1047,6 +1047,8 @@ throughput_500/codegen 2364→2386µs（持平）——优化主要改善 spill 
    条目的 op（Call/CallIndirect 走 ABI 专用路径、GEP 内联、Module 伪能力）
    由各 ISA 的 `CAPS_EXTRA` 补充声明 + 不相交一致性测试守门——TOML 新增
    lowering op 后矩阵用例自动转绿，不再手写同步（删 184 行）。
+   此处保留当时决策；2026-11-11 已删除矩阵的操作名单与 CAPS_EXTRA，改由实际
+   编译结果报告支持，当前契约见[验证指南](../guides/verification.md)。
 3. **P1-18 fuzz**：xorshift64 固定种子可复现；100k 随机字节 × 3 解码器
    0.07s。**首跑即抓真 bug**：`[89 72]`（mov r/m64 + ModRM mod=1 需
    disp8 且缓冲不足）→ x86 解码器 index-out-of-bounds。根因：vlen.rs

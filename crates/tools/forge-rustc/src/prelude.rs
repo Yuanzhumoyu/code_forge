@@ -16,12 +16,10 @@ pub use rustc_index::Idx;
 pub use rustc_middle::dep_graph::{WorkProduct, WorkProductId, WorkProductMap};
 pub use rustc_middle::mir::{self, Body, Operand, Rvalue, StatementKind, TerminatorKind};
 pub use rustc_middle::mono::MonoItem;
-pub use rustc_middle::ty::vtable::VtblEntry;
 pub use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 pub use rustc_session::config::OutputFilenames;
 pub use rustc_session::{IncrCompSession, Session};
 
 pub use code_forge::backend::*;
-pub use code_forge::forge_object::ObjectWriter;
 pub use code_forge::forge_object::TargetConfig;
 pub use code_forge::ir::*;

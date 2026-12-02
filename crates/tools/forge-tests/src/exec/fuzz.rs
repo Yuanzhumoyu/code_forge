@@ -5,15 +5,14 @@
 //! 2. 基本算术恒等式（a+b == b+a 等）
 //! 3. 边界值正确性
 //!
-//! ⚠️ 模块直接编译并在**本机执行 x86_64 机器码**（ExecutableMemory）——机器码
-//! 按 Windows x64 ABI 生成，仅 Windows x86_64 宿主可用：macOS arm64 上执行
-//! x86 指令 SIGILL，Linux（SysV）上参数寄存器错位结果错误。
+//! 本档仅在 Windows x86_64 上运行；完整编译产物通过 NativeExecutor 的 JIT
+//! 链接与编译适配器执行，原始函数契约和独立宿主调用边界分别核对。
 
 #![cfg(all(test, target_arch = "x86_64", windows))]
 
+use super::executor::{Executor, NativeExecutor};
 use code_forge::backend::CompileSession;
 use code_forge::backend::arch::x86::{self, TargetMachine};
-use code_forge::mem::ExecutableMemory;
 use code_forge::prelude::*;
 /// 编译并通过 JIT 执行一个返回 I64 的函数。
 fn jit_execute(func: &Function) -> Result<i64, String> {
@@ -21,9 +20,7 @@ fn jit_execute(func: &Function) -> Result<i64, String> {
     let compiled = CompileSession::new(TargetMachine::new())
         .compile(func)
         .map_err(|e| format!("compile: {e}"))?;
-    let mem = ExecutableMemory::new(&compiled.code).map_err(|e| format!("alloc: {e}"))?;
-    let f: extern "C" fn() -> i64 = unsafe { mem.get_fn(0).unwrap() };
-    Ok(f())
+    NativeExecutor.exec(&compiled, &[]).map(|v| v as i64)
 }
 
 /// 构建一个返回 I64 的 IR 函数。

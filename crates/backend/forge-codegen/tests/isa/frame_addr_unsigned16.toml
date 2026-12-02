@@ -1,0 +1,14 @@
+# 外部窄目标使用独立无符号加减立即数；减法字段顺序与加法不同。
+include = ["frame_addr16.toml"]
+
+[[override]]
+key = "operand.imm.signed"
+value = false
+
+[machine.frame]
+address_sub = "SUBI"
+
+[inst.SUBI]
+form = "RRI"
+opcode = 5
+asm = "subi {imm:imm@imm}, {src:r@rs}, {dst:r:out@rd}"

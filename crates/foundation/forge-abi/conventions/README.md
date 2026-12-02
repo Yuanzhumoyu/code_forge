@@ -11,7 +11,7 @@ CLI（`forge-isa abi …`）与集成测试都用同一份，避免"文档一套
 | `win64-x86_64.toml` | `x86_64` | `win64` | RCX-R9 / XMM0-3（按位置共用游标） | RCX（`int` 池 0 槽） | RBX,RDI,RSI,R12-R15 |
 | `sysv64-x86_64.toml` | `x86_64` | `sysv64` | RDI,R9 序 / XMM0-7（按类各计数） | RDI（`int` 池 0 槽） | RBX,R12-R15 |
 | `aapcs64-arm64.toml` | `arm64` | `aapcs64` | X0-X7 / **V0-V7** | **X8（独立池）** | X19-X28 |
-| `lp64d-riscv64.toml` | `riscv64` | `lp64d` | X10-X17 / F10-F17（按类各计数） | X10（`int` 池 0 槽） | X9,X18-X27 |
+| `lp64d-riscv64.toml` | `riscv64` | `lp64d` | X10-X17 / F10-F17（按类各计数） | X10（`int` 池 0 槽） | X9,X18-X27；F8,F9,F18-F27（64 位） |
 
 四条与"从谱里抄 `[abi]`"不同的约定值得写下来：
 
@@ -19,27 +19,32 @@ CLI（`forge-isa abi …`）与集成测试都用同一份，避免"文档一套
    规则侧用 `callee_saved.includes_fp` / `includes_link` 表达"它也被保存"。
    列进池里会让"保存谁"被算两遍。
 2. **`sret` 有独立池时才独立**：AAPCS64 的 x8 不占用户参数序列，所以单开 `sret` 池；
-   x86/riscv 的间接结果指针**就是第 0 个整数参数槽**（RCX / RDI / X10），走 `int` 池 + `sret_slot = 0`。
+   x86/riscv 的间接结果指针**就是第 0 个整数参数槽**（RCX / RDI / X10），由 `hidden.sret` 的 `input = { pool = "int" }` 声明。
    这一条正是旧实现"永远取首 int 槽"能碰对 x86、碰上 arm64 必错的原因。
 3. **池是懒解析的**：没被任何签名用到的池可以不写，也不会有错；一旦规则要求它，
-   引擎立刻报 `MissingPool`。arm64 缺浮点池就是这种"显式缺口"。
+   引擎立刻报 `MissingPool`。池名不表示寄存器文件种类，实际物理视图由绑定决定。
 4. **`c` 是抽象名，靠 `AbiRules::aliases` 落地**：IR 的缺省 `CallConvId::Builtin(C)`
    不带平台信息；"这台机器上的 C 是哪一份"写在**规则**里
    （`builtin.rs` 的 `win64`/`aapcs64`/`lp64d` 各带 `aliases = ["c"]`，`sysv64` 不声明），
    解析时**整套**代答（规则 + 本文件的绑定同源）——只让绑定代答会得到 by_class 的槽位
    与 RCX 返回（实测三个 JIT 用例红）。绑定文件因此**只有事实、没有策略**。
 
-## 已知缺口（A5/A6 关闭）
+## 分类与变参协议
 
-- **arm64 没有 FPR/VEC 寄存器组**：`float` 池欠奉 → 浮点/HFA 参数规划时报 `MissingPool`
-  （`forge-isa abi check isa/arm64.toml` 会如实列出这批 GAP）。
-  补齐 = 谱里加 `[reg.fpr8]`（`V0..V31`）+ `fpr_mov`/`vec_mov` 角色的指令声明。
-- **SysV 的 eightbyte 分类未建模**：≤16B 聚合统一按两个 `int` 槽（真实 SysV 会按成员
-  拆到 SSE），见 `builtin::SYSV64` 的 `note`。
-- **变参的 LEN 类元信息寄存器未启用**：模型里有 `hidden.va_len_pool` 这一格，
-  但**没有**内置约定打开它（psABI 现状以官方定本为准，A6 逐条核对后再定），
-  因此也没有哪个绑定给 `va_len` 池。引擎支持它（`tests/invariants.rs` 用一份
-  自定义约定覆盖这条路径）。
+对象头也属于绑定的目标身份。`[object.elf]` 等格式表声明前端解析出的
+`target_abi`、基础 `flags` 和 `feature_flags`；例如 ILP32D 与 LP64D 各自声明
+硬浮点标志，RVC/TSO 位只消费 rustc 已解析的内部特性。特性位不能与基础 ABI
+或其他特性位重叠；名称不匹配、字段越界或声明缺失时拒绝非空机器 ABI。
+完整声明进入 v12 ABI 快照，插件与宿主无需第二份架构映射。对象模型仍通过
+标准对象头验证并保留端序、子架构及文件标志，指针布局继续由 DataLayout 决定。
+
+- AAPCS64 已声明浮点参数池 V0–V7、返回池 V0–V3，HFA 按成员形成物理片段；
+  池的容量和寄存器视图由目标目录提供，不由池名或指针宽度推断。
+- SysV 的 eightbyte 规则已覆盖基础 INTEGER／SSE／SSEUP 分类和整对象转栈；
+  x87 与扩展向量 ABI 尚未接入，不能将基础聚合支持理解为完整 psABI 覆盖。
+- 变参协议值由 hidden.variadic 声明目的池位置、逻辑位宽和值源。SysV 的 AL 使用
+  float 池跨度；自定义协议可选择常量、池数量或实参数量，内置约定不附加 LEN。
+  旧 va_meta_pool／va_len_pool 已删除，不能只给寄存器而省略值语义。
 
 ## 加自己的约定
 

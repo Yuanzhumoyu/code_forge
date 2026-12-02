@@ -1,0 +1,87 @@
+# 16 位物理寄存器、非零编号、大端 100 位指令；只作后期序列发射证据。
+[meta]
+name = "sequence100"
+endian = "big"
+mode = 16
+
+[encoding]
+kind = "fixed"
+bits = 100
+
+[reg.gpr16]
+base_index = 41
+names = ["R0", "R1", "R2", "R3"]
+
+[operand.r]
+kind = "reg"
+class = "gpr16"
+# 物理编号从41开始；编码字段只有2位，显式映射两者，禁止截断物理身份。
+registers = { R0 = 0, R1 = 1, R2 = 2, R3 = 3 }
+
+[operand.offset]
+kind = "imm"
+bits = 16
+signed = true
+# 有效数值按 16 字节缩放；负符号编号不能参与数值槽的单位检查。
+unit = 16
+
+[operand.target]
+kind = "label"
+bits = 16
+signed = true
+
+[form.R]
+fields = ["opcode[99:92]", "dst:gpr16[83:82]", "src:gpr16[81:80]"]
+
+[form.T]
+fields = ["opcode[99:92]", "dst:gpr16[83:82]", "offset[79:64]"]
+
+[form.B]
+fields = ["opcode[99:92]", "lhs:gpr16[83:82]", "rhs:gpr16[81:80]", "target[79:64]"]
+
+[inst.MOV]
+form = "R"
+opcode = 1
+asm = "mov {dst:r:out}, {src:r}"
+effect = ["Move"]
+data_width = 16
+
+[inst.DESCRIPTOR]
+form = "T"
+opcode = 2
+asm = "descriptor {dst:r:out}, {offset:offset}"
+reloc = "descriptor"
+effect = ["Read"]
+
+[inst.RESOLVE]
+form = "R"
+opcode = 3
+asm = "resolve {dst:r:out}, {src:r}"
+effect = ["Call"]
+
+[inst.EXTENDED]
+form = "R"
+opcode = 4
+asm = "extended {dst:r:out}, {src:r}"
+requires = ["sequence_extension"]
+effect = ["Pure"]
+
+[inst.BNE]
+form = "B"
+opcode = 5
+asm = "bne {lhs:r}, {rhs:r}, {target:target}"
+effect = ["Branch"]
+
+[asm.reloc.descriptor]
+semantics = "tls_got_descriptor"
+pc_relative = false
+operand = "offset"
+
+[machine]
+int_widths = [16]
+addr = "gpr16"
+value_gpr = "gpr16"
+
+[[lower.TlsAddr]]
+insts = ["DESCRIPTOR R0, {global}", "RESOLVE R1, R0", "MOV {out}, R1"]
+fixed_sequence = { range = [0, 2], call = { clobbers = ["R0", "R1"] } }

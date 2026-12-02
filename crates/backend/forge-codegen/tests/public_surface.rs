@@ -7,12 +7,10 @@
 use std::path::{Path, PathBuf};
 
 fn src_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             src_files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
@@ -46,12 +44,15 @@ fn root_exports_the_v30_surface() {
     }
     for name in [
         "CompileSession",
+        "CompileContext",
         "CompiledModule",
         "CompiledUnit",
+        "CompiledArtifact",
+        "RelocationCapability",
         "CompileOptions",
         "CompileError",
         "Stage",
-        "JitSignatureInfo",
+        "JitSig",
         "Parallelism",
     ] {
         assert!(
@@ -68,9 +69,7 @@ fn removed_apis_do_not_reappear() {
     src_files(&src_root(), &mut files);
     let mut hits = Vec::new();
     for f in &files {
-        let Ok(text) = std::fs::read_to_string(f) else {
-            continue;
-        };
+        let text = forge_test_model::filesystem::read_text(f);
         for (i, line) in text.lines().enumerate() {
             let t = line.trim_start();
             if t.starts_with("//") || t.starts_with('*') {
@@ -79,9 +78,25 @@ fn removed_apis_do_not_reappear() {
             for (pat, why) in [
                 ("pub const STAGES", "阶段清单唯一来源是 Stage::ALL"),
                 ("pub mod opt_default", "选项已收进 pipeline/options.rs"),
+                ("static DEFAULT_OPT", "配置必须随请求传递"),
+                ("fn set_default_opt_level", "不得修改进程级编译配置"),
                 (
-                    "pub fn get_fn<",
-                    "JitLoader 的类型化入口是 get/get_unchecked",
+                    "pub fn compile_with_jit_sig",
+                    "所有函数编译结果必须保留实际契约",
+                ),
+                (
+                    "pub fn add_function_with_jit_sig",
+                    "便捷入口不再提供会丢弃契约的双出口",
+                ),
+                ("pub fn get_fn<", "JitLoader 的类型化入口是借用句柄 bind"),
+                ("pub fn get<F:", "禁止无生命周期的安全函数指针导出"),
+                (
+                    "pub unsafe fn get_unchecked<",
+                    "裸 ABI 绑定统一使用 bind_raw 句柄",
+                ),
+                (
+                    "pub unsafe trait JitSignature:",
+                    "签名描述统一使用 JitCallSignature",
                 ),
             ] {
                 if line.contains(pat) {

@@ -1,4 +1,4 @@
-﻿//! ISA 注册清单（v28 M2）：新 ISA 只加 TOML + 一条 manifest，不改 Rust。
+//! ISA 注册清单（v28 M2）：新 ISA 只加 TOML + 一条 manifest，不改 Rust。
 //!
 //! `isa/manifest.toml` 是**发行后端清单**：每个 `[[isa]]` 描述一份谱、它的模块名、
 //! 可选部件、它服务的 rustc 目标三元组前缀，以及是否注入 alloc shim。
@@ -6,10 +6,10 @@
 //! `forge-codegen/build.rs` 读它，做两件事：
 //!
 //! 1. 为每条调 [`forge_isa_dsl::gen_file::pregenerate`] 预生成 `$OUT_DIR` 落盘件；
-//! 2. 生成 `arch_registry.rs`（模块 include + 目标表 + `ensure_all`）与
-//!    `backend_hooks.rs`（管线工厂/调用点钩子的注册）。
+//! 2. 生成 `arch_registry.rs`（模块 include + 原子注册入口 + `ensure_all`）与
+//!    `host_abi.rs`（后端自带的独立宿主 ABI 参照工厂）。
 //!
-//! 这样新增 ISA 只需要改数据，不再动 `arch/*.rs`、`pipeline_hooks.rs`、`compile.rs`。
+//! 这样新增 ISA 只需要改数据，不再动 `arch/*.rs`、编译器适配器或 `compile.rs`。
 
 use crate::gen_file::MacroArgs;
 use crate::{ExpandOptions, Parts};
@@ -28,7 +28,7 @@ pub struct Manifest {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestEntry {
-    /// ISA 注册名（`[meta].name`，必须与谱一致）。
+    /// 后端发现名称；实际 ISA 来自谱的 `[meta].name`，两者不要求相等。
     pub name: String,
     /// Rust 模块名（`arch::<module>::<module>`）。
     pub module: String,
@@ -43,6 +43,35 @@ pub struct ManifestEntry {
     /// 是否允许 rustc 后端注入 alloc/mem shim（Windows x64 运行时）。
     #[serde(default)]
     pub alloc_shim: bool,
+    /// 本后端可充当宿主 C ABI 参照的平台条件。与后端一起声明，核心不维护白名单。
+    #[serde(default)]
+    pub host_abi: Vec<HostAbiEntry>,
+    /// 可选运行时实现文件，相对 workspace 根。文件提供 `symbols()` 工厂；
+    /// 模块与目标机一起生成，不需要手写另一张后端模块或符号目录。
+    #[serde(default)]
+    pub runtime: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostAbiEntry {
+    /// Rust cfg 条件（不含外层 cfg(...)），由构建目标求值。
+    pub when: String,
+    pub convention: String,
+    /// 可选 CPU 探测实现文件，路径相对 workspace 根；提供 detect() -> TargetFeatures。
+    /// 与 ABI 的 cfg 条件一起编译，缺省仅承认基线，不从编译选项复制可用扩展。
+    #[serde(default)]
+    pub features: Option<String>,
+    /// 可选环境策略文件，提供 environment() -> HostEnvironment。缺省采用运行库的
+    /// 精确编译目标；自定义别名或平台规则由后端声明，不能放入公共 ISA 白名单。
+    #[serde(default)]
+    pub environment: Option<String>,
+    /// 宿主参照专用的规则/绑定文件，路径相对 workspace 根，按声明顺序加载。
+    /// 可复用内置约定，也可为新增后端提供全新约定，不修改内置 ABI 名单。
+    #[serde(default)]
+    pub rules: Vec<String>,
+    #[serde(default)]
+    pub bindings: Vec<String>,
 }
 
 impl ManifestEntry {
@@ -59,6 +88,20 @@ impl ManifestEntry {
         }
         let mut opts = ExpandOptions::new();
         opts.name = Some(self.module.clone());
+        if !self.host_abi.is_empty() {
+            opts.host_abi = Some(format!("crate::arch::{}_host_abi", self.module));
+            opts.default_abi_target =
+                Some(format!("crate::arch::{}_default_abi_target", self.module));
+        }
+        if let Some(source) = &self.runtime {
+            if !self.has_tm() || source.trim().is_empty() {
+                return Err(format!(
+                    "[[isa.{}]].runtime requires tm and a source path",
+                    self.name
+                ));
+            }
+            opts.runtime_symbols = Some(format!("crate::arch::{}::runtime::symbols", self.module));
+        }
         if let Some(parts) = &self.parts {
             opts.parts = Parts::from_names(parts)
                 .map_err(|e| format!("[[isa.{}]].parts: {e}", self.name))?;
@@ -102,33 +145,56 @@ pub fn render_arch_registry(m: &Manifest) -> String {
     );
     for e in &m.isa {
         let parts = e.parts_toml().unwrap_or_default();
+        let (runtime_module, runtime_factory) = match &e.runtime {
+            Some(source) => (
+                format!(
+                    "    pub(crate) mod runtime {{ include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../../\", {source:?})); }}\n"
+                ),
+                format!(
+                    ", runtime_symbols = {:?}",
+                    format!("crate::arch::{}::runtime::symbols", e.module)
+                ),
+            ),
+            None => (String::new(), String::new()),
+        };
+        let host = if e.host_abi.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", host_abi = {:?}, default_abi_target = {:?}",
+                format!("crate::arch::{}_host_abi", e.module),
+                format!("crate::arch::{}_default_abi_target", e.module)
+            )
+        };
+        // 只有发行宿主生成注册入口；DSL 机器本身不认识编译层。一次发布的是
+        // 持有真实机器的编译器及目标前缀，不再另行注册按名字下转型的管线工厂。
+        let registration = if e.has_tm() {
+            // 空前缀表同样合法；逐项构造 String，避免 [].map(String::from)
+            // 无法推导空数组元素类型，限制不声明 rustc 目标的外部发行后端。
+            let targets = e
+                .targets
+                .iter()
+                .map(|target| format!("String::from({target:?})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "    pub fn ensure_registered() {{\n        static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();\n        INIT.get_or_init(|| {{\n            let compiler = crate::MachineCompiler::new(TargetMachine::new_arc()).with_name({name:?});\n            crate::Registry::global().register_backend(std::sync::Arc::new(compiler), &[{targets}]).expect(\"发行后端注册冲突\");\n        }});\n    }}\n",
+                name = e.name,
+            )
+        } else {
+            String::new()
+        };
         s.push_str(&format!(
-            "#[allow(clippy::module_inception)]\npub mod {m} {{\n    forge_dsl::isa_from_file!(\"{spec}\", name = \"{m}\"{parts});\n    pub use self::{m}::*;\n}}\n",
+            "#[allow(clippy::module_inception)]\npub mod {m} {{\n{runtime_module}    forge_dsl::isa_from_file!(\"{spec}\", name = \"{m}\"{parts}{host}{runtime_factory});\n    pub use self::{m}::*;\n{registration}}}\n",
             m = e.module,
             spec = e.spec,
             parts = parts
         ));
     }
-    s.push_str("\n/// (rustc 目标三元组前缀, ISA 注册名)。\n");
-    s.push_str("pub const TARGETS: &[(&str, &str)] = &[\n");
-    for e in &m.isa {
-        for t in &e.targets {
-            s.push_str(&format!("    (\"{t}\", \"{}\"),\n", e.name));
-        }
-    }
-    s.push_str("];\n\n");
-    s.push_str(
-        "/// 目标三元组 → ISA 名（按 manifest 前缀匹配；未命中 = None，不回落）。\n\
-         pub fn isa_for_target(triple: &str) -> Option<&'static str> {\n\
-         \x20   TARGETS\n\
-         \x20       .iter()\n\
-         \x20       .find(|(prefix, _)| triple.starts_with(prefix))\n\
-         \x20       .map(|(_, name)| *name)\n\
-         }\n\n",
-    );
+    // 目标只随可编译的后端发布；不再生成优先于动态目录的第二条查询路径。
     s.push_str("/// 注册全部发行后端的 ISA 数据（Registry；幂等）。\n");
     s.push_str("pub fn ensure_all() {\n");
-    for e in &m.isa {
+    for e in m.isa.iter().filter(|e| e.has_tm()) {
         s.push_str(&format!("    {}::ensure_registered();\n", e.module));
     }
     s.push_str("}\n\n");
@@ -146,36 +212,82 @@ pub fn render_arch_registry(m: &Manifest) -> String {
     s
 }
 
-/// 生成 `backend_hooks.rs` 的文本（build.rs 落盘；测试可直接断言）。
-pub fn render_backend_hooks(m: &Manifest) -> String {
+/// 生成发行后端的宿主 ABI 参照；没有名字到管线工厂的注册表。
+pub fn render_host_abi(m: &Manifest) -> String {
     let mut s = String::from(
         "// 由 build.rs 从 isa/manifest.toml 生成（v28 M2）——请勿手工编辑。\n\
-         // 每个带 tm 部件的后端：管线工厂 + 调用点布局钩子。\n\n",
+         // 宿主 ABI 参照由机器实例返回，planner 随请求创建。\n\n",
     );
     let tm_entries: Vec<&ManifestEntry> = m.isa.iter().filter(|e| e.has_tm()).collect();
     for e in &tm_entries {
+        if e.host_abi.is_empty() {
+            continue;
+        }
+        // 使用同一平台声明选择默认解析环境，不创建宿主 planner 或授予执行能力。
+        // 未匹配平台的交叉后端保留无环境语义；核心不解释任何 ISA／系统名字。
+        let platforms = e
+            .host_abi
+            .iter()
+            .map(|host| host.when.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         s.push_str(&format!(
-            "register_backend!({m}_factory, crate::arch::{m}::TargetMachine, \"{name}\");\n",
-            m = e.module,
-            name = e.name
+            "\npub(crate) fn {module}_default_abi_target() -> Option<forge_ir::TargetTriple> {{\n    #[cfg(any({platforms}))]\n    {{ Some(forge_isa_runtime::machine::host::HostEnvironment::native_target()) }}\n    #[cfg(not(any({platforms})))]\n    {{ None }}\n}}\n",
+            module = e.module,
         ));
+        // 参照按后端惰性创建，机器构造本身不调用工厂，避免 planner 持有的
+        // 独立机器在初始化时递归索取参照。没有按名字分派的第二份目录。
+        s.push_str(&format!("\npub(crate) fn {}_host_abi() -> Option<std::sync::Arc<forge_isa_runtime::machine::host::HostAbi>> {{\n    static REFERENCE: std::sync::OnceLock<Option<std::sync::Arc<forge_isa_runtime::machine::host::HostAbi>>> = std::sync::OnceLock::new();\n    REFERENCE.get_or_init(|| {{\n        #[allow(unused_mut)]\n        let mut reference = None;\n", e.module));
+        for host in &e.host_abi {
+            let mut extensions = String::new();
+            let environment = match &host.environment {
+                Some(path) => format!(
+                    "        mod host_environment {{ include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../../\", {path:?})); }}\n        let environment = host_environment::environment();\n"
+                ),
+                None => "        let environment = forge_isa_runtime::machine::host::HostEnvironment::native();\n".into(),
+            };
+            let feature_probe = match &host.features {
+                Some(path) => format!(
+                    "        mod host_features {{ include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../../\", {path:?})); }}\n        let features = host_features::detect();\n"
+                ),
+                None => "        let features = forge_isa_runtime::TargetFeatures::new();\n".into(),
+            };
+            for (method, paths) in [
+                ("insert_rules_toml", &host.rules),
+                ("insert_binding_toml", &host.bindings),
+            ] {
+                for path in paths {
+                    extensions.push_str(&format!(
+                        "        abi.{method}(include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../../\", {path:?}))).expect(\"valid host ABI data\");\n"
+                    ));
+                }
+            }
+            s.push_str(&format!(
+                "    #[cfg({when})]\n    {{\n        assert!(reference.is_none(), \"overlapping host ABI declarations\");\n        let machine = std::sync::Arc::new(crate::arch::{module}::TargetMachine::new());\n        let isa = crate::TargetMachine::isa_info(machine.as_ref()).name().to_owned();\n        #[allow(unused_mut)]\n        let mut abi = forge_abi::builtin::registry().expect(\"valid built-in host ABI\");\n{extensions}        let planner = crate::pipeline::abi_target::call_planner(machine, std::sync::Arc::new(abi));\n{feature_probe}{environment}        reference = Some(std::sync::Arc::new(forge_isa_runtime::machine::host::HostAbi::new(isa, {conv:?}, planner, features, environment)));\n    }}\n",
+                when = host.when, module = e.module, conv = host.convention
+            ));
+        }
+        s.push_str("        reference\n    }).clone()\n}\n");
     }
-    s.push_str("\npub(crate) fn register_generated_backends() {\n");
-    for e in &tm_entries {
-        s.push_str(&format!(
-            "    let f: &'static forge_isa_runtime::PipelineFactory =\n\
-             \x20       Box::leak(Box::new(|tm: &dyn Any| {m}_factory(tm)));\n\
-             \x20   forge_isa_runtime::register_pipeline(\"{name}\", f);\n\
-             \x20   crate::pipeline::abi_target::register_isa_call_planner(\n\
-             \x20       \"{name}\",\n\
-             \x20       crate::arch::{m}::TargetMachine::new(),\n\
-             \x20   );\n",
-            m = e.module,
-            name = e.name
-        ));
-    }
-    s.push_str("}\n");
     s
+}
+
+/// 生成测试用的静态后端遍历。清单新增目标机后，公共契约自动纳入验证；
+/// 不按宿主筛掉交叉后端，也不为测试建立第二张 ISA 名单或生产工厂表。
+pub fn render_machine_contracts(m: &Manifest) -> String {
+    let mut source = String::from(
+        "// 发行清单生成的测试遍历；调用方自行核对机器提供的宿主执行能力。\n\
+         macro_rules! machine_catalog {\n    ($visit:ident) => {\n        [\n",
+    );
+    for entry in m.isa.iter().filter(|entry| entry.has_tm()) {
+        source.push_str(&format!(
+            "            $visit!({name:?}, forge_codegen::arch::{module}::TargetMachine::new),\n",
+            name = entry.name,
+            module = entry.module,
+        ));
+    }
+    source.push_str("        ]\n    };\n}\n");
+    source
 }
 
 /// 读并校验清单；路径错误、未知键、重复名/模块/目标都报错。
@@ -205,6 +317,48 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         }
         // 构造一次参数，顺带校验 spec/parts。
         e.macro_args()?;
+        for host in &e.host_abi {
+            if !e.has_tm() || host.convention.trim().is_empty() {
+                return Err(format!(
+                    "[[isa.{}]].host_abi requires tm and a convention",
+                    e.name
+                ));
+            }
+            let predicate = syn::parse_str::<syn::Meta>(&host.when)
+                .map_err(|error| format!("[[isa.{}]].host_abi invalid cfg: {error}", e.name))?;
+            validate_cfg(&predicate)?;
+            if host
+                .environment
+                .as_ref()
+                .is_some_and(|path| path.trim().is_empty())
+            {
+                return Err(format!(
+                    "[[isa.{}]].host_abi has an empty environment policy path",
+                    e.name
+                ));
+            }
+            if host
+                .features
+                .as_ref()
+                .is_some_and(|path| path.trim().is_empty())
+            {
+                return Err(format!(
+                    "[[isa.{}]].host_abi has an empty feature probe path",
+                    e.name
+                ));
+            }
+            if host
+                .rules
+                .iter()
+                .chain(&host.bindings)
+                .any(|path| path.trim().is_empty())
+            {
+                return Err(format!(
+                    "[[isa.{}]].host_abi has an empty data path",
+                    e.name
+                ));
+            }
+        }
         for t in &e.targets {
             if t.trim().is_empty() {
                 return Err(format!("[[isa.{}]].targets 里有空串", e.name));
@@ -215,6 +369,35 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 校验 cfg 的结构而不枚举 target_arch/target_os 的取值；新目标仍由 rustc 求值。
+fn validate_cfg(meta: &syn::Meta) -> Result<(), String> {
+    match meta {
+        syn::Meta::Path(path) if path.get_ident().is_some() => Ok(()),
+        syn::Meta::NameValue(value)
+            if value.path.get_ident().is_some()
+                && matches!(&value.value, syn::Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Str(_))) =>
+        {
+            Ok(())
+        }
+        syn::Meta::List(list)
+            if list.path.is_ident("all")
+                || list.path.is_ident("any")
+                || list.path.is_ident("not") =>
+        {
+            let args = list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .map_err(|error| format!("host_abi invalid cfg: {error}"))?;
+            if list.path.is_ident("not") && args.len() != 1 {
+                return Err("host_abi cfg not(...) requires one predicate".into());
+            }
+            args.iter().try_for_each(validate_cfg)
+        }
+        _ => Err("host_abi invalid cfg predicate".into()),
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +414,8 @@ mod tests {
                     parts: None,
                     targets: vec!["a64".into()],
                     alloc_shim: false,
+                    host_abi: vec![],
+                    runtime: None,
                 },
                 ManifestEntry {
                     name: "b".into(),
@@ -239,6 +424,8 @@ mod tests {
                     parts: Some(vec!["encode".into(), "asm".into()]),
                     targets: vec!["b64".into()],
                     alloc_shim: true,
+                    host_abi: vec![],
+                    runtime: None,
                 },
             ],
         }
@@ -278,24 +465,147 @@ mod tests {
     fn registry_renders_any_manifest_entry() {
         let mut m = sample();
         m.isa.push(ManifestEntry {
-            name: "c".into(),
+            name: "vendor_c".into(),
             module: "c".into(),
             spec: "isa/c.toml".into(),
             parts: None,
             targets: vec!["c32".into()],
             alloc_shim: true,
+            runtime: Some("isa/custom32-runtime.rs".into()),
+            host_abi: vec![HostAbiEntry {
+                when: "target_pointer_width = \"32\"".into(),
+                convention: "custom32".into(),
+                features: Some("isa/custom32-features.rs".into()),
+                environment: Some("isa/custom32-environment.rs".into()),
+                rules: vec!["isa/custom32-rules.toml".into()],
+                bindings: vec!["isa/custom32-binding.toml".into()],
+            }],
         });
         let reg = render_arch_registry(&m);
         assert!(reg.contains("pub mod c {"));
-        assert!(reg.contains("(\"c32\", \"c\")"));
+        assert!(reg.contains(".with_name(\"vendor_c\")"));
+        assert!(reg.contains("isa/custom32-runtime.rs"));
+        assert!(reg.contains("runtime_symbols = \"crate::arch::c::runtime::symbols\""));
+        assert_eq!(
+            m.isa[2]
+                .macro_args()
+                .unwrap()
+                .opts
+                .runtime_symbols
+                .as_deref(),
+            Some("crate::arch::c::runtime::symbols")
+        );
+        assert!(reg.contains("host_abi = \"crate::arch::c_host_abi\""));
+        assert!(reg.contains("default_abi_target = \"crate::arch::c_default_abi_target\""));
+        assert_eq!(
+            m.isa[2]
+                .macro_args()
+                .unwrap()
+                .opts
+                .default_abi_target
+                .as_deref(),
+            Some("crate::arch::c_default_abi_target")
+        );
+        assert_eq!(
+            m.isa[2].macro_args().unwrap().opts.host_abi.as_deref(),
+            Some("crate::arch::c_host_abi")
+        );
+        assert!(reg.contains("&[String::from(\"c32\")]"));
+        assert!(!reg.contains("isa_for_target"));
+        assert!(!reg.contains("pub const TARGETS"));
         assert!(reg.contains("    c::ensure_registered();"));
         assert!(reg.contains("has_alloc_shim"));
         assert!(reg.contains("\"c32\""));
-        let hooks = render_backend_hooks(&m);
+        assert!(reg.contains("MachineCompiler::new(TargetMachine::new_arc())"));
+        assert!(reg.contains("register_backend(std::sync::Arc::new(compiler)"));
+        syn::parse_file(&reg).expect("generated compiler catalog is valid Rust");
+        let hooks = render_host_abi(&m);
+        assert!(!hooks.contains("register_pipeline"));
+        assert!(hooks.contains("HostAbi::new(isa, \"custom32\", planner, features, environment)"));
+        assert!(hooks.contains("TargetMachine::isa_info(machine.as_ref()).name()"));
+        assert!(hooks.contains("isa/custom32-features.rs"));
+        assert!(hooks.contains("let features = host_features::detect()"));
+        assert!(hooks.contains("isa/custom32-environment.rs"));
+        assert!(hooks.contains("let environment = host_environment::environment()"));
+        assert!(hooks.contains("fn c_host_abi()"));
+        assert!(hooks.contains("fn c_default_abi_target()"));
+        assert!(!hooks.contains("HostAbiRegistry"));
+        assert!(hooks.contains("#[cfg(target_pointer_width = \"32\")]"));
+        assert!(hooks.contains("abi.insert_rules_toml(include_str!"));
+        assert!(hooks.contains("abi.insert_binding_toml(include_str!"));
+        assert!(hooks.contains("isa/custom32-binding.toml"));
+        validate(&m).unwrap();
+        syn::parse_file(&hooks).expect("generated registration is valid Rust");
+        let contracts = render_machine_contracts(&m);
         assert!(
-            hooks.contains("register_backend!(c_factory, crate::arch::c::TargetMachine, \"c\")")
+            contracts.contains("$visit!(\"vendor_c\", forge_codegen::arch::c::TargetMachine::new)")
         );
-        assert!(hooks.contains("register_pipeline(\"c\", f)"));
+        assert!(
+            !contracts.contains("forge_codegen::arch::b::"),
+            "没有目标机的谱不构造机器"
+        );
+        assert!(!contracts.contains("#[cfg"), "交叉模型不能因宿主条件漏验");
+        syn::parse_file(&contracts).expect("generated contract traversal is valid Rust");
+    }
+
+    #[test]
+    fn host_abi_requires_a_machine_and_valid_cfg() {
+        let host = HostAbiEntry {
+            when: "all(target_arch = \"custom32\", target_pointer_width = \"32\")".into(),
+            convention: "custom-c".into(),
+            features: None,
+            environment: None,
+            rules: vec![],
+            bindings: vec![],
+        };
+        let mut m = sample();
+        m.isa[0].host_abi = vec![host.clone()];
+        validate(&m).unwrap();
+        m.isa[0].host_abi[0].features = Some(" ".into());
+        assert!(
+            validate(&m)
+                .unwrap_err()
+                .contains("empty feature probe path")
+        );
+        m.isa[0].host_abi[0].features = None;
+        m.isa[0].host_abi[0].environment = Some(" ".into());
+        assert!(
+            validate(&m)
+                .unwrap_err()
+                .contains("empty environment policy path")
+        );
+        m.isa[0].host_abi[0].environment = None;
+        for invalid in [
+            "all(",
+            "not()",
+            "not(unix, windows)",
+            "unknown(unix)",
+            "target_arch = 32",
+        ] {
+            m.isa[0].host_abi[0].when = invalid.into();
+            assert!(validate(&m).is_err(), "{invalid}");
+        }
+        m.isa[0].host_abi.clear();
+        m.isa[1].host_abi = vec![host];
+        assert!(validate(&m).unwrap_err().contains("requires tm"));
+    }
+
+    #[test]
+    fn runtime_requires_a_machine_and_source() {
+        let mut m = sample();
+        m.isa[0].runtime = Some("".into());
+        assert!(
+            validate(&m)
+                .unwrap_err()
+                .contains("runtime requires tm and a source path")
+        );
+        m.isa[0].runtime = None;
+        m.isa[1].runtime = Some("isa/b-runtime.rs".into());
+        assert!(
+            validate(&m)
+                .unwrap_err()
+                .contains("runtime requires tm and a source path")
+        );
     }
 
     /// 仓库里真实的 manifest：每条谱都能按 manifest 参数预生成（数据驱动接入的实证）。

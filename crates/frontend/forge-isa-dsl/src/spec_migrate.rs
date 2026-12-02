@@ -1,13 +1,9 @@
-//! **谱写法迁移**：把旧写法（`ops` 键 + `bind` 键 + `{名字}` 纯引用模板）改成
-//! **内联声明**（`{名字:槽[:角色]}` / `{@字段:槽[:角色]}`，见 [`crate::dsl::inline_ops`]）。
-//!
-//! 这是**纯文本**变换：只动 `[inst.*]` 块里的 `ops`/`bind`/`asm` 三行，其余逐字节保留
-//! （注释、缩进、节序、行尾都不碰）。硬门在测试里：迁移前后
-//! `expand_file` 的展开结果必须**逐字节相同**（`tests/v22_migration.rs`），
-//! 因此"迁移只改写法、不改语义"是被证明的，而不是被相信的。
-//!
-//! 实测（2026-10）：三份发行谱的 `ops`/`bind` **全部**落在 `[inst.*]` 块内，
-//! `[family]` 的行内表里一处也没有 ⇒ 行级变换足够，不必重排 TOML。
+//! 谱写法迁移：旧 `ops`/`bind`、独立绑定占位符与类型前置的字段声明，
+//! 统一转换为 `名字[:类型][位区间]` 和 `{名字:槽[:角色][@字段][#序号]}`。
+//! 指令族提升为共享 ASM 宏与 rows，保留编码顺序、散射布局、内存标记和注释；现行写法幂等。
+
+mod compact;
+mod family;
 
 /// 一个操作数的声明（= 旧 `ops` 的一项）。
 #[derive(Debug, Clone)]
@@ -24,27 +20,23 @@ struct OpDecl {
 impl OpDecl {
     /// 声明形态：`名字:槽[:角色]`；顺序敏感时追加 `#序号`（= 旧 `ops` 里的下标）。
     fn decl(&self, idx: usize, with_idx: bool) -> String {
-        let body = match &self.role {
-            Some(r) => format!("{}:{}:{}", self.name, self.slot, r),
-            None => format!("{}:{}", self.name, self.slot),
-        };
+        let mut body = format!("{}:{}", self.name, self.slot);
+        if let Some(role) = &self.role
+            && role != "in"
+        {
+            body.push_str(&format!(":{role}"));
+        }
+        if let Some(field) = &self.field {
+            if self.mem_form {
+                body.push_str(&format!("@[{field}]"));
+            } else {
+                body.push_str(&format!("@{field}"));
+            }
+        }
         if with_idx {
             format!("{body}#{idx}")
         } else {
             body
-        }
-    }
-
-    /// 绑定形态：`@字段:槽[:角色]`；内存形态 `@[字段]:槽[:角色]`（与旧 `[名字]` 同形）。
-    fn bind(&self) -> String {
-        let field = if self.mem_form {
-            format!("[{}]", self.field.as_deref().unwrap_or(""))
-        } else {
-            self.field.as_deref().unwrap_or("").to_string()
-        };
-        match &self.role {
-            Some(r) => format!("@{field}:{}:{r}", self.slot),
-            None => format!("@{field}:{}", self.slot),
         }
     }
 }
@@ -153,7 +145,7 @@ fn appearance_order(tpl: &str, decls: &[OpDecl]) -> Vec<String> {
     out
 }
 
-/// 一条模板：把 `{名字}` 换成 `{@字段:槽}{名字:槽}`（无绑定的只换声明）。
+/// 一条模板：把 `{名字}` 换成 `{名字:槽@字段}{名字:槽}`（无绑定的只换声明）。
 fn rewrite_template(
     tpl: &str,
     decls: &[OpDecl],
@@ -175,7 +167,7 @@ fn rewrite_template(
             .ok_or_else(|| format!("[inst.{inst}] asm: 未闭合的 '{{'"))?;
         let inner = tpl[i + 1..i + rel].trim();
         if inner.contains(':') || inner.starts_with('@') {
-            // **已经是新写法**（`{名字:槽}` / `{@字段:槽}`）⇒ 原样放行：迁移必须**幂等**
+            // **已经是新写法**（`{名字:槽}` / `{名字:槽@字段}`）⇒ 原样放行：迁移必须**幂等**
             // ——对已迁净的谱（含全部 `[family.*]`）再跑一次应当一字不改。
             // 半迁移（同一行里既有内联、又有未声明的纯 `{名字}`）会在**解析期**被明确拒绝
             // （"占位符不是已声明的操作数名"），不会静默产生错误编码。
@@ -187,9 +179,6 @@ fn rewrite_template(
         // 与操作数 `imm:imm8` 同时存在）⇒ 必须先查 decls，再放行族参数，最后才报错。
         if let Some(pos) = decls.iter().position(|d| d.name == inner) {
             let d = &decls[pos];
-            if d.field.is_some() {
-                out.push_str(&format!("{{{}}}", d.bind()));
-            }
             out.push_str(&format!("{{{}}}", d.decl(pos, with_idx)));
             i += rel + 1;
             continue;
@@ -568,6 +557,34 @@ fn migrate_family_block(block: &[String], prefix_scan: bool) -> Result<Vec<Strin
         .trim()
         .to_string();
     let mut text = block.join("\n");
+    // 已内联操作数的族直接按 TOML 跨度迁移，避免旧 ops/bind 扫描器重写引号或注释。
+    let parsed: toml::Table =
+        toml::from_str(&text).map_err(|e| format!("{fam}：迁移解析失败：{e}"))?;
+    let has_legacy = parsed
+        .get("family")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|families| {
+            families.values().any(|value| {
+                let Some(table) = value.as_table() else {
+                    return false;
+                };
+                let old_keys = |v: &toml::Value| {
+                    v.as_table()
+                        .is_some_and(|t| t.contains_key("ops") || t.contains_key("bind"))
+                };
+                table.get("body").is_some_and(old_keys)
+                    || table
+                        .get("rows")
+                        .and_then(toml::Value::as_array)
+                        .is_some_and(|rows| rows.iter().any(old_keys))
+            })
+        });
+    if !has_legacy {
+        return Ok(family::migrate(&text)?
+            .split('\n')
+            .map(str::to_string)
+            .collect());
+    }
     let params = family_params(&text);
 
     // ① `body`：迁移它自己，并把它当 rows 的继承来源。
@@ -614,7 +631,10 @@ fn migrate_family_block(block: &[String], prefix_scan: bool) -> Result<Vec<Strin
         text.replace_range(lo + 1..hi - 1, &new_inner);
     }
 
-    Ok(text.split('\n').map(|l| l.to_string()).collect())
+    Ok(family::migrate(&text)?
+        .split('\n')
+        .map(|l| l.to_string())
+        .collect())
 }
 
 /// `rows = [ … ]` 的**内层**文本里，深度 1 的 `{ … }` 条目跨度（字符串内的括号不算）。
@@ -653,6 +673,59 @@ fn row_spans(inner: &str) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// 只在真正的 TOML 顶层识别节头；多行字符串和数组里的方括号不是节边界。
+#[derive(Default)]
+struct TomlScan {
+    quote: Option<u8>,
+    triple: bool,
+    depth: i32,
+}
+
+impl TomlScan {
+    fn line(&mut self, text: &str) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if let Some(q) = self.quote {
+                if q == b'"' && c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    if self.triple {
+                        if bytes.get(i..i + 3) == Some(&[q, q, q]) {
+                            self.quote = None;
+                            self.triple = false;
+                            i += 3;
+                            continue;
+                        }
+                    } else {
+                        self.quote = None;
+                    }
+                }
+            } else {
+                match c {
+                    b'#' => return Some(i),
+                    b'\'' | b'"' => {
+                        self.quote = Some(c);
+                        self.triple = bytes.get(i..i + 3) == Some(&[c, c, c]);
+                        if self.triple {
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    b'[' | b'{' => self.depth += 1,
+                    b']' | b'}' => self.depth -= 1,
+                    _ => (),
+                }
+            }
+            i += 1;
+        }
+        None
+    }
 }
 
 /// 迁移一份谱的文本。返回新文本（行尾/缩进/注释原样保留）。
@@ -770,9 +843,12 @@ pub fn migrate_spec_text(src: &str) -> Result<String, String> {
             Ok(())
         };
 
+    let mut scan = TomlScan::default();
     for line in src.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        if trimmed.starts_with('[') {
+        let at_top = scan.quote.is_none() && scan.depth == 0;
+        let _ = scan.line(line);
+        if at_top && trimmed.starts_with('[') {
             // 任何 `[` 开头的行都是边界（含 `[[数组表头]]`——它们也必须结束上一个 inst 块，
             // 否则 `[machine.spill.*]` 的行会被并进 inst 块里被改写）。
             if in_inst {
@@ -817,5 +893,5 @@ pub fn migrate_spec_text(src: &str) -> Result<String, String> {
     if src.contains("\r\n") {
         text = text.replace('\n', "\r\n");
     }
-    Ok(text)
+    compact::migrate(&text)
 }

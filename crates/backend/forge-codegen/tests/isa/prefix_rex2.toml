@@ -1,0 +1,25 @@
+[meta]
+name = "prefix_rex2"
+mode = 32
+[encoding]
+kind = "prefix_scan"
+default_opsize = 32
+[reg.gpr32]
+base_index = 100
+names = ["R"]
+[operand.r]
+kind = "reg"
+class = "gpr32"
+registers = { R = 17 }
+# 只有两字节前缀，不应在扫描器或归一化逻辑中生成孤立的 else。
+[[conventions.prefix_scan]]
+byte = 0xA5
+effects = ["rex2"]
+[inst.ESCAPE]
+opcode_reg = 0x50
+escape = [0x0F]
+asm = "escape {reg:r}"
+[machine]
+gpr = "gpr32"
+addr = "gpr32"
+value_gpr = "gpr32"

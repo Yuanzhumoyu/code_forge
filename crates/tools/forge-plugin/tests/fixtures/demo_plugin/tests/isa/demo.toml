@@ -83,37 +83,37 @@ bits = 16
 [form.R]
 doc = "R 型：三寄存器形态，操作数 {ops}（宽度由槽决定：{dst.slot}）"
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
-  "u3[16:14]:rs2",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
+  "rs2[16:14]",
 ]
 
 [form.RR]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
 ]
 
 [form.RI]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
-  "u16[31:16]:imm16",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
+  "imm16[31:16]",
 ]
 
 [form.B]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[13:11]:rs1",
-  "u16[31:16]:imm16",
+  "opcode[7:0]",
+  "rs1[13:11]",
+  "imm16[31:16]",
 ]
 
 [form.W]
 fields = [
-  "u32[31:0]:opcode",
+  "opcode[31:0]",
 ]
 
 # ─────────────────────────── 指令 ───────────────────────────
@@ -205,7 +205,6 @@ asm = "nop"
 [machine.stack]
 slot = 64       # 位（= 8 字节）
 align = 64      # 位
-fp_save = 64    # 位
 
 # 收参/返回 mov 指令（demo 的 mov 是 dest=op0、src=op1 序；
 # 生成器按角色解析 src/dest，不依赖操作数序）
@@ -218,7 +217,7 @@ fp_save = 64    # 位
 [machine.frame]
 sp = "X7"          # demo 无专用 SP；X7 作栈指针（frame_size=0 时不发射）
 fp = "X6"          # 帧指针占位（B3 最小集不 push）
-fp_push_bytes = 0
+saved = []
 
 [machine.text]
 align_pad = 0

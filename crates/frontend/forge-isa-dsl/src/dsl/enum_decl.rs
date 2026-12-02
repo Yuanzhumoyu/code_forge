@@ -141,7 +141,7 @@ kind = "imm"
 bits = 12
 enum = "csr"
 [form.R]
-fields = ["u4[15:12]:opcode", "u4[11:8]:rd"]
+fields = ["opcode[15:12]", "rd[11:8]"]
 [inst.N]
 form = "R"
 opcode = 1

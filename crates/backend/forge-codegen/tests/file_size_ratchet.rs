@@ -24,12 +24,10 @@ fn repo_root() -> std::path::PathBuf {
 }
 
 fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             rs_files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
@@ -57,7 +55,7 @@ fn is_cfg_test_module(path: &std::path::Path) -> bool {
         if decl == path {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&decl) else {
+        let Some(text) = forge_test_model::filesystem::optional_text(&decl) else {
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
@@ -166,9 +164,7 @@ fn leaf_modules_do_not_depend_on_the_driver() {
         let mut files = Vec::new();
         rs_files(&base.join(leaf), &mut files);
         for p in files {
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
+            let text = forge_test_model::filesystem::read_text(&p);
             for (i, line) in text.lines().enumerate() {
                 if line.trim_start().starts_with("//") {
                     continue;

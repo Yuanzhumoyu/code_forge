@@ -42,6 +42,8 @@ forge-isa — ISA-DSL 工具链（v18 S7b）
   forge-isa schema   [--out <file>]         打印（或写出）ISA-DSL 的 JSON Schema
   forge-isa fmt      <谱.toml> [--out <file>] 打印（或写出）**合并后**的规范文稿
                                              （include 展开 + override 应用，供人核对）
+  forge-isa migrate <谱.toml> [--out <file>] 将旧字段、操作数和指令族转换为共享 ASM 宏
+                                             默认打印结果；保留编码顺序、散射布局和内存标记
   forge-isa abi list                        列出内置调用约定与寄存器绑定
   forge-isa abi check <谱.toml>... [--conv <名>] [--strict] [--json]
                                              调用约定的静态体检：谱的能力视图 × 内置绑定
@@ -137,7 +139,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             ))
         }
         "migrate" => {
-            // 谱写法迁移：`ops`/`bind` → `asm` 内联声明（纯文本，语义零变化；见 spec_migrate 模块头）。
+            // 将旧字段、ops/bind、body/rows 指令族转换为当前共享 ASM 宏。
             let out = flag_value(&args[1..], "--out")?;
             let files = paths(&args[1..], &["--out"])?;
             let Some(file) = files.first() else {
@@ -194,7 +196,7 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
-/// `forge-isa migrate <谱> [--out <文件>]`：把旧写法（`ops`/`bind`）迁成 `asm` 内联声明。
+/// `forge-isa migrate <谱> [--out <文件>]`：转换旧字段、操作数声明与指令族共享 ASM 宏。
 ///
 /// 缺省打印到 stdout（便于 `diff` 审阅）；带 `--out` 才落盘。迁移是**纯文本**变换，
 /// 判据是"迁移前后 `expand_file` 展开逐字节相同"（`spec_migrate` 的用例）。

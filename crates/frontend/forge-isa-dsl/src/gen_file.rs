@@ -37,9 +37,9 @@
 //! ## 与 cargo 的交互（为什么不重编死循环）
 //!
 //! build script 只在 cargo 判定它"脏"时才跑（`cargo:rerun-if-changed` 覆盖谱的**全部**
-//! 来源文件、被扫描的源文件与目录、以及生成器自身）；它跑的时候无条件重写生成物，
-//! 而这次构建本来就要重编 lib（TOML 是 lib 的 `include_bytes!` 依赖），因此
-//! "文件比产物新"不会累积成每轮都脏。
+//! 来源文件、显式声明的源文件或目录、以及生成器自身）。Cargo 会把 build script 的
+//! 失效传播给整个宿主包，所以应把 ISA 声明放在独立文件中，不跟踪普通测试逻辑。
+//! 生成内容相同时保留文件和时间戳；改变时才原子替换，不制造额外的文件失效。
 
 use crate::{ExpandOptions, Parts};
 
@@ -68,6 +68,9 @@ struct RawArgs {
     name: Option<String>,
     parts: Option<Vec<String>>,
     params: Option<std::collections::BTreeMap<String, i64>>,
+    host_abi: Option<String>,
+    default_abi_target: Option<String>,
+    runtime_symbols: Option<String>,
 }
 
 impl syn::parse::Parse for RawArgs {
@@ -77,6 +80,9 @@ impl syn::parse::Parse for RawArgs {
         let mut name = None;
         let mut parts = None;
         let mut params = None;
+        let mut host_abi = None;
+        let mut default_abi_target = None;
+        let mut runtime_symbols = None;
         while !input.is_empty() {
             input.parse::<syn::Token![,]>()?;
             if input.is_empty() {
@@ -87,6 +93,11 @@ impl syn::parse::Parse for RawArgs {
             match key.to_string().as_str() {
                 "spec_tests" => spec_tests = Some(input.parse::<syn::LitBool>()?.value),
                 "name" => name = Some(input.parse::<syn::LitStr>()?.value()),
+                "host_abi" => host_abi = Some(input.parse::<syn::LitStr>()?.value()),
+                "default_abi_target" => {
+                    default_abi_target = Some(input.parse::<syn::LitStr>()?.value());
+                }
+                "runtime_symbols" => runtime_symbols = Some(input.parse::<syn::LitStr>()?.value()),
                 "parts" => {
                     let arr = input.parse::<syn::ExprArray>()?;
                     let mut v = Vec::new();
@@ -139,6 +150,9 @@ impl syn::parse::Parse for RawArgs {
             name,
             parts,
             params,
+            host_abi,
+            default_abi_target,
+            runtime_symbols,
         })
     }
 }
@@ -157,6 +171,9 @@ impl RawArgs {
                 name: self.name,
                 parts,
                 params: self.params.unwrap_or_default(),
+                host_abi: self.host_abi,
+                default_abi_target: self.default_abi_target,
+                runtime_symbols: self.runtime_symbols,
             },
         })
     }
@@ -172,7 +189,7 @@ pub fn generated_dir() -> Result<std::path::PathBuf, String> {
         .map_err(|_| {
             // 注意：**不要**用 Rust 字符串续行（行尾 `\`）拆长字符串——rust-analyzer 会把它
             // 判成 `Invalid escape`（见 docs/guides/rust-analyzer-notes.md §2）。写一行即可。
-            "缺少 `OUT_DIR`：ISA 生成物必须由宿主的 build script 预生成（请在 build.rs 里调用 `forge_isa_dsl::pregenerate_host()`，见 docs/reference/isa-dsl.md「宿主接入」）".to_string()
+            "缺少 `OUT_DIR`：ISA 生成物必须由宿主的 build script 预生成（请在 build.rs 里调用 `forge_isa_dsl::pregenerate_host(&[\"src/isa.rs\"])`，见 docs/reference/isa-dsl.md「宿主接入」）".to_string()
         })
 }
 
@@ -186,6 +203,9 @@ pub fn generated_file_name(path: &str, opts: &ExpandOptions) -> String {
     path.hash(&mut h);
     opts.spec_tests.hash(&mut h);
     opts.name.hash(&mut h);
+    opts.host_abi.hash(&mut h);
+    opts.default_abi_target.hash(&mut h);
+    opts.runtime_symbols.hash(&mut h);
     [
         opts.parts.encode,
         opts.parts.decode,
@@ -205,8 +225,7 @@ pub fn generated_file_name(path: &str, opts: &ExpandOptions) -> String {
     )
 }
 
-/// 写出生成物（**无条件**原子替换：唯一写者是 build script，它只在 cargo 判定脏时才跑，
-/// 因此不存在每轮重写的抖动问题——见模块头"与 cargo 的交互"）。
+/// 写出规范化的 ISA 生成物；相同内容不触碰文件，唯一写者仍是 build script。
 fn write_generated_file(
     dir: &std::path::Path,
     name: &str,
@@ -214,17 +233,41 @@ fn write_generated_file(
     ts: &proc_macro2::TokenStream,
 ) -> Result<(), String> {
     let body = generated_body(path, ts);
+    write_if_changed(&dir.join(name), body.as_bytes()).map(|_| ())
+}
+
+/// 按内容更新构建产物，返回是否写入。ISA 生成物与清单注册表共用同一原子写入契约。
+///
+/// 读取失败不能当作缓存未命中；仅文件不存在时允许创建。先比较完整字节，再在同一
+/// 目录写临时文件并替换，读者不会看到半份产物，失败时保留原文件并清理临时件。
+pub fn write_if_changed(target: &std::path::Path, body: &[u8]) -> Result<bool, String> {
+    match std::fs::read(target) {
+        Ok(previous) if previous == body => return Ok(false),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("无法读取生成物 {}：{e}", target.display())),
+    }
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("无法创建生成物目录 {}：{e}", dir.display()))?;
-    let target = dir.join(name);
+    let name = target
+        .file_name()
+        .ok_or_else(|| format!("生成物路径缺少文件名：{}", target.display()))?
+        .to_string_lossy();
     // 先写临时文件再 rename：cargo 并行编译的另一个目标不会读到写了一半的文件。
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, body.as_bytes())
-        .map_err(|e| format!("无法写生成物 {}：{e}", tmp.display()))?;
-    std::fs::rename(&tmp, &target).map_err(|e| {
+    if let Err(e) = std::fs::write(&tmp, body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("无法写生成物 {}：{e}", tmp.display()));
+    }
+    std::fs::rename(&tmp, target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("无法就位生成物 {}：{e}", target.display())
-    })
+    })?;
+    Ok(true)
 }
 
 /// 落盘件的正文（头部注释 + lint 门闩 + 生成 token）。
@@ -298,7 +341,7 @@ pub fn expand_file_emitted(args: &MacroArgs) -> Result<proc_macro2::TokenStream,
     let file = dir.join(&name);
     if !file.is_file() {
         return Err(format!(
-            "找不到 ISA 生成物 {}（谱 `{}`）。v18 S10d 起生成物由宿主 crate 的 build script 预生成——请在 build.rs 里调用 `forge_isa_dsl::pregenerate_host()`，并在 Cargo.toml 的 `[build-dependencies]` 里加 `forge-isa-dsl`（见 docs/reference/isa-dsl.md「宿主接入」）。",
+            "找不到 ISA 生成物 {}（谱 `{}`）。请把这处 ISA 声明放入 build script 的 `forge_isa_dsl::pregenerate_host(&[\"src/isa.rs\"])` 输入文件或目录，并在 Cargo.toml 的 `[build-dependencies]` 里加 `forge-isa-dsl`（见 docs/reference/isa-dsl.md「宿主接入」）。",
             file.display(),
             args.path
         ));
@@ -306,96 +349,88 @@ pub fn expand_file_emitted(args: &MacroArgs) -> Result<proc_macro2::TokenStream,
     Ok(include_tokens(&name))
 }
 
-/// **build script 入口**：为宿主 crate 里**每一处** `isa_from_file!` 预生成一份文件。
+/// **build script 入口**：为显式声明的文件或目录中的 `isa_from_file!` 预生成文件。
 ///
 /// 必须在 build script 里调用（见模块头"为什么由 build script 生成"），并在同一个
 /// `Cargo.toml` 里让 `[build-dependencies]` 指向本 crate。返回预生成的调用点数。
 ///
-/// 扫描范围：`src/ tests/ benches/ examples/` 下的 `.rs`。同时打印
-/// `cargo:rerun-if-changed=`（被扫描的目录与源文件、谱的**全部来源文件**），因此改谱、
-/// 改 include 分片、增删调用点都会让 build script 重跑。
-pub fn pregenerate_host() -> Result<usize, String> {
+/// 路径相对 `CARGO_MANIFEST_DIR`；目录递归扫描 `.rs` 并登记目录依赖，新文件也会触发
+/// 生成。只把 ISA 声明目录作为输入，普通测试通过 `include!` 引入声明，避免每次
+/// 保存测试都使整个库重编。同参数的调用只生成一次，返回值仍统计全部调用点。
+pub fn pregenerate_host(sources: &[&str]) -> Result<usize, String> {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| {
         "pregenerate_host 必须在 cargo build script 里调用（缺 CARGO_MANIFEST_DIR）".to_string()
     })?;
     let root = std::path::PathBuf::from(manifest);
     let dir = generated_dir()?;
     let mut count = 0usize;
-    for sub in ["src", "tests", "benches", "examples"] {
-        let sub_dir = root.join(sub);
-        if !sub_dir.is_dir() {
-            continue;
-        }
-        println!("cargo:rerun-if-changed={}", sub_dir.display());
-        for file in rust_files(&sub_dir) {
-            println!("cargo:rerun-if-changed={}", file.display());
-            count += pregenerate_in_file(&file, &dir)?;
+    let mut generated = std::collections::BTreeSet::new();
+    for file in host_sources(&root, sources)? {
+        println!("cargo:rerun-if-changed={}", file.display());
+        for args in calls_in_file(&file)? {
+            count += 1;
+            if generated.insert(generated_file_name(&args.path, &args.opts)) {
+                pregenerate(&args, &dir)?;
+            }
         }
     }
     Ok(count)
 }
 
-/// 递归收集目录下的 `.rs` 文件（顺序稳定：字典序）。
-fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "rs") {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
-/// 一个源文件里的所有 `isa_from_file!` 调用 → 各自预生成。
-fn pregenerate_in_file(file: &std::path::Path, dir: &std::path::Path) -> Result<usize, String> {
-    let Ok(src) = std::fs::read_to_string(file) else {
-        return Ok(0);
-    };
-    if !src.contains("isa_from_file") {
-        return Ok(0);
-    }
-    let Ok(ast) = syn::parse_file(&src) else {
-        // 解析不了的源文件交给 rustc 报错，这里不越权。
-        return Ok(0);
-    };
-    let mut calls = Vec::new();
-    collect_calls(&ast, &mut calls);
-    let mut n = 0;
-    for tokens in calls {
-        let args = match parse_macro_args(tokens) {
-            Ok(a) => a,
-            Err(e) => {
-                // 参数写错时由 rustc 的宏展开报更准确的错，这里只提示。
-                println!(
-                    "cargo:warning={}: isa_from_file! 参数解析失败（由 rustc 报错）：{e}",
-                    file.display()
-                );
-                continue;
-            }
-        };
-        // 谱的全部来源文件（含 `include` 分片）都登记为构建依赖。
-        match crate::spec_source_files(&args.path) {
-            Ok(srcs) => {
-                for s in srcs {
-                    println!("cargo:rerun-if-changed={}", s.display());
+/// 严格收集声明输入；不静默忽略缺失目录、坏目录项或无法读取的声明。
+fn host_sources(
+    root: &std::path::Path,
+    sources: &[&str],
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut stack: Vec<_> = sources.iter().map(|source| root.join(source)).collect();
+    while let Some(path) = stack.pop() {
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("无法读取 ISA 声明输入 {}：{e}", path.display()))?;
+        if metadata.is_dir() {
+            println!("cargo:rerun-if-changed={}", path.display());
+            let entries = std::fs::read_dir(&path)
+                .map_err(|e| format!("无法扫描 ISA 声明目录 {}：{e}", path.display()))?;
+            for entry in entries {
+                let entry = entry
+                    .map_err(|e| format!("无法读取 ISA 声明目录项 {}：{e}", path.display()))?;
+                let kind = entry.file_type().map_err(|e| {
+                    format!("无法读取 ISA 声明类型 {}：{e}", entry.path().display())
+                })?;
+                if kind.is_dir() || entry.path().extension().is_some_and(|x| x == "rs") {
+                    stack.push(entry.path());
                 }
             }
-            Err(e) => println!("cargo:warning={}: {e}", file.display()),
+        } else if metadata.is_file() && path.extension().is_some_and(|x| x == "rs") {
+            out.insert(path);
+        } else {
+            return Err(format!(
+                "ISA 声明输入必须是普通 .rs 文件或目录：{}",
+                path.display()
+            ));
         }
-        pregenerate(&args, dir)?;
-        n += 1;
     }
-    Ok(n)
+    Ok(out.into_iter().collect())
+}
+
+/// 声明文件的语法或宏参数错误必须在构建阶段指出，避免沿用旧生成物。
+fn calls_in_file(file: &std::path::Path) -> Result<Vec<MacroArgs>, String> {
+    let src = std::fs::read_to_string(file)
+        .map_err(|e| format!("无法读取 ISA 声明 {}：{e}", file.display()))?;
+    if !src.contains("isa_from_file") {
+        return Ok(Vec::new());
+    }
+    let ast =
+        syn::parse_file(&src).map_err(|e| format!("ISA 声明语法错误 {}：{e}", file.display()))?;
+    let mut calls = Vec::new();
+    collect_calls(&ast, &mut calls);
+    calls
+        .into_iter()
+        .map(|tokens| {
+            parse_macro_args(tokens)
+                .map_err(|e| format!("ISA 声明参数错误 {}：{e}", file.display()))
+        })
+        .collect()
 }
 
 /// 收集 AST 里所有 `…isa_from_file!(…)` 的实参 token。
@@ -419,6 +454,10 @@ fn collect_calls(ast: &syn::File, out: &mut Vec<proc_macro2::TokenStream>) {
 
 /// 为单个调用点生成并落盘（只由 build script 调用）。返回落盘文件名。
 pub fn pregenerate(args: &MacroArgs, dir: &std::path::Path) -> Result<String, String> {
+    // 所有预生成入口共享完整依赖登记，包含谱的递归 include 分片。
+    for source in crate::spec_source_files(&args.path)? {
+        println!("cargo:rerun-if-changed={}", source.display());
+    }
     let ts = crate::expand_file(&args.path, &args.opts)?;
     let name = generated_file_name(&args.path, &args.opts);
     write_generated_file(dir, &name, &args.path, &ts)?;
@@ -510,8 +549,25 @@ mod tests {
         o.name = Some("other".into());
         assert_ne!(base, generated_file_name(p, &o), "name 不同必须分开");
         let mut o = opts();
+        o.host_abi = Some("crate::host_reference".into());
+        assert_ne!(
+            base,
+            generated_file_name(p, &o),
+            "宿主工厂不同不能共用生成物"
+        );
+        let mut o = opts();
         o.parts.encode = false;
+        let mut default_target = opts();
+        default_target.default_abi_target = Some("crate::compile_environment".into());
+        assert_ne!(
+            base,
+            generated_file_name(p, &default_target),
+            "默认 ABI 环境工厂不同不能共用生成物"
+        );
         assert_ne!(base, generated_file_name(p, &o), "parts 不同必须分开");
+        let mut o = opts();
+        o.runtime_symbols = Some("crate::runtime_symbols".into());
+        assert_ne!(base, generated_file_name(p, &o), "运行时工厂不同必须分开");
         // 变体参数不同 ⇒ 不同文件（同一份谱的两个变体不能互相覆盖，v19 V5）。
         let mut o = opts();
         o.params.insert("xlen".into(), 32);
@@ -574,6 +630,94 @@ mod tests {
             body,
             "落盘件的程序必须与生成 token 一致（规范化后逐字节相等）"
         );
+        // 固定一个旧时间戳，避免快文件系统上同一时钟刻度掩盖重复写入。
+        let file = std::fs::File::options()
+            .write(true)
+            .open(dir.join(&name))
+            .unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(946684800)),
+        )
+        .unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        drop(file);
+        write_generated_file(&dir, &name, "isa/demo.toml", &ts).expect("相同内容再次生成");
+        assert_eq!(
+            std::fs::metadata(dir.join(&name))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            modified
+        );
+        let changed = quote! { pub mod demo { pub fn f(x: u32) -> u32 { x + 1 } } };
+        write_generated_file(&dir, &name, "isa/demo.toml", &changed).expect("替换改变的生成内容");
+        let updated = std::fs::read_to_string(dir.join(&name)).unwrap();
+        assert_ne!(text, updated);
+        syn::parse_file(&updated).expect("替换后的文件也必须完整且合法");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "不遗留临时件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 声明目录增删、嵌套文件和直接文件输入都被发现，普通测试目录不会混入依赖。
+    #[test]
+    fn declared_sources_discover_new_files_and_reject_missing_inputs() {
+        let root = tmp_dir("sources");
+        std::fs::create_dir_all(root.join("isa/nested")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("isa/a.rs"), "").unwrap();
+        std::fs::write(root.join("isa/spec.toml"), "").unwrap();
+        std::fs::write(root.join("tests/ordinary.rs"), "").unwrap();
+        let inputs = ["isa", "isa/a.rs"];
+        assert_eq!(
+            host_sources(&root, &inputs).unwrap(),
+            vec![root.join("isa/a.rs")]
+        );
+        let new_file = root.join("isa/nested/b.rs");
+        std::fs::write(
+            &new_file,
+            r#"forge_dsl::isa_from_file!("b.toml", params = { xlen = 32 }, parts = ["encode"]);"#,
+        )
+        .unwrap();
+        assert_eq!(
+            host_sources(&root, &inputs).unwrap(),
+            vec![root.join("isa/a.rs"), new_file.clone()]
+        );
+        let calls = calls_in_file(&new_file).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].opts.params["xlen"], 32);
+        assert_eq!(calls[0].opts.parts.names(), "encode");
+        std::fs::remove_file(&new_file).unwrap();
+        assert_eq!(
+            host_sources(&root, &inputs).unwrap(),
+            vec![root.join("isa/a.rs")]
+        );
+        assert!(
+            host_sources(&root, &["missing"])
+                .unwrap_err()
+                .contains("missing")
+        );
+        assert!(host_sources(&root, &["isa/spec.toml"]).is_err());
+        std::fs::write(
+            &new_file,
+            r#"forge_dsl::isa_from_file!("b.toml", wrong = true);"#,
+        )
+        .unwrap();
+        assert!(calls_in_file(&new_file).unwrap_err().contains("b.rs"));
+        std::fs::write(&new_file, "forge_dsl::isa_from_file!(").unwrap();
+        assert!(calls_in_file(&new_file).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 无法读取的目标不能被当作不存在而覆盖，错误需要包含实际路径。
+    #[test]
+    fn generated_write_preserves_unreadable_target() {
+        let dir = tmp_dir("write_error");
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = write_if_changed(&dir, b"generated").unwrap_err();
+        assert!(error.contains(&dir.display().to_string()), "{error}");
+        assert!(dir.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

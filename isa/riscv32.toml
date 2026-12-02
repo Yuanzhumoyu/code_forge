@@ -1,0 +1,192 @@
+#:schema ../isa-dsl.schema.json
+# RV32IMAFD：共享编码与算法，GPR/帧/CFI 按本目标独立声明。
+include = ["riscv-common.toml"]
+
+[meta]
+name = "riscv32"
+mode = 32
+variant_defaults = { xlen = 32 }
+
+
+[reg.gpr32]
+views = ["gpr8", "gpr16"]
+# 窄值也通过 XLEN 写入；分配器与搬运选择必须看到完整破坏范围。
+storage = { file = "integer", write = [0, 32] }
+names = [
+  "X0",
+  "X1",
+  "X2",
+  "X3",
+  "X4",
+  "X5",
+  "X6",
+  "X7",
+  "X8",
+  "X9",
+  "X10",
+  "X11",
+  "X12",
+  "X13",
+  "X14",
+  "X15",
+  "X16",
+  "X17",
+  "X18",
+  "X19",
+  "X20",
+  "X21",
+  "X22",
+  "X23",
+  "X24",
+  "X25",
+  "X26",
+  "X27",
+  "X28",
+  "X29",
+  "X30",
+  "X31",
+]
+# ABI 别名（v20 V9 `[reg.*].aliases`）：**汇编解析认、渲染仍出 `x` 名**。
+# 真实语料（上游 LLVM MC / GAS）几乎全用别名写法（`lwu sp, 4(gp)`、`addw a2, a3, a4`），
+# 而我们的反汇编/黄金输出一直用 `x` 名——两者都要，别名表就是这件事的**唯一**位置
+# （不再靠"再声明一份寄存器组"来兜）。注意 `x8` 同时是 `s0` 与 `fp`。
+# 别名写成**子表**而不是 `aliases = { ... }` 内联表：严格 TOML 1.0 允许多行数组、
+# **不允许多行内联表**（Rust 的 `toml` crate 收，别的解析器不一定收）——谱统一走严格 1.0 子集。
+
+
+[reg.gpr32.aliases]
+zero = 0
+ra = 1
+sp = 2
+gp = 3
+tp = 4
+t0 = 5
+t1 = 6
+t2 = 7
+s0 = 8
+fp = 8
+s1 = 9
+a0 = 10
+a1 = 11
+a2 = 12
+a3 = 13
+a4 = 14
+a5 = 15
+a6 = 16
+a7 = 17
+s2 = 18
+s3 = 19
+s4 = 20
+s5 = 21
+s6 = 22
+s7 = 23
+s8 = 24
+s9 = 25
+s10 = 26
+s11 = 27
+t3 = 28
+t4 = 29
+t5 = 30
+t6 = 31
+
+# F/D 共用 FLEN=64 的物理寄存器文件；f32 是指令语义宽度，不是 ABI 容量。
+
+
+[operand.gpr]
+class = "gpr32"
+
+
+[operand.shamt]
+bits = 5
+
+
+[form.SHIFT]
+fields = [
+  "opcode[6:0]",
+  "rd[11:7]",
+  "rs1[19:15]",
+  "shamt5[24:20]",
+  "funct3[14:12]",
+  "funct6[31:26]",
+]
+
+
+
+[inst.MOV_GPR]
+data_width = 32
+
+
+[machine.stack]
+slot = 32
+
+
+[machine.spill.gpr]
+when = { xlen = [32] }
+class = "gpr32"
+load = "LW {0}, X8, {1}"
+store = "SW {0}, X8, {1}"
+base = "X8"
+
+
+
+[placeholder.extend_shift]
+expr = "32 - scalar_bits(arg(0))"
+
+
+[placeholder.reduce_shift]
+expr = "32 - scalar_bits(out)"
+
+
+
+[machine]
+gpr = "gpr32"
+
+addr = "gpr32"
+
+value_gpr = "gpr32"
+
+
+[machine.frame.unwind]
+return_bytes = 4
+
+
+[machine.frame.unwind.registers.gpr32]
+columns = { X0 = 0, X1 = 1, X2 = 2, X3 = 3, X4 = 4, X5 = 5, X6 = 6, X7 = 7, X8 = 8, X9 = 9, X10 = 10, X11 = 11, X12 = 12, X13 = 13, X14 = 14, X15 = 15, X16 = 16, X17 = 17, X18 = 18, X19 = 19, X20 = 20, X21 = 21, X22 = 22, X23 = 23, X24 = 24, X25 = 25, X26 = 26, X27 = 27, X28 = 28, X29 = 29, X30 = 30, X31 = 31 }
+register_bytes = 4
+
+
+[placeholder.sign_shift]
+expr = "31"
+
+[[lower.Cmpxchg]]
+insts = [
+  "ADDI X5, {0}, 0",
+  "{prepare} X6, {1}, 0",
+  "ADDI X7, {2}, 0",
+  "{lr} X28, X5",
+  "BNE X28, X6, 0",
+  "{sc} X29, X5, X7",
+  "BNE X29, X0, 0",
+  "ADDI {out}, X28, 0",
+]
+fixed_sequence = { range = [3, 7], branches = [[4, 7], [6, 3]] }
+
+
+
+
+[lower.Cmpxchg.vary]
+atomic_width = [32, 32, 32, 32, 32]
+atomic_acquire = [0, 1, 0, 1, 1]
+atomic_release = [0, 0, 1, 1, 1]
+atomic_seq_cst = [0, 0, 0, 0, 1]
+prepare = ["ADDI", "ADDI", "ADDI", "ADDI", "ADDI"]
+lr = ["LR_W", "LR_W_AQ", "LR_W", "LR_W_AQ", "LR_W_AQ_RL"]
+sc = ["SC_W", "SC_W", "SC_W_RL", "SC_W_RL", "SC_W_RL"]
+
+[[vectors]]
+asm = "slli a0, a1, 31"
+bytes = [0x13,0x95,0xf5,0x01]
+
+[[vectors]]
+asm = "slli a0, a1, 32"
+error = "no matching instruction"

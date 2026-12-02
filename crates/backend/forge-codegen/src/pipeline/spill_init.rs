@@ -16,7 +16,8 @@
 //!
 //! 只在 debug 构建或 `FORGE_VERIFY_SPILL_INIT=1` 时跑（数据流是 O(块×槽)）。
 
-use std::collections::{HashMap, HashSet};
+use forge_ir::entity::map::SecondaryMap;
+use std::collections::HashSet;
 
 use crate::machine::inst::MachineInst;
 use crate::pipeline::alloc_result::{AllocResult, SpillEdit};
@@ -43,7 +44,7 @@ pub(crate) fn verify_spill_init<I: MachineInst>(
     }
 
     // 每块的后继：分支目标（按 ir_block 映射）+ 非返回块 fallthrough。
-    let mut ir_to_idx: HashMap<forge_ir::Block, usize> = HashMap::new();
+    let mut ir_to_idx: SecondaryMap<forge_ir::Block, usize> = SecondaryMap::new();
     for (i, b) in blocks.iter().enumerate() {
         ir_to_idx.insert(b.ir_block, i);
     }
@@ -52,7 +53,7 @@ pub(crate) fn verify_spill_init<I: MachineInst>(
         for inst in &b.instructions {
             if inst.is_branch() {
                 for t in inst.branch_targets() {
-                    if let Some(&ti) = ir_to_idx.get(&t) {
+                    if let Some(&ti) = ir_to_idx.get(t) {
                         succs[i].push(ti);
                     }
                 }

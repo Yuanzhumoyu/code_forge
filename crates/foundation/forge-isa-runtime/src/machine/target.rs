@@ -55,32 +55,51 @@ pub trait TargetMachine: Send + Sync + 'static {
 
     // ── 可选组件 ──
 
+    /// 未声明输入目标时，用于抽象 ABI 名称解析的默认环境。
+    ///
+    /// 独立于宿主执行能力，不调用 planner，也不根据 ISA 名或地址宽度猜测。
+    /// 显式输入目标优先；返回值仅作用于请求的 ABI 目录，不写回产物 triple。
+    /// None 保留无环境目标的唯一别名语义。结果必须稳定，编译请求只捕获一次。
+    fn default_abi_target(&self) -> Option<forge_ir::TargetTriple> {
+        None
+    }
+
+    /// 本后端在当前进程中的独立 C ABI 参照；缺省仅允许交叉编译与产物检查。
+    ///
+    /// 能力随机器提供，不按 ISA 名查询另一份全局白名单。实现必须依据实际
+    /// 构建平台选择参照，并从平台 ABI 数据创建 planner，不能复用编译请求的
+    /// 覆盖规则。返回的 Arc 保活参照及其依赖，装载器只在创建时捕获一次。
+    /// 参照同时携带后端探测的进程可用 CPU 扩展和独立环境策略。编译请求不能授予宿主能力；
+    /// 未声明的指令需求、间接调用目标与代码行为仍由执行者负责。
+    fn host_abi(&self) -> Option<Arc<super::host::HostAbi>> {
+        None
+    }
+
+    /// 本后端在当前进程可用的运行时支持；默认不提供任何符号。
+    ///
+    /// 后端自行按构建平台与执行协议选择实现，核心不按 ISA 名或符号名猜测。
+    /// 与 host_abi 独立：专用汇编桩并不一定遵循 C ABI。返回的不可变表持有
+    /// 地址依赖的资源，编译上下文创建时捕获一次并随产物交付；同名机器实例
+    /// 可以有不同的表。装载器仅使用各产物携带的能力，不重查自己的机器。
+    fn runtime_symbols(&self) -> Option<Arc<super::runtime_symbols::RuntimeSymbols>> {
+        None
+    }
+
     /// 指令解码器（可选）。
     fn decoder(&self) -> Option<&Arc<dyn TargetDecoder<Inst = Self::Inst>>> {
         None
     }
 
-    /// **ISA 申报的能力**：能力名（`gpr_mov`/`fpr_mov`/`vec_mov`/`sp_adjust`/
-    /// `stack_arg_load`/`stack_arg_store`/`frame_addr`/`wide_vec_move`/`call`/
-    /// `call_indirect`/`ret`）→ 可编码的**最宽位宽**；`None` = 本 ISA 没有这个能力
-    /// （或非 DSL 后端 / 测试替身：不申报，约定侧的能力核对会如实报缺口）。
-    ///
-    /// DSL 生成的实现从 `[inst.<名>].roles` 折算（与 `forge-isa abi check`
-    /// 的静态视图**同源**：都走 `forge_isa_dsl::abi_view::role_capability`），
-    /// 因此"谱里声明了什么"和"宿主申报了什么"不会漂移。
-    fn role_bits(&self, _role: &str) -> Option<u16> {
-        None
-    }
-
     /// 目标机**原生支持的整数位宽**（严格升序）——后端 legalize 的"最近位宽补位"依据。
     ///
-    /// 缺省 `[8, 16, 32, 64]`：绝大多数 ISA 的通用寄存器位宽。谱里 `[machine] int_widths`
-    /// 覆盖它（例如只有 32 位寄存器的 ISA 写 `int_widths = [8, 16, 32]`）。
+    /// 必须显式声明；空集合表示没有 IR 整数编译能力，仍可用于汇编／解码。
+    /// 计算宽度与指针宽度、指令字宽、寄存器载体容量独立，不根据这些量猜测。
     ///
-    /// **位宽本身无上限**：非原生位宽（`i3`/`i128`/`i1024`…）由 legalize 升位或分字消除，
-    /// 不需要在这里逐一枚举，也不需要为它们写 lowering 规则。
+    /// 非原生位宽（`i3`/`i128`/`i1024`…）由 legalize 升位或分字消除，
+    /// 不需要逐一枚举。具体编译器负责检查其计算肢和 IR 展开规模的实现边界；
+    /// 此声明不保证任意位宽都已实现。
     fn int_widths(&self) -> &[u16] {
-        &[8, 16, 32, 64]
+        &[]
     }
 
     /// 目标机是否有**原生进位/借位指令**（x86 `ADC/SBB`、AArch64 `ADCS/SBCS`）。
@@ -91,20 +110,14 @@ pub trait TargetMachine: Send + Sync + 'static {
         false
     }
 
-    /// 重定位编码器（可选）。默认按 ISA 名查后端注册表；后端也可覆盖。
+    /// 本实例的重定位编码器；缺省使用连续整数字段的通用编码。
     /// 用于把 PC 相对/绝对 relocation 按 ISA 编码写入代码（x86 rel32、
     /// AArch64 BL imm26、RISC-V B/J 位重组）。
+    ///
+    /// 编译请求捕获一次，并与产物一起保活到链接结束。返回值必须具有稳定的
+    /// 编码语义，并持有实现所需资源；不能依赖另一张按 ISA 名注册的全局表。
     fn reloc_patcher(&self) -> Option<Arc<dyn RelocPatcher>> {
-        crate::machine::reloc_patcher::reloc_patcher_for(self.isa_info().name())
-    }
-
-    /// 函数级 CFI（`.debug_frame` 行，M2）：对发射完成的函数机器码扫描该
-    /// ISA 的 prologue，产 DWARF CFA 行集（`CompiledFunction.cfi`）。
-    /// 默认实现按 ISA 名查后端注册表（`machine::cfi`——当前 x86_64
-    /// 命中；其余 ISA 无扫描器 → `None` = 无 CFI，安全退化）；后端可覆盖
-    /// 或经 `register_cfi_scanner` 挂专属扫描器。
-    fn function_cfi(&self, code: &[u8]) -> Option<crate::machine::cfi::FunctionCfi> {
-        crate::machine::cfi::function_cfi_for(self.isa_info().name(), code)
+        None
     }
 
     /// 反汇编器（可选）。
@@ -116,21 +129,4 @@ pub trait TargetMachine: Send + Sync + 'static {
     fn assembler(&self) -> Option<&Arc<dyn TargetAssembler<Inst = Self::Inst>>> {
         None
     }
-}
-
-// ============================================================
-// ErasedTargetMachine — 类型擦除的 TargetMachine
-// ============================================================
-
-/// 类型擦除的 TargetMachine，用于 Registry 存储。
-///
-/// 通过 `impl_erased_target_machine!` 宏为具体类型实现。
-pub trait ErasedTargetMachine: Send + Sync {
-    /// 后端名称（对应 ISA 名称）。
-    fn erased_name(&self) -> &str;
-    /// 编译一个 IR 函数（类型擦除路径，用于 Registry 查找）。
-    fn compile(
-        &self,
-        func: &forge_ir::Function,
-    ) -> Result<crate::CompiledFunction, forge_ir::IrError>;
 }

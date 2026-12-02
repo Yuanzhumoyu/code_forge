@@ -14,7 +14,7 @@
 use proc_macro::TokenStream;
 
 /// `isa_from_file!("path/to/arch.toml"[, spec_tests = <bool>]
-/// [, name = "…"][, parts = ["encode", …]])`
+/// [, name = "…"][, parts = ["encode", …]][, host_abi = "crate::platform::reference"])`
 /// — v18 唯一语法 ISA：生成自包含 encode/decode/asm 模块 + TargetMachine 集成层。
 /// 生成模块名 = 文件 stem（非 meta.name；文档化约定）。
 ///
@@ -22,7 +22,9 @@ use proc_macro::TokenStream;
 /// `forge_isa_runtime::…`、`forge_ir::…` 改写为 `forge_isa_runtime::ir::…`，因此
 /// 把 ISA 谱放在**任何** crate（含 `tests/`）里生成都只要求该 crate 依赖
 /// `forge-isa-runtime`（再加 build script 预生成，见 v18 S10d）。
-/// `parts` 含 `tm` 时，宿主要用 `forge_isa_runtime::register_pipeline` 注册编译管线。
+/// `parts` 含 `tm` 时可直接交给编译层的 `CompileSession` 或 `MachineCompiler`，无需管线注册。
+/// `host_abi` 可将生成机器直接接到宿主参照工厂，无需向 JIT 另注册目录；
+/// 工厂返回 `Option<Arc<forge_isa_runtime::machine::host::HostAbi>>`，必须独立于编译请求。
 ///
 /// v18 S10d 起生成物**不再**是宏展开结果：它由宿主 build script 预生成成
 /// `$OUT_DIR/forge_gen_<模块名>_<参数哈希>.rs`，本宏只发一句 `include!`

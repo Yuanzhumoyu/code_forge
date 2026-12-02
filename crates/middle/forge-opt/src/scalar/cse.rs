@@ -58,6 +58,7 @@ pub(crate) fn expr_key(
     operands: &[Value],
     immediates: &[Immediate],
     ty: TypeId,
+    mem_flags: forge_ir::ir::mem_flags::MemFlags,
 ) -> ExprKey {
     let mut ops: smallvec::SmallVec<[Value; 4]> = operands.iter().copied().collect();
     if is_commutative(opcode) && ops.len() >= 2 {
@@ -69,6 +70,7 @@ pub(crate) fn expr_key(
         operands: ops,
         immediates: immediates.iter().copied().collect(),
         ty,
+        mem_flags,
     }
 }
 
@@ -88,22 +90,20 @@ fn is_commutative(opcode: &Opcode) -> bool {
 
 /// 是否为内存读指令（Load/Fload）。
 ///
-/// P1-5：load 在满足「无中间 may-alias 写」的前提下可参与 CSE/GVN 消重
-/// （消重键 = opcode + 地址操作数 + 类型），volatile/原子访问由调用方排除。
-/// 不并入 `is_cse_candidate` 白名单——GVN-PRE 的 block-level kill 模型与
-/// 无 mem_flags 的 ExprKey 不适合 load PRE，保持 PRE 不编号 load。
+/// load 在没有中间 may-alias 写或顺序屏障时可参与 CSE/GVN；
+/// 签名键还包括 mem_flags，端序不同的读取不能复用。
+/// 不并入 `is_cse_candidate` 白名单：PRE 尚未实现内存路径分析，不编号 load。
 pub(crate) fn is_load_op(opcode: &Opcode) -> bool {
     matches!(opcode, Opcode::Load | Opcode::Fload)
 }
 
-/// P1-5：load 表项是否被写位置 `wloc` kill（位置 MayAlias）。
+/// 写入是否使缓存的读取失效。
 ///
-/// 用于 CSE/GVN 的内存写 kill 精化：store 只 kill may-alias 的 load
-/// （不同栈槽 / 不同全局 / 栈 vs 全局互不干扰）。无法判定写位置时
-/// （`None`，防御性）保守返回 true。
+/// 相邻帧地址可能部分重叠，必须比较访问范围，不能只比较 StackAddr 立即数。
+/// 写入不可定位（None）时使所有 load 失效；纯表达式不受影响。
 pub(crate) fn killed_by_write(
     key: &ExprKey,
-    wloc: Option<MemoryLocation>,
+    wloc: Option<MemoryRegion>,
     alias: &AliasAnalysis,
     func: &Function,
 ) -> bool {
@@ -113,19 +113,17 @@ pub(crate) fn killed_by_write(
     let Some(wloc) = wloc else {
         return true;
     };
-    let lloc = key
-        .operands
-        .first()
-        .map(|&a| alias.location_of_addr(func, a))
-        .unwrap_or(MemoryLocation::Unknown);
-    alias.alias(lloc, wloc) != AliasResult::NoAlias
+    let Some(&addr) = key.operands.first() else {
+        return true;
+    };
+    alias.region(func, addr, key.ty).alias(wloc) != AliasResult::NoAlias
 }
 
 /// 表达式的哈希键。
 /// operands 用 SmallVec（≤4 操作数 inline，无堆分配）——
 /// 每指令一次 key 构造是 CSE/GVN/GVN-PRE 的每指令固定开销。
 ///
-/// 键含 `opcode + operands + immediates + ty`：**immediate 必须进键**——
+/// 键含 `opcode + operands + immediates + ty + mem_flags`：**immediate 必须进键**——
 /// 逐指令属性（比较条件、向量 lane、原子内存序…）都在那里，漏掉就会把
 /// 语义不同的指令判成同一表达式。P0-2 的教训（旧判别值把 `icmp eq a,b` 与
 /// `icmp ne a,b` 合并成 23 → 错值）在 v3 S1 把条件从 opcode 载荷搬到
@@ -136,6 +134,7 @@ pub(crate) struct ExprKey {
     pub(crate) operands: smallvec::SmallVec<[Value; 4]>,
     pub(crate) immediates: smallvec::SmallVec<[Immediate; 4]>,
     pub(crate) ty: TypeId,
+    pub(crate) mem_flags: forge_ir::ir::mem_flags::MemFlags,
 }
 
 /// 判断指令是否可以被 CSE（纯指令，无副作用，产生结果）。
@@ -179,6 +178,8 @@ pub(crate) fn is_cse_candidate(opcode: &Opcode) -> bool {
             | Opcode::Fptrunc
             | Opcode::Fpext
             | Opcode::Fptosi
+            | Opcode::FptosiSat
+            | Opcode::FptouiSat
             | Opcode::Sitofp
             | Opcode::Fptoui
             | Opcode::Uitofp
@@ -218,22 +219,14 @@ pub fn eliminate_common_subexpressions(func: &mut Function) -> Result<PassResult
             // 只读借用（CSE 不改指令；别名查询需要 &func，不可持 &mut）
             let inst = &func.dfg.inst_data(*inst_id);
 
-            // P0-3：内存写指令 kill load 表达式——否则 `load p; store v,p;
-            // load p` 第二个 load 被错误消除。
-            // P0-4：kill 集合覆盖全部 may-write（Fstore/Call/CallIndirect/
-            // AtomicRmw/Cmpxchg），不只 Store。
-            // P1-5：store/原子按别名精化——只 kill may-alias 的 load
-            // （不同栈槽 / 全局互不干扰）；调用可能写任意内存 → kill 全部。
-            if matches!(
-                inst.opcode,
-                Opcode::Store | Opcode::Fstore | Opcode::AtomicRmw | Opcode::Cmpxchg
-            ) {
-                let wloc = alias.location_of_access(func, inst);
-                expr_table.retain(|key, _| !killed_by_write(key, wloc, &alias, func));
-                continue; // 这些指令本身不参与消重（有副作用/内存）
-            }
-            if matches!(inst.opcode, Opcode::Call | Opcode::CallIndirect) {
+            let effects = MemoryEffects::of(inst);
+            if effects.ordered {
                 expr_table.retain(|key, _| !is_load_op(&key.opcode));
+                continue;
+            }
+            if effects.writes {
+                let wloc = alias.access(func, inst).map(|access| access.region);
+                expr_table.retain(|key, _| !killed_by_write(key, wloc, &alias, func));
                 continue;
             }
 
@@ -246,15 +239,6 @@ pub fn eliminate_common_subexpressions(func: &mut Function) -> Result<PassResult
             // P0-6：多结果指令（overflow 系）不进消重表——CSE 只映射
             // results[0]，results[1]（flag）会悬空指向被 kill 的指令。
             if inst.results.len() > 1 {
-                continue;
-            }
-
-            // P0-3：volatile load 不参与 CSE（可观察语义）。
-            if is_load_op(&inst.opcode)
-                && inst
-                    .mem_flags
-                    .contains(forge_ir::ir::mem_flags::MemFlags::VOLATILE)
-            {
                 continue;
             }
 
@@ -271,7 +255,13 @@ pub fn eliminate_common_subexpressions(func: &mut Function) -> Result<PassResult
                 .collect();
 
             let ty = func.dfg.value_data(inst_result).ty;
-            let key = expr_key(&inst.opcode, &mapped_operands, &inst.immediates, ty);
+            let key = expr_key(
+                &inst.opcode,
+                &mapped_operands,
+                &inst.immediates,
+                ty,
+                inst.mem_flags,
+            );
 
             if let Some(&existing_result) = expr_table.get(&key) {
                 // 找到重复表达式！消除当前指令（延迟到循环后统一 kill）
@@ -553,7 +543,7 @@ mod tests {
         let entry = b.create_block();
         b.switch_to_block(entry);
         let p0 = b.stack_addr(0);
-        let p1 = b.stack_addr(1);
+        let p1 = b.stack_addr(8);
         let l1 = b.load(p0, TypeId::I32);
         let sv = b.constant(7i32);
         b.store(sv, p1); // 写 slot1 —— 与 slot0 NoAlias

@@ -4,6 +4,9 @@ use forge_ir::*;
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
+mod call;
+mod constant;
+
 /// 内存引用 —— DSL `MemRef` 字段的 Rust 表示（基址 + 偏移 + 数据宽度）。
 ///
 /// 供指令字段携带"内存操作数"（如 load/store 的地址）使用：lowering
@@ -58,12 +61,16 @@ impl Default for MemRef {
 
 /// **调用约定在 lowering 期的全部状态**（v20）。
 ///
-/// 为什么分组：这一层原本有 6 个散落在 `LowerCtx` 顶层的字段（`call_conv` / `call_conv_name` /
-/// `call_layout` / `conv_clobbers` / `conv_ret_gpr` / `module_sigs`），读起来分不清哪些是
-/// "IR 声明的"、哪些是"宿主算好的"、哪些是"本函数的"。收进一个结构体后，生成物与管线里
-/// 的读口子自解释：`ctx.conv.layout`、`ctx.conv.ret_gpr`、`ctx.conv.variadic_of(f)`。
+/// 函数计划描述入口和返回，调用点计划描述实参、结果及破坏集。
+/// 二者分别保留，避免用调用者的返回槽或保存义务替代被调方的事实。
 #[derive(Debug, Clone, Default)]
 pub struct CallConvCtx {
+    /// 合法化已物化的调用计划，以函数内 Inst 身份索引；不按新标量签名重新分类。
+    pub materialized_calls:
+        forge_ir::entity::map::SecondaryMap<forge_ir::Inst, forge_abi_model::AbiPlan>,
+    pub current_inst: Option<forge_ir::Inst>,
+    /// 请求拥有的规划器；与入口使用同一机器和 ABI 数据，克隆上下文只克隆 Arc。
+    pub planner: Option<std::sync::Arc<dyn crate::machine::call_plan::CallPlanner>>,
     /// 当前函数的调用约定（**IR 声明的那份标识**：`Builtin`/`Named`/`Index`）。
     pub id: CallConvId,
     /// **解析后的约定名**（宿主注册表里的键 `AbiRules::name`；空串 = 还没解析）。
@@ -81,16 +88,9 @@ pub struct CallConvCtx {
     /// **约定级破坏集**：调用点被破坏的寄存器 `(类内号, 类)`，由宿主按 `(ISA, 约定)` 算好。
     ///
     /// 与 [`layout`](Self::layout) 的分工：后者是**本函数**的完整布局（含落点），这份是
-    /// **签名无关**的约定级事实（`AbiPlan::clobbers` = 可用池 − callee-saved − pinned）。
+    /// **签名无关**的约定级事实：可分配视图减去实际保存位范围。
     /// 空 = 宿主没给约定数据 ⇒ 生成物在调用点 **fail-closed**（不按谱面里那几个寄存器猜）。
-    pub clobbers: Vec<(u32, forge_ir::RegClass)>,
-    /// **约定级整数返回槽** `(类内号, 类)`：这份约定把标量整数返回放哪个寄存器
-    /// （x86 RAX = 0、riscv a0 = X10、arm64 x0 = 0）。
-    ///
-    /// 与 [`layout`](Self::layout) 的 `.ret` 的分工：那是**本函数**的返回位（含 sret/浮点/
-    /// 聚合各种形态），这份是**约定级**标量返回槽——`Return` 优先用前者，`Call` 读**被调方**
-    /// 返回值时用这份（调用点看不到被调方签名）。空 = 宿主没给 ⇒ 生成物 fail-closed。
-    pub ret_gpr: Option<(u32, forge_ir::RegClass)>,
+    pub clobbers: Vec<forge_ir::RegClobber>,
     /// **模块级签名表**（[`forge_ir::ModuleSigs`]）：`FuncRef::index()` → 签名事实。
     ///
     /// 调用点只看得见实参形状，判不出"未命名实参在只走栈的约定里要改判到栈"——宿主编译
@@ -101,6 +101,18 @@ pub struct CallConvCtx {
 }
 
 impl CallConvCtx {
+    /// 为显式请求调用当前规划器；未接线直接报错，不查询进程注册表。
+    /// 物化计划的选择由 LowerCtx::call_plan 完成，不能用当前指令缓存替代另一份请求。
+    pub fn plan_call(
+        &self,
+        request: &crate::machine::call_plan::CallRequest,
+    ) -> Result<forge_abi_model::AbiPlan, crate::machine::call_plan::CallPlanError> {
+        self.planner
+            .as_ref()
+            .ok_or(crate::machine::call_plan::CallPlanError::NoPlanner)?
+            .plan_call(request)
+    }
+
     /// 本函数的布局（`None` = 管线没接上；v20 A6 起"算不出"是编译错误）。
     pub fn layout(&self) -> Option<&forge_abi_model::AbiPlan> {
         self.layout.as_ref()
@@ -161,6 +173,11 @@ impl ValDesc {
 
 /// 指令选择上下文 — 在 lowering 阶段提供给 [`machine::lowering::TargetLowering`]。
 pub struct LowerCtx {
+    /// 编译请求的目标扩展快照；绝不在 lowering 中查询宿主 CPU。
+    pub target_features: crate::TargetFeatures,
+    /// 来自请求的链接模式和对象格式；无对象目标时不猜测系统格式。
+    pub relocation_model: crate::RelocationModel,
+    pub object_format: Option<crate::object::BinaryFormat>,
     /// 临时寄存器（XReg）分配器 — XReg 的唯一受控创建入口。
     pub xregs: forge_ir::XRegAllocator,
     /// **值的描述表**（v24 M2 的单一来源）：`XReg → ValDesc{类, 位宽, IR 类型}`。
@@ -180,9 +197,9 @@ pub struct LowerCtx {
     pub constant_pool: Option<forge_ir::ConstantPool>,
     /// 是否为浮点返回值（影响 Return 降低时使用 RetVal 还是 RetValFloat）。
     pub is_float_return: bool,
-    /// 是否 sret 返回（函数返回宽向量 >16 字节——隐藏 sret 指针参数占首
-    /// int 槽，move_args 收参从第 2 个 int 槽起；调用方 sret 约定）。
-    pub is_sret_return: bool,
+    /// 入口接收的结果缓冲地址，作为普通虚拟值参与活跃性与溢出分析。
+    /// Return 的存储/地址回送必须读此值，不能重新读取可能被内部调用覆盖的 ABI 槽。
+    pub sret_value: Option<XReg>,
     /// 当前指令的默认操作数宽度 (8/16/32/64)，由 IR 类型推导。
     pub default_opsize: u8,
     /// 当前指令的常量索引 (从 Instruction.immediates 中提取)。
@@ -202,10 +219,15 @@ pub struct LowerCtx {
     /// 的**形状**要靠它：`byval(聚合类型)` 的实参在 IR 里是 `ptr`（指向调用方本地副本），
     /// 但 ABI 上它是**按值聚合**（sysv64 `>16B` ⇒ `StackByVal`）。长度与实参个数对齐。
     pub current_param_attrs: Vec<forge_ir::ir::function::ParamAttributes>,
-    /// 当前 AtomicRmw 的操作数 (Immediate::Uint(op as u64) 解析)。
-    pub current_atomic_op: Option<forge_ir::ir::opcode::AtomicRmwOp>,
-    /// 当前指令引用的全局变量 (GlobalAddr 的 Immediate::Global)。
-    pub current_global: Option<GlobalId>,
+    /// 当前指令经 IR 契约解码的原子属性；每条指令重设，避免沿用上一条的内存序。
+    pub current_atomic: Option<forge_ir::AtomicInfo>,
+    /// 当前地址指令的实际符号，函数、全局及普通名字保留各自身份。
+    pub current_address: Option<crate::SymbolRef>,
+    /// 当前线程局部地址的类型化描述；每条指令重新设置，不能沿用普通符号取址。
+    pub current_tls: Option<forge_ir::TlsAddress>,
+    /// 地址占位仅是此函数内的查找键；发射器共享这张表，不把负编号猜成 GlobalId。
+    address_symbols: Vec<crate::SymbolRef>,
+    address_tokens: HashMap<crate::SymbolRef, i64>,
     /// StackAddr 的帧偏移（Immediate::Int）。
     pub current_offset: i64,
     /// 当前 Alloca 的帧槽偏移（预扫描分配；`lea_off rd, alloca_offset` 规则取用）。
@@ -217,15 +239,11 @@ pub struct LowerCtx {
     /// 全部读这三个字段——不再各自重算（重算口径一漂移就是帧字节数不一致，表现为局部槽
     /// 覆盖 push 槽 → 静默错值）。
     pub callee_saved_bytes: i32,
-    /// 帧的**最小字节数**（fp-inside 布局 = `fp_push_bytes + Σcallee_saved×宽`：riscv 的
-    /// ra/fp 保存槽要求帧 ≥ 该值，否则 emit 模板的 `{frame_size_mN}` 偏移为负、写坏 sp 下方）。
+    /// 帧的最小字节数：内置帧必须容纳固定保存区、ABI 保存区、变参前缀及对齐填充。
     /// 与 `callee_saved_bytes`/`stack_slot_shift` 同源、同时刻填。
     pub min_frame: u32,
-    /// 栈槽（StackAddr/Alloca）的帧顶平移字节数。x86 = callee_saved_bytes
-    ///（槽在 rbp - callee_saved 之下）；riscv = fp_push_bytes（16，槽在
-    /// fp - 16 之下，避开 ra/fp 保存槽）。独立于 callee_saved_bytes——
-    /// riscv 的 spill 布局需 callee_saved_bytes=0（spill 槽帧内底部）而
-    /// 栈槽平移需 16（fp 基准）。
+    /// 栈槽（StackAddr/Alloca）的帧顶平移字节数。内置布局须避开两块保存区；
+    /// 外置布局避开 FP 下方的 ABI 保存区与目标局部间隙。变参前缀另行平移。
     pub stack_slot_shift: i32,
     /// StackAddr 局部变量区需求（从 callee-saved 区底向下到最深槽的字节数）。
     /// calculate_frame_size 必须把它算进 sub rsp 的帧大小，否则局部槽落在
@@ -242,13 +260,6 @@ pub struct LowerCtx {
     /// 分配**（与 `Opcode::VaStart` 的对象槽同一条通路：算好偏移、抬 `max_stack_bytes`），
     /// 序言与 `va_start` 只读它。`None` = 本函数没有保存区（非变参 / win64 栈式）。
     pub va_save_off: Option<i64>,
-    /// **保存区占用的帧顶字节数**（v20 V7）：> 0 表示"形状要求保存区与栈实参连续"，
-    /// 于是保存区被放在帧顶 `[入口 sp - va_top, 入口 sp)`，帧里其余东西（ra/fp、
-    /// callee-saved、局部槽）整体下移这一个量。0 = 历史布局（逐字节不变）。
-    ///
-    /// 生成物读 `AllocResult.va_top`（fp-inside 的存取机制要给自己的偏移减掉它）；
-    /// 管线同时把它加进 `stack_slot_shift`（局部槽）与帧尺寸。
-    pub va_top: u32,
     /// **`va_list` 对象**在帧内的偏移（相对帧基址，v20 变参 V3）；`None` = 本函数不变参。
     ///
     /// 由管线在**编译入口**预留（与保存区同一条分配通路），IR 展开（`pipeline::va_expand`）
@@ -258,7 +269,7 @@ pub struct LowerCtx {
     /// 当前 lowering 包的写死物理寄存器（来自 insts 自动推导）——
     /// 生成代码在规则 arm 尾部设置，编译器聚合到 inst_clobbers 供分配器避开。
     /// 值 = (物理寄存器编号, 寄存器类)。
-    pub current_clobbers: Vec<(u32, RegClass)>,
+    pub current_clobbers: Vec<forge_ir::RegClobber>,
     /// 当前函数的类型**快照**（v3 S3 余项：lowering 入口取一次）。
     ///
     /// lowering 期间类型表**只读**（新类型都在 IR 构建期 intern 完），所以读路径
@@ -285,20 +296,62 @@ pub struct LowerCtx {
 }
 
 impl LowerCtx {
+    pub fn address_symbols(&self) -> &[crate::SymbolRef] {
+        &self.address_symbols
+    }
+
+    /// 机器指令整数槽只携带不参与编码的负键，真正符号由发射表恢复。
+    pub fn address_token(&mut self) -> Result<i64, IrError> {
+        let symbol = self.current_address.clone().ok_or_else(|| {
+            IrError::Semantic("address lowering requires an explicit symbol".into())
+        })?;
+        self.symbol_token(symbol)
+    }
+
+    /// 函数调用和对象地址共用符号表；负键不是模块函数编号，发射时保留完整身份。
+    pub fn function_token(&mut self) -> Result<i64, IrError> {
+        let function = self.current_func_ref.ok_or_else(|| {
+            IrError::Semantic("call lowering requires an explicit function".into())
+        })?;
+        self.symbol_token(crate::SymbolRef::Function(function))
+    }
+
+    /// 同一指令可同时引用对象和目标声明的辅助符号；注册不改变当前地址上下文。
+    /// 名字只是拼写，Runtime、Named 和模块编号仍是不同身份，发射时按此表恢复。
+    pub fn symbol_token(&mut self, symbol: crate::SymbolRef) -> Result<i64, IrError> {
+        if let Some(&token) = self.address_tokens.get(&symbol) {
+            return Ok(token);
+        }
+        let token = i64::try_from(self.address_symbols.len())
+            .ok()
+            .and_then(|i| i.checked_add(1))
+            .map(|i| -i)
+            .ok_or_else(|| IrError::Semantic("address symbol table overflow".into()))?;
+        self.address_symbols.push(symbol.clone());
+        self.address_tokens.insert(symbol, token);
+        Ok(token)
+    }
+
     pub fn new() -> Self {
         Self {
+            target_features: crate::TargetFeatures::new(),
+            relocation_model: crate::RelocationModel::Static,
+            object_format: None,
             xregs: forge_ir::XRegAllocator::new(),
             values: HashMap::new(),
             conv: CallConvCtx::default(),
             constant_pool: None,
             is_float_return: false,
-            is_sret_return: false,
+            sret_value: None,
             current_const_index: 0,
             current_immediates: SmallVec::new(),
             current_func_ref: None,
             current_param_attrs: Vec::new(),
-            current_atomic_op: None,
-            current_global: None,
+            current_atomic: None,
+            current_address: None,
+            current_tls: None,
+            address_symbols: Vec::new(),
+            address_tokens: HashMap::new(),
             current_offset: 0,
             current_alloca_offset: 0,
             callee_saved_bytes: 0,
@@ -308,7 +361,6 @@ impl LowerCtx {
             max_stack_bytes: 0,
             max_stack_arg_bytes: 0,
             va_save_off: None,
-            va_top: 0,
             va_obj_off: None,
             default_opsize: 64,
             zero_xreg: None,
@@ -330,8 +382,8 @@ impl LowerCtx {
     }
 
     /// 位宽感知的寄存器类推导：动态 vector/scalable 类型按字节位宽映射到
-    /// **向量档位**（`TargetRegInfo::vector_tiers`，元数据驱动；缺省
-    /// `[16, 32, 64]` = x86 XMM/YMM/ZMM），其余回退 `RegClass::from_type_id`。
+    /// **向量档位**（`TargetRegInfo::vector_tiers`，元数据驱动）；动态整数／
+    /// 浮点与准入检查共用类型库事实，内建类型才使用静态操作类。
     ///
     /// **>256 位必须是 VEC(64)**（WA-46）：类的 `reg_width` 决定 spill 槽大小与
     /// spill 搬运宽度，旧实现把 64 字节向量（V512）也归到 VEC(32) ⇒ 槽只有
@@ -341,6 +393,19 @@ impl LowerCtx {
         // ① ISA 的 `[types]` 显式映射（B2）：与编译入口的值池门同一份数据。
         if let Some((_, rc)) = self.type_map.iter().find(|(t, _)| t == ty) {
             return *rc;
+        }
+        if *ty == TypeId::BOOL {
+            return self.value_gpr_class;
+        }
+        // 地址是独立的目标资源；PTR 的历史内建宽度不能代替本次请求的地址类。
+        // 动态地址空间指针也使用同一目标事实，显式类型映射仍保持最高优先级。
+        if *ty == TypeId::PTR
+            || self
+                .type_store
+                .as_ref()
+                .is_some_and(|store| store.is_ptr(*ty))
+        {
+            return self.addr_class;
         }
         if let Some(store) = &self.type_store
             && (store.is_vector(*ty) || store.is_scalable_vector(*ty))
@@ -361,7 +426,10 @@ impl LowerCtx {
             // 是**位** ⇒ 构造类时 ×8（v21 W1：单位只在边界换算一次）。
             return RegClass::VEC(tier.max(1) * 8);
         }
-        RegClass::from_type_id(*ty)
+        self.type_store
+            .as_ref()
+            .and_then(|store| crate::machine::reg_info::scalar_class(*ty, store))
+            .unwrap_or_else(|| RegClass::from_type_id(*ty))
     }
 
     /// 分配一个指定宽度（8/16/32/64）的临时寄存器。

@@ -22,6 +22,9 @@
 
 ## 目录
 
+2026-11-06：删除 `[machine].reg_move`。块参数及 sret 的寄存器搬移与 ABI 共用
+`data_width` 搬移表，按寄存器族和请求宽度选择；旧配置直接拒绝，无兼容别名。
+
 - [ISA-DSL v22 — 语法规范（唯一 DSL 语法）](#isa-dsl-v22--语法规范唯一-dsl-语法)
 
 - [版本与现状](#版本与现状v22)
@@ -70,7 +73,7 @@
 
 - [声明注释（`doc`）](#声明注释doc可选)
 
-- [`[family.<名>]` — 指令族](#family名--指令族唯一复用机制)
+- [`[family.<名>]` — 指令族](#family名--指令族统一-asm-模板宏)
 
 - [结构化谓词](#结构化谓词)
 
@@ -78,7 +81,7 @@
 
 - [`[[lower.<op>]]` — 指令选择与树模式](#lowerop--指令选择与树模式)
 
-  - [终结序列与 ABI 相对返回槽](#终结序列jmp--br--ret与-abi-相对返回槽)
+  - [分支终结序列与 ABI 返回值交付](#分支终结序列与-abi-返回值交付)
 
 - [`[machine]` — 机器事实](#machine--机器事实)
 
@@ -134,7 +137,7 @@
 
 - [声明注释（`doc`）](#声明注释doc可选)
 
-- [`[family.<名>]` — 指令族](#family名--指令族唯一复用机制)
+- [`[family.<名>]` — 指令族](#family名--指令族统一-asm-模板宏)
 
 - [结构化谓词](#结构化谓词)
 
@@ -142,7 +145,7 @@
 
 - [`[[lower.<op>]]` — 指令选择与树模式](#lowerop--指令选择与树模式)
 
-  - [终结序列与 ABI 相对返回槽](#终结序列jmp--br--ret与-abi-相对返回槽)
+  - [分支终结序列与 ABI 返回值交付](#分支终结序列与-abi-返回值交付)
 
 - [`[machine]` — 机器事实](#machine--机器事实)
 
@@ -184,8 +187,8 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 
 | 唯一 | 本节 |
 | --- | --- |
-| `[family.<名>]`（`body` + `rows`/`vary`）——指令族的唯一复用机制，族名即默认 `group`/引用名 | [指令族](#family名--指令族唯一复用机制) |
-| 操作数声明**就地写在 `asm` 里**：`{名字:槽[:角色]}` 声明、`{@字段:槽}` 绑字段、`#序号` 钉编码序 | [内联声明](#操作数声明写进-asmv22) |
+| `[family.<名>]`（共享 `asm` 宏 + `rows`）——指令族的唯一复用机制，`group` 必须显式声明 | [指令族](#family名--指令族统一-asm-模板宏) |
+| 操作数声明**就地写在 `asm` 里**：`{名字:槽[:角色][@字段][#序号]}` 一次声明类型、角色与绑定 | [内联声明](#操作数声明写进-asmv22) |
 | `[encoding]` 宽度三态：`fixed` / `mixed` / `prefix_scan` | [`[encoding]`](#encoding--指令宽度三态) |
 | `[asm.reloc.<名>]` / `[asm.pseudo.<名>]` / `[asm.immfn.<名>]` / `[pred.<名字>]` | 各自小节 |
 | `[conventions.cond]` / `[conventions.mem]`（数据表） | [`[conventions]`](#conventions--isa-约定) |
@@ -226,33 +229,39 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 | 节 | 必填 | 可选（`†` = 编码键，可直接写在指令/form 上） | 说明 |
 | --- | --- | --- | --- |
 | `<root>` | `meta` | `include` `override` `encoding` `reg` `conventions` `operand` `placeholder` `enum` `form` `inst` `family` `lower` `asm` `pred` `machine` `vectors` | ISA 谱根（`include`/`[[override]]` 为多文件组合键，由 loader 合并后才进模型） |
-| `[meta]` | `name` | `version` `variants` `endian` `mode` `case_insensitive_regs` `comment_char` `label_suffix` `mnemonic_case` `imm_prefix` `directive_prefix` `vector_tiers` | 元信息 + 文本约定（宽度只在 [reg.<名>] 表头里，见 [machine] 的类指针键） |
+| `[meta]` | `name` | `version` `variants` `variant_defaults` `endian` `mode` `case_insensitive_regs` `comment_char` `label_suffix` `mnemonic_case` `imm_prefix` `directive_prefix` `vector_tiers` | 元信息 + 文本约定（宽度只在 [reg.<名>] 表头里，见 [machine] 的类指针键） |
 | `[encoding]` | `kind` | `bits` `widths` `max_len` `default_opsize` | 指令宽度三态：fixed \| mixed \| prefix_scan |
-| `[reg.<name>]` | — | `names` `prefix` `base_index` `count` `alloc_count` `aliases` | 寄存器组；组名的数字 = **位**宽（`gpr64` = 64 位）；aliases = { 别名 = 组内下标 } |
-| `[machine.stack]` | — | `slot` `align` `fp_save` | 栈槽单位/对齐/帧指针保存槽（从 `[stack]` 迁入，**单位是位**，解析期 ÷8；缺省全部派生） |
+| `[reg.<name>]` | — | `names` `prefix` `base_index` `count` `alloc_count` `aliases` `storage` `views` | 寄存器组；组名的数字 = **位**宽（`gpr64` = 64 位）；aliases = { 别名 = 组内下标 } |
+| `[reg.<name>.storage]` | `file` | `index` `offset` `write` | 物理资源文件、起始资源号、值位偏移与写入位区间；独立于编码号 |
+| `[machine.stack]` | — | `slot` `align` | 栈槽单位/对齐（从 `[stack]` 迁入，**单位是位**，解析期 ÷8；固定保存义务由 machine.frame.saved 提供） |
 | `[machine.classes]` | — | — | 类型 → 寄存器组名（或 "unsupported"）的显式映射（从 `[types]` 迁入）；键 = 类型名（允许额外键） |
 | `[conventions.modrm]` | — | `reg_field` `rm_field` `force_disp_base` | ModRM 约定（表存在即启用）：reg/rm 位域名 + 强制位移的 base 寄存器号 |
 | `[conventions.cond]` | `code` | `ir` | 条件码表：键 = 汇编可见的条件名（也允许 `名 = <整数>` 简写）（允许额外键） |
-| `[[conventions.prefix_scan]]` | — | `byte` `range` `effects` | 变长前缀扫描表（缺省 = x86 集）；效果清单 = `opsize16` `lock` `repe` `repne` `addr32` `addr16` `rex` `rex2` |
+| `[[conventions.prefix_scan]]` | — | `byte` `range` `effects` | 变长前缀扫描表（缺省为空）；效果清单 = `opsize<bits>` `marker` `addr<bits>` `rex` `rex2` |
 | `[conventions.bitsets.<table>]` | — | — | 命名位集合表（kind = "bits" 的槽用）：表名 → （名字 → 位）——源文本是名字拼接，编码取位或（允许额外键） |
 | `[conventions.imm_names.<table>]` | — | — | 命名立即数表（kind = "imm" 的槽用 `names` 指名）：表名 → （名字 → 值）——一个名字 = 一个值；解析认名字也认数字，渲染时值在表里就写名字（允许额外键） |
 | `[conventions.mem]` | `templates` | — | 内存操作数文本模板列表（第 0 条 = 渲染形态，其余解析专用备选；占位符 base/index/scale/disp/size） |
 | `[enum.<表名>]` | — | `kind` `entries`† | 命名取值表：kind = value（名字 = 值；带 `ir` 的那张是条件码表）\| bits（名字拼接、按位或）（允许额外键） |
 | `[placeholder.<名字>]` | `expr` | — | 占位符表达式（v28 M1）：`{名字}` 在生成期求值，引用固定原语/函数 |
-| `[operand.<名字>]` | `kind` | `bits` `signed` `range` `unit` `value` `literal` `enum` `suffix` `symbol` `byte` `zero` `sp` `text` `size_words` `encode` `fields` `roles` `class` `cond_bank` | 操作数槽：kind = reg \| imm \| mem \| label \| cond |
+| `[operand.<名字>]` | `kind` | `bits` `signed` `range` `unit` `value` `literal` `enum` `suffix` `symbol` `byte` `registers` `text` `size_words` `encode` `fields` `roles` `class` `cond_bank` | 操作数槽：kind = reg \| imm \| mem \| label \| cond |
 | `[form.<名字>]` | — | `fields` `segments` `doc` `modrm`† `modrm_fixed`† `rex`† `vex`† `evex`† `prefix`† `opsize`† `rex_w`† `opcode_reg`† `imm`† `escape`† | 编码形式：可选的键预设（指令可逐键覆盖）；**表头即形式名**（不写 `name`） |
-| `[inst.<名字>]` | `asm` | `form` `opcode` `match` `fields` `segments` `when` `effect` `roles` `data_width` `word_size` `implicit_regs` `reloc` `width` `only_variants` `fields_variant` `doc` `group` `modrm`† `modrm_fixed`† `rex`† `vex`† `evex`† `prefix`† `opsize`† `rex_w`† `opcode_reg`† `imm`† `escape`† | 指令（**表头即指令名**，不写 `name`）：编码键可与 form 预设混用（指令优先）；width = 指令字长（位），data_width = 数据宽度（位，搬运族派生的唯一人写数据） |
-| `[family.<名>]` | — | `body` `rows` `vary` | 指令族：`body` 是各行共享的指令字段默认值，`rows` 每行一条指令实例（`inst` 必填，其余键即指令字段、可就地插值 `{键}`/`{inst}`），`vary` 是等长列表 zip 成行的便捷写法（与 `rows` 互斥）；族名即 `ref` 多态名 |
-| `[asm.reloc.<名>]` | `semantics` `operand` | `addend` `via` `width` `fixup` | 重定位（**表头即重定位名**）：`semantics` = 宿主语义（absolute/pc_relative）、`operand` = 绑定的 imm 槽名、`addend` = 链接期加减、`via` = 值变换（引用 `[asm.immfn.<名>]`）、`width` = 补丁宽度（字节，缺省 = 槽宽）、`fixup` = 落点（slot/inst；A64 MOVW 用 inst + width=4） |
+| `[inst.<名字>]` | `asm` | `form` `opcode` `match` `fields` `segments` `when` `effect` `requires` `roles` `data_width` `word_size` `implicit_regs` `reloc` `label_sequence` `width` `only_variants` `fields_variant` `doc` `group` `modrm`† `modrm_fixed`† `rex`† `vex`† `evex`† `prefix`† `opsize`† `rex_w`† `opcode_reg`† `imm`† `escape`† | 指令（**表头即指令名**，不写 `name`）：编码键可与 form 预设混用（指令优先）；width = 指令字长（位），data_width = 数据宽度（位，搬运族派生的唯一人写数据） |
+| `[family.<名>]` | `asm` `rows` | `form` `opcode` `match` `fields` `segments` `when` `effect` `requires` `roles` `data_width` `word_size` `implicit_regs` `reloc` `label_sequence` `width` `only_variants` `fields_variant` `doc` `group` `modrm`† `modrm_fixed`† `rex`† `vex`† `evex`† `prefix`† `opsize`† `rex_w`† `opcode_reg`† `imm`† `escape`† | 指令族：asm 是共享宏，rows 每行一条变体；${参数}、${参数=默认值} 与 ${inst.lower} 按行展开，其他公共属性直接声明，行内不覆盖 asm。 |
+| `[asm.reloc.<名>]` | `semantics` `operand` | `addend` `via` `width` `fixup` `pc_relative` `page_bits` | 重定位（**表头即重定位名**）：地址或TLS位置语义；GOT槽的pc_relative显式选择寻址基准，普通相对地址的page_bits指定两端地址对齐粒度；operand绑定字段，via只投影已计算的数学值 |
+| `label_sequence（内联子表）` | `insts` | `labels` | 条件分支的长形式；局部标签指向子指令边界，按完整布局单调松弛 |
 | `[pred.<名字>]` | `expr` | — | 命名谓词（**表头即属性名**，不写 `name`） |
 | `[asm.pseudo.<名>]` | `asm` `emit` | `only_variants` | 汇编器伪指令（**表头即名字**）：文本级多指令展开，分派按 `asm` 的前导字面，`{名字}` 就是 `emit` 用的参数 |
 | `[asm.immfn.<名>]` | `texts` `expr` | — | 立即数修饰（**表头即修饰名**）：`texts` = 同一语义的等价写法列表（`{0}` 是内层表达式），`expr` = 值语义（`{0}` 是内层值） |
-| `[lower.<名字>]` | `insts` | `match` `when` `vary` `dispatch` `temps` `priority` `only_variants` `move` `movef` | 选择层（**表头即名字、同名可多块**）——名字是终结 op（Ret/Jmp/Br/Switch/Unreachable/Invoke）⇒ 终结序列（可用 {true}/{false}/{target} 符号值，且只吃 `insts`）；写了 `match` ⇒ 树型多指令匹配（名字是作者起的模式名）；其余 ⇒ op 规则（**名字就是 op 名**；一个 op 多条规则就写多块） |
-| `[machine]` | — | `fixed` `scratch` `link` `gpr` `fpr` `addr` `value_gpr` `value_fpr` `frame` `padding` `arg_place` `byref_bytes` `stack` `text` `classes` `spill` `int_widths` `multiword_carry` `reg_move` | 机器事实（固定用途寄存器 / 溢出 scratch / 链接寄存器 / 五个**寄存器类指针**（组名，宽度在组名里） / 帧形状 / 帧填充 / 位置计数规则；`fixed`/`scratch`/`link`/`padding`/`arg_place`/`byref_bytes` 由 `fixed_regs`/`spill_scratch`/`link_reg`/`frame_padding`/`arg_slot`/`vector_by_ref_bytes` 改名，接收从 `[stack]`/`[emit]`/`[types]` 迁入的 `stack`/`text`/`classes`，并删除 `callee_saved_gpr`/`callee_save_slots`——callee-saved 完全归约定数据） |
-| `[machine.frame]` | `sp` | `fp` `layout` `fp_push_bytes` `alloc_neg` `stack_probe` | 帧形状：栈指针/帧指针寄存器名 + 布局模式 + 帧指针保存槽 + 栈探测（唯一位置；`[abi.frame]` 已删除） |
-| `[machine.frame.stack_probe]` | `symbol` `sym_inst` `sym_reg` `size_inst` `size_reg` `call_reg_inst` `call_reg` | `threshold` | 栈探测（v27 M6-78/M6-80）：帧超过 `threshold`（缺省 4096）时，序言在**帧分配之前**发 `sym_inst`（把 `symbol` 的**绝对地址**装进 `sym_reg`）+ `size_inst`（把帧大小放进 `size_reg`）+ `call_reg_inst`（经 `call_reg` 间接调用）。Windows 上单条 `sub rsp, 帧大小` 会跳过 guard page ⇒ 随机 AV，必须逐页探测（`__chkstk` 从 RAX 取分配量、自身不改 RSP）。用绝对地址而非 rel32 是因为 JIT 代码页与可执行文件可能相距远超 ±2GB |
+| `[lower.<名字>]` | `insts` | `match` `when` `vary` `dispatch` `temps` `priority` `only_variants` `fixed_sequence` | 选择层（**表头即名字、同名可多块**）——Jmp/Br 为分支序列（使用 {true}/{false}/{target} 且只接受 insts）；Ret 由 ABI 计划与通用搬运交付；写了 match 为树型匹配，其余为 op 规则 |
+| `[machine]` | — | `fixed` `scratch` `link` `gpr` `fpr` `addr` `value_gpr` `value_fpr` `frame` `arg_place` `byref_bytes` `stack` `text` `classes` `spill` `int_widths` `int_widths_variant` `multiword_carry` `asm` | 机器事实：固定用途寄存器、溢出 scratch、链接寄存器、寄存器类、帧机制及指令能力；callee-saved 与栈对齐归 ABI 计划，固定 padding 已删除 |
+| `[machine.asm.<类名>]` | `carrier` `spelling` | `max_bits` `registers` `modifiers` | 汇编寄存器约束：载体、文本视图、可分配子集及目标修饰符 |
+| `[machine.frame]` | `sp` | `unwind` `call_push_bytes` `fp` `layout` `saved` `alloc_neg` `address_scratch` `address_add` `address_sub` `stack_probe` | 帧形状：栈指针/帧指针寄存器名 + 布局模式 + 帧指针保存槽 + 栈探测（唯一位置；`[abi.frame]` 已删除） |
+| `[machine.frame.unwind]` | `return_register` `return_bytes` `cfa_offset` `registers` | `return_offset` | DWARF 入口规则；返回地址可位于寄存器或 CFA 相对栈槽 |
+| `[machine.frame.unwind.registers.<类>]` | `columns` `register_bytes` | — | 具名寄存器到 DWARF 列号的映射及完整列宽；无需展开状态的寄存器可省略 |
+| `[machine.frame.stack_probe]` | `threshold` `setup` | `inline` `call` | 完整下降深度超过 threshold 时先探测；inline 与 call 二选一。setup 物化具名寄存器、{symbol} 或含 {size} 的整数表达式；入口活值按物理位区间统一保存 |
+| `[machine.frame.stack_probe.call]` | `symbol` `instruction` `inputs` `clobbers` `stack_align` `stack_residue` | — | 辅助函数的符号、调用指令、读写寄存器及调用前 SP 同余契约；不套用普通 C ABI，指令实际写入从元数据另行合并 |
 | `[machine.text]` | — | `align_pad` `epilogue_label` | 代码对齐填充与尾声标签（从 `[emit]` 迁入；序/尾声由生成器按约定生成，谱里不再写） |
-| `[machine.spill.<模板名>]` | `class` `load` `store` | `base` `when` `offset_base` `bytes` | 溢出/回填模板（表头 = 模板名，`class` = 它服务的寄存器类；`{N}` = 寄存器序号占位符；`offset_base` = `fp`/`sp` 偏移口径；`bytes` = 显式槽宽，覆盖类宽） |
+| `[machine.spill.<模板名>]` | `class` `load` `store` | `base` `when` `offset_base` `bytes` `align` | 溢出/回填模板（表头 = 模板名，`class` = 它服务的寄存器类；`{N}` = 寄存器序号占位符；`offset_base` = `fp`/`sp` 偏移口径；`bytes` = 显式槽宽，覆盖类宽） |
 | `roles 的条目（内联表）` | `role` | `class` | `roles = [ {{ role = …, class = … }}, … ]`：语义角色声明（生成器按角色查指令，取代旧的 `*_inst` 名指针）；无宽度语义的角色全 ISA 唯一，有宽度语义的按 (角色, 位宽) 唯一 |
 | `[[vectors]]` | — | `asm` `bytes` `error` `partial` `comment` | 数据化测试向量：`{asm, bytes}` 正向 / `{asm, error}` 汇编错误 / `{bytes, error = "DECODE", partial}` 解码错误 / `{bytes}` 解码正向 |
 | `enc / vex / evex / modrm（内联子表）` | — | `reg` `rm` | `modrm = { reg = <名\|整数>, rm = <名\|"[base]"> }` |
@@ -261,6 +270,24 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 | `[[override]]` | `key` `value` | — | 多文件组合：显式覆盖被包含文件里的键（点分路径 + 新值；由 loader 消费） |
 
 <!-- END: schema-keys -->
+
+### 帧展开契约
+
+`machine.frame.unwind` 声明函数入口的 CFA 和返回地址位置。
+`cfa_offset` 为入口 SP 到 CFA 的有符号字节距离；`return_offset` 存在时，
+返回地址位于 CFA 加该偏移的内存，缺省时仍在 `return_register` 指定的 DWARF 列中。
+`return_bytes` 是返回地址寄存器的字节宽度，与宿主指针宽度无关。
+
+`registers.<类>.columns` 用 `{ 寄存器名 = 列号 }` 声明 DWARF 列号，
+不按物理编码或组顺序推算；`register_bytes` 为完整 DWARF 列的字节宽度。
+相同物理寄存器的窄、宽视图可映射到同一列，生成器检查身份、宽度及列冲突。
+不需要恢复的寄存器（例如常量零值）可以不声明列；SP/FP 必须声明，名字别名按身份解析。
+后端随帧指令发射记录栈变化、保存和恢复，不需要公共层按 ISA 名称注册扫描器。
+未声明此节时不生成 CFI；声明后遇到缺失的保存视图映射会明确报错。
+
+当前 DWARF 输出只对完整保存的列生成内存恢复规则。部分保存的低位视图仍保留
+精确宽度与地址在函数产物中，但 DWARF 将该列标为 unavailable，避免读取相邻槽。
+这不影响 CFA 和返回地址恢复；部分向量列的调试展示能力仍待扩展。
 
 ## 快速开始
 
@@ -326,44 +353,108 @@ forge-isa-dsl = { path = "../../frontend/forge-isa-dsl" }
 ```rust
 // build.rs
 fn main() {
-    // 扫 src/ tests/ benches/ examples/ 里每一处 isa_from_file!，预生成到 $OUT_DIR，
-    // 并登记 cargo:rerun-if-changed（谱的全部来源文件 + 被扫描的源文件与目录）。
-    forge_isa_dsl::pregenerate_host().expect("ISA 预生成失败");
+    // 将 ISA 声明集中到独立文件；只跟踪声明和谱的全部 include 来源。
+    // 也可传入声明目录，新增 .rs 文件会自动触发预生成。
+    forge_isa_dsl::pregenerate_host(&["src/isa.rs"]).expect("ISA 预生成失败");
 }
 ```
 
 没接入时**编译期**就会明确报错（fail-closed，消息里给的是这两步），而不是悄悄让生成
 模块变空——空模块会让下游几十个文件报 "unresolved import"，更难查。
 
+`pregenerate_host` 的输入路径相对宿主包目录，可以混合文件与目录；目录递归收集
+`.rs` 并跟踪新增或删除的文件。调用点应放在这些输入中，普通代码通过 `mod` 或
+`include!` 引入。仓库测试使用 `tests/isa/declarations/`，每个测试仅引入自己的声明文件，
+不把全部夹具编入每个测试。宏参数和谱路径只声明一次，没有中央架构名单。
+不要将整个测试目录作为输入：Cargo 会把构建脚本失效传播给库和依赖它的包。
+生成内容相同时保留原文件，内容变化时原子替换；生成物仍只由 build script 写入，
+rust-analyzer 首次分析前就能加载。声明语法、参数或输入路径错误会在构建阶段报错。
+
 **库内发行后端（v28 M2）**：`crates/backend/forge-codegen` 不再手写 `arch/*.rs`，而是由
 [`isa/manifest.toml`](../../isa/manifest.toml) 驱动：每条 `[[isa]]` 给出
-`name`/`module`/`spec`（可选 `parts`、`targets`、`alloc_shim`），`build.rs` 预生成后写
+`name`/`module`/`spec`（可选 `parts`、`targets`、`alloc_shim`、`host_abi`、`runtime`），`build.rs` 预生成后写
 `$OUT_DIR/arch_registry.rs`（模块 + 目标前缀表 + `ensure_all` + alloc shim 表）与
-`$OUT_DIR/backend_hooks.rs`（管线工厂 + 调用点钩子）。新增 ISA 只加谱 + 一条 manifest，
-不改 `arch/mod.rs`、`pipeline_hooks.rs`、`compile.rs`。
+`$OUT_DIR/host_abi.rs`（宿主 ABI 参照工厂）。新增 ISA 只加谱 + 一条 manifest，
+不改 `arch/mod.rs`、编译器适配器、`compile.rs` 或 JIT 核心；无需二次管线注册。
+
+`host_abi` 的每项声明 `when`（Rust cfg 条件，不含外层 `cfg(...)`）与 `convention`。
+可选 `rules`／`bindings` 是相对 workspace 根的 TOML 路径列表，在独立内置 ABI 数据上依序加载；
+新增约定不需要修改内置约定表。条件由 rustc 的构建目标求值，可以声明 32 位、其他位宽、
+端序或 ABI 环境；同一 ISA 同时命中多项会拒绝创建参照，不按声明顺序选择。
+`HostAbi` 使用后端注册名，不要求与 Rust `target_arch` 相同。参照由
+`TargetMachine::host_abi` 直接提供，装载器无需查另一份全局注册表。
+外部 DSL 后端用宏参数 `host_abi = "crate::platform::reference"` 接线自己的工厂；
+工厂签名为 `fn() -> Option<Arc<forge_isa_runtime::machine::host::HostAbi>>`，
+路径相对生成模块解析，推荐使用 `crate::` 绝对路径。手写后端直接实现机器方法。
+规则与 planner 必须独立于待验证的编译请求，构造机器时不应递归调用自己的参照工厂。
+没有宿主声明仍可交叉编译、检查签名，但不授予本机调用能力。
+
+默认 ABI 环境由 `TargetMachine::default_abi_target` 独立提供，签名为
+`fn(&self) -> Option<forge_ir::TargetTriple>`；请求捕获一次，显式输入目标优先。
+发行生成器复用 host_abi 的 cfg 条件，命中时返回运行库构建目标，不创建宿主 planner。
+外部 DSL 后端使用 `default_abi_target = "crate::platform::compile_target"`，工厂为
+`fn() -> Option<forge_ir::TargetTriple>`；没有宿主执行能力也可提供此工厂。
+默认环境仅作用于抽象 ABI 名称解析，产物仍保留输入的 None；返回 None 则保留唯一别名语义。
+完整目标仍须有绑定中的 forge-ir 映射，未知环境不得回退；自定义精确约定绑定优先。
+
+每项 host_abi 的可选 `features` 指向相对 workspace 根的 Rust 探测文件；文件提供
+`pub(super) fn detect() -> forge_isa_runtime::TargetFeatures`，只在该项 cfg 命中时编译。
+缺省为空集，仅承认基线。探测须包含当前进程所需的 OS 状态支持，不得复制请求选项。
+外部工厂调用 HostAbi::new 时同样显式提供独立能力集合；扩展名称与隐含关系由后端定义，
+核心不增加特性名单。JIT 产物保留请求扩展作为保守执行前提，装载前检查事务内所有函数。
+HostAbi::new 还必须接收 HostEnvironment；`native()` 接受运行库精确构建目标或未声明环境的 IR，
+其余目标需后端策略明确接纳。该参照从 Cargo TARGET 捕获，不受构建机 HOST 或运行时环境变量影响。
+每项 host_abi 可用 `environment` 指定相对 workspace 根的 Rust 文件，提供
+`pub(super) fn environment() -> forge_isa_runtime::machine::host::HostEnvironment`；只在该 cfg 命中时编译。
+文件可使用 `HostEnvironment::new` 捕获后端自有的稳定规则，支持别名或环境版本，不增加公共 ISA 名单。
+省略此文件采用 native 策略；支持环境不替代实际 ABI、布局和 CPU 扩展检查。
+
+栈探测由 `[machine.frame.stack_probe]` 声明：`threshold` 为无需探测的最大下降字节数，
+`setup` 物化参数；`inline` 与嵌套 `call` 表二选一。内联程序可使用具名标签、分支、
+只读内存指令和纯寄存器指令，不能写 SP 或调用；寄存器读取只承认 setup 初始化的值
+和入口 SP。模板按汇编文本顺序绑定，编码槽的 `#0/#1` 重排不改变书写顺序。
+入口活值按完整物理区间保存，临时保存须落在未探测预算内，完整深度包含外置保存和前缀。
+x86 使用内联逐页读取并精确触及最终 SP，JIT 和对象输出共用同一序列，不需要平台探测符号。
+内联与辅助调用的划分参考 [Cranelift v30.0.0 的 x64 栈探测实现](https://github.com/bytecodealliance/wasmtime/blob/v30.0.0/cranelift/codegen/src/isa/x64/abi.rs)；
+这里的寄存器保存和 SP 契约由 ISA 声明决定，不沿用上游的固定寄存器假设。
+辅助调用在 `[machine.frame.stack_probe.call]` 显式声明符号、指令、输入、破坏寄存器及
+调用前 SP 同余条件；它是后端专用协议，其运行时对象交付由提供者负责。
+
+可选 `runtime` 为相对 workspace 根的 Rust 实现文件，由生成器放进该后端的 `runtime` 模块。
+文件提供 `fn symbols() -> Option<Arc<forge_isa_runtime::machine::runtime_symbols::RuntimeSymbols>>`；
+实现自行根据构建平台选择可用地址，不支持的平台返回 None。它与 `host_abi` 独立，可提供
+数据或专用调用协议的汇编入口；地址和依赖库／映射由不可变符号表一起保活。
+外部 DSL 后端用 `runtime_symbols = "crate::platform::symbols"` 直接接线同签名工厂，
+无需进入发行 manifest 或另设全局注册表；手写后端直接实现 `TargetMachine::runtime_symbols`。
+工厂路径按生成模块解析，推荐 `crate::` 绝对路径。运行时符号表只校验结构，不推导执行权限。
 
 **v19 V1b 起没有 `krate`**：生成物只依赖运行时 crate——`crate::…` 一律改写为
 `forge_isa_runtime::…`、`forge_ir::…` 改写为 `forge_isa_runtime::ir::…`。因此承载谱的
 crate 只需要依赖 `forge-isa-runtime`（+ build script 预生成），**不必**是 forge-codegen；
-`parts` 含 `tm` 时宿主还要在启动时注册编译管线（见下）。运行面清单见
+`parts` 含 `tm` 时可直接把机器交给编译请求；发行目录仅提供发现入口。运行面清单见
 「生成代码依赖的运行面」一节。
 
 **生成物文件的三条性质**（改生成管线前先看 `forge-isa-dsl/src/gen_file.rs` 模块头）：
 
-1. 文件名 = **参数哈希**（谱路径 + `spec_tests`/`name`/`parts`），与内容无关——
+1. 文件名 = **参数哈希**（谱路径、`spec_tests`/`name`/`parts`/`params`/`host_abi`/
+   `default_abi_target`/`runtime_symbols`），与内容无关——
    同一调用点改谱后路径不变（RA/缓存才认得），同一份谱的不同变体落到**不同**文件；
 2. 文件里带 `#[allow(warnings, clippy::all)]`：以前生成物是宏展开结果、rustc/clippy 一律
    不 lint 它；改成文件后必须显式恢复（否则实测多出 223 条风格类警告，`-D warnings`
    门禁直接红）；
 3. 只有 build script 写它（单一写者），宏侧只读路径——两侧都写会互相覆盖并造成每轮重编。
 
-`isa_from_file!` 的完整参数表（v18 S7d 起四个）：
+`isa_from_file!` 的可选参数表：
 
 | 参数 | 缺省 | 作用 |
 | --- | --- | --- |
 | `spec_tests = <bool>` | `true` | 是否生成 `#[cfg(test)] mod __spec_tests`（见「生成期自测」） |
 | `name = "…"` | 文件 stem | 覆盖生成模块名（同一份谱展开多次时必须给，否则模块重名） |
 | `parts = ["encode", …]` | 四块全开 | 只生成选中的部件：`encode`/`decode`/`asm`/`tm`（见下） |
+| `params = { xlen = 32 }` | 空 | 选择谱声明的变体参数，参与生成物文件名哈希 |
+| `host_abi = "crate::platform::reference"` | 无 | 为机器接线独立宿主 ABI 工厂；要求 `tm` 部件，参与文件名哈希 |
+| `default_abi_target = "crate::platform::compile_target"` | 无 | 为机器接线默认 ABI 解析环境工厂；独立于执行参照，要求 `tm`，参与文件名哈希 |
+| `runtime_symbols = "crate::platform::symbols"` | 无 | 为机器接线带资源所有者的运行时符号工厂；要求 `tm` 部件，参与文件名哈希 |
 
 `parts` 用于**生成物减薄**：例如只要编解码器、不要 TargetMachine 集成层时写
 `parts = ["encode", "decode"]`——`Inst` 枚举、`Reg` 枚举、寄存器名表与内存支撑是
@@ -420,7 +511,7 @@ imm_prefix = "$"             # 可选：立即数前缀（x86 AT&T "$"、ARM "#"
 # 承载宽度（`[reg.gpr64]` = 64 位），"哪个类是主类"由 `[machine]` 的**组名指针**
 # 给出（见下），不再有第二处宽度声明。
 
-vector_tiers = [16, 32, 64]  # 向量类字节档位（升序；缺省 = x86 XMM/YMM/ZMM）
+vector_tiers = [16, 32, 64]  # 向量类字节档位（升序；缺省从显式向量视图派生）
 
 # ── 寄存器类指针（`[machine]`；值是 `[reg.*]` 的组名）──
 
@@ -436,7 +527,6 @@ value_fpr = "fpr64"          # 浮点值池；缺省 = fpr64 组（f64 值池宽
 [machine.stack]
 slot = 64                    # 栈槽单位**位**（= 8 字节；alloca/聚合/spill 槽对齐）；缺省 = 地址类宽度
 align = 128                  # 栈对齐**位**（= 16 字节）；缺省 = slot
-fp_save = 64                 # 帧指针保存槽**位**（= 8 字节）；缺省 = 地址类宽
 
 [reg.gpr64]                   # 寄存器组（组名的数字 = **位**宽：gpr64 = 64 位；fpr128 = 128 位）
 names = ["RAX", "RCX", "..."] # 显式名单；或 count + prefix 生成式声明
@@ -453,8 +543,19 @@ aliases = { a0 = 10, fp = 8 } # 别名表：`别名 = 组内下标`（可选）
 它们——分配器一旦用了 r16+，JIT 产物在没有 APX 的机器上就是**非法指令**（实测
 `STATUS_ILLEGAL_INSTRUCTION`）。于是 `[reg.gpr64]` 写 `names = [32 个]` +
 `alloc_count = 16`：EGPR **能编码**（`mov r16d, eax` 这类写法成立，语料里的 APX 行
-照编），但**不进分配池**。只对**主 GPR 组**（`[machine].gpr` 或最宽的 GPR 组）
-有意义；超过组大小报错。
+照编），但**不进分配池**。每组及其 `views` 共享本组的分配上限，
+超过组大小报错；仅供显式编码的组使用 `alloc_count = 0`。
+完整 ABI 名称目录独立保留全部声明组的视图与编码号，未进入分配池不等于名称不存在。
+
+`views = ["gpr8", "gpr16"]` 声明无独立汇编名的值视图，其编码号和资源位置来自本组。
+值类不能被多个来源重复声明；移除按主整数／浮点文件自动制造窄类和向量类的旧规则。
+每个值类仍只能有一个编码组来源；多个相同类别与宽度的具名组尚需后续模型重构。
+
+`storage = { file = "data", index = 0, offset = 8, write = [8, 24] }` 指定物理存储。
+`file` 是目标自定义的不透明名字，`index` 随组内序号递增，与 `base_index` 编码号独立；
+`offset` 为值最低有效位的位置，`write` 为写入影响的半开位区间，必须覆盖值区间及本组
+全部 `views`。未写 `storage` 的组具有独立文件；未写 `write` 时仅写各视图自己的值区间。
+分配器、ABI 破坏集、保存槽和 CFI 使用此拓扑，类别本身不决定共享存储。
 
 **别名（`aliases`，v20 V9）**：真实汇编写法里的 ABI 名（riscv 的 `a0`/`s0`/`fp`…）与
 我们反汇编输出的规范名（`x10`）是**两件事**——别名表就是这件事的唯一位置：
@@ -515,7 +616,8 @@ default_opsize = 32     # 可选：无显式 opsize 语义的 form 在 decode �
   `fixed` = 短于字长 → `Err(len)`；`mixed` = 短于**最短**字长 → `Err(len)`，
   否则 `0`（完整长度但无匹配 = 非法字节流，不是截断）。
 - **label/global fixup 宽度**：`fixed`/`mixed` = **该指令**字长；
-  `prefix_scan` 恒 4（x86 rel32）。位段重排仍由该 ISA 的 `RelocPatcher` 负责。
+  `prefix_scan` = 声明的立即数字节数。RelocPatcher 只编码共享运行时算出的值，
+  位段、缩放和端序来自谱面，addend 只计算一次。绝对局部标签延迟到最终布局解析。
 - **省略整个 `[encoding]`** = 缺省 `kind = "fixed"` 且不给 `bits` 的骨架文档：
   解析与校验通过，生成期在 `inst_bytes()` 处报"bits 缺失"——省略整段
   **不会**被静默当成定宽 32。此时逐指令 `width` 也不能替代 `bits`（报错）。
@@ -525,8 +627,8 @@ default_opsize = 32     # 可选：无显式 opsize 语义的 form 在 decode �
 
 ## 宽度元数据（去「宽度写死」）
 
-寄存器类/宽度**全部**从元数据派生；生成期与宿主流水线里不存留任何 x86 的
-8 字节缺省（2026-09-12 重构）。这使「1 字节寄存器」这类非常规 ISA 可用；
+寄存器分配类、物理存储和别名从后端声明派生，窄架构使用同一契约。
+部分旧值池访问器仍有默认类，不能据此推断物理寄存器存在。历史问题包括：
 历史实现在这种 ISA 上会"生成成功但语义错误"——主 GPR 组锚定
 `GPR(64).or(GPR(32))` 取不到组 ⇒ 名字表为空 ⇒ `sp`/`fp`/`scratch`/`callee_saved`
 与物理 clobber **静默丢弃**，或落回 `from_index(0, GPR64)` 构造一个该 ISA
@@ -542,19 +644,18 @@ default_opsize = 32     # 可选：无显式 opsize 语义的 form 在 decode �
 | `[machine].fpr` | 组名 | 128 位组优先，其次最宽 | 主 FPR 类（ABI/SSE 占位基准） |
 | `[machine].addr` | 组名 | `gpr` | 地址类：MemRef base/index、`lea`、sp/fp、帧地址 |
 | `[machine].value_gpr` | 组名 | `gpr` | 宿主整数值池（值 XReg / 零值 / 临时 vreg） |
-| `[machine].value_fpr` | 组名 | `fpr64` 组（f64 值池；**不按最宽 FPR 组推导**） | 宿主浮点值池 |
+| `[machine].value_fpr` | 组名或 views 类名 | 主 FPR 类 | 宿主浮点值池；独立于编码组宽度 |
 | `[machine.stack].slot` | **位**（解析期 ÷8） | 地址类的**位**宽 | ABI 栈槽单位、alloca/聚合拆分、spill 槽对齐 |
 | `[machine.stack].align` | **位**（解析期 ÷8） | `slot` | 栈对齐（prologue 帧分配对齐；x86 = 128 位 = 16 字节） |
-| `[machine.stack].fp_save` | **位**（解析期 ÷8） | 地址类的位宽 | `RegInfo::frame_pointer_overhead()` |
-| `[meta].vector_tiers` | 字节（升序） | `[16, 32, 64]` | 向量类档位（`reg_class_for` 取最小 ≥ 请求值） |
+| `[meta].vector_tiers` | 字节（升序） | 声明的向量组及 views | 向量类档位（`reg_class_for` 取最小 ≥ 请求值） |
 | `[encoding].default_opsize` | **位** | 无（decode 初始化 4 字节 = 32 位） | 生成代码里 `__opsize`（**字节**）的缺省；1 字节寄存器 ISA 写 `8` |
-| `[machine.frame].fp_push_bytes` | 字节 | 地址类的字节宽 | prologue 在帧指针上方 push 的字节数 |
+| `[machine.frame].saved` | 物理寄存器名列表 | 空 | 序言固定保存义务，按栈顶向下排列；槽容量、对齐由物理视图与模板计算 |
 | `[machine].byref_bytes` | 字节 | — | 向量 by-value 阈值（超过则 by-ref 传参），同时是收参侧 by-value 判定 |
 
 **组名就是宽度**（v21 W1）：`[reg.gpr64]` = 64 位、`[reg.fpr128]` = 128 位、
 `[reg.kreg64]` = 64 位掩码；`RegClass` 的 payload 也统一为**位**，字节口径一律由
-`bytes()` 派生。`[machine]` 的五个指针键只指"哪一组"，不重复写宽度；指向未声明组
-或非法组名 ⇒ `validate` 报错点名该键（如 `[machine].addr = "gpr16"` 要求存在 `[reg.gpr16]`）。
+`bytes()` 派生。`[machine]` 的组选择键不重复写宽度；`value_fpr` 还可引用显式
+`views` 类。指向未声明来源或非法类名会在校验时点名。
 `vector_tiers` 必须严格升序且非 0。
 
 ### 指令字宽（`[encoding].bits` / 逐指令 `width`，**无白名单/上限**）
@@ -589,11 +690,11 @@ default_opsize = 32     # 可选：无显式 opsize 语义的 form 在 decode �
 
 - 生成模块常量：`__DEFAULT_GPR_CLASS` / `__DEFAULT_FPR_CLASS` / `__ADDR_CLASS` /
   `__VALUE_GPR_CLASS` / `__VALUE_FPR_CLASS` / `__SLOT_BYTES` /
-  `__FP_OVERHEAD_BYTES` / `__VECTOR_TIERS`（生成期代码用它们，不写类字面量）。
+  `__VECTOR_TIERS`（生成期代码用它们，不写类字面量）。
 - 宿主 `TargetRegInfo`：`default_gpr_class` / `default_fpr_class` /
   `addr_class` / `value_gpr_class` / `value_fpr_class` / `slot_bytes` /
   `vector_tiers` / `class_for_type`。DSL 生成的 `RegInfo` 全部覆写；
-  trait 缺省 = 历史 x86 值（`GPR64`/`FPR64`/8/`[16,32,64]`）。
+  向量档位缺省为空，不从浮点组存在性推断向量能力；旧标量默认类接口仍待收敛。
 
 ### fail-closed 契约
 
@@ -602,6 +703,9 @@ default_opsize = 32     # 可选：无显式 opsize 语义的 form 在 decode �
    `[machine.spill.*].base`、`[inst.<名字>].implicit_regs` 里的物理名必须能在某个
    已声明 `[reg.*]` 组内解析——否则生成期报错（历史实现 `filter_map` 静默丢弃：
    scratch/callee_saved 缺失 ⇒ regalloc 会分配被占用寄存器）。
+   scratch 从全部寄存器组解析为 `PReg { num, class }`，各文件分别声明；
+   整数、浮点和向量只可借用同文件的别名视图，没有对应 scratch 时明确拒绝。
+   不会用某个 GPR 的编号自动保留或覆写同号 FPR，整数收参也不依赖列表首项。
 2. **帧寄存器**：声明了 `[machine.frame]` 却没有可解析的 `sp`（或 `fp`）→ 报错；
    完全未声明的纯寄存器夹具保留"索引 0 占位"（类 = 主 GPR 类，
    不再是 x86 的 `GPR64`）。
@@ -610,9 +714,9 @@ default_opsize = 32     # 可选：无显式 opsize 语义的 form 在 decode �
 4. **值池门**：函数里出现的每个值类型都必须被 `class_for_type` 承载，否则
    **编译期** `Unsupported`（点名类型与值池宽度）。判据 = **值池宽度 + 寄存器
    文件存在性**：整数族要求类宽 ≤ `value_gpr_width`（1 字节 ISA 上写 `i64`/
-   指针即被拒）；浮点/向量族额外要求 ISA **声明了浮点寄存器组**（无 `[reg.fpr*]`
-   的 ISA 上 `f32`/`f64`/`v128`… 一律被拒——它们没有可编码的寄存器文件），
-   向量再按 `vector_tiers` 夹到档位。**`[machine.classes]` 显式条目优先于以上全部规则**
+   指针即被拒）；浮点要求声明浮点值池；向量独立按声明的 `vector_tiers` 选择
+   最小足够档位，超过最大档位拒绝。向量文件不要求存在浮点文件。
+   **`[machine.classes]` 显式条目优先于以上全部规则**
    （软浮点 / 非常规宽度 / 1 字节地址都靠它）。被 DCE 墓碑化的值
    （`TypeId::VOID`，不承载寄存器）跳过。**不**按 8 字节池生成不存在的类。
 5. **向量 by-value/by-ref**：超过 `[machine].byref_bytes` 的
@@ -642,7 +746,7 @@ i64 = "unsupported" # 显式拒绝（等价于通用门拒绝，但写出来更�
 ### 最小示例
 
 `crates/backend/forge-codegen/tests/isa/demo8.toml`（**唯一 `[reg.gpr8]` 组**，`addr_width`/
-`value_gpr_width` = 1、`[machine.stack] slot/align/fp_save` = 8 位、`[encoding] default_opsize = 8`）是这条路径的
+`value_gpr_width` = 1、`[machine.stack] slot/align` = 8 位、`[encoding] default_opsize = 8`）是这条路径的
 回归夹具：`tests/demo8_tests.rs` 断言元数据派生（`GPR(8)`、1 字节槽、
 sp/fp/scratch 名字解析成功、`allocatable = A0..A3`）、值池门（`i8` 可承载；
 `i16/i32/i64/ptr` 与 `f32/f64/v64/v128/v256` 全部 `None`）、编码布局、
@@ -652,11 +756,8 @@ O1 开启后（含墓碑值）仍可编译、`i64` 的编译期拒绝。
 
 > 指令字宽是**另一条轴**，且**没有白名单/上限**——见下节「指令字宽」。
 >
-> **残余（有意保留）**：`wide_vec_*`/
-> `frame_rbp_addr`（宽向量 by-ref/sret）这几条路径的**指令角色**目前只有 x86
-> 声明；它们的内存基址已改为从 `[machine.frame].fp` 派生（不再写死 `Reg::RBP`），
-> 但 lowering 侧同角色路径仍假定 x86 的 fp/sp 形态——非 x86 ISA 声明这些角色
-> 会得到生成期/生成模块编译错误（fail-loud），而非静默错码。
+> 间接 ABI 对象与结果缓冲已统一使用普通 IR 地址和访存；旧 `frame_addr` 角色、
+> 向量临时槽和 byref/sret 专用发射路径已删除。新后端无需另行声明这些能力标签。
 
 ## `[conventions]` — ISA 约定
 
@@ -664,8 +765,8 @@ O1 开启后（含墓碑值）仍可编译、`i64` 的编译期拒绝。
 
 ```toml
 # v21 W2：字段**就地声明在 form 里**（`[form.<名字>].fields`），不再有 [conventions.bitfields]
-#   "u5[11:7]:rd"                          连续位域（值低位对齐词低位）
-#   "i13[12:1 -> 31,30:25,11:8,7]:imm_b"     散射（值位段 -> 词位块，按值低位→高位）
+#   "rd[11:7]"                          连续位域（值低位对齐词低位）
+#   "imm_b:i13[12:1->31,30:25,11:8,7]"     散射（值位段 -> 词位块，按值低位→高位）
 
 [conventions.modrm]            # 表存在即启用 ModRM 语义
 reg_field = "modrm_reg"        # （定宽 ISA；变长 x86 直接用 ModRM 字节）
@@ -680,7 +781,7 @@ e   = { code = 4, ir = "eq" }
 z   = { code = 4 }
 eq  = 4                        # 简写 = { code = 4 }，且 ir 取键名（键名恰是 IR 条件名时）
 
-[conventions.prefix_scan]      # 可选：变长解码前缀扫描表（缺省 = x86 扫描集）
+# 可选：变长前缀扫描表；未声明表示空表
 [[conventions.prefix_scan]]
 byte = 0x66
 effects = ["opsize16"]
@@ -697,22 +798,29 @@ templates = ["[{base}+{index}*{scale}+{disp}]"]  # 第 0 条 = 渲染形态
 **解码器看到它就把 base/index 建成覆盖宽度的地址类**（`[eax]` 与 `[rax]` 是不同地址，
 不能都建成 64 位）。一个 ISA 只支持一个覆盖宽度（声明两个不同宽度报错），且覆盖宽度
 必须指向本谱已声明的寄存器组。内存 base/index 必须是**地址类**寄存器（`gpr64` 或覆盖类）：
-`[al]`、`[xmm0]` 解析失败。缺省扫描集**不含**这条效果——它是谱自己声明的数据。
+`[al]`、`[xmm0]` 不能编码。覆盖能力是谱自己声明的数据，没有内置扫描集。
 
 **效果清单**（`effects` 里的名字；取值域的唯一来源是 `dsl/model.rs::PrefixEffect` 枚举，
 schema/诊断/生成器共用它，不另抄名单）：
 
 | 效果 | 含义 |
 | --- | --- |
-| `opsize16` | 操作数尺寸前缀（x86 `0x66`）：`__opsize` 置 16 位 |
-| `lock` | LOCK（x86 `0xF0`） |
-| `repe` / `repne` | REP/REPE（`0xF3`）/ REPNE（`0xF2`） |
+| `opsize<位宽>` | 操作数尺寸覆盖，位宽是 8 的正整数倍；如 `opsize16`、`opsize24`。发射字节从声明查得 |
+| `marker` | 指令选择标记，具体含义由各指令的前缀与语义表达。x86 的 LOCK/REP 使用此效果 |
 | `addr<位宽>` | 地址尺寸覆盖（x86 `0x67`）：地址换成该位宽 —— `addr32`/`addr16` 是**同一支效果的两个参数**（8 的正整数倍；位宽要有对应的 GPR 组） |
-| `rex` | REX（`0x40..0x4F`）：3 位扩展 + W |
+| `rex` | 对齐的 16 字节范围，低四位为 W/R/X/B；如 x86 的 `0x40..=0x4F`。高四位来自声明 |
 | `rex2` | APX 的 REX2（`0xD5` + 1 字节 payload）：**吃两个字节**，5 位寄存器字段（R4/X4/B4）+ `M0` 映射位（**取代 `0F` 字节**） |
 
-**REX2 什么时候发**（x86，v20 A7）：编码器看到任一 GPR 字段的索引 ≥ 16（= 谱里那个 GPR
-组超过 16 项，也就是 APX 的 EGPR）就改发 REX2，第 4 位进 payload 的 R4/X4/B4；`M0` 由
+2026-11-08：删除 `lock`／`repe`／`repne` 效果名，不提供兼容别名。前缀扫描、发射和
+候选匹配共用声明，核心不再按 66/F0/F2/F3/D5 匹配字节。`prefix = "0"` 排除选择标记
+及尺寸前缀，地址覆盖和寄存器扩展独立；未进扫描表的显式前缀按实际顺序逐字节匹配。
+ModRM、opcode_reg、VEX/EVEX 都遵循相同前缀匹配。截断的多字节前缀不会消费缺失载荷，
+`decode_partial` 的偏移不超过输入长度。范围 `a..b` 是半开区间，`a..=b` 是闭区间；
+条目不允许字节重叠、重复效果、多个状态修改效果或同一效果有歧义发射字节。
+这仍是 REX/VEX 等格式协议的声明化，并不表示任意寄存器扩展位布局已支持。
+
+**REX2 什么时候发**：编码器看到任一 GPR 字段的编码值 ≥ 16 就改发声明的 REX2 字节，
+未声明而实际需要时拒绝编码；物理编号与条目数不决定扩展位。第 4 位进 payload 的 R4/X4/B4；`M0` 由
 指令的映射决定（`escape = [0x0F]` ⇒ 1，否则 0），因此**走 REX2 时不再发 `0F` 字节**。
 解码侧对称：`M0=1` 时解码入口先补一个**虚拟 `0F`** 再走原来的派发树（返回的消费长度
 减掉那一字节）——整棵派发树不用为 REX2 写第二份。两条 fail-closed：① **VEX/EVEX 与
@@ -772,7 +880,9 @@ asm = "csel {dst:r64:out}, {src:r64}, {src2:r64}, {cc:cond4}"   # cond4 槽 kind
 # 2) 条件在**助记符里**（A64 `b.eq`）：条件码做成固定字段，助记符用行键插值
 
 [family.BCOND]
-body = { form = "BCF", opcode = 0x54, asm = "b.{cname} {target:off19}" }
+form = "BCF"
+opcode = 0x54
+asm = "b.${cname} {target:off19}"
 rows = [
   { inst = "B_EQ", cname = "eq", match = { bcond = 0 } },   # bcond = [3:0] 的固定位域
   { inst = "B_HS", cname = "hs", match = { bcond = 2 } },   # 同码别名各给一行
@@ -881,8 +991,8 @@ size_words = ["byte ptr", "word ptr", "dword ptr", "qword ptr", "xmmword ptr"]
 ├─ 编码形状与已有 form 相同？── 是 ─→ 只写 form + opcode + match（位域定值）+ asm
 │                                    （同一形状还有别的指令 ⇒ 用 [family.<名>] 一次写掉，别手抄）
 ├─ 形状不同 ─→ 就地写那两三个编码键（modrm/rex/vex/evex/prefix/opsize…），或新开 [form.<名>]
-├─ 操作数：写进 asm 内联声明 —— {名字:槽[:角色]} 声明、{@字段:槽} 绑定、{@[字段]:槽} 内存形态
-│   └─ 出现序 ≠ 编码序（顺序敏感）⇒ 暂用 ops 键声明（显式 #序号 仍在定稿）
+├─ 操作数：写进 asm 内联声明 —— {名字:槽[:角色][@字段][#序号]}
+│   └─ 出现序 ≠ 编码序（顺序敏感）⇒ 在每个操作数声明中显式写 #序号
 ├─ 搬运指令 ⇒ 另写 data_width（位）：方向 / 寄存器族 / 立即数 / 内存全由操作数结构派生
 ├─ 想在反汇编注释里说明 ⇒ doc（form/family 的 doc 会被继承）
 └─ 语义标签 ⇒ effect（Pure/Branch…）、roles（调用约定查表用）
@@ -895,37 +1005,61 @@ size_words = ["byte ptr", "word ptr", "dword ptr", "qword ptr", "xmmword ptr"]
 （字段就地声明在 form 里）、v14 的位置引用 `"s0"`（已删，改用操作数名 / `"out"` / `"auto"`）、
 `[abi]` 段（已整节删除）。
 
+## 紧凑字段声明
+
+字段由名称、可选的 `:类型`、成对的 `[位区间]` 和可选的 `=默认值` 组成。
+方括号明确标出编码布局的起止；普通无符号字段的位宽从区间推导，不必重复写 `uN`。
+
+```toml
+[form.R]
+fields = ["opcode[6:0]", "rd[11:7]", "rs1[19:15]", "rs2[24:20]", "funct3[14:12]", "funct7[31:25]"]
+```
+
+| 写法 | 含义 |
+| --- | --- |
+| `opcode[6:0]` | 7 位无符号字段；区间两端均包含 |
+| `rd:gpr64[11:7]` | 显式寄存器类型；需要联合类型时写 `rd:gpr64\|gpr32[11:7]` |
+| `imm:i12[31:20]` | 显式有符号类型 |
+| `imm:i13[12:1->11:8,30:25,7,31]` | 值位 1..12 依次放入右侧位块；按值的低位到高位排列 |
+| `w[3]=1` | 段内默认值，例如固定 REX.W |
+
+连续字段将值的最低位放到区间最低位。散射字段中，箭头左侧是**值位区间**，
+右侧是**指令位块**；两边位数必须相等，各指令位块不能重叠。
+类型省略时推导的是实际编码位数，值的低位空缺仍由箭头左侧表达。
+
+固定指令字的常量约束写在 `opcode` / `match` 中；字段的 `=默认值` 不替代
+`match`，也不自动增加解码约束。form/指令的字段需要名字，`_` 只供支持匿名字段的内部消费方使用。
+旧的 `类型[位区间]:名字` 写法已删除，可用 `forge-isa migrate` 转换。
+
 ## 操作数声明写进 `asm`（v22）
 
-v22 起，操作数**就地声明在 `asm` 模板里**；`ops`/`bind` 两个旧键**已删除**（写了报未知键，
-诊断里附"你是不是想写 X"的建议）：
+操作数统一写成 `{名字:槽[:角色][@字段][#序号]}`，槽类型、读写角色和绑定目标只声明一次。
+同一指令的其它汇编模板可用 `{名字}` 引用已声明的操作数；每个操作数在单个模板内
+最多出现一次。`ops` / `bind` 已从 TOML 作者面删除。
 
 ```toml
 [inst.MOV64_RR]
 form = "RR"
 opcode = 0x89
-asm = "{@[rm]:gprx}{dst:gprx:out}, {@reg:gprx}{src:gprx}"
+asm = "mov {dst:gprx:out@rm}, {src:gprx@reg}"
 ```
 
-占位符三种形态：
-
-| 形态 | 含义 |
+| 写法 | 含义 |
 | --- | --- |
-| `{名字:槽[:角色]}` | 声明操作数：`名字` = 生成的 `Inst` 字段名、`槽` = `[operand.<名>]`、角色缺省 `in` |
-| `{@字段:槽[:角色]}` | **绑定**：把紧随其后的那个操作数绑到 `字段`；自身不打印 |
-| `{@[字段]:槽[:角色]}` | 同上，但该操作数按**内存形态（MemRef）**走（等价显式绑定到字段的**内存**写法） |
+| `{src:gpr}` | 输入操作数；`in` 可省略 |
+| `{dst:gpr:out@rd}` | 输出操作数，绑定到 `rd` |
+| `{dst:gpr:inout@rm}` | 同时读取和写入 |
+| `{mem:mem@rm}` | 内存槽自动使用内存形态 |
+| `{base:gpr@[rm]}` | 寄存器作为内存地址，显式标记地址形态 |
+| `{src:gpr@rs1#1}` | 编码顺序为 1；序号放在声明末尾 |
 
-规则：
-
-- 操作数声明的**出现序 = 编码序**（与旧 `ops` 数组序同义）；一条指令的多个 `asm` 模板是同一声明表的**子序列**。
-- 打印序 ≠ 编码序时用 `{名字:槽#序号}` **显式钉编码序**（一条指令里**全标或全不标**；发行谱里
-  x86 的内存形态族就是这么写的）。
-- 绑定占位符的 `槽`/角色必须与它绑定的操作数**一致**——不一致即编译期报错：这条把"哪个参数进哪个字段"
-  从"同名 → 位置回退"的隐式链，变成可查的显式事实。
-- 字段名取值域 = 该指令生效的字段（`form.fields` 的名字 + modrm/VEX 位置名 `reg`/`rm`/`vvvv` 等）；
-  未声明的字段名报错，不静默回退。
-- 旧写法（`ops` + `bind` + `{名字}` 引用）**已删除**；迁移器 `spec_migrate`（`forge-isa migrate`）
-  能把旧谱一键迁成内联写法，等价性由"迁移前后展开逐字节相同"守住（`tests/spec_migrate.rs`）。
+- 默认按声明出现顺序编码。打印顺序与编码顺序不同时，一条模板中的声明全部写 `#序号`，
+  序号必须覆盖 `0..操作数个数-1`，不能重复、缺失或溢出。
+- 定宽字段按显式 `@字段` → 同名 → 声明位置绑定；显式目标不存在时报错。
+- 变长/分段编码按字段名绑定，一个编码字段不能同时绑定两个不同操作数；
+  内存形态由槽类型推导，寄存器地址才需要 `@[字段]`。
+- 多个汇编模板共享操作数声明，同名操作数的槽、角色、绑定和编码顺序必须一致。
+- 独立的 `{@字段:槽}{名字:槽}` 写法已删除，迁移器会将它合并到同一个声明中。
 
 ### lowering 占位符（v28 M1：数据化表达式）
 
@@ -942,11 +1076,28 @@ expr = "~iconst & 0xFFFF"
 
 表达式语法：整数字面量（十进制/`0x`）、括号、一元 `- ~`、二元
 `+ - * / & | ^ << >>`；引用固定**原语源**（`out/out2/g/f/off/alloca/global/iconst/
-fconst/imm0/cc/cc_inv/cond/ret/ret_src/retf/retf_src/retN/retN_src/sret/true/false/
+fconst/imm0/cc/cc_inv/cond/true/false/
 target`）或其它定义；也可调用固定**原语函数**：`bits(v,shift,width)`、
-`sext(v,width)`、`zext(v,width)`、`round(v,shift)`、`sat_sub(a,b)`、`shufps(offset)`、
-`vconst_raw64()`、`vconst_raw_half(hi)`、`vconst_half(half,hi)`、`vconst_elem_bits()`、
-`mem(base)`。
+`sext(v,width)`、`zext(v,width)`、`round(v,shift)`、`sat_sub(a,b)`、
+`vconst_bytes(offset, bytes)`、
+`mem(base)`、`scalar_bits(value)`。后者读取 `out` 或 `arg(N)` 的标量类型位宽，
+指针按所属地址空间的目标布局取宽度；不使用物理寄存器容量或宿主位宽。
+例如 `64 - scalar_bits(arg(0))` 可表达 A64/RV64 扩展时的移位量，
+`32 - scalar_bits(out)` 可表达 32 位机器上的结果截断；容量常量由该 ISA 声明。
+参数不是寄存器表达式时生成失败，执行 lowering 时缺失标量类型则报告内部错误。
+
+`symbol("名字")` 和 `runtime("名字")` 注册同一函数的符号占位，分别保留普通命名
+身份和产物所属运行时身份；不会覆盖当前 `global` 地址上下文。名称由目标声明，
+字符串支持 Rust 字面量转义，空名称及 NUL 拒绝；字符串不能单独作为立即数使用。
+例如 `TLS_CALL RDI, RAX, {runtime("__tls_get_addr")}` 同时引用 TLS 对象和解析器。
+纯结构段没有 ModRM 时，语义寄存器槽必须用 `registers` 声明单一物理身份，
+该身份不占编码字段，仍参与数据依赖与破坏分析；编码器拒绝表外寄存器。
+
+`vconst_bytes` 的 offset 为非负常量字节偏移，bytes 为 1..=8；单片上限来自
+表达式立即数容器，向量总宽度及片段数量不受此限制。结果按常量池端序解释，
+不依赖元素类型；缺失常量、非向量句柄、片段越界均拒绝。
+旧 vconst_half／vconst_raw_half／vconst_raw64／vconst_elem_bits 函数已删除，
+旧交错拼装规则须迁移到显式片段与对应指令，不能继续套用默认元素宽度。
 
 规则与失败模式：
 
@@ -955,7 +1106,7 @@ target`）或其它定义；也可调用固定**原语函数**：`bits(v,shift,w
   不会回退成字面量 0。
 - 旧 66 个名字（`{off_f*}`、`{iconst_*}`、`{fconst_*}`、`{vconst_*}`、`{shufps_*}` 等）
   已由 `crates/frontend/forge-isa-dsl/src/dsl/codegen/default_placeholders.toml`
-  以同一语法提供（数据，不是代码）；旧谱无需改动。
+  以同一语法提供（数据，不是代码）；向量别名现为连续字节，交错语义不兼容。
 
 ## `[operand.<名字>]` — 操作数声明
 
@@ -985,6 +1136,36 @@ bits = 26
 unit = 4                       # 源文本/Inst 字段是**字节**偏移（字段数的是 4 字节字）
 ```
 
+2026-11-08：`kind = "reg"` 可以声明完整的 `registers` 表，把寄存器身份与指令字段值分离：
+
+```toml
+[operand.address]
+kind = "reg"
+class = "gpr16"
+registers = { A = 0, Stack = 3 }
+
+[operand.value]
+kind = "reg"
+class = "gpr16"
+registers = { A = 0, Zero = 3 }
+```
+
+`A`、`Stack`、`Zero` 必须是 `reg` 中的名字或别名。表是完整准入集合：
+未列出的寄存器不能用于该槽，直接构造 `Inst` 也必须遵守；没有表时采用原寄存器编号。
+同一表不能重复身份；fixed／mixed 不能重复编码值，不同槽可以把不同身份映射到相同值。
+生成器检查每个使用点的字段容量，编码、解码及汇编匹配共用表；编码洞使该解码候选失败，
+继续尝试后续候选，不兜底为组内第一个寄存器。反汇编使用恢复后的真实身份。
+prefix_scan 按前缀决定的数据类别或地址类别反查，所以允许不同类别复用编码值；
+同类别内的编码仍须唯一。ModRM、opcode_reg、REX／REX2、VEX／EVEX 的扩展位与掩码
+统一消费映射值；字段容量不足在声明期报错，不能截断高位。
+prefix_scan 的 mem 槽也可声明 registers，用于 base 与 index；缺省地址类及覆盖类
+来自机器和前缀声明，基址与索引必须同类。SIB 无索引的保留编码不能用作实际索引，
+地址表未列出的身份与解码洞均拒绝。物理编号不决定强制位移或前缀选择。
+地址角色由编码字段确定，不参与数据操作数的同宽检查；汇编和派生测试样本
+使用相同角色，因此窄数据访问仍可使用目标的完整地址宽度。
+内存形式的立即数从完整 SIB／位移之后读取；截断输入只拒绝当前候选，不越界读取。
+旧 `zero`／`sp` 开关已删除，不提供兼容解释。ARM64 的 SP/ZR 语义由谱中各槽的表表达。
+
 **一个值摊到多个字段（`encode` + `fields`）**：有些操作数在编码里不是"一段连续的位"，
 而是被拆到几个不相邻的位域。声明 `encode` 方案 + 目标字段表后，槽的值 ↔ 那几个字段
 由 DSL 统一换算（编码/解码/反汇编/生成期自测同源），谱里不写第二遍：
@@ -1000,6 +1181,9 @@ fields = ["b40", "b5"]         # b40(5 位)[23:19] + b5(1 位)[31]——两段�
 
 - **`slice`**：第 i 段 = 值右移(前面各段的宽度之和)，长度 = 该位域的宽度；解码反向拼回。
   校验期要求**各字段宽度之和 == 槽的 `bits`**（切完不剩也不缺）；
+- **`reverse_unsigned`**：N 位无符号字段保存 `2ᴺ - x`，源值 `x` 必须在 `1..=2ᴺ`；
+  解码先拼回字段，再从 `2ᴺ` 中减去它。例如 A64 `shrn v0.8b, v1.8h, #8` 的三位字段为零，
+  但源立即数零非法。各分片总宽须等于 `bits`（1–62），不可与有符号、缩放或自定义值域混用；
 - **`logical_imm`**：**位掩码立即数**（ARM 系逻辑运算的立即数）——值必须是"一段连续 1 循环
   填充整个宽度"的位模式，编码成三分量 `N`(1 位) / `immr`(6 位) / `imms`(6 位)
   （`fields` 按这个顺序给三个位域，校验期钉死宽度 1/6/6；槽的 `bits` = 元素宽度 32 或 64）。
@@ -1009,6 +1193,21 @@ fields = ["b40", "b5"]         # b40(5 位)[23:19] + b5(1 位)[31]——两段�
   （写别的会被校验期拒绝）；
 - 方案由**谱按名字选择**、实现由 DSL 提供（与 `kind = "cond"`/`literal`/`unit` 同类）；
   只实现于定宽（含 `mixed`）编码/解码，变长（`prefix_scan`）ISA 写它会在校验期 fail-closed。
+
+**符号链接标记（`encode = "marker"`）**：操作数关联符号，不参与机器指令的数值编码。
+
+```toml
+[operand.symbol]
+kind = "imm"
+encode = "marker"
+symbol = { allow = true, require = true }
+```
+
+标记不声明 `bits`、`fields`、数值范围或变换，也不消耗 `operand_fields` 条目。
+指令必须用 `reloc` 将此槽绑定到重定位声明；实际发射必须提供符号身份，否则报错。
+纯字节解码返回零占位，真实符号保存在独立重定位目录；标记不会改变寄存器位。
+fixed／mixed 按所属指令的完整字长记录边界，支持任意字长与端序；prefix_scan 尚不支持。
+`tls_descriptor_call` 必须使用此形态；对象链接表的 `clear_bits = []` 保留调用指令。
 
 **命名位集合（`kind = "bits"`）**：有些操作数在文本里是**若干名字的拼接**——RISC-V
 `fence` 的 pred/succ 就是 `i`/`o`/`r`/`w` 的组合（`fence iorw, iorw`、`fence w, ir`）。表是**数据**，
@@ -1173,21 +1372,20 @@ escape = [0x0F]
 vex = { map = "field", pp = "field", w = "field", l = "field" }
 modrm = { reg = "dst", rm = "src2" }
 
-name = "R"                     # riscv R-type（定宽）
+[form.R]                       # RISC-V R 型（定宽）
 fields = [
-  "u7[6:0]:opcode",
-  "u5[11:7]:rd",
-  "u3[14:12]:funct3",
-  "u5[19:15]:rs1",
-  "u5[24:20]:rs2",
-  "u7[31:25]:funct7",
+  "opcode[6:0]",
+  "rd[11:7]",
+  "funct3[14:12]",
+  "rs1[19:15]",
+  "rs2[24:20]",
+  "funct7[31:25]",
 ]
 ```
 
-字段名即**接口名**：`asm` 里声明的操作数与字段**同名**即绑定；不同名时用 `{@字段:槽}`
-显式改名，再否则按 `fields` 的**声明序**取第 i 个（跳过主 opcode 字段）——这就是 v18
-`operand_fields` 的位置口径，所以三份发行谱迁移时**零 `bind`**（只有 arm64 向量排列族那
-13 条"三个操作数绑同一个字段"需要显式写）。指令的生成字段名仍由 `ops` 的名字决定。
+字段名即编码接口名：`asm` 操作数与字段同名时自动绑定，不同名时用
+`{名字:槽[:角色]@字段}` 指明目标；省略绑定时按声明位置匹配（跳过主 opcode 字段）。
+生成的 `Inst` 字段名由操作数声明中的名字决定。
 
 `modrm` 的显式映射（S3）：`modrm = { reg = <操作数名 | 固定扩展码>, rm = <操作数名> }`
 ——哪个命名操作数进 `reg` 字段、哪个进 `rm` 字段直接写出来。`reg = 3` = 固定扩展码
@@ -1212,6 +1410,25 @@ v14 的 `"r8"` 是字节单位（= 64 位）、与 `[conventions]` 的位单位�
 `opsize` 省略 → 唯一的 `out`/`inout` 操作数；无或多个则 `ops[0]` 并要求显式。
 
 ## `[inst.<名字>]` — 指令
+
+指令可声明 `requires = ["扩展名称"]`，family 的共享属性和 rows 也能使用。实际名称只允许
+非空 ASCII 字母、数字、下划线、短横线和点，不能以短横线开头，例如 `requires = ["lse"]`。
+生成的 `MachineInst::required_features` 保留依赖，编译请求通过
+`CompileOptions::with_target_features` 传入已解析的正向特性集合。
+CodeSink 持有请求的不可变扩展集合；生成编码器、序言／尾声、spill、地址物化、
+收参搬运和探测指令共用 check_instruction，不依赖可选 IR 验证开关。
+嵌套发射事务继承同一集合；缺能力的模板可继续尝试其他候选，失败不能提交地址前缀或 CFI。
+纯 encode／encode_to_bytes、汇编和解码仍可处理整个指令表，不表示宿主可执行。
+扩展要求不由宿主 CPU 或目标位宽推导，8/16/32 位 ISA 与 64 位 ISA 使用同一契约。
+手写编码器和直接写入字节的帧实现也必须遵守 sink 检查契约；字节缓冲不能反推遗漏声明。
+
+普通 lower 规则与树型模式从实际模板候选推导扩展条件，不再手写第二份需求表。
+整段模板的每行都至少有一个候选满足全部扩展时，规则才参与裁决；缺扩展会尝试后续规则。
+同引用名的候选保持声明顺序，只在操作数角色、寄存器槽类别及数据宽度契约相同时作扩展回退。
+树型模式先检查能力再消费子节点；直接 lower_pattern 入口也在改变上下文前检查。
+死规则、死模式与严格重叠诊断同时考虑谓词域和扩展条件；扩展特化不会遮蔽基线规则。
+这不等于所有机器资源已经按扩展规划：MoveTable、专用终结规则和寄存器分配仍有待统一，
+最终发射校验继续覆盖这些路径；发行谱的扩展声明也尚未全面补齐。
 
 ```toml
 [inst.MOV_R_RM]                # 指令名在**表头**（PascalCase；生成 Inst 枚举变体）
@@ -1293,23 +1510,43 @@ copy（regalloc coalesce 依据）；`Trap` = 陷阱（ud2/ebreak）；缺省 `P
 | 事实 | 来源 |
 | --- | --- |
 | 谁进谁出（方向） | 槽角色：`out`/`inout` = 目的，`in` = 来源 |
-| 哪个寄存器族 | 槽的 `class`（`RegClass` 自身带 `GPR`/`FPR`/`VEC`/`KReg`） |
+| 接受哪些寄存器 | 槽的 `class`／`registers` 及目标物理拓扑；允许跨文件联合槽 |
 | 立即数 / 寄存器 / 内存 | 槽的 `kind` |
 | **数据宽度** | **不在结构里 ⇒ 写 [`data_width`](#inst名字--指令)** |
 
 所以只要在指令上写 `data_width = <位>`，生成器就把它当成"一条搬这么多位的搬运"，
-按调用点的 **(目的形状 × 来源形状 × 位宽)** 选指令：
+按调用点的 **(目的形状 × 来源形状 × 位宽 × 请求扩展)** 选指令：
 
-- 请求 = `Reg(GPR)` / `Reg(FPR)` / `Imm` / `Mem` 的组合，加上"这次要搬多少位"
-  （值的 IR 类型给出）；
+- 请求包含源／目的物理视图或虚拟值类、立即数／内存形态，加上"这次要搬多少位"
+  （值的 IR 类型给出）及本次编译的 TargetFeatures；
 - 来源是**寄存器或立即数**时取**最窄的覆盖者**（整寄存器搬移对更窄的值同样正确——
   x86 的 `mov rax, rcx` 搬 `i32` 实参不丢低位）；**涉及内存**时要求**精确**宽度
   （用 512 位的 load 取 256 位的槽会越过槽界）；
-- 同一形状 + 同一位宽有**多条候选** ⇒ 生成期报错并**列出候选**（歧义由作者消歧，
-  不设"钉选"注解——那就是第二套机制）；
+- 同宽候选先尝试 requires 条件更多的实现，其次保持声明序；每个候选的全部扩展都必须
+  被请求启用。同宽纯搬运可以有多个等价编码；接受域互补或重叠都保留，
+  由实际操作数与试编码选择，不按文件类别判断重复；
 - 该形状一条都没有 ⇒ 生成物里 fail-closed `Unsupported`（不退化、不猜）。
 
-x86 的 `MOVSS`/`MOVSD`（共用 `fpr128` 槽）、riscv 的 `FSGNJ_S`/`FSGNJ_D`（共用 `fpr32` 槽）
+整数返回、调用实参／结果、入口收参及间接对象搬运均在运行时选择；生成期仅判断形状存在。
+MachineInst::make_reg_move 显式接收请求扩展，块参数、sret 指针保护及内联汇编复制同样传入。
+其落点使用 MoveOperand::Virtual(RegClass) 或 Physical(PReg)，请求位宽独立传入；
+不要求物理编号从零开始。寄存器候选按声明拓扑转换视图并试编码，编码失败继续尝试；
+目的视图的写入范围不得超出原落点。虚拟落点要求候选覆盖该类全部可分配位置。
+回填接口 set_reg_field 保留 PReg 的类别与编号，并返回 Result；多类槽选覆盖值宽的
+最窄合法视图，不回退到默认 GPR。符号模板占位同样从槽的可编码集合中取得。
+直接帧发射读取 CodeSink 的同一不可变集合，不读取宿主 CPU。向量搬运请求实际类型宽度，
+隐藏指针请求地址宽度；间接收参用 param_bytes 精确访问，未知大小不能按固定向量档位猜测。
+全部候选不可用时，诊断列出指令、数据宽度、扩展条件及实际请求宽度。
+
+入口接收不要求存在 GPR 搬运；FPR、VEC、KReg 等独立文件均由实际物理候选决定。
+私有溢出槽优先直接保存 ABI 来源，必要时遍历声明的 scratch，并保护普通及隐式输入。
+每个暂存尝试包含寄存器复制和写槽，整体失败回滚后才尝试下一候选。槽的写入容量、
+对齐及重载存储宽度必须一致；不以 scratch 的类别名称或列表位置决定资格。
+
+当前 ABI 能力摘要、专用终结规则以及部分向量落点仍有独立限制；MoveTable 选择已接入扩展，
+不代表寄存器文件、保存布局及所有 ABI 形态已经完成统一规划。
+
+x86 的 `MOVSS`/`MOVSD`（共用 `fpr128` 槽）、riscv 的 `FSGNJ_S`/`FSGNJ_D`（共用 `fpr64` 槽）
 正是"宽度只能写出来"的例子——槽分不出 32/64。三操作数形态（riscv `fsgnj.d rd, rs, rs`）
 的**第三槽自动填成源**（额外的 `in` 寄存器槽都拿同一个源）；内存操作数当目的（store）也
 自然成立（`mem:mem:out`）。守卫 `crates/frontend/forge-isa-dsl/tests/move_derive.rs`
@@ -1330,21 +1567,29 @@ x86 的 `MOVSS`/`MOVSD`（共用 `fpr128` 槽）、riscv 的 `FSGNJ_S`/`FSGNJ_D`
 
 | 角色 | 语义 |
 | --- | --- |
-| `call` / `call_indirect` | 直接 / 间接调用 |
 | `ret` / `jump` / `branch` | 返回 / 无条件跳转 / 条件分支 |
 | `test` | 条件测试（Branch 的 test-cond 序列） |
-| `push` / `pop` | 硬件 push / pop（push 机制的 callee-saved 保存/恢复；缺则整机走帧内机制） |
+| `push` / `pop` | 外置保存槽的可选实现；没有时用显式减栈与 spill 模板，布局仍由 `machine.frame.layout` 决定 |
 | `frame_alloc` / `frame_free` | 帧分配 / 释放（`sp ∓ frame_size`；由生成器发射） |
 | `frame_set` | 建立/恢复帧指针（`in`=源、`out`=目标，可带 imm） |
 | `callee_save` / `callee_load` | 帧内保存/恢复寄存器（Reg[0]=值、Reg[1]=基址、Imm[0]=偏移）；可按寄存器类限定（`{ role = "callee_save", class = "fpr" }`：GPR/FPR 用不同指令时各申报一条，循环按寄存器类选） |
 | `epilogue_jump` | 尾声跳转（缺省用 `jump`） |
-| `frame_addr` | 帧内 `[FP+disp]` 地址计算（sret/by-ref 临时槽） |
-| `stack_arg_load` / `stack_arg_store` | 栈参数收参 load / 传参 store；**可按寄存器类限定**（`{ role = "stack_arg_store", class = "fpr" }`：整数 store 与浮点 store 是两条指令）。**两种形状都行**（v20 V6+）：`Reg+Mem`（x86 `MOV64_MR`/`MOV64_RM`，Mem 槽填 `MemRef{base, disp}`）或 `值Reg+基址Reg+位移Imm`（RISC-V S 形式 `SD {src}, {imm}({src2})`——没有 Mem 槽的定宽 ISA 用这种；基址填机器的帧/栈基址、位移填偏移） |
-| `arg_bytes_load` / `arg_bytes_imm` / `arg_bytes_add` | **按值栈实参拷贝**（v21 A2′，SysV `>16B` 聚合的调用方一侧）用的三条能力：寄存器地址 load（形如 x86 `MOV_R_MEM`：`out`=目的、`in`=**寄存器**地址——注意与 `stack_arg_load` 分工：那条的地址是 `MemRef`（**物理**基址），读不了由 regalloc 分配的虚拟指针）、立即数→寄存器（地址步长）、寄存器加（推进地址）。三条齐 ⇔ 生成物发"从指向本地副本的指针逐 8 字节拷进传出区"；缺一条 ⇒ 生成期 fail-closed。x86 三者分别声明在 `MOV_R_MEM`/`MOV_REG_IMM64`/`ADD_RM_R` 上 |
 
-> **为什么"存到栈"仍要角色、而"搬一个值"不要**：`stack_arg_store` 与 `callee_save`
-> 的形状**一模一样**（都是"把寄存器写进内存"），只有**用途**不同——用途不在操作数结构里，
-> 所以必须人写。搬运族没有这个问题：一条 `mov` 就是一条 `mov`。
+直接和间接调用分别由 `[[lower.Call]]`、`[[lower.CallIndirect]]` 声明指令序列，
+不再使用单指令 `call`／`call_indirect` 角色。`{callee}` 是当前函数符号的表键，
+可放入标签或重定位立即数槽，不能参与整数运算；间接目标使用 `{0}`，不占 ABI 参数位置。
+选中模板后，共享包装先搬运实际调用点的寄存器实参，再发射模板并搬运结果。
+RISC-V 用连续 AUIPC／JALR 高低位重定位避免 JAL 的短调用范围；
+`fixed_sequence` 范围只包含模板指令，普通调用的破坏集直接消费该调用点 ABI，
+不得再用 `fixed_sequence.call` 指定另一份约定。辅助调用仍须显式声明自己的调用契约。
+
+所有调用侧栈参数在 IR 合法化中物化，ISA 通过 `[[lower.OutgoingArgAddr]]`
+形成调用点 SP 地址。标量使用有类型的 `Store`/`Fstore`，聚合用普通 `Load`/`Store`
+精确复制对象字节，间接参数单独写目标宽度指针。旧 `arg_bytes_load`、
+`arg_bytes_imm`、`arg_bytes_add` 三角色已删除；不保留固定 8 字节复制或角色别名。
+
+> 入口和序言还需要角色描述保存操作；调用侧已经使用 IR 的类型与地址表达访存，
+> 不再增加一套按角色挑选固定宽度指令的路径。
 >
 > **变参不再要角色**（v20 V6）：`va_start`/`va_arg` 由管线按约定数据展开成显式 IR
 > （`forge-codegen/src/pipeline/va_expand.rs`），生成器没有变参专用臂、谱也不申报任何
@@ -1353,10 +1598,8 @@ x86 的 `MOVSS`/`MOVSD`（共用 `fpr128` 槽）、riscv 的 `FSGNJ_S`/`FSGNJ_D`
 角色缺失 → 明确的 `Unsupported("<角色> 未声明")`，不再静默去查一个别的 ISA 的
 指令名（v14 靠 `unwrap_or_else(|| "MOV_RM8_R64")` 兜底，共 16 处 x86 硬编码）。
 
-宽向量 by-ref/sret 的栈拷贝**不挑变体**：生成器按参数 IR 类型的字节宽向派生表要一条
-（内存形状 ⇒ 精确宽度），ISA 把 `data_width` 打在自己选定的那条指令上即可（x86 打在非对齐
-`VMOVUPS_RM`/`VMOVUPS_MR`/`VMOVUPS_ZMM_MEM`/`VMOVUPS_ZMM_MR` 上）——**不按指令名探测、
-也不做"非对齐优先/对齐兜底"的隐式回退**（那样等于把某个 ISA 的指令名约定写进通用生成器）。
+byref/sret 的对象分配、复制和写回在合法化阶段完成，沿普通 Load/Store 及地址生成
+规则发射；对象对齐和大小不由最大向量档位推导。`frame_addr` 角色已删除，旧声明报错。
 
 **`reloc`**（引用名，v21 W8）：指令声明它用哪个 `[asm.reloc.<名>]` 表项；语义与绑定槽都在表里
 （见下节）。生成器据此发 encoder 重定位臂，不按指令名特判。
@@ -1410,7 +1653,7 @@ value = "18.0-fd"
 
 ```toml
 [asm.reloc.abs64]              # 表头 = 重定位名；指令引用：reloc = "abs64"
-semantics = "absolute"         # 宿主语义（有限集合）：absolute / pc_relative
+semantics = "absolute"         # 地址语义：absolute / pc_relative / got；TLS位置使用独立语义名
 operand = "imm64"              # 绑定到哪个操作数槽（须是 imm 槽）
 addend = 0                     # 可选：重定位值的链接期加减（缺省 0）
 
@@ -1425,47 +1668,70 @@ semantics = "pc_relative"      # **label 槽**的外部引用起语义名（arm6
 [asm.reloc.abs_g0]             # **指令字补丁**（v27 M6-112，A64 的 MOVW 族）：
 semantics = "absolute"         # 16 位立即数嵌在 4 字节指令里 ⇒ 重定位项指向**指令起始**、
 operand = "imm16g0"            # 补丁宽度 = 4（链接器按 MOVW 类型改写 [20:5] 位段）。
-width = 4                      # 缺省：absolute 用槽宽、fixup 用指令末尾该槽区间
+width = 4                      # 可省略；显式值必须与指令字长一致
 fixup = "inst"
 ```
 
-| 语义 | fixup 落点 | 宿主 `RelocKind` |
+| 编码形态 | fixup 落点与宽度 | PC 基准 |
 | --- | --- | --- |
-| `absolute`（缺省 `fixup = "slot"`） | 指令**末尾该槽的字节区间**（补丁宽度 = `width`，缺省 `ceil(槽宽/8)`） | `Absolute(width)` |
-| `absolute` + `fixup = "inst"` | **指令起始**（补丁宽度 = `width`，须显式写） | `Absolute(width)` |
-| `pc_relative` | **指令起始**（补丁宽度 = 指令字长） | `Relative(字长, 0)` |
+| fixed／mixed | 指令起始，完整指令字长 | 指令起始 |
+| prefix_scan | 尾部连续立即数字段，声明的字段字节数 | 字段末尾 |
 
-> **`width`/`fixup` 的用途**（v27 M6-112）：AArch64 的 `MOVZ/MOVK` 用 16 位立即数位段承载
-> 全局地址的分片，ELF 的 `R_AARCH64_MOVW_UABS_G0..G3` 是**整条指令字**的重定位（补丁宽度 4、
-> 落点 = 指令起始），与 x86 `MOVABS_GLOBAL` 的"槽宽即补丁宽度"不同。置
-> `fixup = "inst"` + `width = 4` 即可用同一条数据通路表达，无需宿主分支；链接器类型号
-> 仍写在 `conventions/*.toml` 的 `[link.elf]`。
+width 与 fixup 均可省略，从编码形态推导；显式声明必须与编码一致。
+例如 AArch64 的 16 位 MOVW 立即数嵌在 4 字节指令中，重定位宽度为 4；
+x86 的连续 imm64 重定位宽度为 8。链接器类型号仍由目标约定的链接表提供。
 
-- **省略 `operand` = 仅命名**（v27 M6-98）：该指令必须自带 **label 槽**（分支/调用）；
-  label 槽逃逸成**外部符号**（函数符号 `@N`）时，`Relocation` 带上这个名字，
-  `forge-object` 按目标约定 `[link.<format>]` 的 `(格式, 名字)` 落链接器重定位类型
-  （arm64 `BL` → `call26` → `R_AARCH64_CALL26`）。**函数内部**的 label 不受影响
-  （仍走 `use_label_at` 的谱内补丁）。**注意**：对象层的具体类型号写在
-  `conventions/*.toml`（见 `docs/reference/calling-conventions.md`），所以新增指令集
-  只加 TOML，不改 `forge-object`/`forge-rustc`。
+- 省略 operand 时，该指令必须带 label 槽。内外部引用都保留语义名、via 与 addend，
+  外部引用保存 Function 身份；函数内绝对标签保存 CodeOffset，最终布局后求值。
+  对象层按目标约定的格式与语义名查链接器类型，不按 ISA 名特判。
+- fixed／mixed 的 RelocPatcher 直接匹配 opcode、固定字段与语义名，按声明位段写入，
+  不经过解码器。因此零立即数的 MOV／NOP 别名不影响重定位。框架先计算
+  S+A 或 S+A-P+adjustment，addend 只计一次；补丁器只编码数学值，失败不修改原字节。
+- via 先用声明的 immfn.expr 转换数学值，再检查槽的取值范围与 unit。
+  例如 RISC-V 的 hi = ({0} + 0x800) >> 12、lo = (({0} & 0xfff) ^ 0x800) - 0x800；
+  pcrel_lo 的 addend=4 将相邻 ADDI 的基准修正到 AUIPC。
+  链接算术采用 checked i128，不把完整无符号地址强转为 i64。
+- 指令侧只引用 reloc 名称。GlobalAddr 的机器操作数仍暂用负编号传递身份，
+  进入字节编码前清为零，产物保存 Global 身份，不再制造 G{id} 字符串。
+- 校验表项名字、槽、指令引用和语义；编码阶段检查字段范围、位段覆盖、缩放和对齐。
+  GOT 地址槽通过 `got` 明确保留；TLS 的链接语义仍须目标独立提供。
 
-- **补丁器由谱面生成**（v21 W8，已落地）：定宽 ISA 的补丁器读回指令字 →
-  `decode_partial` 还原指令 → 把 `d` 写进该变体的 **label 槽字段**（有 `reloc` 声明时
-  用声明的 `operand`，否则用 `Label` 槽）→ `encode` 重放整字。散布位段用的是编码器
-  **同一份字段放置代码**，因此"汇编器里的数字写法"与"编译器打补丁"必然同口径。
-  生成物在 `impl TargetMachine` 里覆写 `reloc_patcher()` ⇒ **宿主没有按 ISA 名的分发，
-  也没有手写补丁器**（变长 ISA 走通用路径：那边 label 槽是尾部连续 imm）。
-  `addend` 经 `RelocKind::Relative` 的修正字段进来（因此它**参与**补丁值）。
-- `via`（可选）：值先过该 `[asm.immfn.<名>]` 的 `expr` —— riscv 的 `pcrel_hi`/`pcrel_lo`
-  就是这样复用已声明的 `hi = ({0} + 0x800) >> 12` 与 `lo = (({0} & 0xfff) ^ 0x800) - 0x800`，
-  于是谱面不再需要宿主为它写代码。`pcrel_lo` 另写 `addend = 4`：`addi` 紧跟 `auipc`，
-  偏移要相对 **auipc** 地址算。
-- **已知边界**：识别靠解码，因此"解码先命中的变体没有该槽"的位模式（`imm = 0` 的 `addi`
-  形状会命中 riscv 的 `MOV_RM8_R64`/`Nop`）会**明确报错**而不是静默不动。
-- 指令侧只有 `reloc = "<名>"`：编码器对该指令发固定重定位（汇编期 imm 槽 < 0 时
-  = 全局符号引用 `"G{id}"`，≥ 0 时是普通立即数），**不按指令名特判**。
-- 校验：表项名非空唯一、`operand`（若写）已声明且是 imm 槽、指令引用的名字必须存在、
-  该指令确实有那个槽的操作数（仅命名形态则要求指令带 label 槽）、语义名必须是宿主已知的两个之一。
+`CompileOptions::with_relocation_model` 捕获 `Static` 或 `Pic`，默认使用 `Static`。
+指令选择可写 `when = { eq = ["relocation", "pic"] }` 或
+`when = { eq = ["format", "elf"] }`；集合比较同样接受具名值。
+对象格式的名称为 `none`、`elf`、`coff`、`macho`、`xcoff`，不从 triple 猜测。
+
+`semantics = "got"` 表示引用保存完整符号地址的 GOT 槽，必须同时声明
+`pc_relative = true` 或 `false`；旧 `got_relative` 语法已删除。
+对象出口使用链接器的 GOT 重定位；JIT 按目标指针字节数、对齐和数据端序创建槽，
+再按所声明的基准计算字段。addend 修正引用位置，不重复加到槽内地址。
+代码和槽在同一最终映射内完成链接并一起撤销写权限，失败不会发布部分模块。
+
+普通相对地址可用 `page_bits` 指定两端地址的对齐粒度，缺省0，取值小于64。
+先分别对齐 `目标+addend` 与 `字段地址-adjustment`，再求差；对差值再取页会
+错误处理跨页借位。页粒度属于目标链接契约，与系统内存页大小无关。生成的
+编码能力仅消费数学值，`via` 再选取字段位，不能重新计算目标地址或PC。
+绝对地址与TLS位置拒绝非零 `page_bits`；普通对象Generic出口对页地址要求
+原生类型映射，不能将其误写成普通Relative。
+
+TLS 位置使用 `tls_thread_offset`、`tls_module_offset`、`tls_got_thread_offset`、
+`tls_got_dynamic_index`、`tls_got_module_index`、`tls_got_descriptor` 和
+`tls_descriptor_call`。四种 GOT 位置必须声明 `pc_relative = true` 或 `false`，
+因为槽内容不能决定指令采用 PC 还是 GOT 基址寄存器。直接偏移和调用标记
+只接受无 PC 基准；直接absolute／pc_relative语义已有基准，不接受重复声明。
+TLS 位置进入独立 RelocKind，普通 JIT／guest 链接器在查询符号前拒绝；
+ELF 对象必须引用已声明的 TLS 符号并提供目标 Native 链接类型表。
+这些声明建立字段协议，目标仍须实现线程指针及完整动态调用序列。
+当前 x86 ELF 及无对象目标的 JIT PIC 使用 RIP 相对 GOT 读取，static 使用 MOVABS；COFF 使用映像基址
+重定位。AArch64 ELF LP64 PIC使用ADRP+LDR取同一GOT槽，页基准为12位，页内
+LDR字段按完整槽地址投影；32位指针与其他格式须独立实现目标能力。其他目标必须
+声明满足模式的取址能力，ELF／Mach-O PIC 的直接绝对代码引用被拒绝。
+
+只读数据是否包含指针与可变性分别记录。对象出口在归约数据表达式后，按实际重定位
+字段选择 `object::write::StandardSection::ReadOnlyDataWithRel`；ELF 使用 `.data.rel.ro`，
+链接器将其收集进 `GNU_RELRO`，装载器应用重定位后撤销写权限。纯常量或符号抵消后
+没有实际重定位的对象仍进入普通只读段。标准段映射由对象编码器提供，不按架构名分派。
+COFF 保持 `.rdata`；JIT 数据在完成全部引用后统一封闭权限。
 
 ## `[asm.pseudo.<名>]` — 汇编器伪指令（表头即名字）
 
@@ -1515,14 +1781,14 @@ riscv 的 `li` 就是本能力的实际用例：`li x10, 0x1234` 展开成 `lui 
 
 ## 声明注释（`doc`，可选）
 
-`[inst.<名>]`、`[form.<名>]` 以及 family 的 `body` 上都能写 `doc`。它进**生成物**
+`[inst.<名>]`、`[form.<名>]` 以及 `[family.<名>]` 上都能写 `doc`。它进**生成物**
 （`Inst` 变体上的 `#[doc = …]`，rustdoc 可见），也进 `forge-isa insts`/`explain` 的 `doc` 列。
 三处都可以不写；都不写时生成物一字不加。
 
 **继承顺序**（从高到低）：
 
 1. `[inst.<名>].doc`——指令自己的；
-2. family 的 `body.doc`——展开时写进**每一行**的 `doc`，所以行键（`{cc}` 之类）在这里就能用；
+2. family 的 `doc`——展开时写进**每一行**的 `doc`，宏参数使用 `${cc}`，不与文档派生占位符混用；
 3. `[form.<名>].doc`——`form = "…"` 的指令**共享**那一份（少写重复注释就靠它）。
 
 **插值**：下面这组是全部可用的键，写别的**报错**（注释没有第二个消费者，拼错必须当场暴露）。
@@ -1542,58 +1808,106 @@ riscv 的 `li` 就是本能力的实际用例：`li x10, 0x1234` 展开成 `lui 
 doc = "寄存器-寄存器形态：{ops}"
 
 [family.ALU]
-body = { form = "RR", doc = "{name}：{dst.width} 位 {family} 运算（{ops}）", asm = "alu {dst}, {src}" }
+form = "RR"
+doc = "{name}：{dst.width} 位 {family} 运算（{ops}）"
+asm = "alu {dst:gpr:out}, {src:gpr}"
 rows = [ { inst = "ADD_RM_R" }, { inst = "SUB_RM_R" } ]
 ```
 
-## `[family.<名>]` — 指令族（唯一复用机制）
+## `[family.<名>]` — 指令族（统一 ASM 模板宏）
 
-> **状态**：这是**唯一**的指令复用机制（更早的族/模板/别名三种写法都已删除，不是并存）。两个旧场景各自变成一条普通规则：**多条指令共用一份声明** →
-> 族的 `body` + `rows`；**一个引用名指向多条指令** → 指令属性 `group`（族名即默认 `group`）。
+条件分支可用 `label_sequence` 声明超距时的完整长形式，族行同样支持。例如：
 
 ```toml
-[family.ADDIMM]                       # 表头即族名（诊断名，也是默认 group/ref 名）
-body = { form = "ALUIMM", opcode = "{opcode}",
-         asm = "add {dst:{slot}:out}, {src:{slot}}, #{imm:imm12u}" }
-rows = [                              # 每行一条指令：inst 必填，其余键是该行的取值/字段
-  { inst = "ADDIMMX", slot = "r64", opcode = 0x91, roles = ["frame_free"] },
-  { inst = "ADDIMMW", slot = "r32", opcode = 0x11 },
+label_sequence = {
+  insts = ["BNE {src}, {src2}, {skip}", "JAL X0, {target}"],
+  labels = { skip = 2 }
+}
+```
+
+`{src}` 等名字来自原指令的 `asm` 操作数声明；`labels` 的值是子指令边界编号，
+末尾也是有效边界。局部偏移按实际编码长度计算，不使用固定字节数或宿主位宽。
+编译器先发原始短形式，用正式重定位补丁器检查完整布局，再单调扩展无法编码的分支。
+每轮同步生成源码行和 CFI，最终只交付收敛布局。数字汇编的 `encode` 保留原单指令。
+
+原操作数必须只读转发且保留类型、寄存器准入目录、条件银行和立即数单位；子指令不能
+添加内存、系统、返回、真实调用 ABI 或未声明的 CPU 扩展。显式物理写和子指令隐式写
+提前合并进原指令的破坏集。RISC-V 的六种条件使用反转条件加 `JAL x0`；其长形式仍受
+`JAL` 的 ±1 MiB 位域限制，超出时返回带实际位置的错误。参考
+[LLVM 21 BranchRelaxation](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.0/llvm/lib/CodeGen/BranchRelaxation.cpp)。
+
+共享的 `asm` 只写一次，`rows` 为各个变体提供参数。公共指令属性直接放在族内，不再使用
+`body`、`params` 或族级 `vary`；`lowering.vary` 不受影响。
+
+```toml
+[family.ALU_MR]
+form = "MRR_MEMREF_SEG"
+opsize = "auto"
+asm = "${mn} {mem:mem:${role=inout}@rm#1}, {src:${ty=gprx}@reg#0}"
+rows = [
+  { inst = "ADD_MR", mn = "add", match = { opcode = 0x01 } },
+  { inst = "SUB_MR", mn = "sub", match = { opcode = 0x29 } },
+  { inst = "CMP_MR", mn = "cmp", role = "in", match = { opcode = 0x39 } },
 ]
 ```
 
-三句话讲完语义：
+一行生成一条指令，`inst` 必填且在整个 ISA 中唯一；源码声明顺序保持不变。
+族名只用于组织和诊断，**不会自动成为 `group`**。需要多态引用时显式声明 `group`。
 
-- **`rows` 是事实载体**：一行 = 一条指令，`inst` = 指令名（全 ISA 唯一）；
-- **`body` 是共享默认值**：行里的同名字段覆盖它，表（`fields`/`modrm`/…）**递归合并**；
-  不给 `body` 就是"一组各自独立的指令"；
-- **插值**：字符串里的 `{键}` 取该行的值（`{inst}` = 实例名，`{键.lower}` 取小写）；
-  整串恰为一个占位符时**保留类型**（`opcode = "{opcode}"` 得到的仍是整数）；不是本行键的
-  `{…}`（如 asm 里的 `{dst:{slot}:out}` 里那层 `{slot}`）按内层先替换，最终交给内联声明/操作数校验。
+### 参数与操作数各用一套边界
 
-行键分三类，规则**只由 `body` 决定**（不需要记额外语法）：
-
-| 行键 | 含义 |
+| 写法 | 含义 |
 | --- | --- |
-| `body` 里有同名键 | **覆盖**它（表递归合并，其余整体替换） |
-| `body` 没有、但 body 字符串用 `{键}` 引用了它 | **纯参数**：只参与插值，不进指令字段（如 `slot`） |
-| 其余 | **指令字段**（拼错被 `Instruction` 反序列化点名拒绝，错误消息带族名与实例名） |
+| `${mn}` | 从当前行读取宏参数 |
+| `${inst.lower}` | 当前实例名转小写；助记符同名时无需另写 `mn` |
+| `${role=inout}` | 就地声明默认字面文本，当前行可以覆盖 |
+| `{dst:${ty}:${role}@rd}` | 宏展开后再解析操作数声明 |
+| `{rd}` | 操作数引用，不是宏参数 |
 
-`group` 就是普通指令字段：写在 `body` 里 = 全族共用（多态引用），写在行里 = 该行特有。
-多条指令共用同一个 `group` 时，lowering/pattern/emit 的行首可写这个引用名，codegen 按操作数
-签名（reg/imm/mem/cond）消歧。`group` 与指令名同池，故不得与任何指令名重名。
+参数名使用字母或下划线开头的标识符，后续允许数字；唯一转换为字符串的 `.lower`。
+名称、槽类型、角色、绑定字段及 `#序号` 都可参数化。默认值是 `=` 后到 `}` 前的字面文本，
+不引用其他参数；同名参数在整个族内只能声明一次默认值，其他位置使用 `${参数}`。
+默认值先统一收集，因此使用位置可以早于声明位置。
 
-**写法要点**：
+取值顺序为：**行内显式值 → 就地默认值 → 缺参报错**；空字符串是显式值。
+默认值只用于宏求值，不自动增加指令属性。共享属性本身也不是隐式参数来源。
 
-- `rows` 是 TOML 数组：`rows = [ { … }, … ]`（一行一条，推荐；字段多时数组元素可换行）；
-  与 `rows` 互斥的紧凑写法是 `vary = { 键 = [...] }`（等长列表按下标 zip 成行）；
-- 展开在**解析期**完成：下游（校验/代码生成）只看到普通指令，生成器一行未改；
-- 诊断锚在**族声明**：消息前缀是 `[family.X]`（X = 族名），并在块内精准到出错的那一行/那个
-  `inst`——不会指向源里根本不存在的段；
-- `rows` 为空、`inst` 为空、行键拼错的参数名、`body` 非内联表都是编译期错误。
+### 片段、类型和属性覆盖
 
-**迁移**：`forge-isa migrate <谱>` 把旧写法（`ops`/`bind` + 纯 `{名字}` 引用）一键迁成内联声明，
-等价性由"迁移前后展开逐字节相同"守住（`crates/frontend/forge-isa-dsl/tests/spec_migrate.rs`）。
-更早的族/模板/别名三种机制的对应关系见 [`docs/archive/isa-dsl-v12-v17.md`](../archive/isa-dsl-v12-v17.md)。
+```toml
+[family.EXTRA]
+form = "R"
+opcode = 0x33
+asm = "${mn} ${operands}"
+rows = [
+  { inst = "ONE", mn = "one", operands = "{rd:r32:out}" },
+  { inst = "TWO", mn = "two", operands = "{rd:r32:out}, {rs1:r32}" },
+]
+```
+
+上例假定 `R` 与 `r32` 已声明。插入片段不再执行宏，不提供循环、条件或递归语言；
+最终文本仍须通过槽、角色、字段绑定、编码顺序和别名一致性校验。
+
+- 公共属性中的字符串统一支持宏。整值 `opcode = "${op}"` 保留参数的 TOML 类型；
+  混合文本只接收标量，不能把表或数组偷偷序列化成文本。
+- 行内的合法指令属性**始终保留**，即使模板引用了它。例如 `word_size` 被引用后仍参与宽度分派。
+- 其他行键必须被共享模板引用，否则报未知参数。无需额外参数表，也不根据 `body` 的键猜测身份。
+- 行属性覆盖公共属性；表递归合并，数组及标量整体替换。行值是数据，不执行其中的宏。
+- 行内不能覆盖 `asm`。形状差异用片段参数；`asm` 数组表示**同一变体的汇编别名**，
+  不产生变体或排列组合。整值宏也可以提供这个数组。
+
+`doc` 中的 `${参数}` 在族展开期处理；原有 `{name}`、`{ops}`、`{dst.width}`
+仍由文档派生机制处理，互不混淆。
+
+### 诊断与迁移
+
+缺参、重复默认值、未知参数、非法转换及展开后的非法操作数都会报错；诊断包含族、
+具体变体及模板来源。旧式 `{参数}` 不再参与族插值。
+
+`forge-isa migrate <谱> --out <新谱>` 会提升旧公共属性、转换参数并提取共享 ASM。
+相同形状优先共享助记符、名称、类型、角色及绑定；不同形状保留为
+`asm = "${variant_asm}"` 加行内完整片段，不改指令顺序或编码语义。
+迁移保留注释，对已经迁移的谱保持幂等。
 
 **实测收益（三 ISA 统一迁移，2026-09-19）**：
 
@@ -1629,6 +1943,13 @@ x86 只降 1% 的原因：x86 剩余的同 asm/同 ops 组差在**编码键**（
 | `cond` | 比较条件 id（Fcmp→fcmp_id、Icmp→icmp_id；setcc/cmovcc 用） |
 | `imm0` | `current_immediates[0]`（Vextract/Vinsert/Vsplit 的 lane 索引；**AtomicRmw 的 op 判别值**：Xchg=0/Add=1/Sub=2/...） |
 | `iconst` | 当前指令常量池解析出的**真值**（signed i64；与 `imm0` 的"池索引"区分） |
+| `atomic_width` | 当前原子整数/指针访问的精确位数，由目标 TypeStore 中的值类型给出；不足对齐、非整字节整数和浮点/向量为 None。与地址寄存器宽度无关 |
+| `atomic_order` | 经 AtomicInfo 校验的内存序：unordered=1、monotonic=2、acquire=3、release=4、acq_rel=5、seq_cst=6；非原子为 None |
+| `atomic_failure_order` | Cmpxchg 失败读取的独立内存序：monotonic=2、acquire=3、seq_cst=6；其它指令为 None，不能与成功序按编号比较强弱 |
+| `atomic_acquire` | 成功或失败读取是否要求 acquire，值为 0／1；非原子为 None |
+| `atomic_release` | 成功写入是否要求 release；任一路径 seq_cst 时保守加强成功写入，值为 0／1 |
+| `atomic_seq_cst` | 成功或失败路径是否要求 seq_cst，值为 0／1；非原子为 None |
+| `atomic_scope` | 经 AtomicInfo 校验的同步范围：跨线程=0、单线程=1；非原子为 None |
 | `[pred.<名字>]` 声明的名字 | 见下节（值 = 1/0） |
 
 ### `[pred.<名字>]` — 给谓词起名字
@@ -1660,10 +1981,44 @@ insts = ["ADD64 {out}, {0}, {1}"]
 > **`op` 键与名单机制已删除**（口径：一个名字一块，复用交给 `[family.*]`/`vary`）。
 > 下面的例子都是现行写法（一个名字一块；写了 `match` 就是树模式）。
 
-### 终结序列（`Jmp` / `Br` / `Ret`）与 **ABI 相对返回槽**
+### 固定物理片段的后期连续编码
 
-终结 op（`Jmp`/`Br`/`Ret`/`Switch`/`Unreachable`/`Invoke`）的序列写在**终结层**，
-因为分支的 then/else 块号只有终结层拿得到：
+某些链接松弛序列必须连续。参考 [LLVM 21.1 AArch64 TLS lowering](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.0/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp)
+对 TLSDESC 的后期整体展开约束，op 规则可用 `fixed_sequence` 指定 `insts` 的非空半开范围。
+该范围在分配前成为一条机器指令，编码器再连续发射其子指令；spill 和 reload 只出现在范围外。
+范围按模板行从零编号；`insts` 内的注释和空行仍计入模板范围，但不发射机器指令。
+校验与封装共同换算到实际指令索引，注释不会改变物理片段或吞入结果搬运。
+
+```toml
+[[lower.TlsAddr]]
+insts = ["DESCRIPTOR R0, {global}", "RESOLVE R1, R0", "MOV {out}, R1"]
+fixed_sequence = { range = [0, 2], call = { clobbers = ["R0", "R1"] } }
+```
+
+这是外部测试目标的声明示例。片段内的寄存器必须是已声明的物理身份；虚拟输入、
+输出和临时值在片段外搬运。生成器拒绝虚拟绑定、未声明的控制流、返回、嵌套片段和无效范围。
+访存可用显式固定基址的指令表达；当前片段不接受 `mem` 复合操作数。
+
+包含调用时必须给出 `call`：普通解析器使用 `call = { abi = "实际被调方约定" }`，
+特殊保存协议使用 `call = { clobbers = ["物理寄存器名"] }`。两者只能选择一项，
+显式空 `clobbers = []` 表示完整保存契约，不能退回当前函数的破坏集。
+序列自身的写入和隐式破坏另行保留；所有身份、位范围、字长和端序均来自目标声明。
+
+原子预留循环可用 `branches = [[来源行, 目标边界], ...]` 声明局部分支。
+来源必须是范围内具有唯一 label 的分支指令；目标可指向范围内或末尾边界。
+模板 label 使用 `0` 占位，禁止外部符号及重定位。来源与目标同样按模板行投影，
+实际偏移由分配后的各子指令编码长度计算；定宽与混合字长相对当前指令，
+`prefix_scan` 相对该分支指令末尾。字段范围、编码单位及编码长度变化均会受检。
+这一约束参考 [LLVM 21.1 RISC-V atomic expansion](https://github.com/llvm/llvm-project/blob/llvmorg-21.1.0/llvm/lib/Target/RISCV/RISCVExpandAtomicPseudoInsts.cpp)
+的后期展开原则；具体 LR／SC、固定寄存器与内存序仍由目标声明提供。
+
+编译发射逐条检查子指令需要的扩展。整个片段使用同一发射事务；任一子指令失败，
+已有字节、重定位、标签和 CFI 均保持原状。纯编码与反汇编仍可展开各子指令。
+片段发射通过不表示某个系统已经具备 TLS 解析或共享库互操作能力。
+
+### 分支终结序列与 ABI 返回值交付
+
+Jmp／Br 的指令序列写在终结层，因为目标块号只有该层可见：
 
 ```toml
 [[lower.Jmp]]
@@ -1673,70 +2028,21 @@ insts = ["JMP_REL32 {target}"]                     # {target} = 目标块号
 insts = ["TEST_RM_R {cond}, {cond}", "JCC_REL32 {cc}, {false}", "JMP_REL32 {true}"]
 # {cond} = 条件寄存器（lowering 把 IR 条件值绑上去）；{cc}/{cc_inv} = [enum.cond] 反查；
 # {true}/{false} = 两个后继块号
-
-[[lower.Ret]]
-when = { bank = "gpr" }                            # ← 按 **IR 语义** 分支（键是数据）
-insts = ["MOV_RM8_R64 {ret_src}, {ret}"]
-
-[[lower.Ret]]
-when = { bank = "fpr", width = 32 }                # 32 位浮点：x86 是另一条指令
-insts = ["MOVSS {retf}, {retf_src}"]
-
-[[lower.Ret]]
-when = { bank = "fpr", width = 64 }
-insts = ["MOVSD {retf}, {retf_src}"]
 ```
 
-**为什么 `return` 归 lowering 而不归汇编层**：`return` 是 **IR 语义**——汇编侧可能根本没有
-对应指令（要靠 `mov`/`jmp`/`pop` 之类微指令拼），而 IR 语义在各 ISA 之间是**稳定的那一侧**
-⇒ 形态多变的部分正应该在这里被吸收。于是谱面用**IR/ABI 相对**的名字，不用 ISA 寄存器名：
+返回分为值交付与尾声：值交付读取物化后的函数 ABI 计划，将每个 Return 操作数
+与完整 PReg 一一对应。单值、多值、浮点、向量及指针均调用 MachineInst::make_reg_move；
+源分配池、目的物理视图、实际对象位数和目标扩展共同决定可用的搬运指令。
+后端沿已有搬运声明提供能力，无需另建返回模板或在核心登记寄存器文件。
 
-| 占位符 | 含义 | 谁绑定 |
-| --- | --- | --- |
-| `{ret}` / `{retf}` | **ABI 返回槽**（整数 / 浮点）——"返回值要去的那个槽" | 宿主约定（plan 的 `ret` 槽或 `conv.ret_gpr`；缺 ⇒ fail-closed） |
-| `{ret_src}` / `{retf_src}` | 承载返回值的**虚拟**寄存器（像 `{cond}`：字段先填 0，由 `map_reg_field` 把 IR 返回值绑上去） | 终结 lowering |
-| `{sret}` | **按引用返回的隐藏指针**（>16B 向量的落点）——是**内存操作数**占位符：`MemRef { base: Some(__sret), disp: 0 }` | 宿主约定（布局的 `hidden_sret`；缺 ⇒ fail-closed） |
-| `{retN}` / `{retN_src}` | **多值返回的第 k 个分量**（循环内逐次绑定）：第 k 个返回槽 / 第 k 个结果值 | 终结 lowering（布局的 `Pair`/`Group` 第 k 项） |
+每个对象的大小来自类型描述，向量使用总字节数，不以指针位宽或栈槽大小兜底。
+Return 值数与计划寄存器数不一致、缺少描述或没有满足约束的搬运指令均报错。
+间接结果必须先物化为普通访存与 void Return；发射不再构造对象副本或结果缓冲。
+约定要求回送地址时，读取受分配器保护的指针值与 hidden.sret_echo，使用同一搬运能力。
+尾声负责恢复寄存器及发射实际返回指令，其后端声明保持独立。
 
-**条件键是数据，不是枚举**（这是刻意的——`ret_kind = "f32"` 那种写法会把宽度写死，
-f8/f16/f128、i8…i128、任意宽度指针都表达不了）：
-
-| 键 | 取值 | 语义 |
-| --- | --- | --- |
-| `bank` | `"gpr"` / `"fpr"` / `"vec"` | 返回值落在哪个寄存器银行（**IR 侧封闭集**） |
-| `width` | **任意位宽整数** | 值占多少位（不写 = 不限宽度） |
-| `by_ref` | `true` / `false` | 是否按引用返回（ABI 的 sret 形态） |
-| `multi` | `true` / `false` | 是否多值返回 |
-
-银行/宽度/是否按引用都是**运行期**事实 ⇒ 规则编译成生成物里的 `if` 链；
-**没有任何规则命中时**逐字回落到原来的四形态分派（行为不变）。
-裁决 = **具体优先**：条件键多者赢，同键数按声明序 ⇒「一条宽的兜底 + 若干窄的特例」是自然写法。
-`when` 是 `[lower.Ret]` **必需**的（不写就等于宣称所有形态都下放），
-且未知键/未知银行会被拒（`ret_kind` 这类拼错不会静默）。
-目前下放了 `bank = "gpr"`、`bank = "fpr"`（三谱）与 **`bank = "vec", by_ref = false`**
-（≤16B 按值向量，x86 = `MOVAPS {retf}, {retf_src}` —— `bank = "vec"` **必须**写 `by_ref`，
-否则分不清按值向量与 >16B 的 sret）；
-`by_ref = true`（>16B 向量的 sret，**必须**配 `bank = "vec"`）也已下放——按**精确总位宽**分档（x86：`width = 256` → `VMOVUPS_MR
-{retf_src}, {sret}`、`width = 512` → `VMOVUPS_ZMM_MR …`）。注意 `width` 对向量是**总位宽**（`type_bits_of`
-对向量给的是**元素**位宽，生成器内部按 `size_bytes * 8` 折算）。
-**多值返回**（`multi = true`）用**逐分量模板**表达——多值没有单一 `insts` 序列，`insts` 写空数组，搬运写在 `move`（整数分量）/`movef`（浮点分量）里
-，对每个结果重复一次，里面的 `{retN}`/`{retN_src}` 指**第 k 个分量**：
-
-```toml
-[[lower.Ret]]
-when = { multi = true }
-insts = []
-move = ["MOV_RM8_R64 {retN_src}, {retN}"]        # 整数分量（不限宽度）
-
-[[lower.Ret]]
-when = { multi = true, width = 32 }                # 浮点分量按**分量位宽**分档
-insts = []
-movef = ["MOVSS {retN}, {retN_src}"]
-```
-
-分量的银行由布局给的那一项决定（`is_int`/`is_fp`），位宽取该分量的 `type_bits_of`；缺对应模板 ⇒ 生成物里 fail-closed。
-**至此 `[lower.Ret]` 的五类形态全部在谱面**：`bank = gpr` / `fpr`（任意宽度）/ `vec + by_ref = false` / `vec + by_ref =
-true`（sret）/ `multi = true`。
+破坏性更新：删除 lower.Ret、RetWhen、move／movef 及 ret／retf／retN 系列占位符。
+旧声明直接拒绝，不保留兼容分支。Switch／Unreachable／Invoke 的专用终结模板仍未开放。
 
 ### 一条规则的形状：op + 条件 + 发射序列
 
@@ -1789,6 +2095,11 @@ insts = ["mov_mem32 {out}, [{0}]"]
 when = { eq = ["rs1_width", 32] }
 insts = ["xor {out}, {out}", "cmp32 {1}, {0}", "setcc {out}, {cc}"]
 ```
+
+显式 `dispatch = "rs1_width"` 可按首条指令所属重载族的 `word_size` 展开规则。
+同一序列中的所有重载族均选择对应宽度；某族缺少该档时报错，非重载指令保持原样。
+匹配完整行首指令名，不按字符串前缀替换；没有 `dispatch` 或 `when` 已含该分派属性时不自动展开。
+比较结果是 i1，浮点精度必须读取源操作数宽度，不能用结果 `elem` 判断 f32／f64。
 
 **`vary` 参数化行表**（S2）：各列表**等长**，按下标 zip 成行展开成多条具体规则。
 键在 `PRED_ATTRS` 里（`rd`/`rs1_width`/`rs2_width`/`rd_vec`/`rs1_vec`/`elem`/
@@ -1843,9 +2154,8 @@ insts = ["cvttsd2si {out}, {0}"]
 | `{off_f0}`..`{off_f3}` | 同上偏移的 16 位分片（低位序 f0=[15:0]…；A64 用 `movz+movk` 造任意 64 位偏移，v27 M6-98） |
 | `{alloca}` | `ctx.current_alloca_offset`（Alloca 栈槽偏移） |
 | `{imm0}` / `{imm0_sub4}` | `current_immediates[0]`（lane 索引；sub4 = 值-4） |
-| `{shufps_imm8}` / `{shufps_imm8_hi}` | SHUFPS mask 常量（低/高 2 位字段） |
-| `{vconst_lo2}` / `{vconst_lo}` / `{vconst_hi}` / `{vconst_lo_hi}` / `{vconst_hi_hi}` | 向量常量字节池拆分（V64/V128/V256 lane 位模式）。`{vconst_lo}`/`{vconst_hi}` 对 32 位元素是 **x86 `PUNPCK` 交错序**（`lane0 \| lane2 << 32` / `lane1 \| lane3 << 32`），供 SSE 拼装用 |
-| `{vconst_lo_f0}`..`{vconst_lo_f3}` / `{vconst_hi_f0}`..`{vconst_hi_f3}` | 向量常量的 **16 位分片**（f0=[15:0] 低位序，与 `{iconst_f*}` 同序）；`lo`/`hi` = 128 位常量**内存序连续**的低/高 64 位（字节 `[0,8)`/`[8,16)`，端序按常量池记录解释）。A64 的 `Vconst` 用它拼 `movz+movk` → `fmov d` + `INS d[1]`（v27 KD-05）；**不改**上面 `{vconst_lo}`/`{vconst_hi}` 的交错序语义 |
+| `{vconst_lo2}` / `{vconst_lo}` / `{vconst_hi}` / `{vconst_lo_hi}` / `{vconst_hi_hi}` | 连续 8 字节片段：依次为偏移 0／0／8／16／24，按常量池端序解释，不交错元素；更宽偏移使用 `vconst_bytes(offset, bytes)` |
+| `{vconst_lo_f0}`..`{vconst_lo_f3}` / `{vconst_hi_f0}`..`{vconst_hi_f3}` | 连续 64 位片段的 16 位分片，f0 为最低有效位。lo／hi 分别读取字节 `[0,8)`／`[8,16)`，与元素类型无关 |
 | `{cc}` | 当前 IR 比较条件 → 本 ISA 条件码（**查 `[conventions.cond]` 的 `ir` 字段**；宿主函数 `intcc_name` 只做"IR 码 → 条件名"） |
 | `IntCC::X` / `FloatCC::X` / `FlagCC::X` | **条件枚举字面量**（可代替 `{cc}` 固定某个条件）。`FlagCC` 是生成物里的**本地枚举**（不在 forge-ir），legacy 的"裸机器码"写法仍接受 |
 | `{global}` | `ctx.current_global` 的 GlobalId（**负编码 -(id+1)**，配 `MOVABS_GLOBAL` → ABS8 重定位） |
@@ -1862,12 +2172,10 @@ insts = ["cvttsd2si {out}, {0}"]
 
 **符号重定位（JIT）**：
 
-- **Call**：`CALL_RIP_REL` 的 Label 槽 `rel<0` 编码函数符号 `-(FuncRef+1)` →
-  encoder 转 `add_reloc(CALL, "@N")`（JIT 符号表按 FuncRef 序注册）；`rel>=0` 为
-  块内 label（REL4）。
-- **GlobalAddr**：`MOVABS_GLOBAL` 的 imm 槽 `<0` 编码 GlobalId `-(id+1)` →
-  encoder 转 `add_reloc(ABS8, "G{id}")`（JIT 编译模块时按全局变量注册数据段符号
-  并即时 patch）；imm≥0 为普通 64 位立即数。
+- **Call**：`{callee}` 交付当前函数身份的负表键；标签或重定位立即数槽从同一符号表
+  恢复 `SymbolRef::Function`，不将负键解释成函数编号。非负标签仍指向函数块。
+- **GlobalAddr**：`{global}` 交付当前对象身份的负表键；生成器保留 `Global`、`Function`、
+  `Named` 和 `Runtime` 的区别。编码只消费零占位，目标声明决定重定位字段及其语义。
 
 #### 树型多指令匹配（`match` 字符串）
 
@@ -1916,6 +2224,26 @@ insts = ["MOVSD {out}, {a}", "MULSD {out}, {b}", "ADDSD {out}, {c}"]
 
 ## `[machine]` — 机器事实
 
+整数计算能力必须由 `int_widths` 显式声明为非零、严格升序的位宽列表。省略或
+空列表表示仅有汇编／解码等能力，生成器不再补 `[8, 16, 32, 64]`。编译入口在
+IR 优化前拒绝空列表；当前合法化要求最大计算肢为 8/16/32/64 位且不超过值 GPR
+载体容量。计算宽度独立于指针布局、寄存器容量、指令字长和宿主位宽。
+
+变体可用 `int_widths_variant` 选择列表；未提供对应参数时保留 `int_widths`。
+`param` 必须由 `[meta].variants` 声明，`by` 必须恰好覆盖其整个取值域，
+全部列表均被校验，包括未选中的分支。例如 RV32 投影不继承 RV64 的 64 位计算能力：
+
+```toml
+[meta]
+name = "example"
+variants = { xlen = [32, 64] }
+[machine]
+int_widths = [8, 16, 32, 64]
+int_widths_variant = { param = "xlen", by = { "32" = [8, 16, 32], "64" = [8, 16, 32, 64] } }
+```
+
+能力列表只描述计算合法化依据；完整 RV32 寄存器、ABI 和机器执行仍待实现。
+
 **只描述"这台机器是什么样"**，不放任何约定内容（v20 A5-3 起是这些键的正式位置）：
 
 ```toml
@@ -1923,16 +2251,13 @@ insts = ["MOVSD {out}, {a}", "MULSD {out}, {b}", "ADDSD {out}, {c}"]
 fixed = ["X0", "X1", "X3", "X4"]        # regalloc 不可分配（zero/ra/gp/tp 之类）
 scratch = ["X5", "X6"]                  # 溢出与栈参数收参的临时寄存器
 link = "X1"                             # call 写返回地址的寄存器（x86 写栈 ⇒ 不声明）
-padding = 8                             # 帧填充字节（x86 = 8；riscv/arm64 = 0）
 arg_place = "by-position"               # 位置计数：by-class（缺省）/ by-position（x86）
 ```
 
-`frame_padding`（A5-3 起在此）：`sub rsp` 之外还要多减的字节数，使 call 点的 `rsp` 回到
-`[machine.stack].align` 对齐。它是**机器事实**——由这台机器的帧机制（fp-outside 的 `push fp` +
-推入 callee-saved 的次数）与入口 `rsp` 的模数共同决定：x86 = `push rbp` + 7 次 `push`
-（8 次、偶数）而入口 `rsp ≡ 8 (mod 16)` ⇒ 补 8（缺省 0 会让系统 DLL 在未对齐栈上崩）；
-riscv/arm64 用显式 `sub sp`，`fp-inside` ⇒ 0。约定侧的同名字段是
-`AbiRules::frame_padding`（进 plan，管线优先读）。
+固定 `padding` 与 ABI 的 `frame_padding` 已删除。`[machine.frame].call_push_bytes`
+声明调用指令实际压栈量（字节，缺省 0；x86 CALL 为 8），不随保存寄存器数量改变。
+栈对齐由 ABI 计划提供；入口 SP、FP 与分配前 SP 的余数根据实际压栈量计算，
+再选择容纳全部区域且满足调用点对齐的最小帧。仅增加固定减栈量不能增强入口保证。
 
 `arg_slot`（A5-3 起在此，原 `[abi].arg_slot`）：`by-class` = int/float 各自独立推进
 （riscv SysV / AAPCS64），`by-position` = 共享位置游标（Windows x64）。它是**这台机器的
@@ -1961,28 +2286,80 @@ v20 A5-3 起在 `[machine]` 下（`[abi.frame]` 已删除；读侧统一走 `mac
 sp = "X2"                  # 栈指针寄存器名
 fp = "X8"                  # 帧指针寄存器名（None = 无帧指针）
 layout = "fp-inside"       # 帧布局模式：fp-outside（缺省，x86/demo）/ fp-inside（riscv）
-fp_push_bytes = 16         # prologue 在帧指针上方 push 的字节数（x86 = 8）
+saved = ["X1", "X8"]      # 依次保存返回地址与旧 FP；不再手写两者的总字节数
 alloc_neg = true           # 帧分配立即数取负（riscv addi sp,sp,-N；x86 SUB 语义不需要）
+address_scratch = "X7"     # 大帧地址专用，必须列入 machine.fixed
+address_add = "ADDI"       # 地址类 dst = src + 有符号字节立即数
 ```
 
-这五个键是**机器事实**（这台机器怎么建帧），不是约定内容；"保存谁、栈参数怎么排"
+这些键是**机器事实**（这台机器怎么建帧），不是约定内容；"保存谁、栈参数怎么排"
 属于**调用约定层**（`forge-abi` 的绑定/规则）的内容，见
 [`docs/reference/calling-conventions.md`](calling-conventions.md)。
+
+`address_scratch` 与 `address_add` 成对声明。加法只接受无符号立即数的目标还须声明
+`address_sub`，负坐标用减法的正立即数表达。两条指令都必须是地址类的纯 out/in 运算，
+字节单位、编码范围和寄存器准入分别来自目标指令。生成器统一处理 callee 保存/恢复、
+spill 和变参保存区：直接偏移越界或不满足槽的 `unit` 时，按加法立即数范围分块物化地址，
+随后以零偏移访存。暂存寄存器须属于 `machine.addr`，不得与值暂存、SP、FP、link 或固定保存视图冲突；
+冲突按物理资源和读写位范围判断，跨类别、异号别名也受约束，同号独立文件不冲突。
+`machine.fixed` 可使用完整同源别名，但必须覆盖地址写入的全部位范围。
+约定绑定也不得将其用作参数、返回或 callee-saved 寄存器。加法指令必须具有地址类的
+独立输入/输出及字节立即数，且不修改隐式寄存器或标志。地址类可为 8/16/32 位，
+不能将宿主帧坐标的 `i64` 表示误当成目标地址宽度。未声明此能力的谱仍由编码器拒绝越界位移。
+普通 lowering 模板引用同一 `address_add` 时也按立即数范围展开，覆盖
+`StackAddr` 与 `Alloca` 的大偏移。中间地址使用目标地址类的虚拟寄存器，
+在正常寄存器分配中处理活跃区间；只有分配后的帧访问才使用固定地址暂存。
+短偏移仍是一条指令，地址形成不改变 SP 或 FP。
+
+栈探测的 `setup` 是完整指令模板列表，`call` 是调用模板；操作数顺序与指令一致，
+不再使用固定的 `sym_inst/sym_reg/size_inst/size_reg/call_reg_inst/call_reg` 字段。
+寄存器名支持声明别名并检查操作数准入；立即数支持字面值、`{symbol}` 及含 `{size}`
+的整数表达式（如右移与掩码分片）。表达式使用 checked i128 求值，再检查目标操作数范围。
+setup 仅允许纯寄存器运算，call 必须声明 Call；输入必须先由 setup 完整初始化，
+helper 的 `inputs` 必须依赖大小，调用目标必须依赖符号。指令语义仍由后端负责。
+
+每个 `{symbol}` 必须在对应立即数上声明绝对重定位。符号物化与普通全局
+地址共享字段布局：定宽指令重定位完整指令字，变长编码重定位声明的连续字段；
+输出保留语义名与 addend。地址位宽、指令字宽和重定位字段宽度彼此独立，
+不能假定地址位于最后八个字节。缺少声明或使用相对语义时生成期报错。
+
+`threshold` 是不需探测的最大下降量，必须显式声明为正值；总深度包含外置固定保存、
+ABI 保存与前缀，内置保存已经包含在帧内，不再重复相加。`{size}` 从调用前 SP
+计算，因此须扣除探测前临时保存区；返回后恢复入口 SP，再执行正常帧建立。
+总深度不得超过目标地址范围。helper 必须逐页覆盖到最终 SP，返回时保持 SP，
+不得依赖普通 ABI 的 shadow space 或在未探测区分配自身帧。
+`stack_align/stack_residue` 描述调用前 `SP % stack_align == stack_residue`；
+无要求时显式写 `1/0`，有要求时按实际 ABI 入口同余类为临时区增加填充；
+固定减栈不能增强对齐保证，入口保证不足仍须动态重对齐能力。
+
+helper 的 `clobbers` 与 setup/call 的显式输出和 `implicit_regs` 合并，按物理 write
+区间保护入口参数、重复参数、间接指针、隐藏参数、变参保存来源以及两类保存义务。
+SP 冲突在声明期拒绝；其余被破坏的入口值从拓扑和 spill 模板规划临时保存与恢复。
+搬运必须完整覆盖入口值，恢复写入不得破坏未保存的活值，且不能借用尚未保护的地址暂存。
+当前只接入无额外副作用的 SP 直达搬运及纯 SP 调整。候选逐项处理不同对齐要求，
+在预算、位移或别名冲突下尝试替代视图和槽顺序；启用 CFI 时选取有映射的物理视图。
+临时保存、对齐填充及调用指令压栈之和必须不超过 threshold，否则拒绝发射。
+临时阶段发射 CFI 保存／恢复并用 RememberState／RestoreState 恢复正常入口规则。
+返回值及 sret_echo 尚未产生，不属于入口活值。隐式写必须如实声明，
+后端运行时实现须遵守自己的协议；原子发射不代替这些语义约束。
+
+四种整数除法 `Udiv/Sdiv/Urem/Srem` 由宿主管线先建立语义循环，
+不再在发行谱中维护按宽度分派的除法规则。对应机器指令保留供汇编使用；
+IR 的除零和有符号溢出结果以整数语义参考为准，不能沿用目标硬件的不同约定。
 
 **`layout` 模式**（S5）：决定 callee-saved 保存槽相对帧的位置，其余帧数值全部由
 运行期推导（`pipeline/frame_layout.rs::frame_layout_info`），不再手写魔法数：
 
-- `fp-outside`（缺省，x86/demo）：callee-saved 用硬件 push 在帧指针**上方**（帧外）。
+- `fp-outside`：固定保存区在建立的 FP 上方，ABI 保存槽在 FP 下方、局部帧之外。
   spill 槽 sp_base = -(frame) - callee_saved_bytes、栈槽基准 fp - callee_saved_bytes。
-- `fp-inside`（riscv）：ra/fp/callee-saved 保存槽在帧**内顶部**（帧件的 `callee_save` SD
-  到 `[sp+frame-fp_push-(k+1)*8]`，帧分配覆盖到固定最小帧）。spill 槽
-  sp_base = -(frame)（帧内底部）、栈槽平移 = fp_push。
+  固定保存区及其连续变参前缀不在 FP 下方重复留下空隙。
+- `fp-inside`：FP 指向入口 SP；连续变参前缀、固定保存和 ABI 保存槽位于整帧顶部。
+  spill 槽 sp_base = -(frame)，局部槽平移为顶部各区的总深度，包含真实地址对齐填充。
 
 > **S5 删除** `min_frame_bytes`/`callee_saved_bytes_override`/`stack_slot_shift`
-> 三个纯 riscv 旋钮——它们全部可从"`layout` + `fp_push_bytes` + callee_saved 表"
-> 推导（已核对现值：fp-inside → 104 = 16 + 11×8、override 0、shift 16）。`alloc_neg`
-> 保留为布尔（帧分配/释放**指令**已移到 `roles` 的 `frame_alloc`/`frame_free`；
-> `frame_set`/`callee_save`/`callee_load` 是能力角色）。
+> 三个纯 riscv 旋钮——它们全部可从"`layout` + `saved` 物理视图 + callee_saved 表"
+> 推导。槽宽来自物理视图，对齐来自实际搬运模板，不能用统一字宽乘寄存器数。
+> `alloc_neg` 保留为布尔（帧分配/释放指令由 `frame_alloc`/`frame_free` 角色提供）。
 
 ## `[machine.text]` — 代码对齐与尾声标签
 
@@ -1998,21 +2375,32 @@ epilogue_label = true       # 是否生成独立尾声标签 + return block 的 
                             # （缺省 true；定宽 ISA 无 JMP 可设 false 走 fall-through）
 ```
 
-**生成器怎么拼序/尾声**（同一份生成物、按能力角色选指令；缺角色 ⇒ 该步不发射）：
+**生成器怎么拼序/尾声**（布局决定时序，模板决定搬运，固定保存义务缺能力时返回错误）：
 
 | 步 | 角色 | 说明 |
 | --- | --- | --- |
 | 帧分配 / 释放 | `frame_alloc` / `frame_free` | `sp ∓ frame_size`（符号由 `[machine.frame].alloc_neg` 定）；`frame_size == 0` 不发 |
 | 建立 / 恢复帧指针 | `frame_set` | 序言 `fp ← sp`（定宽 ISA 带 `+ frame_size`）、尾声 `sp ← fp`（push 机制） |
-| 保存 / 恢复 callee-saved（push 机制） | `push` / `pop` | 硬件压栈（x86）；保存哪些**只有约定数据一个来源**（`AbiPlan.callee_saved`），序言/尾声按 `AllocResult::callee_saved_to_save`（= plan 的整张表）运行期循环（v21 W9：谱面两键已删除） |
-| 保存 / 恢复 callee-saved（帧内机制） | `callee_save` / `callee_load` | `Reg[0]=值、Reg[1]=基址、Imm[0]=偏移`；保存 plan 的整张表（同上），ra/fp 在帧顶 `fp_push_bytes` 区 |
+| 外置保存 / 恢复 | `push` / `pop` 或 spill 模板 | 使用 `AllocResult.saved_registers` 的槽位；push/pop 仅用于相同操作数类、无额外槽填充的情形 |
+| 固定保存 / 恢复 | spill 模板或外置 push/pop | `machine.frame.saved` 生成物理视图列表；`fixed_saved_registers` 记录入口 SP 坐标，建立 FP 前及恢复时使用当前 SP 寻址 |
+| 内置 ABI 保存 / 恢复 | spill 模板 | 完整消费 ABI 保存表；固定保存区、变参前缀与实际地址对齐共同决定槽位 |
 | 返回 | `ret` | 尾声最后一条 |
 
-顺序由**机制**决定（谱里声明了 `push`+`pop` ⇒ push 机制；否则帧内机制）：
-push 机制 = `push fp` → `frame_set` → 逐 `push` → **收参** → `frame_alloc`；
-帧内机制 = `frame_alloc` → 存 ra/fp → `frame_set` → 逐 `callee_save` → **收参**，
-尾声镜像。三条不变量：**保存早于收参**、帧内保存槽只在 `frame_alloc` 之后写、
-尾声与序言同源（同一份列表与偏移公式、逆序恢复）。
+顺序由 `machine.frame.layout` 决定，指令角色的存在不再暗中切换帧布局。
+外置机制先预留连续变参前缀、保存固定列表、建立 FP，再保存 ABI 列表、分配局部帧；
+内置机制先分配整帧、保存固定列表、建立 FP，再保存 ABI 列表。
+两者随后保存变参寄存器并接收普通参数，SP 相对访问此时使用最终分配位置。
+尾声逆序恢复各区。保存早于收参、先分配再写槽、布局与发射同源。
+
+`saved` 中每项是明确的物理视图，不限定 GPR、地址宽度或返回地址宽度。
+等价物理视图可以使用不同类别、编码号或声明的拼写别名。生成期按 storage 区间检查：
+恢复写入不得与 SP、地址暂存或其他保存槽冲突；保存值须完整覆盖 FP／link 的写入范围，
+包括窄写清除的高位。多个互不干扰的片段可以共同覆盖义务，缺失的位段不能靠名字相同豁免。
+具体搬运和展开仍须有相应模板与 CFI 映射，义务覆盖本身不等于这些能力已经提供。
+旧 `fp_push_bytes` 与 `machine.stack.fp_save` 键已删除；固定保存量仅来自槽表。
+不能把未提供布局的空 `AllocResult` 直接交给帧发射器。
+手工后端通过 `fixed_saved_registers` 与 `fixed_save_layout` 提供相同契约，
+无需在核心维护后端名单。无法满足对齐、缺少精确模板或保存视图重叠时明确拒绝。
 
 收参本身也是生成器的事（`AllocResult::call_layout`，见
 [`calling-conventions.md`](calling-conventions.md) 的「④ 发射侧」）——谱里写
@@ -2025,11 +2413,18 @@ push 机制 = `push fp` → `frame_set` → 逐 `push` → **收参** → `frame
 ## `[machine.spill.<模板名>]` — 溢出模板
 
 callee-saved 保存/恢复与寄存器溢出用的 load/store 指令 + 基址寄存器。**表头 = 模板名**
-（任意名字），`class` 说清它**服务**哪个寄存器类（已声明 `[reg.<名>]` 的组名，或
-`[meta].vector_tiers` 里的向量档如 `vec512`）——生成器按 class 的**族与宽度**分派
-（GPR 族取一份；浮点/向量族按宽度分档）。可选 `bytes` 显式给出槽宽（字节），
-**覆盖由 class 推出的类宽**：同一寄存器类需要多档时写多条（例如 riscv `fpr32` 值池
-用 `bytes = 8` 的 FLD/FSD 档覆盖 f64），不必再造一个同名寄存器组。
+（任意名字），`class` 指向已声明组或显式 `views` 类。模板只服务同一物理资源、
+同一值起点的视图；FPR 与 VEC 不自动共享模板，KReg 可以声明自己的模板。
+可选 `bytes` 指定实际搬运字节数，必须为正且不超过载体类宽；例如 RV64 的
+FPR64 载体可以分别声明 4 字节 FLW/FSW 和 8 字节 FLD/FSD。
+普通 spill 选择最小足够模板；`TargetFrameLowering::spill_layout` 汇总该类所有
+物理落点所需容量和对齐，分配器据此建槽。没有完整模板覆盖则返回无能力，
+实际溢出时报错；不会借用主 GPR 槽宽或把区域尾部固定补到 16 字节。
+ABI 保存与变参保存要求精确宽度。
+指令数据操作数从拓扑查找实际编码视图，允许值视图与指令载体编码号不同。
+`SpillSlot.offset` 是 spill 区内部的非负偏移；序言和普通发射通过
+`FrameInfo::spill_offset` 转换为模板基址坐标。SP 口径直接使用区域起点加槽偏移；
+FP 口径还要扣除帧大小与外置保存区，不能把外置保存字节再次扣到 SP 偏移中。
 
 两种写法形态：
 
@@ -2050,9 +2445,21 @@ base = "X8"
 ```
 
 > **spill 模板操作数绑定**：`{N}` 为**任意编号**（不限于 `{0}`/`{1}`——4+ 操作数
-> spill 指令照常支持），按槽类型绑定语义：Reg 槽 → `__dst`（load 目标 / store 源）、
+> spill 指令照常支持），按槽类型绑定语义：Reg 槽 → 数据寄存器的指令编码视图、
 > Mem 槽 → MemRef{base, __off}、Imm/Label 槽 → `__off as i64`；字面物理寄存器 →
 > 基址（riscv `X8`）；字面立即数 → 固定值。
+
+模板必须完整绑定指令操作数；缺项不补零。每个模板有一个值寄存器，以及一个 Mem 槽
+或一对基址／位移槽，load 的值槽必须为 out，store 必须为 in。基址字面量与 base
+通过公共名字解析比较身份，允许 aliases 拼写；二者不一致时拒绝声明。
+候选同时检查 load/store 的值槽准入、基址准入及地址物化能力；两个方向共用同一候选集
+和槽布局。固定保存独立按 SP 场景选择和计算对齐；push/pop 也须双向接受该视图。
+访存槽不接受原基址但接受地址暂存寄存器时，即使偏移为零也生成地址复制。
+地址加法须接受原基址、scratch 回读和 scratch 写入；不具备这些能力时不选择该物化路径。
+一次搬运全部编码成功后才向 CodeSink 发布，失败不留下地址计算前缀。
+生成的序言、尾声与尾声跳转还以整段事务发射，覆盖字节、标签、重定位和 CFI。
+后面的收参、变参对齐或 CFI 校验失败时，前面的减栈、保存和探测产物一起丢弃，
+调用方已有函数体保持不变。事务保留绝对代码位置，成功提交不需要重算重定位站点。
 
 `base` 的选取是递归安全的关键（见 riscv TOML 注释）：`base = fp`（帧指针）时
 emission 的 sp_base = `-(frame) - callee_saved_bytes` 是**相对帧指针**的偏移，spill
@@ -2060,13 +2467,28 @@ emission 的 sp_base = `-(frame) - callee_saved_bytes` 是**相对帧指针**的
 槽落帧外更深处），递归时与 callee 帧重叠（ra 槽被覆盖 → ret 跳 0，实测 fault_fetch
 epc=0）。
 
+`align` 声明该模板访存的最低地址对齐（正整数字节，省略为 1），与搬运大小独立。
+每个物理视图选择最小足够搬运宽度，该宽度的所有候选合并对齐；同一个值类的
+私有槽容量取各落点最大值，对齐取最小公倍数。更大宽度不会仅为扩大寻址范围而越过槽预算。
+可分配落点与 spill scratch 必须全部可搬运；可搬运的保留入口源也参与公共布局。
+不可搬运的特殊保留视图不使整个类失效，但 ABI 若实际使用该源，搬运仍会报错。
+整帧把 spill 区起点放在 outgoing 参数区之后单独对齐，填充不改变 ABI 参数大小。
+如果已知栈基址不能保证模板对齐则拒绝；要求更强对齐的后端需提供动态栈对齐机制。
+ABI 保存槽要求精确宽度模板，不允许通过普通 spill 的扩宽策略覆盖相邻槽。
+内外帧使用同一 `SavedRegisters` 布局，保存区尺寸包含槽间填充；
+序言和尾声读取同一槽表，不再以寄存器数量乘主 GPR 宽度推算。
+
 **`offset_base`（v27 M6-106）**：偏移的**基准寄存器口径**（不是 `base` 那个"模板里
 写的基址名"）。缺省 / `"fp"` = 发射侧传「相对帧指针」的**有符号**字节偏移（imm9 /
 有符号 imm12 能直接表达）。`"sp"` = 发射侧改传「相对栈指针」的偏移
 （fp-inside 布局下 = `frame + fp_offset`，**恒非负、按槽宽对齐**），模板必须用
-**无符号 scaled imm12** 形态（如 A64 `load = "LDRX {0}, SP, {1}"`）——这是大帧
-（> ±256B）能继续溢出的唯一办法；生成物按寄存器类回答 `spill_offset_from_sp`，
-未声明的类仍走 fp 口径。
+SP 基址（如 A64 `load = "LDRX {0}, SP, {1}"`）。可使用宽寻址字段或声明的
+地址物化机制处理大帧。base 必须与 offset_base 对应的声明寄存器身份一致，允许别名。
+`spill_offset_from_sp` 已删除；load/store 接收完整 PReg、FrameAddress 和字节宽度。
+FrameAddress 同时携带可用的 SP／FP 坐标，None 表示该基址尚未建立。后端按实际位移
+和地址指令数量排序，同成本保持声明顺序；候选编码失败不发布字节，继续尝试下一项。
+两个方向可以选不同指令，但访问同一栈字节且使用共同槽布局。地址成本先计算再展开，
+不会为一个落选的远地址提前生成全部加法。未知坐标、不可达或缺模板返回能力错误。
 
 ```toml
 [machine.spill.gpr]
@@ -2129,7 +2551,7 @@ memory0（`({J})`）。寄存器名大小写不敏感（`xmm0` / `XMM0` 等价�
   `frame::TargetFrameLowering`、`inst::{MachineInst, OperandConstraint}`、
   `isa_info::{IsaCapabilities, IsaInfo}`、`lowering::TargetLowering`、
   `reg_info::{TargetRegInfo, class_for_type_in_pool}`、
-  `reloc_patcher::{register_reloc_patcher, reloc_patcher_for, RelocPatcher}`、
+  `reloc_patcher::RelocPatcher`（由 TargetMachine 实例提供，无按 ISA 名注册的第二张表）、
   `target::TargetMachine`。
 
 `forge-codegen` 全部 `pub use` 转发这些项（内部路径不变）；运行时侧的守卫是
@@ -2172,7 +2594,7 @@ forge-codegen 的 crate 里生成谱"这件事本身也是守卫（`tests/common
 | --- | --- |
 | `validate <谱.toml>…` | 解析 + 校验，打印**全部**诊断（`路径:行:列: 码: 消息` + 附注），有错退出 1；`--strict-overlap` 另报 lowering 部分重叠、`--params k=v` 走变体投影 |
 | `insts <谱.toml>` | 列出**展开后**的指令与生效规格：字长（位/字节）、form、opcode、ops、编码键、`group`、`reloc`、来源模板与行号、asm；`--params k=v` 只列该变体的指令并打印**投影账目**（丢了哪些） |
-| `explain <谱.toml> <指令名>` | 单条指令的完整来源：来自哪个模板的哪一行、该行与模板 `body` 的键、生效规格逐字段 |
+| `explain <谱.toml> <指令名>` | 单条指令的完整来源：来自哪个模板的哪一行、该行参数与共享模板的属性、生效规格逐字段 |
 | `diff <a> <b>` | 两份谱的**规格 diff**（增/删/改字段），逐字段列出 `字段: A → B` |
 | `schema [--out <file>]` | 打印/写出 ISA-DSL 的 **JSON Schema**（仓库根的 `isa-dsl.schema.json` 由此生成） |
 | `fmt <谱.toml> [--out <file>]` | 打印/写出**合并后的单文件谱**（多文件 `include` 折叠成一份；v18 S7d） |
@@ -2325,15 +2747,16 @@ partial = 1
 | 键 | 位置 | 含义 |
 | --- | --- | --- |
 | `variants = { xlen = [32, 64] }` | `[meta]` | 声明**参数名 → 取值域**（参数的唯一事实源；没声明的参数一律报错） |
-| `when = { xlen = [64] }` | `[inst.<名字>]` / `[family.<名>].body` 与行 / `[machine.spill.*]` / `[asm.pseudo.<名>]` / 树型匹配 | 该声明**只在**这些取值下存在（六处同一判定：`dsl::model::variants_keep`；spill 上叫 `when`） |
+| `variant_defaults = { xlen = 32 }` | `[meta]` | 根谱的默认选择；默认值必须在声明域内，显式宏／CLI 参数可覆盖选择 |
+| `when = { xlen = [64] }` | `[inst.<名字>]` / `[family.<名>]` 与行 / `[machine.spill.*]` / `[asm.pseudo.<名>]` / 树型匹配 | 该声明**只在**这些取值下存在（六处同一判定：`dsl::model::variants_keep`；spill 上叫 `when`） |
 | `params = { xlen = 32 }` | `isa_from_file!` 宏参数 | 生成期投影（参数进生成物文件名哈希：同一份谱的两个变体落到不同文件） |
 | `--params xlen=32` | `forge-isa validate\|insts` | 工具期投影（`--params a=1,b=2` 可多次/逗号分隔） |
 
-投影语义（**默认档逐字节不变**：`params` 为空 ⇒ 不过滤、不替换）：
+投影先验证根谱默认值，再合并显式参数；二者均为空时保留未投影视角：
 
 1. **参数校验**：名字必须在 `[meta].variants` 里声明、取值必须落在声明域内，否则
    `DSL-META` 报错并列出已声明的名字（拼错参数名不会静默"什么都没发生"）；
-2. **过滤**：只对**调用方传了的**参数做排除——`only_variants` 里提到 `xlen` 而本次只传
+2. **过滤**：对默认值和调用方合并后的参数做排除——`only_variants` 里提到 `xlen` 而本次只传
    `ext` 时，`xlen` 不构成排除；
 3. **连带丢 lowering**：规则行首点了被投影掉的指令/`group` ⇒ 规则整条丢掉（这类依赖
    **可推断**：点名了 `ADDW` 的规则本身就只属于 `ADDW` 存在的变体）。**只认"投影前存在、
@@ -2346,6 +2769,11 @@ partial = 1
    （RV32 的帧件与 RV64 不同，自动猜是错的）。
 
 `forge-isa insts --params xlen=32 isa/riscv64.toml` 的实测账目（2026-09-24）：
+
+当前发行根谱为 `isa/riscv32.toml` 与 `isa/riscv64.toml`，二者包含同一份
+`riscv-common.toml`。共享文件维护编码、浮点文件与通用降级；根谱明确声明 GPR
+物理宽度、移位字段、保存指令、栈槽和 CFI。使用 RV32 根无需手工重复传 `xlen=32`。
+对 RV64 根只传 `--params xlen=32` 仍是指令投影，不能代替 RV32 的真实机器事实。
 
 ```text
 
@@ -2391,8 +2819,9 @@ RV32 投影后的帧件是空的（本谱没写 LW/SW 版本），因此它不�
   实测：x86 0 / riscv64 3（`NOP`/`ECALL`/`EBREAK` 的固定位型）/ arm64 67（全是保留位，
   抽查 `BR`/`B.cond`/`LDUR` 的固定 0 段都对得上参考编码）。riscv 的 AMO/LR/SC 的
   `aq`/`rl` 原本也在这张清单里 ⇒ **已修谱**（显式声明 RV64A 的两位并写 0，逐字节不变）；
-- `--suggest`：合并与否是风格取舍（有的谱故意写开、便于各自演进）。实测 x86 55 /
-  riscv64 22 / arm64 7 组同形状规则。
+- `--suggest`：合并与否是风格取舍（有的谱故意写开、便于各自演进）。现行基线为
+  x86 52 / riscv64 14 / arm64 59，见 asm/ratchet/pins.txt。x86 常量连续片段
+  合并删除了 V128／V256／V512 各一组重复候选。
 
 两条判据上的讲究（都来自实测，别按直觉改）：
 
@@ -2410,17 +2839,21 @@ RV32 投影后的帧件是空的（本谱没写 LW/SW 版本），因此它不�
 
 ```text
 
-# isa/x86.toml: 宿主 op 覆盖 = lowering+树型匹配 100 / 终结指令 6（谱里不该有）/ 宿主管线 7（宿主直查）/ 真缺口 3
+# isa/x86.toml: 宿主 op 覆盖 = lowering+树型匹配 65 / 终结指令 7（谱里不该有）/ 宿主管线 51（宿主直查）/ 真缺口 3
 
 ```
 
-- **终结指令**（`Ret`/`Jmp`/`Br`/`Switch`/`Unreachable`/`Invoke`）由生成的
+- **终结指令**（`Ret`/`Jmp`/`Br`/`Switch`/`Unreachable`/`Invoke`/`AsmBr`）由生成的
   `lower_terminator` 按 `TermKind` 分派，谱里**根本不该有** `[[lower.<op>]]`；
-- **宿主管线直查**的 7 条（`Bitcast`/`Call`/`CallIndirect`/`ExtractValue`/`InsertValue`/
-  `GetElementPtr`/`LandingPad`）也不是谱侧缺口；
+- **宿主管线直查**的 51 条按传入的宿主 op 表计数，包含检查／饱和算术、位操作、整数除法、数值转换、取整、精确浮点取余与 AsmResult；调用序列须由目标模板声明；
 - 剩下才是真缺口（口径以 `crates/tools/forge-tests/asm/ratchet/pins.txt` 的
-  `lint.op_gap.*` 为准，2026-10-30 实测）：x86 **3**（`AddrSpaceCast`/`Resume`/`VaArg`，
-  宿主与谱都没有）、riscv64 **36**、arm64 **35**（后两者是各自的谱侧工作量）。
+  `lint.op_gap.*` 为准，2026-11-25 调用迁移后）：x86 **3**（`AddrSpaceCast`/`Resume`/`VaArg`）、
+  riscv32／riscv64 **18**、arm64 **6**；覆盖数分别为 **65/50/62**，均包含 `OutgoingArgAddr`。
+  x86／AArch64 的 `TlsAddr` 当前规则限定 ELF LP64，覆盖统计不能替代其他格式、窄指针或系统执行验收。
+  AArch64 四模型规则关闭了 `TlsAddr` 缺口；RISC-V 的未实现状态仍保留为可见缺口。
+  2026-11-12 的 RISC-V AtomicLoad／AtomicStore 各减少一项真实缺口，四档精确宽度
+  已通过独立编码与 QEMU 执行；vary 展开后的两组建议使该提示清单从 18 增至 20。
+  这是 lint 输入表的分类统计，不等于完整编译管线能力；例如 `VaArg` 实际在后端展开。
   宿主 op 表是**宿主自己的数据**（DSL 侧不留第二份会漂移的清单），因此换宿主就换一份表。
 
 ### 字段值的按变体分派（`fields_variant`）

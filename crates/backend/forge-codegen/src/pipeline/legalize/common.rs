@@ -3,67 +3,42 @@
 //! 这些原本住在 `compiler.rs`、由迁出的 pass 反向 `use` 回来——方向是反的：它们只服务
 //! 合法化，与编译管线的其余部分无关。搬到这里之后 `compiler.rs` 不再被 legalize 依赖。
 
-use crate::pipeline::agg_expand::{UseJob, UseKind};
 use forge_ir::*;
 
 // 旧的手抄落点枚举与两个单类型探针已随 v25 M1 **退场**：落点分类现在只有一处——
 // `legalize/classify.rs` 的 `Classifier`（返回 `forge-abi-model` 的规范类型
-// `Placement`/`RetLoc`，并按类型去重）。
+// `Placement`/`RetLoc`，每个边界规划完整签名）。
 
-// sret 形参改由 `Function::prepend_param` 前插（C ABI 要求隐藏返回指针在首个整数槽）。
-
-/// 大聚合 load 使用展开任务（S1：UseJob 提升为模块级——collect_extract_jobs 复用）
-/// S1：收集新登记聚合值（嵌套提取中间值）的 extractvalue 使用，追加到展开
-/// 任务队列（load 索引沿用原值——loads 在展开中不修改）。
-pub(crate) fn collect_extract_jobs(
-    func: &Function,
-    jobs: &mut Vec<UseJob>,
-    res: Value,
-    load_idx: usize,
-) {
-    for (b, bd) in func.dfg.blocks() {
-        for (pos, &ii) in bd.inst_order.iter().enumerate() {
-            let inst = &func.dfg.inst_data(ii);
-            if inst.opcode == Opcode::ExtractValue
-                && inst.operands.first() == Some(&res)
-                && let Some(Immediate::Uint(u)) = inst.immediates.first()
-            {
-                jobs.push(UseJob {
-                    block: b,
-                    pos,
-                    inst: ii,
-                    kind: UseKind::Extract(*u as u32),
-                    load: load_idx,
-                });
-            }
-        }
-    }
-}
-
-/// GEP 无基址操作数时的占位值（正常 IR 不会出现——防御性兜底）。
-///
-/// `Block(0)` 在这里只是"必须给一个块句柄"的**语法占位**（`ValueDef::Param`
-/// 要求块 + 下标），**不是**"入口是 0 号块"的约定——该值不参与任何支配/
-/// CFG 判断（GEP 展开只把它当 PTR 值用）。入口约定请用 `Function::entry()`。
-pub(crate) fn make_placeholder_ptr(func: &mut Function) -> Value {
-    func.dfg
-        .make_value(TypeId::PTR, ValueDef::Param(Block::new(0), 0))
-}
+// sret 由 `Function::prepend_param` 前插；声明属性决定隐藏寄存器，索引不代表物理位置。
 
 /// **栈缓冲取址的唯一出口**（v23 M6 去重）。
 ///
-/// `Alloca(Type(I8), Uint(n))` 是帧槽预扫描（`frame_slots.rs`）**唯一**认得的规范 immediate
-/// 形态——写 `Const(池 id)` 会让槽根本不进表（没有偏移，后续 store/load 全错位）。这个形态
-/// 原来在两个 pass 里各写一遍，口径散在两处；现在只有这里能造。
+/// `Alloca(Type(I8), Uint(n), Uint(align), Uint(0))` 是帧槽预扫描识别的规范 immediate
+/// 形态；缺字段或把数量写成 `Const(池 id)` 会被拒绝。
+/// 字节槽不能从 I8 推导对象对齐，调用方必须传入目标对象/ABI 要求的 align。
+/// 最终由 stack_objects 预留填充并落实真实地址对齐，不要求 FP 已满足该对齐。
 ///
 /// 返回 `(alloca_inst, addr_value)`。**调用方负责把它移到正确的块位置**（SSA 支配：
 /// 缓冲的取址必须先于用它的那条指令——由物化相在构造块内指令序时保证）。
-pub(crate) fn place_addr_of_slot(func: &mut Function, block: Block, size: usize) -> (Inst, Value) {
+pub(crate) fn place_addr_of_slot(
+    func: &mut Function,
+    block: Block,
+    size: usize,
+    align: u32,
+) -> (Inst, Value) {
     let alloca = func.make_inst(
         Opcode::Alloca,
         block,
         smallvec::smallvec![],
-        smallvec::smallvec![Immediate::Type(TypeId::I8), Immediate::Uint(size as u64)],
+        smallvec::SmallVec::from_slice(
+            &AllocaInfo {
+                element: TypeId::I8,
+                count: size as u64,
+                align,
+                address_space: 0,
+            }
+            .immediates(),
+        ),
         &[TypeId::PTR],
         InstFlags::NONE,
     );

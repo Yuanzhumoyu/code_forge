@@ -54,6 +54,9 @@ fn tutorial_spec_validates_and_expands() {
         name: None,
         parts: Parts::all(),
         params: Default::default(),
+        host_abi: None,
+        default_abi_target: None,
+        runtime_symbols: None,
     };
     let tmp =
         std::env::temp_dir().join(format!("forge_tutorial_toy16_{}.toml", std::process::id()));

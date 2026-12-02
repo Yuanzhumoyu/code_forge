@@ -29,6 +29,9 @@ fn opts(spec_tests: bool) -> ExpandOptions {
         name: None,
         parts: Parts::all(),
         params: Default::default(),
+        host_abi: None,
+        default_abi_target: None,
+        runtime_symbols: None,
     }
 }
 
@@ -88,6 +91,9 @@ fn restricted_parts_are_stable_too() {
         name: Some("stab_enc_only".into()),
         parts: Parts::from_names(&["encode".to_string()]).expect("部件名"),
         params: Default::default(),
+        host_abi: None,
+        default_abi_target: None,
+        runtime_symbols: None,
     };
     let a = expand_file(&spec, &enc_only).expect("展开 enc-only");
     let b = expand_file(&spec, &enc_only).expect("再展开 enc-only");

@@ -29,12 +29,10 @@ fn repo_root() -> PathBuf {
 }
 
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             rs_files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
@@ -99,9 +97,7 @@ fn error_codes_match_doc() {
     rs_files(&root.join("crates/frontend/forge-isa-dsl/src"), &mut files);
     let mut source: BTreeSet<String> = BTreeSet::new();
     for p in &files {
-        let Ok(text) = std::fs::read_to_string(p) else {
-            continue;
-        };
+        let text = forge_test_model::filesystem::read_text(p);
         // 只认**带引号的字面量**（注释里的举例不算发射点）
         for (i, line) in text.lines().enumerate() {
             let _ = i;

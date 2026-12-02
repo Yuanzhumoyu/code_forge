@@ -12,28 +12,35 @@
 
 use std::collections::HashMap;
 
-use forge_ir::{IrError, PReg, RegClass, XReg};
+use forge_ir::{IrError, PReg, RegStorage, RegTopology, XReg};
 
 use super::liverange;
 use crate::pipeline::alloc_result::SpillSlot;
+
+#[derive(Clone, Copy)]
+struct AssignedSegment {
+    reg: PReg,
+    storage: RegStorage,
+    start: u64,
+    end: u64,
+    vreg: u32,
+}
 
 /// 校验 `assignments` 里每个物理寄存器上的活跃段两两不重叠。
 ///
 /// - 半开区间 `[start, end)`：端点相接不算重叠（一个值死在某点、另一个生在同一个点
 ///   是允许的——这正是线性扫描的复用机会）；
 /// - 有 spill 槽的 vreg 跳过（它没有物理寄存器）；
-/// - 同一 `(num, class)` 才算同一物理寄存器（同号的 GPR 与 FPR 是不同寄存器）。
+/// - 物理冲突读取后端拓扑：别名可以异号，同号也可以属于独立文件。
 pub(super) fn verify_no_overlap(
     assignments: &HashMap<XReg, PReg>,
     spill_slots: &HashMap<XReg, SpillSlot>,
     intervals: &HashMap<XReg, liverange::LiveInterval>,
+    diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
+    topology: &RegTopology,
 ) -> Result<(), IrError> {
-    // **按物理寄存器编号分组，不按 (num, class) 分组**（2026-11-01 修）：
-    // GPR(4)/GPR(8)/GPR(16) 的同一个编号是**同一个物理寄存器**（`RegClass::overlaps`
-    // 就是这条语义），而旧实现把 (num, class) 当键 ⇒ 一个 i32 值（GPR(4)）与一个
-    // i64 值（GPR(8)）即使被分到同一号也永远落在两个不同的组里、**永不比较**。
-    // 这是"跨宽度类同寄存器"最直接的漏检点。
-    let mut by_reg: HashMap<u32, Vec<(RegClass, u64, u64, u32)>> = HashMap::new();
+    // 拓扑在分组时读取一次；资源内的写入和值范围保留完整事实，不按寄存器号或类猜别名。
+    let mut by_reg: HashMap<u32, Vec<AssignedSegment>> = HashMap::new();
     for (vreg, preg) in assignments {
         if spill_slots.contains_key(vreg) {
             continue;
@@ -41,17 +48,26 @@ pub(super) fn verify_no_overlap(
         let Some(iv) = intervals.get(vreg) else {
             continue;
         };
+        let storage = topology.require(*preg);
         for seg in &iv.segments {
-            by_reg.entry(preg.num).or_default().push((
-                preg.class,
-                seg.start.raw(),
-                seg.end.raw(),
-                vreg.index(),
-            ));
+            // 空的半开区间没有活值，不能与包含该程序点的其它区间形成冲突。
+            if seg.start == seg.end {
+                continue;
+            }
+            by_reg
+                .entry(storage.value.resource)
+                .or_default()
+                .push(AssignedSegment {
+                    reg: *preg,
+                    storage,
+                    start: seg.start.raw(),
+                    end: seg.end.raw(),
+                    vreg: vreg.index(),
+                });
         }
     }
 
-    if std::env::var_os("FORGE_VERIFY_REGALLOC_TRACE").is_some() {
+    if diagnostics.enabled(crate::Trace::RegAllocCheck) {
         let total: usize = by_reg.values().map(|v| v.len()).sum();
         eprintln!(
             "[regalloc-selfcheck] 已分配 vreg={} 寄存器组={} 活跃段={}",
@@ -61,25 +77,40 @@ pub(super) fn verify_no_overlap(
         );
     }
 
-    for (preg, mut segs) in by_reg {
-        segs.sort_by_key(|&(_, s, e, v)| (s, e, v));
-        for i in 0..segs.len() {
-            for j in (i + 1)..segs.len() {
-                let (c1, s1, e1, v1) = segs[i];
-                let (c2, s2, e2, v2) = segs[j];
-                // 同号但**不同寄存器文件**（GPR vs FPR/VEC vs KReg）才是两个寄存器；
-                // 同文件不同宽度（GPR(4) vs GPR(8)）是同一个。
-                if !c1.overlaps(c2) {
-                    continue;
-                }
-                if s1 < e2 && s2 < e1 {
+    for (resource, mut segs) in by_reg {
+        segs.sort_by_key(|segment| (segment.start, segment.end, segment.vreg));
+        let mut active: Vec<&AssignedSegment> = Vec::new();
+        for current in &segs {
+            // 扫描线只保留仍活跃的区间，端点相接立即释放。连续复用同一寄存器时，
+            // 排序之外只做线性工作；比较量由同时活跃的子视图数决定，不再随历史段数平方增长。
+            active.retain(|previous| previous.end > current.start);
+            for previous in &active {
+                // 与 RegTopology::conflicts 相同：清高位写入仍会破坏另一视图的有效值。
+                if previous.storage.write.intersects(current.storage.value)
+                    || current.storage.write.intersects(previous.storage.value)
+                {
+                    let AssignedSegment {
+                        reg: c1,
+                        start: s1,
+                        end: e1,
+                        vreg: v1,
+                        ..
+                    } = **previous;
+                    let AssignedSegment {
+                        reg: c2,
+                        start: s2,
+                        end: e2,
+                        vreg: v2,
+                        ..
+                    } = *current;
                     return Err(IrError::Internal(format!(
-                        "寄存器分配自检失败：物理寄存器 {preg}（{c1:?}）上 v{v1} [{s1},{e1}) 与 \
-                         v{v2} [{s2},{e2}) 的活跃区间重叠——两个同时活着的值被分到同一寄存器，\
+                        "寄存器分配自检失败：物理资源 {resource} 的 {c1:?} 上 v{v1} [{s1},{e1}) 与 \
+                         {c2:?} 上 v{v2} [{s2},{e2}) 的活跃区间重叠——两个同时活着的值被分到同一寄存器，\
                          机器码会静默错值（见 regalloc_bt/verify.rs 的说明）"
                     )));
                 }
             }
+            active.push(current);
         }
     }
     Ok(())
@@ -105,15 +136,24 @@ pub(super) fn report_live_eviction(
 }
 
 /// `FORGE_TRACE_ALLOC`：值从空闲池拿到寄存器。
-pub(super) fn trace_assign_free(vreg: XReg, preg: PReg, point: super::liverange::ProgPoint) {
-    if crate::pipeline::trace::knob("FORGE_TRACE_ALLOC") {
+pub(super) fn trace_assign_free(
+    vreg: XReg,
+    preg: PReg,
+    point: super::liverange::ProgPoint,
+    diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
+) {
+    if diagnostics.enabled(crate::Trace::Allocate) {
         eprintln!("[alloc] v{} -> {preg} at {point:?} (free)", vreg.index());
     }
 }
 
 /// `FORGE_TRACE_ALLOC`：无空闲寄存器，进入驱逐路径。
-pub(super) fn trace_evict(vreg: XReg, point: super::liverange::ProgPoint) {
-    if crate::pipeline::trace::knob("FORGE_TRACE_ALLOC") {
+pub(super) fn trace_evict(
+    vreg: XReg,
+    point: super::liverange::ProgPoint,
+    diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
+) {
+    if diagnostics.enabled(crate::Trace::Allocate) {
         eprintln!("[alloc] v{} evict at {point:?}", vreg.index());
     }
 }
@@ -152,8 +192,14 @@ mod tests {
         intervals.insert(a, iv(a, 0, 10));
         intervals.insert(b, iv(b, 5, 15));
 
-        let err = verify_no_overlap(&assignments, &HashMap::new(), &intervals)
-            .expect_err("跨宽度类同号 + 区间重叠必须报错");
+        let err = verify_no_overlap(
+            &assignments,
+            &HashMap::new(),
+            &intervals,
+            &Default::default(),
+            &crate::pipeline::alloc_config::test_topology(),
+        )
+        .expect_err("跨宽度类同号 + 区间重叠必须报错");
         let msg = format!("{err}");
         assert!(msg.contains("重叠"), "{msg}");
     }
@@ -170,7 +216,158 @@ mod tests {
         intervals.insert(a, iv(a, 0, 10));
         intervals.insert(b, iv(b, 5, 15));
 
-        verify_no_overlap(&assignments, &HashMap::new(), &intervals)
-            .expect("GPR 与 FPR 同号不该报冲突");
+        verify_no_overlap(
+            &assignments,
+            &HashMap::new(),
+            &intervals,
+            &Default::default(),
+            &crate::pipeline::alloc_config::test_topology(),
+        )
+        .expect("GPR 与 FPR 同号不该报冲突");
+    }
+
+    #[test]
+    fn lifetime_holes_touching_endpoints_and_empty_segments_do_not_conflict() {
+        let class = RegClass::GPR(16);
+        let preg = PReg::new(91, class);
+        let storage = forge_ir::RegRegion::new(u32::MAX, 0, 16);
+        let topology =
+            RegTopology::new([(preg, forge_ir::RegStorage::new(storage, storage))]).unwrap();
+        let a = XReg::new(1, class);
+        let b = XReg::new(2, class);
+        let empty = XReg::new(3, class);
+        let mut first = iv(a, 0, 2);
+        first
+            .segments
+            .push(LiveSegment::new(ProgPoint::new(0, 4), ProgPoint::new(0, 6)));
+        let assignments = HashMap::from([(a, preg), (b, preg), (empty, preg)]);
+        let intervals = HashMap::from([(a, first), (b, iv(b, 2, 4)), (empty, iv(empty, 1, 1))]);
+        verify_no_overlap(
+            &assignments,
+            &HashMap::new(),
+            &intervals,
+            &Default::default(),
+            &topology,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn physical_subviews_follow_declared_storage_and_widening_writes() {
+        use forge_ir::{RegRegion, RegStorage};
+        let class = RegClass::GPR(8);
+        let low = PReg::new(81, class);
+        let high = PReg::new(37, class);
+        let alias = PReg::new(99, class);
+        let region = |start, end| RegRegion::new(17, start, end);
+        let views = [
+            (low, RegStorage::new(region(0, 8), region(0, 8))),
+            (high, RegStorage::new(region(8, 16), region(8, 16))),
+            (alias, RegStorage::new(region(0, 8), region(0, 8))),
+        ];
+        let a = XReg::new(1, class);
+        let b = XReg::new(2, class);
+        let intervals = HashMap::from([(a, iv(a, 0, 10)), (b, iv(b, 2, 8))]);
+        let assignments = HashMap::from([(a, low), (b, high)]);
+        let topology = RegTopology::new(views).unwrap();
+        verify_no_overlap(
+            &assignments,
+            &HashMap::new(),
+            &intervals,
+            &Default::default(),
+            &topology,
+        )
+        .unwrap();
+        let aliases = HashMap::from([(a, low), (b, alias)]);
+        assert!(
+            verify_no_overlap(
+                &aliases,
+                &HashMap::new(),
+                &intervals,
+                &Default::default(),
+                &topology
+            )
+            .is_err()
+        );
+        let mut widening = views;
+        widening[0].1.write = region(0, 16);
+        let topology = RegTopology::new(widening).unwrap();
+        assert!(
+            verify_no_overlap(
+                &assignments,
+                &HashMap::new(),
+                &intervals,
+                &Default::default(),
+                &topology
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sweep_matches_independent_pairwise_oracle_for_fragmented_aliases() {
+        use forge_ir::{RegRegion, RegStorage};
+        // 独立两两参照覆盖碎片、空段、同起点、编码异号别名、同号独立资源与写入扩展。
+        // 确定数据生成不依赖目标宿主、随机种子或生产扫描线的排序和活动集合。
+        let class = RegClass::GPR(8);
+        let regs = [
+            PReg::new(0, class),
+            PReg::new(5, class),
+            PReg::new(17, class),
+            PReg::new(0, RegClass::FPR(8)),
+        ];
+        let region = |resource, start, end| RegRegion::new(resource, start, end);
+        let topology = RegTopology::new([
+            (
+                regs[0],
+                RegStorage::new(region(71, 0, 8), region(71, 0, 16)),
+            ),
+            (
+                regs[1],
+                RegStorage::new(region(71, 8, 16), region(71, 8, 16)),
+            ),
+            (regs[2], RegStorage::new(region(71, 0, 8), region(71, 0, 8))),
+            (regs[3], RegStorage::new(region(99, 0, 8), region(99, 0, 8))),
+        ])
+        .unwrap();
+        for scenario in 0..128_u32 {
+            let mut assignments = HashMap::new();
+            let mut intervals = HashMap::new();
+            let mut segments = Vec::new();
+            for index in 0..12_u32 {
+                let preg = regs[((scenario + index * 3) % 4) as usize];
+                let vreg = XReg::new(index, preg.class);
+                let mut interval = iv(vreg, 0, 0);
+                interval.segments.clear();
+                for fragment in 0..3_u32 {
+                    let start = (scenario * 13 + index * 7 + fragment * 11) % 37;
+                    let end = start + (scenario + index + fragment) % 5;
+                    interval.segments.push(LiveSegment::new(
+                        ProgPoint::new(0, start),
+                        ProgPoint::new(0, end),
+                    ));
+                    if start < end {
+                        segments.push((preg, start, end));
+                    }
+                }
+                assignments.insert(vreg, preg);
+                intervals.insert(vreg, interval);
+            }
+            let mut expected_conflict = false;
+            for (index, &(a, start, end)) in segments.iter().enumerate() {
+                for &(b, other_start, other_end) in &segments[index + 1..] {
+                    expected_conflict |=
+                        start < other_end && other_start < end && topology.conflicts(a, b);
+                }
+            }
+            let actual = verify_no_overlap(
+                &assignments,
+                &HashMap::new(),
+                &intervals,
+                &Default::default(),
+                &topology,
+            );
+            assert_eq!(actual.is_err(), expected_conflict, "scenario {scenario}");
+        }
     }
 }

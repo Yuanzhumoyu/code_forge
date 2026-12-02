@@ -20,8 +20,8 @@ param(
     [string]$Case = 'vec_from_slice',
     [int]$Workers = 4,
     [int]$Rounds = 30,
-    # 工具链：CI 钉 nightly-2026-09-05；本机可用 FORGE_E2E_NIGHTLY/此参数指向已装 channel。
-    [string]$Toolchain = 'nightly-2026-09-05'
+    # 缺省读取根工具链配置；显式值只用于研究其他工具链，不能作为正式验收。
+    [string]$Toolchain = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -30,8 +30,12 @@ $tmp = Join-Path $root 'target\tmp'
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 Set-Location $root
 
-# 钉版工具链（含 rustc-dev）默认放 target\rustup_home，避免本机 .rustup 被拦截。
-if (-not $env:RUSTUP_HOME) { $env:RUSTUP_HOME = Join-Path $root 'target\rustup_home' }
+if (-not $Toolchain) {
+    $Toolchain = & python (Join-Path $root 'verification\toolchain.py') channel
+    if ($LASTEXITCODE -ne 0) { throw '无法读取根工具链配置' }
+}
+
+# 保留调用方显式指定的 RUSTUP_HOME，不能根据目录存在与否偷换工具链存储。
 $env:RUSTUP_TOOLCHAIN = $Toolchain
 $env:CARGO_TERM_COLOR = 'never'
 $env:FORGE_E2E_KEEP = '1'   # 失败轮保留工作目录（取证）

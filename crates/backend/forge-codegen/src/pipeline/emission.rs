@@ -12,6 +12,37 @@ use crate::pipeline::vcode::VCodeBlock;
 use crate::{AllocResult, CodeSink, CompiledFunction};
 use forge_ir::*;
 
+// 布局结果立即移交调用者；不为缩小临时枚举增加每函数的堆分配。
+#[allow(clippy::large_enum_variant)]
+enum Emission {
+    Complete(CompiledFunction),
+    Relax(std::collections::BTreeSet<usize>),
+}
+
+struct EmissionLayout<'a> {
+    target: std::sync::Arc<crate::TargetSpec>,
+    selected: &'a std::collections::BTreeSet<usize>,
+}
+
+/// 指令地址步长可以是 3/13 等非二次幂，取 max 或向上取二次幂都可能破坏边界。
+/// 发射产物保留最小公倍数；宿主指针大小、模块包装和对象格式不参与计算。
+fn function_alignment<M: TargetMachine>(machine: &M) -> Result<u32, IrError> {
+    let code = machine.isa_info().code_alignment();
+    let function = machine.frame_lowering().function_alignment();
+    if code == 0 || function == 0 {
+        return Err(IrError::Semantic(
+            "backend code/function alignment must be nonzero".into(),
+        ));
+    }
+    let (mut a, mut b) = (code, function);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    (code / a)
+        .checked_mul(function)
+        .ok_or_else(|| IrError::Semantic("backend function alignment overflow".into()))
+}
+
 impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
     // ── Stage 8-11: Emission ──
 
@@ -21,25 +52,64 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         alloc_result: &AllocResult,
         frame_size: u32,
         machine: &M2,
+        reloc_patcher: Option<&std::sync::Arc<dyn crate::RelocPatcher>>,
+        target: std::sync::Arc<crate::TargetSpec>,
     ) -> Result<CompiledFunction, IrError> {
-        let mut sink = CodeSink::new();
-        if let Some(patcher) = machine.reloc_patcher() {
-            sink.set_patcher(patcher);
+        // 如 LLVM BranchRelaxation，按完整布局单调扩展超距分支。分配与溢出编辑
+        // 保持不变；每轮重发字节、源码行和 CFI，避免事后插字节造成调试 PC 漂移。
+        let mut selected = std::collections::BTreeSet::new();
+        loop {
+            match self.emit_code_layout(
+                _func,
+                alloc_result,
+                frame_size,
+                machine,
+                reloc_patcher,
+                EmissionLayout {
+                    target: target.clone(),
+                    selected: &selected,
+                },
+            )? {
+                Emission::Complete(result) => return Ok(result),
+                Emission::Relax(next) => selected = next,
+            }
+        }
+    }
+
+    fn emit_code_layout<M2: TargetMachine<Inst = I>>(
+        &mut self,
+        _func: &Function,
+        alloc_result: &AllocResult,
+        frame_size: u32,
+        machine: &M2,
+        reloc_patcher: Option<&std::sync::Arc<dyn crate::RelocPatcher>>,
+        layout: EmissionLayout<'_>,
+    ) -> Result<Emission, IrError> {
+        let EmissionLayout { target, selected } = layout;
+        let mut sink = CodeSink::with_target_features(
+            machine.isa_info().endianness(),
+            self.ctx.target_features.clone(),
+        );
+        sink.set_label_relaxations(selected.clone());
+        sink.set_address_symbols(self.ctx.address_symbols().to_vec().into())?;
+        if let Some(patcher) = reloc_patcher {
+            sink.set_patcher(patcher.clone());
         }
         let frame_lowering = machine.frame_lowering();
         let encoder = machine.encoder();
-        // Bytes occupied by callee-saved registers pushed BELOW the frame
-        // Bytes between the frame pointer and the local/spill area top:
-        // fp save slot (frame_pointer_overhead) + callee-saved pushes. The
-        // spill area starts at rbp - callee_saved_bytes - frame_size.
-        // (Old code counted only callee-saved bytes, shifting locals/spills
-        // 8 bytes into the pushed registers.)
-        // v23 M5（C6 帧记账单点）：不再重算——`LowerCtx` 上那份就是同一输入的唯一结果
-        // （重算口径一漂移，spill 基点就与序言实际推入量不一致 → 静默错值）。
+        // 检查最终 VCode，覆盖普通 lowering、模式匹配及内联汇编入口。
+        // 与可选 Verifier 无关：缺少 CPU 特性不能交付不可执行的机器码。
+        // 先检查 VCode，使手写编码器同样受请求约束；帧与直接编码在真正发射时
+        // 向同一个 sink 检查，不能仅扫描此处便假定最终字节全部满足能力要求。
+        for block in self.vcode.blocks() {
+            for inst in &block.instructions {
+                sink.check_instruction(inst)
+                    .map_err(|error| IrError::Semantic(error.to_string()))?;
+            }
+        }
+        // FP 下方、sub SP 区域之外的保存字节数，消费整帧布局的同一结果。
+        // 帧指针自身的保存槽不在这一范围内。
         let callee_saved_bytes = self.ctx.callee_saved_bytes;
-        // 栈参数区（shadow space + 第 5+ 参数槽）：调用方 store 到帧底之上，
-        // spill 槽起始需上移该字节数（见 emit_inst_with_spills）。
-        let stack_args = self.ctx.max_stack_arg_bytes as i32;
 
         // **v21 W9（选项 A）：序言按 plan 的整张表推** ⇒ 运行时保存数 == plan ⇒
         // 帧基准（plan）与运行时值**同源**，不再需要"少推的槽补进帧字节数"的补偿
@@ -69,7 +139,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         // 含物理寄存器与 spill 编辑）。IR 语义等价却编出错值时，这是唯一能看到
         // "到底发成了什么"的入口（v27 M6：LICM 仅外提 StackAddr 就改变结果，
         // 而末态 IR 逐行等价 ⇒ 必须对照机器级输出）。
-        if std::env::var_os("FORGE_DUMP_VCODE").is_some() {
+        if self.diagnostics.enabled(crate::Trace::EmittedVCode) {
             eprintln!(
                 "[vcode] === {}（frame_size={frame_size}, callee_saved={}, stack_args={}）===",
                 _func.name.as_str(),
@@ -110,11 +180,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         let vblocks: Vec<&mut VCodeBlock<I>> = self.vcode.blocks_mut().collect();
         let mut vblocks = vblocks;
 
-        // 预计算每个 vcode 块在全局指令序列中的起始索引（与 regalloc 的遍历序
-        // 一致）。emit 的 Pass1/Pass2 重排了发射顺序（非 return 块先发，避免
-        // return 块的 epilogue_jump 干扰前向 PC-relative 分支），但 inst_ops 的
-        // 全局索引必须按 vcode 块序——否则 return 块不在末尾时，emit 的 global_inst
-        // 与 regalloc 回写的字段索引错位，所有指令的寄存器回写错乱。
+        // 全局指令索引与分配器使用的 VCode 块序一致，不受尾声内联与边跳板影响。
         let block_starts: Vec<usize> = {
             let mut starts = Vec::with_capacity(vblocks.len());
             let mut acc = 0usize;
@@ -143,10 +209,8 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
 
         // Helper: emit one block (bind label, instructions, optional epilogue JMP)
         // 闭包不捕获 self：只捕获 inst_ops 的借用 + 其余局部引用。
-        // line_tables：debuginfo 开启（func 有行号或 line_entries 非空要求）
-        // 时逐指令收集 (机器码偏移, 行)（同一条 IR 指令展开的微指令共享行，
-        // 相邻同行合并）。
-        let mut line_tables: Vec<(u32, u32)> = Vec::new();
+        // 按实际发射顺序收集完整来源；不同文件的相同行号不能合并。
+        let mut line_tables: Vec<(u32, forge_ir::SourceLocation)> = Vec::new();
         let mut emit_one = |sink: &mut CodeSink,
                             vb: &mut VCodeBlock<I>,
                             vcode_idx: usize|
@@ -156,19 +220,19 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 // v23 M5：绑定表已不再在这里消费（溢出的决策/编辑序列来自分配器），
                 // 但 `inst_ops` 的取值仍需推进 `gi`——真正的读取在下面的 edits 里。
                 let inst_local_idx = gi - block_starts[vcode_idx];
-                let line = vb.inst_lines.get(inst_local_idx).copied().flatten();
-                let start_off = sink.offset() as u32;
+                let location = vb.inst_locations.get(inst_local_idx).cloned().flatten();
+                let start_off = u32::try_from(sink.offset())
+                    .map_err(|_| IrError::Emit("source row offset exceeds its carrier".into()))?;
                 let dump_gi = gi;
                 Self::emit_inst_with_spills(
                     inst,
                     encoder.as_ref(),
                     alloc_result,
-                    // 与序言实际分配的一致（含 push 少推的补偿），否则 spill 基点错位。
+                    // 与序言实际分配的一致，否则 FP 口径的 spill 基点错位。
                     frame_size_emitted,
                     frame_lowering.as_ref(),
                     sink,
                     callee_saved_bytes,
-                    stack_args,
                     // v23 M5：溢出编辑由**分配器**产出（谁溢出、用哪个 scratch、改写哪个
                     // 字段、要不要写回），发射侧只按序执行。
                     alloc_result
@@ -177,22 +241,41 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                         .map(|e| e.as_slice())
                         .unwrap_or(&[]),
                     _func.name.as_str(),
+                    &self.diagnostics,
                 )?;
                 // 诊断：连同**全局指令序号**一起打，便于与 `FORGE_DUMP_ALLOC` 的绑定表对齐。
-                if crate::pipeline::trace::knob("FORGE_TRACE_SPILL") {
+                if self.diagnostics.enabled(crate::Trace::Spill) {
                     eprintln!("[spill-gi] #{} ⇒ {inst:?}", dump_gi);
                 }
-                if let Some(ln) = line {
-                    // 相邻同源指令行合并（同一条语句的多条微指令 / 相邻
-                    // 同语句行）——只记行变化处（每行起点）。
+                if sink.offset() > start_off as usize {
+                    let location = location.unwrap_or_default();
+                    // 零字节伪指令不产生行；同一来源展开的相邻机器指令只记起点。
                     match line_tables.last() {
-                        Some(&(_, last_line)) if last_line == ln => {}
-                        _ => line_tables.push((start_off, ln)),
+                        Some((_, last)) if *last == location => {}
+                        _ => line_tables.push((start_off, location)),
                     }
                 }
             }
-            if let (true, Some(epilogue)) = (vb.is_return_block, epilogue_label) {
-                frame_lowering.emit_epilogue_jump(encoder, alloc_result, epilogue, sink)?;
+            if vb.is_return_block && !no_frame {
+                let epilogue_start = sink.offset();
+                if let Some(epilogue) = epilogue_label {
+                    frame_lowering.emit_epilogue_jump(encoder, alloc_result, epilogue, sink)?;
+                } else {
+                    // 无共享尾声标签的目标必须在每个 Return 块就地恢复并返回。
+                    // 不能依赖 Return 是最后一个块：拆边会追加跳板，多返回函数也无此保证。
+                    // 下一段机器码可能是另一个基本块，不能继承这个返回点的尾声状态。
+                    sink.cfi_event(crate::machine::cfi::CfiEvent::RememberState)?;
+                    frame_lowering.emit_epilogue(frame_size, alloc_result, sink)?;
+                    sink.cfi_event(crate::machine::cfi::CfiEvent::RestoreState)?;
+                }
+                if sink.offset() > epilogue_start {
+                    line_tables.push((
+                        u32::try_from(epilogue_start).map_err(|_| {
+                            IrError::Emit("source row offset exceeds its carrier".into())
+                        })?,
+                        forge_ir::SourceLocation::default(),
+                    ));
+                }
             }
             Ok(())
         };
@@ -207,39 +290,41 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         }
 
         // Stage 10: Epilogue（`NO_FRAME` 时整段跳过：naked 的返回由它自己的汇编负责）
-        if !no_frame {
-            if let Some(epilogue) = epilogue_label {
-                // 把所有 return 块的前向跳转落到这里。标签由 `sink.new_label()` 分配（独立 id
-                // 区间），不再有哨兵常量、也不需要"块数不撞保留区间"的空间断言。
-                sink.bind_label(epilogue);
-            }
+        if !no_frame && let Some(epilogue) = epilogue_label {
+            // 把所有 return 块的前向跳转落到这里。标签由 `sink.new_label()` 分配（独立 id
+            // 区间），不再有哨兵常量、也不需要"块数不撞保留区间"的空间断言。
+            sink.bind_label(epilogue);
+            let epilogue_start = sink.offset();
             frame_lowering.emit_epilogue(frame_size, alloc_result, &mut sink)?;
+            if sink.offset() > epilogue_start {
+                line_tables.push((
+                    u32::try_from(epilogue_start).map_err(|_| {
+                        IrError::Emit("source row offset exceeds its carrier".into())
+                    })?,
+                    forge_ir::SourceLocation::default(),
+                ));
+            }
         }
 
         // Stage 11: Fixup resolution
-        let relocations = sink.relocations();
-        let code = sink.finish().map_err(IrError::Emit)?;
-        if std::env::var("DBG_CODE").is_ok() {
-            eprintln!("[code] ({:02x?})", code);
+        if let Some(next) = sink.required_label_relaxations().map_err(IrError::Emit)? {
+            return Ok(Emission::Relax(next));
         }
-
-        if std::env::var("FORGE_LINE_ROWS").is_ok() {
+        let cfi = sink.take_cfi()?;
+        let (code, relocations) = sink.finish().map_err(IrError::Emit)?;
+        if self.diagnostics.enabled(crate::Trace::LineRows) {
             eprintln!("[lines] {} {:?}", _func.name.as_str(), line_tables);
         }
-        // M2：机器码完整后收集函数级 CFI（.debug_frame 行）。经 ISA 的
-        // TargetMachine::function_cfi 派发（machine::cfi 按 ISA 名查扫描器）
-        // ——本通用管线不引用任何 ISA 专属代码；x86_64 命中固定 prologue
-        // 扫描（字节开头 = Stage 8 的 emit_prologue 最先写 sink），riscv64/
-        // demo/未注册 ISA → None（不产 CFI，零回归）。scan 只比较 15 字节
-        // 常量前缀，开销可忽略。
-        let cfi = machine.function_cfi(&code);
-        Ok(CompiledFunction {
+        Ok(Emission::Complete(CompiledFunction {
+            target,
+            alignment: function_alignment(machine)?,
             code_size: code.len(),
             code,
             relocations,
             line_entries: line_tables,
             cfi,
-        })
+            stack_objects: Vec::new(),
+        }))
     }
 
     fn emit_inst(
@@ -247,8 +332,11 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         encoder: &dyn TargetEncoder<Inst = I>,
         alloc_result: &AllocResult,
         sink: &mut CodeSink,
+        diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
     ) -> Result<(), IrError> {
-        if crate::pipeline::trace::knob("FORGE_TRACE_EMIT") {
+        sink.check_instruction(inst)
+            .map_err(|error| IrError::Emit(error.to_string()))?;
+        if diagnostics.enabled(crate::Trace::Emit) {
             eprintln!("[forge] emit {inst:?} alloc={alloc_result:?}");
         }
         encoder
@@ -263,8 +351,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
     /// `Reload`（装值）→ `Bind`（改写字段）→ 发指令 → `Store`（写回槽）。
     /// 因此**不再**在这里挑 scratch、也不再在这里做 `settable` 预检（都前移了）。
     ///
-    /// `sp_base` 仍由发射侧算：它依赖帧的**发射期**事实（`frame_size`/callee-saved 区/
-    /// 栈参数区），分配器看不到。
+    /// FrameInfo 同时提供 SP/FP 坐标，包含 outgoing 区后的对齐填充；由后端选择可达模板。
     #[allow(clippy::too_many_arguments)]
     fn emit_inst_with_spills(
         inst: &mut I,
@@ -274,39 +361,24 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         frame_lowering: &dyn crate::machine::frame::TargetFrameLowering<Inst = I>,
         sink: &mut CodeSink,
         callee_saved_bytes: i32,
-        stack_args: i32,
         edits: &[crate::pipeline::alloc_result::SpillEdit],
         fname: &str,
+        diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
     ) -> Result<(), IrError> {
         if edits.is_empty() {
-            return Self::emit_inst(inst, encoder, alloc_result, sink);
+            return Self::emit_inst(inst, encoder, alloc_result, sink, diagnostics);
         }
-        // The spill area lives BELOW the pushed callee-saved registers, whose
-        // saved slots occupy [rbp - callee_saved_bytes, rbp):
-        //   spill area = [rbp - callee_saved_bytes - frame_size, rbp - callee_saved_bytes)
-        // The frame pointer itself sits at [rbp] (pushed before the callee
-        // saves), so callee_saved_bytes must NOT include it — otherwise spills
-        // land 8 bytes below rsp and can hit an unmapped stack page in release
-        // builds (test_spill_high_pressure / e2e_jit_execute hang).
-        // 栈参数区（Windows x64 第 5+ 参数）在帧底之上 [rsp, rsp+stack_args)：
-        // spill 槽起始必须上移 stack_args，否则与调用方 store 的栈参数重叠
-        //（five_args_stack 场景 spill 覆盖已写入的参数槽 → 值错）。
-        let sp_base: i32 = -(frame_size as i32) - callee_saved_bytes + stack_args;
-        // **偏移基准**（v27 M6-106）：谱里的 `[machine.spill.<类>].offset_base = "sp"`
-        // 声明该类的模板用**栈指针**口径。fp-inside 布局下 sp 偏移 =
-        // `frame + fp_offset`（恒非负、按槽宽对齐）——大帧（> ±256B）靠无符号
-        // scaled imm12 形态表达，而不是有符号 imm9。
-        let spill_off = |class: &forge_ir::RegClass, slot_off: i32| -> i32 {
-            let off_fp = sp_base + slot_off;
-            if frame_lowering.spill_offset_from_sp(*class) {
-                frame_size as i32 + off_fp
-            } else {
-                off_fp
-            }
+        // 后端一次接收同一字节的全部坐标；模板选择不能反过来影响地址计算。
+        let spill_address = |slot_off: i32| {
+            alloc_result.frame_info.spill_address(
+                slot_off,
+                frame_size,
+                i64::from(callee_saved_bytes),
+            )
         };
 
         // 1) 装值：把槽里的值装进各自的 scratch（宽度档由 width 选、指令族由 class 选）。
-        //    纯 def 的值也装（其值会被指令覆盖，无害，但保持 use/def 语义统一）。
+        //    只有实际读取旧值的字段需要重装；纯写结果可能复用输入 scratch。
         for e in edits {
             if let SpillEdit::Reload {
                 slot,
@@ -315,19 +387,16 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 width,
             } = e
             {
-                if crate::pipeline::trace::knob("FORGE_TRACE_SPILL") {
+                if diagnostics.enabled(crate::Trace::Spill) {
                     eprintln!(
-                        "[spill] {fname} load {} width={} off={} class={class:?}",
-                        scratch.num,
-                        width,
-                        sp_base + slot.offset
+                        "[spill] {fname} load {} width={} slot_off={} class={class:?}",
+                        scratch.num, width, slot.offset
                     );
                 }
                 frame_lowering.emit_spill_load(
-                    scratch.num,
-                    spill_off(class, slot.offset),
+                    *scratch,
+                    spill_address(slot.offset)?,
                     *width,
-                    *class,
                     sink,
                 )?;
             }
@@ -342,7 +411,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 class,
             } = e
             {
-                inst.set_reg_field(usize::from(*field), scratch.num, *class);
+                inst.set_reg_field(usize::from(*field), *scratch, *class)?;
             }
         }
 
@@ -351,10 +420,10 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         // 诊断：`FORGE_TRACE_SPILL=1` 时把**改写后**的指令打出来——此时字段里是
         // **实际生效**的物理寄存器（含 scratch），这是"机器码语义"的唯一可读快照
         //（`FORGE_DUMP_VCODE` 打的是回写前的占位态）。
-        if crate::pipeline::trace::knob("FORGE_TRACE_SPILL") {
+        if diagnostics.enabled(crate::Trace::Spill) {
             eprintln!("[spill] {fname} ⇒ {inst:?}");
         }
-        let result = Self::emit_inst(inst, encoder, alloc_result, sink);
+        let result = Self::emit_inst(inst, encoder, alloc_result, sink, diagnostics);
 
         // 4) 写回槽：spilled def 的结果 store 回它自己的槽。
         for e in edits {
@@ -365,19 +434,16 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 width,
             } = e
             {
-                if crate::pipeline::trace::knob("FORGE_TRACE_SPILL") {
+                if diagnostics.enabled(crate::Trace::Spill) {
                     eprintln!(
-                        "[spill] {fname} store {} width={} off={} class={class:?}",
-                        scratch.num,
-                        width,
-                        sp_base + slot.offset
+                        "[spill] {fname} store {} width={} slot_off={} class={class:?}",
+                        scratch.num, width, slot.offset
                     );
                 }
                 frame_lowering.emit_spill_store(
-                    scratch.num,
-                    spill_off(class, slot.offset),
+                    *scratch,
+                    spill_address(slot.offset)?,
                     *width,
-                    *class,
                     sink,
                 )?;
             }
@@ -386,3 +452,6 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         result
     }
 }
+
+#[cfg(test)]
+mod tests;

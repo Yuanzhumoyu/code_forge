@@ -1,14 +1,8 @@
 //! 循环展开 (Loop Unrolling) pass。
 //!
-//! v2 重新设计: v1 通过 Phi 检测 trip count。
-//! v2 使用 block-param-based 归纳变量检测来估算 trip count。
-//!
-//! # 算法 (v2)
-//!
-//! 1. 检测循环 + 分析 trip count（使用 block-param 归纳变量检测）
-//! 2. 若 trip count 已知且 ≤ factor (默认 4)，展开循环体
-//! 3. 对每次展开克隆 loop body blocks，重映射 values
-//! 4. 重新连接: peeled_body → cloned_body → ... → original_header
+//! 按归纳变量估算收益，以 factor 限制剥离次数；每个副本保留完整条件检查，
+//! 因此估算不是正确性前提。副本回边串接到下一副本，最后进入原循环。
+//! 汇编分支及其出口捕获整体克隆；共享出口的值必须通过块参数传递。
 
 use crate::{OptimizationPass, PassResult};
 use forge_ir::IrError;
@@ -60,6 +54,9 @@ pub fn unroll_loops(
     max_body_size: usize,
 ) -> Result<PassResult, IrError> {
     let mut result = PassResult::default();
+    if factor < 2 {
+        return Ok(result);
+    }
     // 使用函数上的惰性分析缓存（多 pass 共享）；无循环时快速返回。
     // 展开会增删块，因此修改后使缓存失效。
     let candidates: Vec<(forge_ir::LoopInfo, u64)> = func
@@ -81,7 +78,15 @@ pub fn unroll_loops(
         .collect();
 
     for (loop_info, unroll_count) in candidates {
-        let r = perform_unroll(func, &loop_info, unroll_count);
+        // 前一候选可能是嵌套循环；重连后必须重建当前循环的块集合。
+        let current = func
+            .loop_forest()
+            .all_loops()
+            .iter()
+            .find(|info| info.header == loop_info.header)
+            .cloned();
+        let Some(current) = current else { continue };
+        let r = perform_unroll(func, &current, unroll_count);
         if r.changed {
             result.changed = true;
             result.instructions_added += r.instructions_added;
@@ -107,97 +112,78 @@ fn perform_unroll(
     let body_set: HashSet<Block> = loop_info.blocks.iter().copied().collect();
     let preds = func.predecessors().clone();
 
-    // Find latch (back-edge predecessor of header)
     let header_preds = preds.get(header).cloned().unwrap_or_default();
-    let latch = header_preds
+    let entries: Vec<_> = header_preds
+        .into_iter()
+        .filter(|p| !body_set.contains(p))
+        .collect();
+    if entries.is_empty() {
+        return result;
+    }
+    // 带条件的迭代剥离：克隆完整循环（包含 header 的检查），再回到原循环。
+    // 旧实现只替换 header 的 body 出边，既丢弃旧 body，又没有串接迭代。
+    let mut body_blocks: Vec<_> = func
+        .layout
+        .block_order
         .iter()
-        .find(|&&p| body_set.contains(&p))
-        .copied();
+        .copied()
+        .filter(|b| body_set.contains(b))
+        .collect();
+    // AsmBr 与逐出口捕获是同一个克隆单元，包括离开循环的捕获块。
+    // 若只克隆分支，旧捕获块会出现两条入边，无法确定输出来自哪次执行。
+    let mut cursor = 0;
+    while cursor < body_blocks.len() {
+        let block = body_blocks[cursor];
+        if let Some(view) = func.dfg.term_asm_br(block) {
+            for edge in view.edges {
+                let captures = func
+                    .dfg
+                    .block(edge.target)
+                    .inst_order
+                    .iter()
+                    .any(|&id| func.dfg.inst_data(id).opcode == Opcode::AsmResult);
+                if captures && !body_blocks.contains(&edge.target) {
+                    body_blocks.push(edge.target);
+                }
+            }
+        }
+        cursor += 1;
+    }
 
-    // Find the first body block (the loop-body target of header's branch)
-    let first_body = match find_first_body_block(func, header, &body_set) {
-        Some(b) => b,
-        None => return result,
+    let clone_set: HashSet<_> = body_blocks.iter().copied().collect();
+    // 出口值必须显式经边参数传递；否则剥离迭代的值不能支配共享出口。
+    // 尚未做 LCSSA 的循环保留原形，不能用原循环值替代克隆迭代结果。
+    let defined_inside = |value| match func.dfg.value_def(value) {
+        Some(ValueDef::Inst(id, _)) => clone_set.contains(&func.dfg.inst_data(*id).block),
+        Some(ValueDef::Param(block, _)) => clone_set.contains(block),
+        _ => false,
     };
-
-    // Collect body blocks in order (excluding header)
-    let body_blocks = collect_body_chain(func, first_body, &body_set, latch);
-
+    if func.dfg.insts().any(|(_, inst)| {
+        !clone_set.contains(&inst.block) && inst.operands.iter().copied().any(defined_inside)
+    }) {
+        return result;
+    }
+    let mut next_header = header;
     for _ in 0..unroll_count - 1 {
-        let (block_remap, _val_remap) = clone_body_chain(func, &body_blocks, header, &body_set);
-
-        if block_remap.is_empty() {
-            break;
+        let (block_remap, _) = clone_body_chain(func, &body_blocks, header, &body_set);
+        let cloned_header = block_remap[header];
+        for &source in &body_blocks {
+            if func.dfg.block_successors(source).contains(&header) {
+                func.retarget_terminator(block_remap[source], cloned_header, next_header);
+            }
         }
-
-        // Rewire: redirect header's branch to point to the first cloned body block
-        let cloned_first = block_remap.get(first_body).copied();
-        if let Some(cf) = cloned_first {
-            redirect_branch_target(func, header, first_body, cf);
-        }
-
-        result.instructions_added += body_blocks.len();
+        next_header = cloned_header;
+        result.instructions_added += body_blocks
+            .iter()
+            .map(|&b| func.dfg.block(b).inst_order.len())
+            .sum::<usize>();
         result.changed = true;
+    }
+    for entry in entries {
+        func.retarget_terminator(entry, header, next_header);
     }
 
     result
-}
-
-/// Find the first body block: the target of header's branch that is inside the loop.
-fn find_first_body_block(
-    func: &Function,
-    header: Block,
-    body_set: &HashSet<Block>,
-) -> Option<Block> {
-    // 投影读取（不依赖 Terminator 表示）
-    let (_, then_block, _, else_block, _) = func.dfg.term_branch(header)?;
-    if body_set.contains(&then_block) {
-        Some(then_block)
-    } else if body_set.contains(&else_block) {
-        Some(else_block)
-    } else {
-        None
-    }
-}
-
-/// Collect body blocks in topological order starting from first_body.
-fn collect_body_chain(
-    func: &Function,
-    first_body: Block,
-    body_set: &HashSet<Block>,
-    _latch: Option<Block>,
-) -> Vec<Block> {
-    let mut chain = Vec::new();
-    let mut visited = HashSet::new();
-    let mut current = first_body;
-    loop {
-        if !body_set.contains(&current) || visited.contains(&current) {
-            break;
-        }
-        visited.insert(current);
-        chain.push(current);
-
-        // Follow terminator to next body block（投影读取）
-        if let Some((target, _)) = func.dfg.term_jump(current) {
-            if body_set.contains(&target) {
-                current = target;
-            } else {
-                break;
-            }
-        } else if let Some((_, then_block, _, else_block, _)) = func.dfg.term_branch(current) {
-            // Follow the path that stays in the loop
-            if body_set.contains(&then_block) && !visited.contains(&then_block) {
-                current = then_block;
-            } else if body_set.contains(&else_block) && !visited.contains(&else_block) {
-                current = else_block;
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    chain
 }
 
 /// Clone a chain of body blocks. Returns (block_remap, value_remap).
@@ -236,12 +222,7 @@ fn clone_body_chain(
 
     // Phase 2: create new blocks and instructions with mutable borrows
     for tmpl in &templates {
-        let (new_block, new_params) = if tmpl.param_tys.is_empty() {
-            let b = func.dfg.make_block();
-            (b, Vec::new())
-        } else {
-            func.dfg.make_block_with_params(&tmpl.param_tys)
-        };
+        let (new_block, new_params) = func.append_block(&tmpl.param_tys);
 
         block_remap.insert(tmpl.block, new_block);
 
@@ -256,14 +237,31 @@ fn clone_body_chain(
     // Phase 3: clone instructions（clone_inst 保留全字段：flags/mem_flags/
     // metadata/loc，并自动维护 val_remap——块参数映射已在
     // Phase 2 建立，克隆结果按顺序写入）
+    let mut cloned_insts = Vec::new();
     for tmpl in &templates {
         let new_block = block_remap[tmpl.block];
 
         for &inst_id in &tmpl.insts {
             // 走 `Function::clone_inst_into`：它额外登记 use-list（直接调
             // `dfg.clone_inst` 会让新指令的操作数在 use-list 里查不到）。
-            func.clone_inst_into(inst_id, new_block, &mut val_remap);
+            let cloned = func.clone_inst_into(inst_id, new_block, &mut val_remap);
+            cloned_insts.push((inst_id, cloned));
         }
+    }
+    // 块布局不是支配顺序：所有结果映射建立后，统一修正普通操作数和边参数。
+    for (source, cloned) in cloned_insts {
+        let operands = func
+            .dfg
+            .inst_data(source)
+            .operands
+            .iter()
+            .map(|v| val_remap.get(*v).copied().unwrap_or(*v))
+            .collect();
+        func.dfg.inst_mut(cloned).operands = operands;
+        func.refresh_inst_uses(cloned);
+    }
+    for tmpl in &templates {
+        let new_block = block_remap[tmpl.block];
 
         // Clone terminator：从**源块**按投影读取并重映射，经按形式写入口发射
         emit_cloned_terminator(func, new_block, tmpl.block, &val_remap, &block_remap);
@@ -358,32 +356,30 @@ fn emit_cloned_terminator(
                 func.resume(dst, rv(value));
             }
         }
+        Some(TermKind::AsmBr) => {
+            let v = func.dfg.term_asm_br(src).expect("AsmBr 投影");
+            let (constraints, text, fallthrough) = (v.constraints, v.text, v.fallthrough);
+            let inputs: Vec<_> = v.inputs.iter().map(|v| rv(*v)).collect();
+            let edges: Vec<_> = v
+                .edges
+                .iter()
+                .map(|e| {
+                    (
+                        e.name,
+                        rb(e.target),
+                        e.args.iter().map(|v| rv(*v)).collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            let refs: Vec<_> = edges
+                .iter()
+                .map(|(n, b, a)| (*n, *b, a.as_slice()))
+                .collect();
+            func.asm_br(dst, constraints, text, &inputs, fallthrough, &refs);
+        }
         Some(TermKind::Unreachable) => func.unreachable(dst),
         None => {}
     }
-}
-
-/// Redirect the branch target in block's terminator from old_target to new_target.
-fn redirect_branch_target(func: &mut Function, block: Block, old_target: Block, new_target: Block) {
-    // 走投影 + 写入口（不再直接 match/重建 `Terminator`）。投影借自 dfg，
-    // 发射需要 &mut func ⇒ 先拷成 owned 再发射。
-    let Some((cond, then_block, then_args, else_block, else_args)) = func.dfg.term_branch(block)
-    else {
-        return;
-    };
-    let then_args: Vec<Value> = then_args.to_vec();
-    let else_args: Vec<Value> = else_args.to_vec();
-    let new_then = if then_block == old_target {
-        new_target
-    } else {
-        then_block
-    };
-    let new_else = if else_block == old_target {
-        new_target
-    } else {
-        else_block
-    };
-    func.branch(block, cond, new_then, &then_args, new_else, &else_args);
 }
 
 /// 估算循环的 trip count。
@@ -418,7 +414,7 @@ fn estimate_trip_count(func: &Function, loop_info: &forge_ir::LoopInfo) -> u64 {
 
     for (pi, &_param_val) in header_block.param_values.iter().enumerate() {
         // 投影读取：循环外前驱传给 header 的第 pi 个实参
-        let init_arg = init_pred.and_then(|p| func.dfg.term_args_to(p, header).get(pi).copied());
+        let init_arg = init_pred.and_then(|p| func.dfg.common_edge_arg(p, header, pi));
 
         // Check if init arg is a constant
         if let Some(init_v) = init_arg {
@@ -546,6 +542,11 @@ mod tests {
             clone_body_chain(&mut func, &[entry], entry, &HashSet::new());
 
         assert!(!block_remap.is_empty(), "Should create cloned block");
+        let cloned = block_remap[entry];
+        assert!(
+            func.layout.block_order.contains(&cloned),
+            "cloned block must be emitted"
+        );
         // Both v3 and v4 should be remapped to distinct new values
         assert!(val_remap.contains_key(v3), "v3 should be remapped");
         assert!(val_remap.contains_key(v4), "v4 should be remapped");

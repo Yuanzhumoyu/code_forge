@@ -467,7 +467,7 @@ fn parse_rejects_undefined_local_type() {
 fn verify_rejects_nonconst_struct_index() {
     // S4.1：struct 位置非常量索引——verify 报错（LLVM LangRef）
     let m = parse_module(
-        "define i32 @f(ptr %p, i64 %i) {\n  %e:\n    %v = getelementptr {i32, i32}, ptr %p, i64 %i\n    ret i32 0\n}",
+        "define i32 @f(ptr %p, i32 %i) {\n  %e:\n    %v = getelementptr {i32, i32}, ptr %p, i64 0, i32 %i\n    ret i32 0\n}",
     )
     .expect("parse ok");
     let mut v = forge_ir::verify::Verifier::with_ctx(m.types.clone());

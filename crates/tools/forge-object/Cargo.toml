@@ -8,9 +8,14 @@ description = "Forge Object: ELF/PE/Mach-O object file writer for compiled funct
 
 [dependencies]
 forge-ir = { path = "../../foundation/forge-ir" }
+forge-object-model = { path = "../../foundation/forge-object-model" }
 # 链接层重定位表的**数据形状**（`LinkFormat`/`LinkRelocTable`，v27 M6-98）：
 # 表的内容来自目标约定（conventions/*.toml），本 crate 只查表、不做 arch 判断。
 forge-abi-model = { path = "../../foundation/forge-abi-model" }
 forge-codegen = { path = "../../backend/forge-codegen" }
-object = { version = "0.40.0", features = ["write"] }
-target-lexicon = "0.13.5"
+object = { workspace = true, features = ["write"] }
+# COFF 段辅助记录使用与上游 object writer 相同的 JamCRC 实现。
+crc32fast = { version = "1.5", default-features = false }
+
+[dev-dependencies]
+forge-test-model = { path = "../../foundation/forge-test-model" }

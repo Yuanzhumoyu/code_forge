@@ -8,7 +8,7 @@ description = "Forge HIR: brick-based compiler framework — define language low
 forge-ir = { path = "../../../crates/foundation/forge-ir" }
 forge-grammar = { path = "../../../crates/frontend/forge-grammar" }
 forge-hir-macro = { path = "hir-macro" }
-smallvec = "1.16.0"
+smallvec = "1.16.4"
 
 [dev-dependencies]
 forge-codegen = { path = "../../../crates/backend/forge-codegen" }

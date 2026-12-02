@@ -35,12 +35,12 @@ bits = 12
 
 [form.R]
 fields = [
-  "u7[6:0]:opcode",
-  "u5[11:7]:rd",
-  "u5[19:15]:rs1",
-  "u5[24:20]:rs2",
-  "u3[14:12]:funct3",
-  "u7[31:25]:funct7",
+  "opcode[6:0]",
+  "rd[11:7]",
+  "rs1[19:15]",
+  "rs2[24:20]",
+  "funct3[14:12]",
+  "funct7[31:25]",
 ]
 
 [inst.ADD]
@@ -72,6 +72,30 @@ fn parse_minimal_riscv_style() {
     assert_eq!(add.opcode, Some(0x33));
     assert_eq!(add.fields.as_ref().unwrap()["funct3"], 0);
     assert_eq!(add.asm.render(), "add {dst}, {src}, {src2}");
+}
+
+#[test]
+fn required_features_validate_without_a_machine_at_all_register_widths() {
+    // 仅编码的谱也要校验名称；扩展要求不隐含 64 位机器或宿主检测。
+    for bits in [8, 16, 32, 64] {
+        let source = RISCV_DOC
+            .replace("gpr64", &format!("gpr{bits}"))
+            .replace("mode = 64", &format!("mode = {bits}"));
+        let valid = format!("{source}\nrequires = [\"custom32.atomic\", \"extension-a\"]\n");
+        let model = parse_and_validate(&valid).unwrap();
+        assert_eq!(
+            model.instructions[0].requires,
+            ["custom32.atomic", "extension-a"]
+        );
+        for invalid in ["", "+lse", "-lse", "a,b", "two words"] {
+            let source = format!("{source}\nrequires = [{invalid:?}]\n");
+            let error = parse_and_validate(&source).unwrap_err().to_string();
+            assert!(
+                error.contains("invalid CPU feature name"),
+                "{bits}: {error}"
+            );
+        }
+    }
 }
 
 const X86_DOC: &str = r#"
@@ -464,7 +488,7 @@ count = 8
 #[test]
 fn validation_bitfield_overflow() {
     // 值表示上限：单个位域 > 64 位（位域值承载在 u64/i64 上）→ 报错
-    let doc = field_doc("\"u65[64:0]:big\",");
+    let doc = field_doc("\"big[64:0]\",");
     let err = parse_and_validate(&doc).unwrap_err();
     match err {
         DslError::Validation { msg, .. } => {
@@ -474,8 +498,7 @@ fn validation_bitfield_overflow() {
         other => panic!("expected Validation error, got {other:?}"),
     }
     // 字侧偏移**无上限**（字长是 ISA 数据，字由字节数组承载）：offset 63 合法
-    parse_and_validate(&field_doc("\"u2[64:63]:hi\","))
-        .expect("字侧偏移不受 64 位限制（字长任意）");
+    parse_and_validate(&field_doc("\"hi[64:63]\",")).expect("字侧偏移不受 64 位限制（字长任意）");
 }
 
 #[test]
@@ -558,8 +581,8 @@ kind = "reg"
 class = "gpr"
 [form.R]
 fields = [
-  "u7[6:0]:opcode",
-  "u3[9:7]:rd",
+  "opcode[6:0]",
+  "rd[9:7]",
 ]
 [inst.NOP]
 form = "R"
@@ -619,7 +642,8 @@ kind = "reg"
 class = "gpr"
 [form.R]
 [family.F]
-body = { form = "R", asm = "f {dst:g:out}" }
+form = "R"
+asm = "f {dst:g:out}"
 rows = [ { inst = "V1" } ]
 "#;
     let err = parse_and_validate(doc).unwrap_err();
@@ -763,8 +787,8 @@ kind = "reg"
 class = "gpr"
 [form.R]
 fields = [
-  "u7[6:0]:opcode",
-  "u3[9:7]:rd",
+  "opcode[6:0]",
+  "rd[9:7]",
 ]
 [inst.FOO]
 form = "R"
@@ -801,8 +825,8 @@ kind = "reg"
 class = "gpr"
 [form.R]
 fields = [
-  "u7[6:0]:opcode",
-  "u3[9:7]:rd",
+  "opcode[6:0]",
+  "rd[9:7]",
 ]
 [machine.text]
 align_pad = 0x90
@@ -843,8 +867,8 @@ kind = "reg"
 class = "gpr"
 [form.R]
 fields = [
-  "u7[6:0 -> 3:0,10:8]:opcode",
-  "u3[13:11]:rd",
+  "opcode[6:0->3:0,10:8]",
+  "rd[13:11]",
 ]
 [inst.FOO]
 form = "R"
@@ -876,11 +900,11 @@ signed = true
 bits = 12
 [form.I]
 fields = [
-  "u7[6:0]:opcode",
-  "u3[9:7]:rd",
-  "u3[17:15]:rs1",
-  "u12[31:20]:imm12",
-  "u3[14:12]:funct3",
+  "opcode[6:0]",
+  "rd[9:7]",
+  "rs1[17:15]",
+  "imm12[31:20]",
+  "funct3[14:12]",
 ]
 [inst.ADDI]
 form = "I"
@@ -918,37 +942,28 @@ opcode = 0x13
 
 // ───────────────── S3a：三处"别家常量兜底"改 fail-closed ─────────────────
 
-/// `[machine].scratch` 缺失 + 声明了栈参数 ⇒ **生成期**报错（原先回退 x86 的 R10）。
-///
-/// 用真实 x86 谱删掉 scratch 声明来构造：栈参数收参真的需要这个临时寄存器，
-/// 没有它就该报错，而不是引用一个别的 ISA 恰好有的寄存器名。
+/// 栈访问经过普通指令选择；不再要求序言为栈参数保留专用 scratch。
 #[test]
-fn codegen_requires_scratch_for_stack_args() {
+fn typed_stack_args_do_not_require_prologue_scratch() {
     let src = include_str!("../../../../../isa/x86.toml");
-    let doc = src.replace("scratch = [\"R10\", \"R11\"]", "");
-    assert_ne!(doc, src, "x86 谱里找不到 scratch 声明行——本测试需更新");
+    let doc = src.replace(r#"scratch = ["R10", "R11", "XMM4", "XMM5"]"#, "");
+    assert_ne!(doc, src);
     let model = parse_and_validate(&doc).unwrap();
-    let err = super::codegen::generate(&model).unwrap_err();
-    assert!(
-        err.contains("[machine].scratch"),
-        "错误消息应点名 [machine].scratch：{err}"
-    );
+    super::codegen::generate(&model).unwrap();
 }
 
-/// `[machine].link` 缺失 + call 指令确有返回地址寄存器槽 ⇒ 生成期报错
-///（原先回退 riscv 的 X1）。反向对照：x86 的 CALL 没有该槽，故无需声明（见
-/// `codegen_generates_core_surface` 与三份发行谱的正常生成）。
+/// 调用写回寄存器由目标模板声明，不再由单指令角色和 machine.link 推导。
+/// 帧保存仍可使用 link 元数据；这与调用模板的物理落点是不同契约。
 #[test]
-fn codegen_requires_call_ret_reg_when_call_has_ret_slot() {
-    let src = include_str!("../../../../../isa/riscv64.toml");
+fn codegen_call_sequence_uses_explicit_registers_without_inferred_link_slot() {
+    let src = crate::dsl::test_spec_source("riscv64.toml");
     let doc = src.replace("link = \"X1\"", "");
     assert_ne!(doc, src, "riscv 谱里找不到 link 声明行——本测试需更新");
     let model = parse_and_validate(&doc).unwrap();
-    let err = super::codegen::generate(&model).unwrap_err();
-    assert!(
-        err.contains("[machine].link"),
-        "错误消息应点名 [machine].link：{err}"
-    );
+    let generated = super::codegen::generate(&model).unwrap().to_string();
+    assert!(generated.contains("ctx . function_token ()"));
+    assert!(generated.contains("__sequence_start"));
+    assert!(generated.contains("Reg :: X1"));
 }
 
 // ───────────────── S3b：条件码数据化（[conventions.cond] 单表三用） ─────────────────
@@ -976,9 +991,9 @@ class = "gpr"
 kind = "cond"
 [form.C]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u4[14:11]:cc",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "cc[14:11]",
 ]
 [inst.SETC]
 form = "C"
@@ -1176,17 +1191,14 @@ fn core_attr_guard_uses_helper_directly() {
         s.contains("__ac.rs1_width(&*ctx)"),
         "谓词应直接取属性方法：{s}"
     );
-    // 9 个核心属性各有一个助手（按需调用；`__ac_get` 保证每次调用每属性最多算一次）。
+    // 每个声明属性各有一个助手；缓存整数宽度随属性数量演进，不在测试中固定。
     for a in crate::dsl::pred::PRED_ATTRS {
         assert!(
             s.contains(&format!("fn{a}(&mutself,ctx:")),
             "缺属性助手 `__a_{a}`：{s}"
         );
     }
-    assert!(
-        s.contains("struct__AC<'__x>{done:u16"),
-        "缺少按需缓存表：{s}"
-    );
+    assert!(s.contains("struct__AC<'__x>{done:"), "缺少按需缓存表：{s}");
 }
 
 /// 不用 `{cc}` 的规则不发射 `let __cc: u8 = 0;`（死代码，v18 S8d 修）。
@@ -1498,11 +1510,11 @@ signed = true
 bits = 12
 [form.I]
 fields = [
-  "u7[6:0]:opcode",
-  "u3[9:7]:rd",
-  "u3[17:15]:rs1",
-  "u12[31:20]:imm12",
-  "u3[14:12]:funct3",
+  "opcode[6:0]",
+  "rd[9:7]",
+  "rs1[17:15]",
+  "imm12[31:20]",
+  "funct3[14:12]",
 ]
 {inst_body}
 "#
@@ -1559,9 +1571,9 @@ class = "gpr32"
 roles = "inout"
 [form.RR]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
 ]
 [inst.SWAP]
 form = "RR"
@@ -1629,8 +1641,8 @@ kind = "reg"
 class = "gpr"
 [form.R]
 fields = [
-  "u7[6:0]:opcode",
-  "u3[9:7]:rd",
+  "opcode[6:0]",
+  "rd[9:7]",
 ]
 [inst.ADD]
 form = "R"
@@ -1659,8 +1671,8 @@ kind = "reg"
 class = "gpr"
 [form.R]
 fields = [
-  "u7[6:0]:opcode",
-  "u3[9:7]:rd",
+  "opcode[6:0]",
+  "rd[9:7]",
 ]
 [inst.FOO]
 form = "R"
@@ -1736,10 +1748,10 @@ signed = true
 bits = 12
 [form.I]
 fields = [
-  "u7[6:0]:opcode",
-  "u3[9:7]:rd",
-  "u3[17:15]:rs1",
-  "u12[31:20]:imm12",
+  "opcode[6:0]",
+  "rd[9:7]",
+  "rs1[17:15]",
+  "imm12[31:20]",
 ]
 [inst.BAD]
 form = "I"
@@ -1778,9 +1790,9 @@ kind = "imm"
 bits = 20
 [form.U]
 fields = [
-  "u7[6:0]:opcode",
-  "u5[11:7]:rd",
-  "u20[31:12]:imm20",
+  "opcode[6:0]",
+  "rd[11:7]",
+  "imm20[31:12]",
 ]
 {reloc_tbl}
 [inst.AUIPC_GLOBAL]
@@ -1808,7 +1820,7 @@ fn reloc_ref_resolves_through_the_table() {
     assert_eq!(inst.reloc.as_deref(), Some("pcrel_hi"));
     assert_eq!(m.reloc.len(), 1);
     assert_eq!(m.reloc[0].name, "pcrel_hi");
-    // 生成期：encoder 发 `Relative(字长, 0)` 的 "G{id}" 重定位
+    // 生成期：encoder 发 `Relative(指令字节数, 0)`，目标保留 Global 身份。
     let s: String = super::codegen::generate(&m)
         .unwrap()
         .to_string()
@@ -1816,10 +1828,13 @@ fn reloc_ref_resolves_through_the_table() {
         .filter(|c| !c.is_whitespace())
         .collect();
     assert!(
-        s.contains("RelocKind::Relative(4,0)"),
+        s.contains("RelocKind::relative(4,0)"),
         "pc_relative 应发相对重定位：{s}"
     );
-    assert!(s.contains("\"G{}\""), "符号名应为 G{{id}}：{s}");
+    assert!(
+        s.contains("sink.address_symbol(imm)"),
+        "32 位后端应读取本函数交付的结构化符号引用"
+    );
 }
 
 /// 指令引用了未声明的重定位名 ⇒ 编译期报错并列出可用名。
@@ -1882,8 +1897,7 @@ fn reloc_slot_not_in_operands_rejected() {
     assert!(msg.contains("不在该指令的操作数里"), "msg: {msg}");
 }
 
-/// `absolute` 语义的补丁宽度取自**槽宽**（不是写死的 8 字节）：64 位槽 → Absolute(8)、
-/// 32 位槽 → Absolute(4)。
+/// 定宽指令的绝对地址也是位段重定位，字段必须覆盖指令字，不能按立即数宽度截取。
 #[test]
 fn reloc_absolute_width_comes_from_slot() {
     let doc = reloc_doc(
@@ -1897,20 +1911,22 @@ fn reloc_absolute_width_comes_from_slot() {
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    // imm20 → 20 位 → ceil(20/8) = 3 字节
-    assert!(s.contains("Absolute(3)"), "补丁宽度应 = ceil(槽宽/8)：{s}");
+    assert!(
+        s.contains("RelocKind::absolute(4"),
+        "32 位指令中的 20 位立即数仍修改整个指令字段：{s}"
+    );
 }
 
 /// 语义名非法 ⇒ serde 拒绝（宿主语义是有限集合）。
 #[test]
 fn reloc_semantics_must_be_host_known() {
     let doc = reloc_doc(
-        "[asm.reloc.x]\nsemantics = \"got\"\noperand = \"imm20\"\n",
+        "[asm.reloc.x]\nsemantics = \"invalid_address\"\noperand = \"imm20\"\n",
         "",
     );
     let err = parse_and_validate(&doc).unwrap_err();
     let msg = format!("{err:?}");
-    assert!(msg.contains("got"), "msg: {msg}");
+    assert!(msg.contains("invalid_address"), "msg: {msg}");
     assert!(
         msg.contains("pc_relative") || msg.contains("absolute"),
         "应列出可用语义：{msg}"
@@ -1933,12 +1949,12 @@ kind = "reg"
 class = "gpr32"
 [form.R]
 fields = [
-  "u7[6:0]:opcode",
-  "u5[11:7]:rd",
-  "u5[19:15]:rs1",
-  "u5[24:20]:rs2",
-  "u3[14:12]:funct3",
-  "u7[31:25]:funct7",
+  "opcode[6:0]",
+  "rd[11:7]",
+  "rs1[19:15]",
+  "rs2[24:20]",
+  "funct3[14:12]",
+  "funct7[31:25]",
 ]
 [inst.MY_MOV]
 form = "R"
@@ -2075,9 +2091,9 @@ class = "gpr32"
 roles = "inout"
 [form.RR]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
 ]
 [inst.MOV]
 form = "RR"
@@ -2210,7 +2226,7 @@ fn lowering_allows_same_insts_with_different_when() {
 /// 模板展开出的实例指令名也算已声明（实例名 = `rows[].inst`）。
 #[test]
 fn lowering_accepts_template_instance_name() {
-    let rule = "[family.F]\nbody = { form = \"RR\", asm = \"{inst.lower} {dst:g:out}, {src:g}\" }\nrows = [ { inst = \"NEG\", opcode = 9 } ]\n[[lower.Ineg]]\ninsts = [\"NEG {out}, {0}\"]";
+    let rule = "[family.F]\nform = \"RR\"\nasm = \"${inst.lower} {dst:g:out}, {src:g}\"\nrows = [ { inst = \"NEG\", opcode = 9 } ]\n[[lower.Ineg]]\ninsts = [\"NEG {out}, {0}\"]";
     parse_and_validate(&lowering_doc(rule)).expect("模板实例指令名必须被识别");
 }
 
@@ -2236,9 +2252,9 @@ class = "gpr32"
 roles = "inout"
 [form.RR]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
 ]
 [inst.MOV16]
 {r16}form = "RR"
@@ -2411,7 +2427,70 @@ fn pattern_order_uses_priority_then_specificity() {
     assert_eq!(order[2], 0, "最后是同形状但无 priority 的");
 }
 
-/// S5c：同一匹配树、`when` 被前序模式覆盖 → 死模式，编译期报错。
+/// 谓词域与扩展条件共同决定覆盖关系，扩展实现不能吃掉基线。
+#[test]
+fn feature_conditions_participate_in_rule_and_pattern_reachability() {
+    for pattern in [false, true] {
+        let clauses = if pattern { "match = \"Bnot(a)\"\n" } else { "" };
+        let input = if pattern { "{a}" } else { "{0}" };
+        for (first, second, dead) in [
+            ("EXT", "MOV", false),
+            ("MOV", "EXT", true),
+            ("EXT", "EXT2", false),
+            ("EXT", "BOTH", true),
+        ] {
+            let doc = lowering_doc(&format!(
+                r#"
+[inst.EXT]
+form = "RR"
+opcode = 2
+requires = ["custom.fast"]
+asm = "ext {{dst:g:out}}, {{src:g}}"
+[inst.EXT2]
+form = "RR"
+opcode = 3
+requires = ["custom.other"]
+asm = "ext2 {{dst:g:out}}, {{src:g}}"
+[inst.BOTH]
+form = "RR"
+opcode = 4
+requires = ["custom.fast", "custom.other"]
+asm = "both {{dst:g:out}}, {{src:g}}"
+[[lower.Bnot]]
+{clauses}insts = ["{first} {{out}}, {input}"]
+[[lower.Bnot]]
+{clauses}insts = ["{second} {{out}}, {input}"]
+"#
+            ));
+            let result = parse_and_validate(&doc);
+            if dead {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains(if pattern { "死模式" } else { "死规则" }),
+                    "{error}"
+                );
+            } else {
+                result.unwrap();
+                if !pattern {
+                    let strict = super::parse_and_validate_opts(
+                        &doc,
+                        &super::validate::ValidateOpts {
+                            strict_overlap: true,
+                            ..Default::default()
+                        },
+                    );
+                    if first == "EXT" && second == "EXT2" {
+                        assert!(strict.unwrap_err().to_string().contains("DSL-OVERLAP"));
+                    } else {
+                        strict.unwrap();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 同一匹配树的 when 被前序模式覆盖时应报告死模式。
 #[test]
 fn dead_pattern_is_rejected() {
     let doc = pattern_doc(
@@ -3085,8 +3164,8 @@ kind = "reg"
 class = "gpr"
 [form.R]
 fields = [
-  "u7[6:0]:opcode",
-  "u3[9:7]:rd",
+  "opcode[6:0]",
+  "rd[9:7]",
 ]
 [inst.ADD]
 form = "R"
@@ -3207,7 +3286,7 @@ fn imm_slot_wrap_reads_the_bit_pattern() {
         cond_bank: CondBank::default(),
         class: None,
         classes: None,
-        zr31: None,
+        registers: None,
         byte_reg: None,
         width,
         signed,
@@ -3270,9 +3349,9 @@ kind = "reg"
 class = "gpr32"
 [form.I]
 fields = [
-  "u7[6:0]:opcode",
-  "u3[9:7]:rd",
-  "u12[21:10]:imm",
+  "opcode[6:0]",
+  "rd[9:7]",
+  "imm[21:10]",
 ]
 [inst.ADDI]
 form = "I"
@@ -3321,8 +3400,8 @@ bits = 12
 unit = 1
 [form.BR]
 fields = [
-  "u6[5:0]:opcode",
-  "u26[31:6]:imm26",
+  "opcode[5:0]",
+  "imm26[31:6]",
 ]
 [inst.B]
 form = "BR"
@@ -3400,11 +3479,11 @@ signed = true
 bits = 14
 [form.TBZ]
 fields = [
-  "u7[30:24]:op7",
-  "u5[4:0]:rt",
-  "u5[23:19]:b40",
-  "u14[18:5]:imm14",
-  "u1[31]:b5",
+  "op7[30:24]",
+  "rt[4:0]",
+  "b40[23:19]",
+  "imm14[18:5]",
+  "b5[31]",
 ]
 [inst.TBZ]
 form = "TBZ"
@@ -3444,7 +3523,7 @@ asm = "tbz {src:r}, #{bit:bitpos}, {target:off14}"
     assert!(err.contains("宽度之和"), "err: {err}");
     // v21 W2：`operand_fields` 由 `fields` + `ops` 派生——多字段落点的**每个分片**都要在
     // form 的 `fields` 里声明；少一个就报"不是声明的字段"。
-    let err = parse_and_validate(&doc.replace("  \"u5[23:19]:b40\",\n", ""))
+    let err = parse_and_validate(&doc.replace("  \"b40[23:19]\",\n", ""))
         .unwrap_err()
         .to_string();
     assert!(err.contains("b40"), "err: {err}");
@@ -3459,6 +3538,51 @@ asm = "tbz {src:r}, #{bit:bitpos}, {target:off14}"
 }
 
 // ─────────────── `encode = "logical_imm"`：值 → N/immr/imms 三分量 ───────────────
+
+/// 反向计数字段可以分散，但源值域与拼合后的机器字段不能混用。
+#[test]
+fn reverse_unsigned_declares_source_range_not_machine_range() {
+    let doc = r#"
+[meta]
+name = "reverse"
+[encoding]
+kind = "fixed"
+bits = 8
+[reg.gpr8]
+count = 2
+[operand.shift]
+kind = "imm"
+bits = 3
+encode = "reverse_unsigned"
+fields = ["lo", "hi"]
+[form.S]
+fields = ["op[7:4]", "lo[1:0]", "hi[3]"]
+[inst.SHIFT]
+form = "S"
+opcode = 1
+asm = "shift #{count:shift@lo}"
+"#;
+    let model = parse_and_validate(doc).unwrap();
+    let slot = model
+        .operand_slots
+        .iter()
+        .find(|s| s.name == "shift")
+        .unwrap();
+    assert_eq!(slot.imm_range(), Some((1, 8)));
+    for key in [
+        "bits = 4",
+        "bits = 3\nsigned = true",
+        "bits = 3\nrange = [1, 7]",
+        "bits = 3\nsymbol = { allow = true }",
+        "bits = 3\nunit = 2",
+        "bits = 3\nliteral = \"bits\"",
+    ] {
+        let err = parse_and_validate(&doc.replace("bits = 3", key))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("reverse_unsigned"), "{key}: {err}");
+    }
+}
 
 /// 逻辑立即数方案的**声明侧契约**：三个位域（宽度依序 1/6/6）、槽宽 = 元素宽度（32|64）。
 ///
@@ -3486,12 +3610,12 @@ kind = "reg"
 class = "gpr32"
 [form.LOGIMM]
 fields = [
-  "u9[31:23]:op9",
-  "u5[4:0]:rd",
-  "u5[9:5]:rn",
-  "u1[22]:nbit",
-  "u6[21:16]:immr",
-  "u6[15:10]:imms",
+  "op9[31:23]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "nbit[22]",
+  "immr[21:16]",
+  "imms[15:10]",
 ]
 [inst.ANDI]
 form = "LOGIMM"
@@ -3550,9 +3674,9 @@ enum = "fence"
 bits = 4
 [form.FENCE]
 fields = [
-  "u7[6:0]:opcode",
-  "u4[27:24]:pred",
-  "u4[23:20]:succ",
+  "opcode[6:0]",
+  "pred[27:24]",
+  "succ[23:20]",
 ]
 [inst.FENCE]
 form = "FENCE"
@@ -3632,9 +3756,9 @@ bits = 12
 enum = "csr"
 [form.I]
 fields = [
-  "u7[6:0]:opcode",
-  "u5[11:7]:rd",
-  "u12[31:20]:csr",
+  "opcode[6:0]",
+  "rd[11:7]",
+  "csr[31:20]",
 ]
 [inst.CSRRS]
 form = "I"
@@ -3718,9 +3842,9 @@ kind = "reg"
 class = "gpr32"
 [form.U]
 fields = [
-  "u7[6:0]:opcode",
-  "u5[11:7]:rd",
-  "u20[31:12]:imm",
+  "opcode[6:0]",
+  "rd[11:7]",
+  "imm[31:12]",
 ]
 [inst.LUI]
 form = "U"
@@ -3751,65 +3875,31 @@ asm = "lui {dst:r:out}, {imm:sym20}"
     assert!(err.contains("unit == 1"), "err: {err}");
 }
 
-// ─────────────── W1：栈参数必须由角色（标签）驱动，不按指令名兜底 ───────────────
-
-/// 栈参数的**能力申报**是角色（v20 A5-3 起谱面没有 `[abi.stack_args]` 键可写了）：
-///
-/// ① 有 `stack_arg_load` 而缺 `stack_arg_store` ⇒ **生成期**点名角色的明确错误
-///    （把栈参数写进 spill 槽需要它），绝不用 x86 指令名兜底；
-/// ② 连 `stack_arg_load` 都没有 ⇒ 这个 ISA 只是**不支持栈参数**，生成照旧成功
-///    （收参路径在运行期给 Unsupported，而不是生成期报错）。
-///
-/// 夹具：直接拿真实 `isa/x86.toml` 做字符串手术删掉那两条 `roles = [...]`，
-/// 其余保持原样——测的是**发货 ISA** 的真实生成路径，而不是人造小模型。
+/// 栈参数不再有独立的固定宽度读写角色，旧声明应在解析时被拒绝。
 #[test]
-fn stack_args_capability_is_declared_by_roles() {
-    let src = include_str!("../../../../../isa/x86.toml");
-    // 正例：原样 → 全量生成成功（x86 声明了两个角色）。
-    let m = parse_and_validate(src).expect("x86 doc parses");
-    crate::dsl::codegen::generate(&m).expect("x86 有 stack_arg_* 角色 → 生成必须成功");
-
-    // ① 有 load、缺 store → 生成期报错并点名角色。
-    let no_store = strip_role(src, "stack_arg_store");
-    assert_ne!(
-        no_store, src,
-        "夹具失效：x86 TOML 应含 stack_arg_store 角色"
-    );
-    // 缺口可能在 validate 或 codegen 暴露，两处都算合格——但必须**点名角色**。
-    let err = match parse_and_validate(&no_store) {
-        Ok(m2) => crate::dsl::codegen::generate(&m2)
-            .expect_err("有 stack_arg_load 却缺 stack_arg_store → 必须生成期报错")
-            .to_string(),
-        Err(e) => e.to_string(),
-    };
-    eprintln!("[W1] 缺 stack_arg_store → {err}");
-    assert!(
-        err.contains("stack_arg_store"),
-        "错误信息必须点名缺失的角色 stack_arg_store（而不是回退到某个 ISA 的指令名）：{err}"
-    );
-
-    // ② 连 load 都没有 → 能力降级（不支持栈参数），生成照旧成功。
-    let no_load = strip_role(src, "stack_arg_load");
-    assert_ne!(no_load, src, "夹具失效：x86 TOML 应含 stack_arg_load 角色");
-    let m3 = parse_and_validate(&no_load).expect("删掉 load 角色后仍应可解析");
-    crate::dsl::codegen::generate(&m3)
-        .expect("没有 stack_arg_load 角色 = 本 ISA 不支持栈参数，生成不该失败");
+fn removed_stack_argument_roles_are_rejected() {
+    let src = include_str!("../../../../../isa/arm64.toml");
+    for role in ["stack_arg_load", "stack_arg_store"] {
+        let doc = src.replacen(
+            r#"roles = ["callee_load"]"#,
+            &format!("roles = [{role:?}]"),
+            1,
+        );
+        assert_ne!(doc, src);
+        assert!(parse_and_validate(&doc).is_err());
+    }
 }
 
-/// 删掉某角色的**全部声明形态**（v23 M5 起一个角色可有类限定形态）。
-///
-/// 夹具的语义是"这个 ISA 完全没有该能力"，所以两种形态都要删：平铺 `roles = ["x"]`
-/// 与类限定 `roles = [{ role = "x", class = "fpr" }]`（x86 的 `stack_arg_load` /
-/// `stack_arg_store` 现在各有整数版与浮点版）。
-fn strip_role(src: &str, role: &str) -> String {
-    let mut out = src.replace(&format!("roles = [\"{role}\"]"), "");
-    for class in ["fpr", "gpr", "vec"] {
-        out = out.replace(
-            &format!("roles = [{{ role = \"{role}\", class = \"{class}\" }}]"),
-            "",
-        );
-    }
-    out
+#[test]
+fn bare_memory_role_cannot_cross_register_banks() {
+    use crate::dsl::model::{Role, RoleClass};
+    let src = include_str!("../../../../../isa/arm64.toml");
+    let src = src.replace(r#"roles = [{ role = "callee_load", class = "fpr" }]"#, "");
+    let model = parse_and_validate(&src).unwrap();
+    let infos = crate::dsl::codegen::collect_inst_infos(&model).unwrap();
+    let resolve = crate::dsl::codegen::lowering::role_name_for_class;
+    assert!(resolve(&infos, Role::CalleeLoad, RoleClass::Gpr).is_some());
+    assert!(resolve(&infos, Role::CalleeLoad, RoleClass::Fpr).is_none());
 }
 
 // ─────────── P0：宽度/类元数据派生（去「宽度写死」，2026-09-12） ───────────
@@ -3847,15 +3937,15 @@ opcode = 1
 asm = "mov {{dst:a8:out}}, {{src:a8}}"
 [form.RR]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
 ]
 "#
     )
 }
 
-/// 1 字节寄存器 ISA：`main_gpr_class`/`addr_class`/`slot_bytes`/`fp_overhead_bytes`
+/// 1 字节寄存器 ISA：`main_gpr_class`/`addr_class`/`slot_bytes`
 /// 全部 = 1 字节；名字表可解析（不再为空）。
 #[test]
 fn width_metadata_one_byte_gpr_is_derived() {
@@ -3864,7 +3954,6 @@ fn width_metadata_one_byte_gpr_is_derived() {
     assert_eq!(m.addr_class().unwrap(), RegClass::GPR(8));
     assert_eq!(m.value_gpr_class().unwrap(), RegClass::GPR(8));
     assert_eq!(m.slot_bytes().unwrap(), 1, "栈槽单位 = 地址宽（1 字节）");
-    assert_eq!(m.fp_overhead_bytes().unwrap(), 1);
     assert_eq!(m.main_fpr_class().unwrap(), None, "无 FPR 组");
     assert_eq!(m.value_fpr_class().unwrap(), None, "无 fpr64 组");
     let idx = m.main_gpr_name_to_idx().expect("名字表必须解析成功");
@@ -4017,15 +4106,15 @@ opcode = 16
 asm = "mov {{dst:g:out}}, {{src:g}}"
 [form.RR]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
 ]
 [form.W]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
 ]
 {extra}
 "#
@@ -4129,9 +4218,12 @@ fn wide_fpr_class_requires_spill_tier() {
     let msg = validation_msg(&two_view_doc(
         r#"
 [reg.fpr64]
+storage = { file = "fpr128" }
 names = ["D0", "D1"]
 base_index = 0
 
+[machine]
+value_fpr = "fpr64"
 [machine.spill.gpr]
 class = "gpr64"
 load = "NOP"
@@ -4148,9 +4240,12 @@ store = "NOP"
     let m = parse_and_validate(&two_view_doc(
         r#"
 [reg.fpr64]
+storage = { file = "fpr128" }
 names = ["D0", "D1"]
 base_index = 0
 
+[machine]
+value_fpr = "fpr64"
 [machine.spill.gpr]
 class = "gpr64"
 load = "NOP"
@@ -4257,13 +4352,12 @@ kind = "reg"
 class = "gpr32"
 roles = "inout"
 [form.W]
-fields = ["u{fw}[{fhi}:0]:opcode"]
+fields = ["opcode[{fhi}:0]"]
 [inst.NOP]
 form = "W"
 opcode = 0
 asm = "nop"
 "#,
-        fw = fw,
         fhi = fhi,
         bits = bits,
         b = bits
@@ -4314,8 +4408,8 @@ class = "gpr32"
 roles = "inout"
 [form.W]
 fields = [
-  "u8[7:0]:opcode",
-  "u65[64:0]:wide",
+  "opcode[7:0]",
+  "wide[64:0]",
 ]
 [inst.NOP]
 form = "W"
@@ -4330,11 +4424,11 @@ asm = "nop"
     );
 }
 
-/// 定宽 label/global fixup 的 `RelocKind::Relative(字长字节数, 0)` 由字宽派生
+/// 定宽 label/global fixup 的 `RelocKind::relative(字长字节数, 0)` 由字宽派生
 /// （历史实现写死 4）——12 位字 → `Relative(2, 0)`，64 位字 → `Relative(8, 0)`。
 #[test]
 fn inst_width_drives_reloc_width() {
-    for (bits, reloc) in [(12u32, "Relative (2 , 0)"), (32, "Relative (4 , 0)")] {
+    for (bits, reloc) in [(12u32, "relative (2 , 0)"), (32, "relative (4 , 0)")] {
         let doc = format!(
             r#"
 [meta]
@@ -4354,9 +4448,9 @@ signed = true
 bits = 4
 [form.B]
 fields = [
-  "u4[3:0]:opcode",
-  "u3[6:4]:rs1",
-  "u4[11:8]:lab",
+  "opcode[3:0]",
+  "rs1[6:4]",
+  "lab[11:8]",
 ]
 [inst.BRZ]
 form = "B"
@@ -4408,8 +4502,8 @@ asm = "nop"
 "#
         )
     };
-    parse_and_validate(&doc("u4[11:8]:word")).expect("bits 8..12 落在 12 位字内");
-    let msg = validation_msg(&doc("u4[12:9]:word"));
+    parse_and_validate(&doc("word[11:8]")).expect("bits 8..12 落在 12 位字内");
+    let msg = validation_msg(&doc("word[12:9]"));
     assert!(
         msg.contains("超出指令字宽"),
         "13 位 > 12 位字宽 → 报错：{msg}"
@@ -4490,10 +4584,9 @@ fn imm_fn_absent_keeps_generated_code_unchanged() {
 fn prefix_effects_parse_from_their_spec_spellings() {
     use crate::dsl::model::{PrefixEffect as P, PrefixScanEntry};
     for (s, want) in [
-        ("opsize16", P::Opsize16),
-        ("lock", P::Lock),
-        ("repe", P::Repe),
-        ("repne", P::Repne),
+        ("opsize16", P::Opsize(16)),
+        ("opsize24", P::Opsize(24)),
+        ("marker", P::Marker),
         ("rex", P::Rex),
         ("rex2", P::Rex2),
         // 有值变体：位宽是参数（模型内部换算成字节，见 `addr_size_override`）。
@@ -4508,7 +4601,10 @@ fn prefix_effects_parse_from_their_spec_spellings() {
     assert_eq!(P::Rex.extra_bytes(), 0);
     assert_eq!(P::AddrSize(32).extra_bytes(), 0);
 
-    for bad in ["rex3", "addr0", "addr7", "addr12", "OPSIZE16", ""] {
+    for bad in [
+        "rex3", "addr0", "addr7", "addr12", "OPSIZE16", "opsize0", "opsize7", "lock", "repe",
+        "repne", "",
+    ] {
         assert!(P::try_from(bad).is_err(), "{bad:?} 应当被拒");
     }
     // 走一遍反序列化（谱里写错名字 → 解析期报错，不是静默忽略）。
@@ -4551,12 +4647,9 @@ fn cc_inv_uses_inverse_condition_code() {
     );
 }
 
-/// v21 W6：`[[lower.Br]]`/`[[lower.Jmp]]`/`[[lower.Ret]]` 能被解析并进模型（可带 `{true}`/`{false}`/
-/// `{target}` 符号值）。本片只验"谱面可用"；codegen 接线在下一片。
+/// 分支终结序列可带目标块占位符，返回值使用独立的 ABI 物理交付契约。
 #[test]
 fn lower_terminator_section_parses() {
-    // 只声明 `Jmp`（`Br`/`Ret` 另见 `unsupported_term_lowering_is_rejected`：
-    // `Ret` 必须带 `when = { ret_kind = … }` ✗）。
     let doc = gen_cond_doc(CC_ALL_FULL, "[[lower.Jmp]]\ninsts = [\"SETC {out}, {cc}\"]");
     let m = super::parse_and_validate(&doc).expect("谱合法");
     let lower = m.lower_terms.as_ref().expect("lower 节应进模型");
@@ -4564,7 +4657,6 @@ fn lower_terminator_section_parses() {
     // v21 W6 乙：终结规则是**数组**（同名多块按声明序累积 ✗）。
     assert_eq!(lower["Jmp"].len(), 1, "一条 Jmp 规则");
     assert!(lower["Jmp"][0].insts[0].contains("{cc}"));
-    assert!(lower["Jmp"][0].when.is_none(), "Jmp 不带形态条件");
 }
 
 /// v21 W6：**谱里声明了 `[[lower.Jmp]]` 就必须走谱面序列**（未声明才回落旧硬编码路径）。
@@ -4589,88 +4681,40 @@ fn lower_jmp_spec_path_is_used() {
     assert!(flat.contains("fnlower_terminator"), "终结实体应被生成：{s}");
 }
 
-/// v21 W6 乙：`[lower.Ret]` 的**数据化条件**编译成**运行期分支**。
-///
-/// 条件键是数据（`bank`/`width`/`by_ref`/`multi` ✗）——宽度写任意整数，
-/// 因此 f8/f16/f32/f64/f128、i8…i128、指针都表达得了 ✗；
-/// 银行/宽度是运行期事实 ⇒ 生成物里是 `if`，**没有规则命中才走旧四形态** ✗。
+/// 返回生成物只有一条物理搬运路径，不能恢复类别分派或缺失宽度的地址兜底。
 #[test]
-fn ret_rules_compile_to_runtime_branches() {
+fn return_generation_uses_the_shared_move_contract() {
     // 需要一条终结角色指令才会生成 lower_terminator 实体。
     let doc = gen_cond_doc(
         CC_ALL_FULL,
-        "[inst.MYRET]\nform = \"C\"\nopcode = 0x92\nasm = \"myret\"\nroles = [\"ret\"]\n\
-         [[lower.Ret]]\nwhen = { bank = \"gpr\" }\ninsts = [\"SETC {ret_src}, {cc}\"]\n\n\
-         [[lower.Ret]]\nwhen = { bank = \"fpr\", width = 64 }\ninsts = [\"SETC {retf_src}, {cc}\"]",
+        "[inst.MYRET]\nform = \"C\"\nopcode = 0x92\nasm = \"myret\"\nroles = [\"ret\"]\n",
     );
     let m = super::parse_and_validate(&doc).expect("谱合法");
     let s = super::codegen::generate(&m).expect("生成").to_string();
     let flat: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    // 运行期事实 + 两条规则的条件
-    assert!(flat.contains("__ret_is_fpr"), "应有银行判定：{s}");
-    assert!(
-        flat.contains("__ret_bits==64"),
-        "宽度条件应落到 __ret_bits：{s}"
-    );
-    // 两个银行各自的槽绑定（**只绑规则真正用到的那个** ✗）
-    assert!(flat.contains("__ret_dst"), "gpr 规则应绑 __ret_dst：{s}");
-    assert!(flat.contains("__retf_dst"), "fpr 规则应绑 __retf_dst：{s}");
-    // 旧四形态仍在（兜底）：`__ret_by_ref` 只可能来自兜底分派
-    assert!(flat.contains("__ret_by_ref"), "兜底分派应保留：{s}");
+    assert!(flat.contains("::make_reg_move("), "通用搬运能力应保留");
+    for old in ["__ret_is_fpr", "__ret_bits", "__retN", "__ret_by_ref"] {
+        assert!(!flat.contains(old), "不能保留旧返回通道 {old}");
+    }
+    assert!(flat.contains("values.iter().zip(__targets)"));
 }
 
-/// v21 W6 的安全闸与 `[lower.Ret]` 的**数据化形态条件**。
-///
-/// 已接线并验证等价：`Jmp` / `Br` / `Ret` 的 `bank = "gpr"` / `bank = "fpr"`（按位宽分条 ✗）。
-/// `Ret` 必须写 `when`——不写就等于宣称"所有返回形态都下放"，而 `vec`/按引用/多值仍在
-/// 生成器里 ⇒ 必须拒绝，不能静默不生效 ✗。
+/// 删除的返回接口与未接线的终结声明必须拒绝，不能解析成功后静默不消费。
 #[test]
 fn unsupported_term_lowering_is_rejected() {
-    // ① `Ret` 缺 `when` ⇒ 拒（要求写明条件）。
-    let doc = gen_cond_doc(CC_ALL_FULL, "[[lower.Ret]]\ninsts = [\"SETC {out}, {cc}\"]");
-    let err = super::parse_and_validate(&doc).unwrap_err().to_string();
-    assert!(err.contains("lower.Ret"), "应点名 lower.Ret：{err}");
-
-    // ② `vec` 必须同时写 `by_ref`（不写就分不清"按值向量"与">16B sret"✗）。
-    let doc = gen_cond_doc(
-        CC_ALL_FULL,
-        "[[lower.Ret]]\nwhen = { bank = \"vec\" }\ninsts = [\"SETC {out}, {cc}\"]",
-    );
-    let err = super::parse_and_validate(&doc).unwrap_err().to_string();
-    assert!(err.contains("vec"), "应点名银行：{err}");
-    assert!(err.contains("by_ref"), "应要求写 by_ref：{err}");
-
-    // ③ `by_ref = true` **必须**配 `bank = "vec"`（>16B 向量才有按引用返回 ✗）；
-    //    `multi = true` 还没下放 ⇒ 拒并点明进行中。
-    let doc = gen_cond_doc(
-        CC_ALL_FULL,
-        "[[lower.Ret]]\nwhen = { by_ref = true }\ninsts = [\"SETC {out}, {cc}\"]",
-    );
-    let err = super::parse_and_validate(&doc).unwrap_err().to_string();
-    assert!(err.contains("by_ref"), "应点名 by_ref：{err}");
-    // `multi = true` **必须**给逐分量模板（多值没有单一 `insts` 序列 ✗）。
-    let doc = gen_cond_doc(
-        CC_ALL_FULL,
-        "[[lower.Ret]]\nwhen = { multi = true }\ninsts = [\"SETC {out}, {cc}\"]",
-    );
-    let err = super::parse_and_validate(&doc).unwrap_err().to_string();
-    assert!(err.contains("move"), "应要求 move/movef：{err}");
-
-    // `move`/`movef` 挂到非 multi 的规则 ⇒ 拒（静默不生效 ✗）。
-    let doc = gen_cond_doc(
-        CC_ALL_FULL,
-        "[[lower.Ret]]\nwhen = { bank = \"gpr\" }\ninsts = [\"SETC {out}, {cc}\"]\nmove = [\"SETC {retN}, {retN_src}\"]",
-    );
-    let err = super::parse_and_validate(&doc).unwrap_err().to_string();
-    assert!(err.contains("move"), "应点名 move：{err}");
-
-    // ④ 未知条件键 ⇒ 拒（`ret_kind` 是被否掉的枚举写法，拼错不该静默）。
-    let doc = gen_cond_doc(
-        CC_ALL_FULL,
-        "[[lower.Ret]]\nwhen = { ret_kind = \"int\" }\ninsts = [\"SETC {out}, {cc}\"]",
-    );
-    let err = super::parse_and_validate(&doc).unwrap_err().to_string();
-    assert!(err.contains("ret_kind"), "应点名未知键：{err}");
+    for extra in ["", "when = { bank = 'vec' }\n", "when = { multi = true }\n"] {
+        let doc = gen_cond_doc(CC_ALL_FULL, &format!("[[lower.Ret]]\n{extra}insts = []"));
+        let err = super::parse_and_validate(&doc).unwrap_err().to_string();
+        assert!(err.contains("lower.Ret") && err.contains("已删除"), "{err}");
+    }
+    for key in ["move", "movef"] {
+        let doc = gen_cond_doc(
+            CC_ALL_FULL,
+            &format!("[[lower.Jmp]]\ninsts = []\n{key} = []"),
+        );
+        let err = super::parse_and_validate(&doc).unwrap_err().to_string();
+        assert!(err.contains(key), "{err}");
+    }
 
     // ⑤ `when` 挂到 `Jmp`/`Br` ⇒ 拒（它们的序列与返回值类型无关）。
     let doc = gen_cond_doc(
@@ -4688,24 +4732,10 @@ fn unsupported_term_lowering_is_rejected() {
     let err = super::parse_and_validate(&doc).unwrap_err().to_string();
     assert!(err.contains("lower.Switch"), "应点名 lower.Switch：{err}");
 
-    // ⑦ 已放行的都要通过（`Ret` 带数据化条件：整数 / 按值向量）。
-    for (op, extra) in [
-        ("Jmp", ""),
-        ("Br", ""),
-        ("Ret", "when = { bank = \"gpr\" }\n"),
-        ("Ret", "when = { bank = \"vec\", by_ref = false }\n"),
-        (
-            "Ret",
-            "when = { bank = \"vec\", by_ref = true, width = 256 }\n",
-        ),
-        (
-            "Ret",
-            "when = { multi = true }\nmove = [\"SETC {retN}, {retN_src}\"]\n",
-        ),
-    ] {
+    for op in ["Jmp", "Br"] {
         let ok = gen_cond_doc(
             CC_ALL_FULL,
-            &format!("[[lower.{op}]]\n{extra}insts = [\"SETC {{out}}, {{cc}}\"]"),
+            &format!("[[lower.{op}]]\ninsts = [\"SETC {{out}}, {{cc}}\"]"),
         );
         assert!(super::parse_and_validate(&ok).is_ok(), "{op} 应放行");
     }
@@ -4716,6 +4746,14 @@ fn unsupported_term_lowering_is_rejected() {
 fn arith_expr_placeholder_is_recognized() {
     use super::codegen::placeholder::PlaceholderTable;
     let table = PlaceholderTable::default_table();
+    for old in [
+        "sret", "ret", "ret_src", "retf", "retf_src", "retN", "retN_src",
+    ] {
+        assert!(
+            table.resolve(&format!("{{{old}}}"), None).is_err(),
+            "返回占位符 {old} 已删除"
+        );
+    }
     assert!(table.resolve("{imm0 - 4}", None).is_ok());
     assert!(table.resolve("{iconst >> 12 & 0xfffff}", None).is_ok());
     assert!(table.resolve("{imm0}", None).is_ok());
@@ -4726,6 +4764,54 @@ fn arith_expr_placeholder_is_recognized() {
     let a = table.resolve("{imm0 - 4}", None).unwrap();
     let b = table.resolve("{imm0}", None).unwrap();
     assert_eq!(a.kind, b.kind, "种类按首个操作数");
+}
+
+#[test]
+fn scalar_bits_placeholder_requires_a_typed_value_expression() {
+    use super::codegen::placeholder::{PhKind, PlaceholderTable};
+    let table = PlaceholderTable::default_table();
+    for expr in [
+        "scalar_bits(arg(0))",
+        "scalar_bits(out)",
+        "32 - scalar_bits(arg(1))",
+    ] {
+        let value = table.resolve(expr, None).unwrap();
+        assert_eq!(value.kind, PhKind::Imm);
+    }
+    for expr in [
+        "scalar_bits(64)",
+        "scalar_bits(imm0)",
+        "scalar_bits()",
+        "scalar_bits(out, out)",
+    ] {
+        assert!(table.resolve(expr, None).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn vector_fragments_require_explicit_byte_ranges() {
+    use super::codegen::placeholder::{PhKind, PlaceholderTable};
+    let table = PlaceholderTable::default_table();
+    for expr in [
+        "vconst_bytes(0,1)",
+        "vconst_bytes(17,3)",
+        "vconst_bytes(4096,8)",
+    ] {
+        assert_eq!(table.resolve(expr, None).unwrap().kind, PhKind::Imm);
+    }
+    for expr in [
+        "vconst_bytes(0,0)",
+        "vconst_bytes(0,9)",
+        "vconst_bytes(-1,1)",
+        "vconst_bytes(1)",
+        "vconst_bytes(out,1)",
+        "vconst_half(0,0)",
+        "vconst_raw64()",
+        "vconst_raw_half(0)",
+        "vconst_elem_bits()",
+    ] {
+        assert!(table.resolve(expr, None).is_err(), "{expr}");
+    }
 }
 
 /// v21 W6：`temps = [...]` 显式临时寄存器 —— 声明了就必须显式（未声明即报错并点名）。
@@ -4976,9 +5062,9 @@ signed = false
 bits = 8
 [form.RI]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u8[23:16]:imm8",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "imm8[23:16]",
 ]
 [inst.ADDI]
 form = "RI"

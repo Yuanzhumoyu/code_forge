@@ -1,17 +1,95 @@
-//! 变长（VEX/EVEX/前缀扫描）encode/decode——x86 专用机制。
+//! 前缀扫描编解码：实现 ModRM/SIB、REX/REX2、VEX/EVEX 格式语义。
 //!
-//! 从 `codegen/mod.rs` 拆分（原 818-3010 行）：变长 ISA（x86）的字段语义、
-//! VEX/EVEX/前缀扫描与字节前缀决策树集中于此；定宽 ISA（riscv）不经过本
-//! 模块（`generate()` 按 `[encoding].kind = "prefix_scan"` 分派）。复用父模块的
-//! `field_ctor_expr`/`sign_extend_ts`（位域工具）与 `shared::parse_u64`。
+//! `generate()` 按 `[encoding].kind = "prefix_scan"` 分派，不检查 ISA 名称。
+//! 寄存器身份、编码映射和地址类别来自谱；格式字段仍遵循上述前缀协议，
+//! 因此该路径不代表支持任意前缀布局。定宽与混合编码使用各自的生成器。
 
 use super::super::model::*;
 use super::super::shared::parse_u64;
-use super::{InstInfo, field_ctor_expr, field_ctor_expr_view, sign_extend_ts};
+use super::{InstInfo, register_encoding, sign_extend_ts};
 use proc_macro2::TokenStream;
 use quote::quote;
 
+fn encoded(fid: &syn::Ident) -> syn::Ident {
+    quote::format_ident!("__encoded_{}", fid.to_string().trim_start_matches("r#"))
+}
+
+fn encoded_index(fid: &syn::Ident) -> syn::Ident {
+    quote::format_ident!("{}_index", encoded(fid))
+}
+
+fn encode_register(slot: &OperandSlot, value: TokenStream) -> TokenStream {
+    if slot.registers.is_some() {
+        let enc = register_encoding::encoder(slot);
+        let name = &slot.name;
+        quote! { u64::from(#enc(#value).ok_or_else(|| format!("operand {} rejects register {:?}", #name, #value))?) }
+    } else {
+        quote! { u64::from(<Reg as forge_ir::PhysReg>::to_index(#value)) }
+    }
+}
+
+/// 解码构造位于候选自身的 Option 闭包内，编码洞只拒绝该候选，不中断其它同码形式。
+fn field_ctor_expr(slot: &OperandSlot, value: TokenStream) -> TokenStream {
+    if slot.kind != OperandKind::Reg {
+        return value;
+    }
+    let class = super::reg_class_expr(slot);
+    let decoded = register_encoding::decode_class(slot, value, class);
+    quote! { (#decoded)? }
+}
+
+fn field_ctor_expr_view(slot: &OperandSlot, value: TokenStream, view: Option<u16>) -> TokenStream {
+    let class = if view.is_some() {
+        super::reg_class_expr(slot)
+    } else {
+        quote! { RegClass::GPR(__opsize * 8) }
+    };
+    let decoded = register_encoding::decode_class(slot, value, class);
+    quote! { (#decoded)? }
+}
+
+fn memory_value(slot: &OperandSlot) -> TokenStream {
+    let base = register_encoding::decode_class(slot, quote! { __base }, quote! { __acl });
+    let index = register_encoding::decode_class(slot, quote! { code }, quote! { __acl });
+    quote! { MemRef {
+        base: if __base_absent { None } else { Some((#base)?) },
+        index: match __index_code { None => None, Some(code) => Some((#index)?) },
+        disp: __disp, scale: __scale,
+    } }
+}
+
 // ─────────────────────── 变长 encode/decode（迭代 3）───────────────────────
+
+fn rex_push(model: &IsaModel, payload: TokenStream) -> Result<TokenStream, String> {
+    Ok(match model.prefix_byte(PrefixEffect::Rex)? {
+        Some(base) => quote! { __bytes.push(#base | ((#payload) as u8)); },
+        None => quote! { return Err("encoding requires a declared rex prefix".into()); },
+    })
+}
+
+/// 尺寸前缀按声明选择；默认尺寸、字节操作和 REX.W 由各自格式表达。
+fn opsize_push(model: &IsaModel) -> Result<TokenStream, String> {
+    let default = u16::from(model.encoding.default_opsize.unwrap_or(32)) / 8;
+    let mut arms = Vec::new();
+    for entry in model.conventions.prefix_scan.iter().flatten() {
+        for effect in &entry.effects {
+            if let PrefixEffect::Opsize(bits) = effect {
+                let bytes = bits / 8;
+                let byte = entry.bounds()?.0;
+                // 默认尺寸不用前缀，即使表中声明了同宽覆盖。
+                if bytes != default {
+                    arms.push(quote! { #bytes => __bytes.push(#byte), });
+                }
+            }
+        }
+    }
+    Ok(quote! { match __opsize {
+        #default => {},
+        #(#arms)*
+        1 | 8 => {},
+        _ => return Err("operand width has no declared prefix encoding".into()),
+    } })
+}
 
 /// 变长 form 的字段语义解析结果。
 struct VlenCtx {
@@ -114,7 +192,9 @@ struct Modrm {
     /// 固定扩展码（`reg` 为 None 时有效）。
     ext: u64,
     /// ModRM.rm 的来源操作数索引。
-    rm: usize,
+    rm: Option<usize>,
+    /// 固定 ModRM 地址字段；不消耗寄存器操作数，编码与解码使用同一掩码。
+    fixed_address: Option<(u64, u64)>,
     /// rm 是内存形式（`"[名字]"`，mod≠11）。
     mem: bool,
     /// rm 槽是 `mem` 类（带 base/disp/index/scale）；false = `reg` 类，仅 `[base]`。
@@ -150,6 +230,33 @@ impl Modrm {
         };
         // rm 缺省 = 最后操作数（2 操作数→op1、3 操作数 VEX/EVEX→op2）
         let (mem, rm_name) = map.rm_operand();
+        if let Some(rm) = info
+            .inst
+            .fields
+            .as_ref()
+            .and_then(|fields| fields.get("rm"))
+        {
+            let mode = info
+                .inst
+                .fields
+                .as_ref()
+                .and_then(|fields| fields.get("mod"))
+                .ok_or_else(|| format!("{}: fixed rm requires an explicit mod field", ctx()))?;
+            if rm_name.is_some() || mem || *rm > 7 || *mode > 3 {
+                return Err(format!(
+                    "{}: invalid or conflicting fixed ModRM address fields",
+                    ctx()
+                ));
+            }
+            return Ok(Self {
+                reg,
+                ext,
+                rm: None,
+                fixed_address: Some((*mode, *rm)),
+                mem: false,
+                memref: false,
+            });
+        }
         let rm = match rm_name {
             Some(n) => idx_of(n)?,
             None => names.len() - 1,
@@ -185,11 +292,24 @@ impl Modrm {
         Ok(Self {
             reg,
             ext,
-            rm,
+            rm: Some(rm),
+            fixed_address: None,
             mem,
             memref: mem && rm_kind == OperandKind::Mem,
         })
     }
+}
+
+/// 汇编和谱内样本消费相同的字段角色，不能把数据宽度约束套到地址寄存器上。
+pub(super) fn address_operand(
+    info: &InstInfo,
+    model: &IsaModel,
+    index: usize,
+) -> Result<bool, String> {
+    Ok(model.is_prefix_scan()
+        && vlen_ctx(info, model)?
+            .modrm
+            .is_some_and(|m| m.mem && m.rm == Some(index)))
 }
 
 /// 本指令的映射位（REX2 的 M0）：escape 恰为 `[0x0F]` ⇒ 1（0F 映射），否则 0（legacy）。
@@ -206,12 +326,18 @@ fn escape_m0(esc: Option<&[u8]>) -> bool {
 /// 第 4 位（bit 4）分别进 payload 的 R4/X4/B4，低 3 位（bit 3..0）进 payload 的
 /// R3/X3/B3——与 legacy REX 的位置一致（所以 W 仍在 payload 的 bit 3）。
 fn gen_rex2_push(
+    model: &IsaModel,
     m0: bool,
     reg: &TokenStream,
     idx: Option<&TokenStream>,
     rm: Option<&TokenStream>,
     rex_w: &TokenStream,
-) -> TokenStream {
+) -> Result<TokenStream, String> {
+    let Some(byte) = model.prefix_byte(PrefixEffect::Rex2)? else {
+        return Ok(
+            quote! { return Err("register encoding requires a declared rex2 prefix".into()); },
+        );
+    };
     let m0 = if m0 {
         quote! { 0x80u64 }
     } else {
@@ -220,26 +346,34 @@ fn gen_rex2_push(
     let zero = quote! { 0u64 };
     let idx = idx.unwrap_or(&zero);
     let rm = rm.unwrap_or(&zero);
-    quote! {
-        __bytes.push(0xD5u8);
+    Ok(quote! {
+        __bytes.push(#byte);
         __bytes.push((#m0 | (((#reg >> 4) & 1) << 6) | (((#idx >> 4) & 1) << 5)
             | (((#rm >> 4) & 1) << 4) | ((#rex_w) << 3) | (((#reg >> 3) & 1) << 2)
             | (((#idx >> 3) & 1) << 1) | ((#rm >> 3) & 1)) as u8);
-    }
+    })
 }
 
-/// 槽可能装下的**最大 GPR 个数**（多类槽取最大的组）；非寄存器/内存槽 = `None`。
+/// GPR 编码空间的上界加一；非寄存器／内存槽 = `None`。
 ///
-/// 只有一个用途：判断这条指令的寄存器字段能不能装 **APX 的 EGPR**（GPR 索引 ≥ 16）。
-/// 组有 32 项才可能有索引 ≥16，编码器才需要发 REX2——判据来自**谱数据**（组大小），
-/// 不是又加一个开关。
+/// 只用于判断字段是否可能需要 REX2。显式表按编码值计算，不能按物理编号或
+/// 表的条目数计算；默认直接编码仍沿用组容量。u64 容纳 u32 编码加一，
+/// 使非法大编码在 32 位宿主上也能走后续容量诊断，而非先溢出。
 ///
 /// **只数 GPR 类**：`fpr32`（zmm0..zmm31）也是 32 项，但那是 EVEX 自己的扩展位
 /// （X'/V'/R'），与 REX2 无关——把它算进来会让所有 AVX-512 指令被误判成
 /// "需要 EGPR 编码"。
-fn slot_reg_capacity(m: &IsaModel, slot: &OperandSlot) -> Option<usize> {
+fn slot_reg_capacity(m: &IsaModel, slot: &OperandSlot) -> Option<u64> {
     if !matches!(slot.kind, OperandKind::Reg | OperandKind::Mem) {
         return None;
+    }
+    if slot.registers.is_some() {
+        return register_encoding::entries(m, slot)
+            .ok()?
+            .into_iter()
+            .filter(|(class, _, _)| matches!(class, RegClass::GPR(_)))
+            .map(|(_, _, code)| u64::from(code) + 1)
+            .max();
     }
     let classes: Vec<RegClass> = match (&slot.class, &slot.classes) {
         (Some(c), _) => vec![*c],
@@ -249,7 +383,7 @@ fn slot_reg_capacity(m: &IsaModel, slot: &OperandSlot) -> Option<usize> {
     classes
         .iter()
         .filter(|c| matches!(c, RegClass::GPR(_)))
-        .filter_map(|c| m.names_of(*c).ok().map(|n| n.len()))
+        .filter_map(|c| m.names_of(*c).ok().map(|n| n.len() as u64))
         .max()
 }
 
@@ -367,6 +501,18 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
     // 指令级覆盖优先（cvtsi2sd 合并：opsize=s1 驱动 REX.W）。
     // 多类槽（reg_view=None）且 opsize=Slot：w 位 = REX.W = (__opsize==8)。
     let rex_w_key = rex_w_override;
+    // 默认尺寸、已声明的尺寸覆盖与 REX.W 才能在扫描状态中表达。不能只认
+    // 16/32/64：后端声明 opsize24 后，固定 24 位指令也必须检查同一状态。
+    let scanned_width = |bytes: u16| {
+        bytes == u16::from(m.encoding.default_opsize.unwrap_or(32)) / 8
+            || m.conventions.prefix_scan.iter().flatten().any(|entry| {
+                entry.effects.iter().any(|effect| match effect {
+                    PrefixEffect::Opsize(bits) => *bits / 8 == bytes,
+                    PrefixEffect::Rex | PrefixEffect::Rex2 => bytes == 8,
+                    _ => false,
+                })
+            })
+    };
     let (decode_width_guard, decode_width_neq64) = if rex_w_key == Some(RexW::Field) {
         let w0 = fields.and_then(|f| f.get("w")).copied() == Some(0);
         (None, w0)
@@ -377,7 +523,7 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
             // `r<宽>`：固定宽度要求。**1 字节（8 位）不发守卫**——同下面 Slot 分支的
             // 长注释：`__opsize` 只可能取 2/4/8，要求 `== 1` 会让 arm 永远解不出来
             // （v20 V10 实测：`opsize = 8` 的 `setcc byte ptr [mem], cc` 解不回来）。
-            Opsize::Reg(width) if matches!(*width, 2 | 4 | 8) => (Some(*width), false),
+            Opsize::Reg(width) if scanned_width(*width) => (Some(*width), false),
             Opsize::Reg(_) => (None, false),
             Opsize::Slot(idx) => match reg_view.get(*idx as usize).copied().flatten() {
                 // 多类槽（gprx）：宽度由前缀扫描的 __opsize 决定（字段按
@@ -390,7 +536,7 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
                 // `__opsize == 1` 会让解码**永远失败**（v20 V10 加 8 位 ALU 族时实测：
                 // `00 00`（`add [rax], al`）解不出来）。与下面缺省分支的
                 // `find(|w| *w == 2 || *w == 4 || *w == 8)` 同一口径。
-                Some(w) if !matches!(w, 2 | 4 | 8) => (None, false),
+                Some(w) if !scanned_width(w) => (None, false),
                 Some(w) => (Some(w), false),
             },
             // Named 已在 collect_inst_infos 解析（此分支不可达）
@@ -409,7 +555,7 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
                 .iter()
                 .flatten()
                 .copied()
-                .find(|w| *w == 2 || *w == 4 || *w == 8),
+                .find(|w| scanned_width(*w)),
             false,
         )
     };
@@ -459,6 +605,26 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
         reg: None,
         rm: None,
     };
+    // 显式结构段没有 ModRM 时，不能因为语义中有寄存器就凭空插入一个字节。
+    // 这类寄存器必须是操作数表中的单一固定身份，编码和解码均从同一声明取得它。
+    let declared_without_modrm = info
+        .inst
+        .segments
+        .as_deref()
+        .or_else(|| {
+            info.inst.form.as_ref().and_then(|name| {
+                m.forms
+                    .iter()
+                    .find(|f| &f.name == name)
+                    .and_then(|f| f.segments.as_deref())
+            })
+        })
+        .is_some_and(|segments| !segments.iter().any(|s| s.kind == SegKind::Modrm))
+        && info
+            .operands
+            .iter()
+            .filter(|(_, _, s, _)| s.kind == OperandKind::Reg)
+            .all(|(_, _, s, _)| s.registers.as_ref().is_some_and(|r| r.len() == 1));
     let (modrm, reg_expr, rm_expr, disp_expr, abs_expr, addr_ovr_expr, reg_is_byte, rm_is_byte) =
         if form.opcode_reg.is_some() || form.modrm_fixed.is_some() {
             (None, None, None, None, None, None, false, false)
@@ -468,7 +634,7 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
                 .iter()
                 .any(|(_, _, s, _)| s.kind == OperandKind::Reg);
             let map = form.modrm.as_ref().or({
-                if has_reg && !names.is_empty() {
+                if has_reg && !names.is_empty() && !declared_without_modrm {
                     Some(&default_map)
                 } else {
                     None
@@ -486,15 +652,26 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
                     };
                     let reg_expr: TokenStream = match modrm.reg {
                         Some(i) => {
-                            let r = fid(i)?;
-                            quote! { #r.to_index() as u64 }
+                            let r = encoded(&fid(i)?);
+                            quote! { #r }
                         }
                         None => {
                             let ext = modrm.ext;
                             quote! { #ext }
                         }
                     };
-                    let rm = fid(modrm.rm)?;
+                    let rm = modrm.rm.map(fid).transpose()?;
+                    let rm_code = rm
+                        .as_ref()
+                        .map(|register| {
+                            let code = encoded(register);
+                            quote! { #code }
+                        })
+                        .unwrap_or_else(|| {
+                            let fixed =
+                                modrm.fixed_address.expect("无操作数的 rm 已校验固定字段").1;
+                            quote! { #fixed }
+                        });
                     let (rm_expr, disp_expr, abs_expr): (
                         TokenStream,
                         Option<TokenStream>,
@@ -504,19 +681,15 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
                         // `base: None` = 无基址（模板里没写 `{base}`）⇒ 绝对地址：
                         // rm 取 SIB 的"无基址"编码 5，SIB 强制发射。
                         (
-                            quote! { #rm.base.map_or(5u64, |b| b.to_index() as u64) },
+                            quote! { #rm_code },
                             Some(quote! { #rm.disp }),
                             Some(quote! { #rm.base.is_none() }),
                         )
                     } else if modrm.mem {
                         // reg 槽当基址：仅 [base]，disp 恒 0
-                        (
-                            quote! { #rm.to_index() as u64 },
-                            Some(quote! { 0i64 }),
-                            None,
-                        )
+                        (quote! { #rm_code }, Some(quote! { 0i64 }), None)
                     } else {
-                        (quote! { #rm.to_index() as u64 }, None, None)
+                        (quote! { #rm_code }, None, None)
                     };
                     // 8 位寄存器标记：索引 4-7（spl/bpl/sil/dil）无 REX 前缀会被解码成
                     // ah/ch/dh/bh，故这类操作数必须强制 REX（即使索引 <8）。内存形式的
@@ -530,7 +703,7 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
                             .unwrap_or(false)
                     };
                     let reg_is_byte = modrm.reg.map(slot_byte).unwrap_or(false);
-                    let rm_is_byte = !modrm.mem && slot_byte(modrm.rm);
+                    let rm_is_byte = !modrm.mem && modrm.rm.is_some_and(slot_byte);
                     // 地址尺寸覆盖：内存形式的基址/索引宽度 ≠ `[meta]` 地址宽（x86 在
                     // 64 位模式下 `[eax]`）⇒ 要发覆盖前缀（`0x67`）。只有本 ISA 声明了
                     // 该前缀（`addr_size_override`）时才可能为真；否则前缀字节为 0、
@@ -570,6 +743,17 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
             }
         };
     let imm_bytes = (form.imm.unwrap_or(0) / 8) as usize;
+    let has_vector_source = modrm.is_some_and(|mm| {
+        info.operands
+            .iter()
+            .enumerate()
+            .any(|(i, (_, _, slot, _))| {
+                Some(i) != mm.reg
+                    && Some(i) != mm.rm
+                    && slot.kind == OperandKind::Reg
+                    && !slot.class.is_some_and(|c| matches!(c, RegClass::KReg(_)))
+            })
+    });
     let vex = if let Some(vs) = &form.vex {
         let f = |k: &str, key: &str| -> TokenStream {
             match vs_value(vs, k) {
@@ -581,7 +765,7 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
             }
         };
         // vvvv：操作数 ≥3 且第 3 个是 reg 槽 → 有源（~op2）
-        let has_src = info.operands.len() >= 3 && info.operands[2].2.kind == OperandKind::Reg;
+        let has_src = has_vector_source;
         Some(VexCtx {
             map_expr: f("map", "vex_map"),
             pp_expr: f("pp", "vex_pp"),
@@ -603,7 +787,7 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
                 }
             }
         };
-        let has_src = info.operands.len() >= 3 && info.operands[2].2.kind == OperandKind::Reg;
+        let has_src = has_vector_source;
         let l_val = match vs_value(es, "l") {
             Some(v) => v,
             None => field_val("evex_l"),
@@ -645,7 +829,10 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
                         .as_ref()
                         .is_some_and(|c| matches!(c, RegClass::KReg(_)))
             })
-            .map(|(_, fid, _, _)| quote! { (#fid.to_index() & 7) as u8 });
+            .map(|(_, fid, _, _)| {
+                let code = encoded(fid);
+                quote! { (#code & 7) as u8 }
+            });
         let disp_scale = match vs_value(es, "disp_scale") {
             Some(v) => v,
             None => field_val("evex_disp_scale"),
@@ -672,7 +859,7 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
         None
     };
     // ── EGPR（APX 的 r16..r31）能不能出现在本指令的寄存器字段里 ──
-    // 判据 = 槽的寄存器组 >16 项（谱数据），出现即必须改发 REX2。
+    // 判据 = 槽允许编码值 >=16（谱数据），实际出现时必须发 REX2。
     let slot_egpr = |i: usize| -> bool {
         info.operands
             .get(i)
@@ -682,7 +869,7 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
     let egpr = match modrm {
         // ModRM 路径：reg 字段 / rm 字段（内存形式下 rm 是**地址**，它的组同时管
         // SIB 的 index 与 base）都可能装 EGPR。
-        Some(mm) => mm.reg.map(slot_egpr).unwrap_or(false) || slot_egpr(mm.rm),
+        Some(mm) => mm.reg.map(slot_egpr).unwrap_or(false) || mm.rm.is_some_and(slot_egpr),
         // `+r` 路径：寄存器在 opcode 低 3 位（B8+rd 等）。
         None => form.opcode_reg.is_some() && slot_egpr(0),
     };
@@ -690,7 +877,9 @@ fn vlen_ctx(info: &InstInfo, m: &IsaModel) -> Result<VlenCtx, String> {
     // 地址类（`mem` 槽），让每条 VEX 指令都去换一个 16 项的地址槽不合理——那类走
     // **编码期 fail-closed**（VEX/EVEX arm 里守 `__rm/__idx >= 16`）。
     let egpr_reg = match modrm {
-        Some(mm) => mm.reg.map(slot_egpr).unwrap_or(false) || (!mm.mem && slot_egpr(mm.rm)),
+        Some(mm) => {
+            mm.reg.map(slot_egpr).unwrap_or(false) || (!mm.mem && mm.rm.is_some_and(slot_egpr))
+        }
         None => form.opcode_reg.is_some() && slot_egpr(0),
     };
     // **fail-closed**：两种前缀格式表达不了 EGPR——VEX/EVEX 是另一套编码（寄存器
@@ -758,6 +947,7 @@ fn vs_value(vs: &VexSpec, key: &str) -> Option<u64> {
 /// 变长 encode：字节流（prefix → REX → escape → opcode → ModRM → imm）。
 /// `pub(crate)`：由 `codegen::generate()` 按 `variable_length` 分派调用。
 pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<TokenStream, String> {
+    let sequence_encoding = super::fixed_sequence::encoding(infos, model);
     let mut arms = Vec::new();
     for info in infos {
         let vn = &info.vn;
@@ -765,20 +955,95 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
         // REX2 的 M0 位 = "本指令的映射是 0F"（escape 恰为 `[0x0F]`）；M0 取代那个字节。
         let m0 = escape_m0(info.form.escape.as_deref());
         let mut stmts: Vec<TokenStream> = Vec::new();
+        // 所有字段先转换成编码值，REX/VEX、ModRM 和 SIB 只拆分这个值。
+        // 映射表中的物理编号可以稀疏，不能据其大小判断需要哪些扩展位。
+        for (position, (_, fid, slot, _)) in info.operands.iter().enumerate() {
+            if !matches!(slot.kind, OperandKind::Reg | OperandKind::Mem) {
+                continue;
+            }
+            let code = encoded(fid);
+            if ctx
+                .modrm
+                .is_some_and(|mm| mm.mem && mm.rm == Some(position))
+            {
+                let address = model.addr_class()?;
+                let override_class = model
+                    .addr_size_override()?
+                    .map(|(_, bytes)| RegClass::GPR(bytes * 8));
+                let classes: Vec<_> = std::iter::once(address).chain(override_class).collect();
+                let values = if slot.kind == OperandKind::Mem {
+                    quote! { #fid.base.into_iter().chain(#fid.index) }
+                } else {
+                    quote! { std::iter::once(*#fid) }
+                };
+                stmts.push(quote! {
+                    let mut __address_class = None;
+                    for reg in #values {
+                        let class = <Reg as forge_ir::PhysReg>::class(reg);
+                        if ![#(#classes),*].contains(&class) || __address_class.is_some_and(|old| old != class) {
+                            return Err("address registers require one supported address class".into());
+                        }
+                        __address_class = Some(class);
+                    }
+                });
+            }
+            let max = if slot.class.is_some_and(|c| matches!(c, RegClass::KReg(_))) {
+                7u64
+            } else if ctx.vex.is_some() || (ctx.evex.is_some() && slot.kind == OperandKind::Mem) {
+                15
+            } else if ctx.egpr || ctx.evex.is_some() {
+                31
+            } else {
+                15
+            };
+            for (_, _, value) in register_encoding::entries(model, slot)? {
+                if u64::from(value) > max {
+                    return Err(format!(
+                        "[inst.{}]: [operand.{}].registers encoding {value} does not fit prefix field (maximum {max})",
+                        info.inst.name, slot.name
+                    ));
+                }
+            }
+            if slot.kind == OperandKind::Reg {
+                let value = encode_register(slot, quote! { *#fid });
+                stmts.push(quote! { let #code = #value;
+                if #code > #max { return Err("register encoding exceeds prefix field".into()); } });
+            } else {
+                let idx = encoded_index(fid);
+                let value = encode_register(slot, quote! { reg });
+                stmts.push(quote! {
+                    let #code = match #fid.base { Some(reg) => #value, None => 5 };
+                    let #idx = match #fid.index { Some(reg) => #value, None => 4 };
+                    if #code > #max || #idx > #max { return Err("address encoding exceeds prefix field".into()); }
+                    if #fid.index.is_some() && #idx == 4 { return Err("address index encoding is reserved for no index".into()); }
+                    if ![1, 2, 4, 8].contains(&#fid.scale) { return Err("invalid SIB scale".into()); }
+                });
+            }
+        }
         // opsize → __opsize 局部（必须先于 66/REX 检查）
         let opsize_bind = if let Some(oe) = &ctx.opsize_expr {
             quote! { let __opsize:u16 = #oe; }
         } else {
             quote! { let __opsize:u16 = 0; }
         };
-        // 固定宽度组校验（严格类型检测）：槽声明 [gpr32] 等 → 操作数寄存器
-        // 宽度必须匹配，否则报错（不静默截断）。
+        // 固定槽和 form 的固定数据宽度都约束直接构造的 Inst；地址独立于数据。
         let mut width_checks: Vec<TokenStream> = Vec::new();
         for (i, (_, fid, slot, _)) in info.operands.iter().enumerate() {
             if slot.kind != OperandKind::Reg {
                 continue;
             }
-            if let Some(Some(w)) = ctx.reg_view.get(i) {
+            let fixed_data = match info.form.opsize {
+                Some(Opsize::Reg(bytes))
+                    if !ctx.modrm.is_some_and(|m| m.mem && m.rm == Some(i))
+                        && slot.classes().is_some_and(|cs| {
+                            cs.len() > 1 && cs.iter().all(|c| matches!(c, RegClass::GPR(_)))
+                        }) =>
+                {
+                    Some(bytes)
+                }
+                _ => None,
+            };
+            if let Some(w) = ctx.reg_view.get(i).copied().flatten().or(fixed_data) {
                 let name_lit = syn::LitStr::new(&info.inst.name, proc_macro2::Span::call_site());
                 width_checks.push(quote! {
                     if #fid.width() != (#w as u16) * 8 {
@@ -790,28 +1055,47 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                 });
             }
         }
+        stmts.push(opsize_bind);
+        stmts.extend(width_checks);
+        if ctx.has_opsize && ctx.vex.is_none() && ctx.evex.is_none() {
+            stmts.push(opsize_push(model)?);
+        }
+        if let Some(expr) = &ctx.addr_ovr_expr {
+            let byte = model
+                .addr_size_override()?
+                .expect("address override expression")
+                .0;
+            stmts.push(quote! { if #expr { __bytes.push(#byte); } });
+        }
+        // 所有格式先发共同前缀；+r、VEX/EVEX 也必须消费显式声明。
+        for expr in &ctx.prefix_exprs {
+            stmts.push(quote! { let __p = #expr; if __p != 0 { __bytes.push(__p); } });
+        }
         // `+r` 形式（50+r/push、58+r/pop、B8+r/mov_imm64、C8+r/bswap）：
         // REX（always → 0x48|B；否则 reg≥8 → 0x41）+ [escape] + opcode|reg&7 + imm
         if let Some(base) = ctx.opcode_reg {
-            let reg0 = info.operands[0].1.clone();
+            let reg0 = encoded(&info.operands[0].1);
             let rex_always = ctx.rex_w_always;
             let w_bit: TokenStream = if rex_always {
                 quote! { 1u64 }
+            } else if ctx.has_opsize {
+                ctx.rex_w_expr.clone()
             } else {
                 quote! { 0u64 }
             };
-            let legacy = quote! {
-                if #rex_always {
-                    __bytes.push((0x48u64 | ((__reg >> 3) & 1)) as u8);
-                } else if (__reg & 8) != 0 {
-                    __bytes.push(0x41u8);
-                }
-            };
+            let push = rex_push(model, quote! { (#w_bit << 3) | ((__reg >> 3) & 1) })?;
+            let legacy = quote! { if #w_bit != 0 || (__reg & 8) != 0 { #push } };
             let rex_emit: TokenStream = if ctx.egpr {
                 // `+r` 的寄存器在 **opcode 低 3 位**（B8+rd / 50+rd）：扩展位走
                 // **B4/B3**（REX.B 那一列），不是 R——放错列编出来是另一条指令。
-                let push =
-                    gen_rex2_push(m0, &quote! { 0u64 }, None, Some(&quote! { __reg }), &w_bit);
+                let push = gen_rex2_push(
+                    model,
+                    m0,
+                    &quote! { 0u64 },
+                    None,
+                    Some(&quote! { __reg }),
+                    &w_bit,
+                )?;
                 quote! {
                     let __rex2 = __reg >= 16;
                     if __rex2 { #push } else { #legacy }
@@ -820,7 +1104,7 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                 legacy
             };
             stmts.push(quote! {
-                let __reg = #reg0.to_index() as u64;
+                let __reg = #reg0;
                 #rex_emit
             });
             if let Some(esc) = &info.form.escape {
@@ -883,11 +1167,9 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                 None
             };
             let idx_bind: TokenStream = if let Some(mf) = &mem_fid {
+                let idx = encoded_index(mf);
                 quote! {
-                    let __idx: u8 = match #mf.index {
-                        Some(r) => r.to_index() as u8,
-                        None => 4,
-                    };
+                    let __idx = #idx as u8;
                     let __sc: u8 = match #mf.scale {
                         2 => 1, 4 => 2, 8 => 3, _ => 0,
                     };
@@ -905,18 +1187,28 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
             // vvvv = 既非 reg 也非 rm 的那个操作数（v14 的 rr → 2、rr_src2 → 1）
             let vv_idx = ctx
                 .modrm
-                .and_then(|m| (0..info.operands.len()).find(|i| Some(*i) != m.reg && *i != m.rm))
+                .and_then(|m| {
+                    (0..info.operands.len()).find(|i| {
+                        Some(*i) != m.reg
+                            && Some(*i) != m.rm
+                            && info.operands[*i].2.kind == OperandKind::Reg
+                            && !info.operands[*i]
+                                .2
+                                .class
+                                .is_some_and(|c| matches!(c, RegClass::KReg(_)))
+                    })
+                })
                 .unwrap_or(2);
             let vv_expr: TokenStream = if has_src {
-                let vv_fid = info.operands[vv_idx].1.clone();
-                quote! { (!((#vv_fid.to_index() as u64) as u8 & 0x0F)) & 0x0F }
+                let vv_fid = encoded(&info.operands[vv_idx].1);
+                quote! { (!(#vv_fid as u8 & 0x0F)) & 0x0F }
             } else {
                 quote! { 0x0F }
             };
             // V' = ~(vvvv bit4)；无源 → 1
             let vp_expr: TokenStream = if has_src {
-                let vv_fid = info.operands[vv_idx].1.clone();
-                quote! { if ((#vv_fid.to_index() as u64) & 0x10) != 0 { 0u8 } else { 1u8 } }
+                let vv_fid = encoded(&info.operands[vv_idx].1);
+                quote! { if (#vv_fid & 0x10) != 0 { 0u8 } else { 1u8 } }
             } else {
                 quote! { 1u8 }
             };
@@ -1047,11 +1339,9 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                 None
             };
             let vex_idx_bind: TokenStream = if let Some(mf) = &vex_mem_fid {
+                let idx = encoded_index(mf);
                 quote! {
-                    let __idx: u8 = match #mf.index {
-                        Some(r) => r.to_index() as u8,
-                        None => 4,
-                    };
+                    let __idx = #idx as u8;
                     let __sc: u8 = match #mf.scale {
                         2 => 1, 4 => 2, 8 => 3, _ => 0,
                     };
@@ -1070,11 +1360,21 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
             // vvvv = 既非 reg 也非 rm 的那个操作数（v14 的 rr → 2、rr_src2 → 1）
             let vv_idx = ctx
                 .modrm
-                .and_then(|m| (0..info.operands.len()).find(|i| Some(*i) != m.reg && *i != m.rm))
+                .and_then(|m| {
+                    (0..info.operands.len()).find(|i| {
+                        Some(*i) != m.reg
+                            && Some(*i) != m.rm
+                            && info.operands[*i].2.kind == OperandKind::Reg
+                            && !info.operands[*i]
+                                .2
+                                .class
+                                .is_some_and(|c| matches!(c, RegClass::KReg(_)))
+                    })
+                })
                 .unwrap_or(2);
             let vv_expr: TokenStream = if has_src {
-                let vv_fid = info.operands[vv_idx].1.clone();
-                quote! { (!((#vv_fid.to_index() as u64) as u8 & 0x0F)) & 0x0F }
+                let vv_fid = encoded(&info.operands[vv_idx].1);
+                quote! { (!(#vv_fid as u8 & 0x0F)) & 0x0F }
             } else {
                 quote! { 0x0F }
             };
@@ -1111,7 +1411,7 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                 #addr_guard
                 __bytes.push(0xC4u8);
                 let __b: u8 = if (__rm & 8) != 0 { 0 } else { 1 };
-                let __x: u8 = 1;
+                let __x: u8 = if (__idx & 8) != 0 { 0 } else { 1 };
                 let __r: u8 = if (__reg & 8) != 0 { 0 } else { 1 };
                 __bytes.push(((__r << 7) | (__x << 6) | (__b << 5) | ((#map as u8) & 0x1F)) as u8);
                 let __w = #w;
@@ -1146,18 +1446,9 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
         } else if ctx.modrm.is_none() {
             // 无 ModRM 的变长形式（JMP/CALL rel32、RET、CQO 等）：
             // [REX.W] + prefix + escape + opcode + imm。
-            stmts.push(opsize_bind);
-            stmts.extend(width_checks.iter().cloned());
             if ctx.rex_w_always {
-                stmts.push(quote! { __bytes.push(0x48u8); });
+                stmts.push(rex_push(model, quote! { 8u8 })?);
             }
-            // 多条前缀按书写序发射（同 ModRM 路径）。
-            let pushes: Vec<TokenStream> = ctx
-                .prefix_exprs
-                .iter()
-                .map(|e| quote! { let __p = #e; if __p != 0 { __bytes.push(__p); } })
-                .collect();
-            stmts.push(quote! { #(#pushes)* });
             if let Some(esc) = &info.form.escape {
                 for e in esc {
                     stmts.push(quote! { __bytes.push(#e as u8); });
@@ -1211,26 +1502,6 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
             } else {
                 None
             };
-            stmts.push(opsize_bind);
-            stmts.extend(width_checks.iter().cloned());
-            if ctx.has_opsize {
-                stmts.push(quote! { if __opsize == 2 { __bytes.push(0x66u8); } });
-            }
-            // 地址尺寸覆盖前缀（x86 的 0x67）：地址寄存器不是缺省地址宽时发（`[eax]`）。
-            if let Some(e) = &ctx.addr_ovr_expr {
-                let byte = model.addr_size_override()?.map(|(b, _)| b).unwrap_or(0);
-                stmts.push(quote! { if #e { __bytes.push(#byte as u8); } });
-            }
-            // 多条前缀按书写序发射（`acquire lock` = F2 + F0）。
-            let prefix_push = {
-                let pushes: Vec<TokenStream> = ctx
-                    .prefix_exprs
-                    .iter()
-                    .map(|e| quote! { let __p = #e; if __p != 0 { __bytes.push(__p); } })
-                    .collect();
-                quote! { #(#pushes)* }
-            };
-            stmts.push(prefix_push);
             let rex_w = &ctx.rex_w_expr;
             // REX 发出条件：有 opsize → opsize==64 或扩展寄存器；无 opsize（SSE）→
             // rex_w 显式（ROUNDSD 等 w=1 恒需 REX.W）或扩展寄存器。
@@ -1253,11 +1524,9 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
             };
             // SIB index/scale 绑定（MemRefOp：来自 MemRef.index/scale；其余：无索引）
             let idx_bind: TokenStream = if let Some(mf) = &mem_fid {
+                let idx = encoded_index(mf);
                 quote! {
-                    let __idx: u8 = match #mf.index {
-                        Some(r) => r.to_index() as u8,
-                        None => 4,
-                    };
+                    let __idx = #idx as u8;
                     let __sc: u8 = match #mf.scale {
                         2 => 1, 4 => 2, 8 => 3, _ => 0,
                     };
@@ -1269,20 +1538,23 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                 }
             };
             // REX 发射：有 EGPR 能力时先看要不要 REX2（5 位字段），否则老路。
-            let rex_legacy = quote! {
-                let __rex: u8 = ((0x40u64 | (__rex_w << 3)
-                    | ((__reg >> 3) & 1) << 2 | (((__idx as u64) >> 3) & 1) << 1
-                    | ((__rm >> 3) & 1)) & 0xFF) as u8;
-                __bytes.push(__rex);
-            };
+            let rex_legacy = rex_push(
+                model,
+                quote! {
+                    ((__rex_w << 3)
+                        | ((__reg >> 3) & 1) << 2 | (((__idx as u64) >> 3) & 1) << 1
+                        | ((__rm >> 3) & 1))
+                },
+            )?;
             let rex_emit: TokenStream = if ctx.egpr {
                 let push = gen_rex2_push(
+                    model,
                     m0,
                     &quote! { __reg },
                     Some(&quote! { __idx as u64 }),
                     Some(&quote! { __rm }),
                     &quote! { __rex_w },
-                );
+                )?;
                 quote! {
                     let __rex2 = __reg >= 16 || (__idx as u64) >= 16 || __rm >= 16;
                     if __rex2 { #push } else if #rex_cond { #rex_legacy }
@@ -1327,8 +1599,9 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                 let abs = ctx.abs_expr.clone().unwrap_or_else(|| quote! { false });
                 stmts.push(gen_mem_modrm(disp, &force_toks, &abs));
             } else {
+                let mode = modrm.fixed_address.map_or(3, |(mode, _)| mode);
                 stmts.push(quote! {
-                    __bytes.push(((3u64 << 6) | ((__reg & 7) << 3) | (__rm & 7)) as u8);
+                    __bytes.push(((#mode << 6) | ((__reg & 7) << 3) | (__rm & 7)) as u8);
                 });
             }
             // 尾部立即数（form.imm）
@@ -1373,11 +1646,17 @@ pub(crate) fn gen_vlen_encode(infos: &[InstInfo], model: &IsaModel) -> Result<To
         });
     }
     Ok(quote! {
+        #sequence_encoding
         /// 编码单条指令为字节序列（变长 ISA）。
         pub fn encode(inst: &Inst) -> Result<Vec<u8>, String> {
             match inst {
                 #(#arms,)*
                 Inst::Raw(bytes) => Ok(bytes.clone()),
+                Inst::FixedSequence(sequence) => {
+                    let mut bytes = Vec::new();
+                    for child in __resolve_sequence(sequence, encode)? { bytes.extend(encode(&child)?); }
+                    Ok(bytes)
+                },
             }
         }
     })
@@ -1409,9 +1688,10 @@ fn gen_vlen_opcode_reg_decode_arm(
     let mut ctor_fields: Vec<TokenStream> = Vec::new();
     for (i, (_, fid, slot, _)) in info.operands.iter().enumerate() {
         let expr: TokenStream = match slot.kind {
-            OperandKind::Reg if i == 0 => field_ctor_expr(
+            OperandKind::Reg if i == 0 => field_ctor_expr_view(
                 slot,
                 quote! { ((bytes[__o + #opcode_off] & 7) as u32) | __rex_b },
+                ctx.reg_view.first().copied().flatten(),
             ),
             OperandKind::Imm => {
                 let raw = imm_read_ts(opcode_off + 1, imm_bytes, endian);
@@ -1445,8 +1725,9 @@ fn gen_vlen_opcode_reg_decode_arm(
     };
     Ok(quote! {
         if __o + #total <= bytes.len() && #cond {
-            #(#binds)*
-            return Some((#ctor, __o + #total - __virt));
+            if let Some(inst) = (|| -> Option<Inst> { #(#binds)* Some(#ctor) })() {
+                return Some((inst, __o + #total - __virt));
+            }
         }
     })
 }
@@ -1498,13 +1779,18 @@ fn gen_vlen_vex_decode_arm(
             OperandKind::Reg => {
                 if Some(i) == mm.reg {
                     field_ctor_expr(slot, quote! { ((__modrm >> 3) & 7) as u32 | (__r << 3) })
-                } else if i == mm.rm {
+                } else if Some(i) == mm.rm {
                     if is_mem {
                         // 内存形式而 rm 槽是 **reg 类**——v15 合法形态（"rm = [名]
                         // 指向 reg 槽 = 仅基址 [base]、disp 恒 0"，见 Modrm::resolve
                         // 与编码侧 `modrm.mem && !memref` 分支）。base 取
                         // ModRM.rm + B（SIB 在场时 __base 已按 SIB.base 重算）。
-                        field_ctor_expr(slot, quote! { __base })
+                        let decoded = register_encoding::decode_class(
+                            slot,
+                            quote! { __base },
+                            quote! { __acl },
+                        );
+                        quote! { (#decoded)? }
                     } else {
                         field_ctor_expr(slot, quote! { (__modrm & 7) as u32 | (__b << 3) })
                     }
@@ -1524,21 +1810,14 @@ fn gen_vlen_vex_decode_arm(
                         info.inst.name
                     ));
                 }
-                quote! { MemRef {
-                    base: if __base_absent {
-                        None
-                    } else {
-                        Some(<Reg as TryFrom<RegRef>>::try_from(
-                            RegRef::new(__acl, __base),
-                        ).unwrap())
-                    },
-                    disp: __disp,
-                    index: __index_reg,
-                    scale: __scale,
-                } }
+                memory_value(slot)
             }
             OperandKind::Imm => {
-                let raw = imm_read_ts(5, imm_bytes, endian);
+                let raw = if is_mem {
+                    memory_immediate(imm_bytes, endian)
+                } else {
+                    imm_read_ts(5, imm_bytes, endian)
+                };
                 let signed = slot.signed.unwrap_or(false);
                 let w = slot.width.unwrap_or(32);
                 if signed {
@@ -1578,11 +1857,13 @@ fn gen_vlen_vex_decode_arm(
                 let __r: u32 = ((!((__vex2 >> 7) & 1)) & 1) as u32;
                 let __b: u32 = ((!((__vex2 >> 5) & 1)) & 1) as u32;
                 let __x: u32 = ((!((__vex2 >> 6) & 1)) & 1) as u32;
+                let __vvvv: u32 = ((!((__vex3 >> 3) & 0xF)) & 0xF) as u32;
                 let mut __o2 = __o + 5;
                 #mem_decode
                 if __sib_ok && __disp_ok {
-                    #(#binds)*
-                    return Some((#ctor, __o2 + #imm_bytes - __virt));
+                    if let Some(inst) = (|| -> Option<Inst> { #(#binds)* Some(#ctor) })() {
+                        return Some((inst, __o2 + #imm_bytes - __virt));
+                    }
                 }
             }
         }
@@ -1593,8 +1874,9 @@ fn gen_vlen_vex_decode_arm(
                 let __r: u32 = ((!((__vex2 >> 7) & 1)) & 1) as u32;
                 let __b: u32 = ((!((__vex2 >> 5) & 1)) & 1) as u32;
                 let __vvvv: u32 = ((!((__vex3 >> 3) & 0xF)) & 0xF) as u32;
-                #(#binds)*
-                return Some((#ctor, __o + #total - __virt));
+                if let Some(inst) = (|| -> Option<Inst> { #(#binds)* Some(#ctor) })() {
+                    return Some((inst, __o + #total - __virt));
+                }
             }
         }
     };
@@ -1694,10 +1976,15 @@ fn gen_vlen_evex_decode_arm(
                         slot,
                         quote! { ((__modrm >> 3) & 7) as u32 | (__r << 3) | (__r4 << 4) },
                     )
-                } else if i == mm.rm {
+                } else if Some(i) == mm.rm {
                     if is_mem {
                         // 同 VEX：rm 槽为 reg 类 = 仅基址 [base]（v15 合法形态）
-                        field_ctor_expr(slot, quote! { __base })
+                        let decoded = register_encoding::decode_class(
+                            slot,
+                            quote! { __base },
+                            quote! { __acl },
+                        );
+                        quote! { (#decoded)? }
                     } else {
                         // ModRM.rm 的 5 位 = X'B'rm[2:0]（ZMM16-31 用 X'）。
                         field_ctor_expr(
@@ -1714,22 +2001,13 @@ fn gen_vlen_evex_decode_arm(
                     ));
                 }
             }
-            OperandKind::Mem => {
-                quote! { MemRef {
-                    base: if __base_absent {
-                        None
-                    } else {
-                        Some(<Reg as TryFrom<RegRef>>::try_from(
-                            RegRef::new(__acl, __base),
-                        ).unwrap())
-                    },
-                    disp: __disp,
-                    index: __index_reg,
-                    scale: __scale,
-                } }
-            }
+            OperandKind::Mem => memory_value(slot),
             OperandKind::Imm => {
-                let raw = imm_read_ts(6, imm_bytes, endian);
+                let raw = if is_mem {
+                    memory_immediate(imm_bytes, endian)
+                } else {
+                    imm_read_ts(6, imm_bytes, endian)
+                };
                 let signed = slot.signed.unwrap_or(false);
                 let w = slot.width.unwrap_or(32);
                 if signed {
@@ -1772,11 +2050,14 @@ fn gen_vlen_evex_decode_arm(
                 let __b: u32 = ((!((__p0 >> 5) & 1)) & 1) as u32;
                 let __x: u32 = ((!((__p0 >> 6) & 1)) & 1) as u32;
                 let __r4: u32 = ((!((__p0 >> 4) & 1)) & 1) as u32;
+                let __vvvv: u32 = ((!(((__p1 >> 3) & 0xF) as u32)) & 0xF)
+                    | (((!((__p2 >> 3) & 1)) & 1) as u32) << 4;
                 let mut __o2 = __o + 6;
                 #mem_decode
                 if __sib_ok && __disp_ok {
-                    #(#binds)*
-                    return Some((#ctor, __o2 + #imm_bytes - __virt));
+                    if let Some(inst) = (|| -> Option<Inst> { #(#binds)* Some(#ctor) })() {
+                        return Some((inst, __o2 + #imm_bytes - __virt));
+                    }
                 }
             }
         }
@@ -1791,8 +2072,9 @@ fn gen_vlen_evex_decode_arm(
                 let __r4: u32 = ((!((__p0 >> 4) & 1)) & 1) as u32;
                 let __vvvv: u32 = ((!(((__p1 >> 3) & 0xF) as u32)) & 0xF)
                     | (((!((__p2 >> 3) & 1)) & 1) as u32) << 4;
-                #(#binds)*
-                return Some((#ctor, __o + #total - __virt));
+                if let Some(inst) = (|| -> Option<Inst> { #(#binds)* Some(#ctor) })() {
+                    return Some((inst, __o + #total - __virt));
+                }
             }
         }
     };
@@ -1840,26 +2122,6 @@ fn vlen_decode_key(info: &InstInfo, ctx: &VlenCtx) -> Vec<(u8, u8)> {
         return key;
     }
     let mut key = Vec::new();
-    // 显式非扫描前缀字节（x86 恒为 0；通用 ISA 兼容）。**多条前缀逐个看**
-    // （只有"不是扫描标志"的那些才进 key）。
-    if let Some(p) = &info.form.prefix {
-        for part in p.parts() {
-            let v = if part == "field" {
-                info.inst
-                    .fields
-                    .as_ref()
-                    .and_then(|f| f.get("prefix"))
-                    .copied()
-                    .unwrap_or(0)
-            } else {
-                parse_u64(part).unwrap_or(0)
-            };
-            // 扫描标志前缀（66/F0/F2/F3/无）不进 key；其他显式字节为首字节。
-            if !matches!(v, 0 | 0x66 | 0xF0 | 0xF2 | 0xF3) {
-                key.push((0xFF, v as u8));
-            }
-        }
-    }
     if let Some(esc) = &info.form.escape {
         for e in esc {
             key.push((0xFF, *e));
@@ -1918,9 +2180,8 @@ fn build_dec_trie(groups: &[(Vec<(u8, u8)>, TokenStream)]) -> Vec<DecTrieNode> {
     nodes
 }
 
-/// 校验决策树各节点边的 (mask,value) 两两不相交。若两条边能同时命中同一字节
-/// （且至少一条带掩码），则 else-if 链的次序可能与声明序首匹配不一致 → 拒绝。
-/// 无重叠时每个字节至多命中一条边，next-match 语义与旧线性 if 链完全一致。
+/// 同层分支的 (mask,value) 必须两两不相交，保证每个字节至多选择一个子节点。
+/// 更长的常量键先匹配；其守卫不成立时才回退到当前节点的通用叶子。
 fn check_dec_trie_overlaps(nodes: &[DecTrieNode]) -> Result<(), String> {
     for (ni, node) in nodes.iter().enumerate() {
         for (i, (m1, v1, _)) in node.edges.iter().enumerate() {
@@ -1938,127 +2199,177 @@ fn check_dec_trie_overlaps(nodes: &[DecTrieNode]) -> Result<(), String> {
     Ok(())
 }
 
-/// 将 trie 展开为嵌套 `if`（else-if 链）。`off` = 当前字节相对 `__o` 的偏移。
-/// x86 各节点边无重叠掩码（由 `check_dec_trie_overlaps` 保证），故 else-if 链安全。
+/// 每层按一个输入字节分派；同层掩码已经过互斥检查。分支数只增加 match 臂数，
+/// 不增加生成语法树的深度，避免宽节点让宿主解析器消耗与兄弟数成正比的调用栈。
 fn emit_dec_trie(nodes: &[DecTrieNode], idx: usize, off: usize) -> TokenStream {
     let node = &nodes[idx];
     let mut body = TokenStream::new();
-    // leaf arm 先试（声明序）；arm 内部 return，未命中的自然落到子节点。
-    for arm in &node.arms {
-        body.extend(arm.clone());
-    }
+    // 固定字节更具体，先试子节点。否则通用内存 lea 会吞掉固定 disp32 形态，
+    // 再编码时将零位移压短，破坏链接字段。子节点失败仍能回退，不屏蔽合法通用指令。
     if !node.edges.is_empty() {
         let depth = off + 1;
-        let mut chain = quote! {};
-        for (mask, value, child) in node.edges.iter().rev() {
-            let sub = emit_dec_trie(nodes, *child, off + 1);
-            chain = quote! {
-                if (__b & #mask) == #value {
-                    #sub
-                } else {
-                    #chain
-                }
-            };
-        }
+        let branches = node.edges.iter().map(|(mask, value, child)| {
+            let sub = emit_dec_trie(nodes, *child, depth);
+            quote! { byte if (byte & #mask) == #value => { #sub } }
+        });
         body.extend(quote! {
             if __o + #depth <= bytes.len() {
-                let __b = bytes[__o + #off];
-                #chain
+                match bytes[__o + #off] {
+                    #(#branches,)*
+                    _ => {}
+                }
             }
         });
+    }
+    for arm in &node.arms {
+        body.extend(arm.clone());
     }
     body
 }
 
 /// 变长 decode：共享前缀扫描 + 字节前缀决策树（替代线性声明序 if 链）。
+struct PrefixMatch {
+    key: Vec<(u8, u8)>,
+    guard: TokenStream,
+    literal_len: usize,
+}
+
+impl PrefixMatch {
+    fn new(model: &IsaModel, info: &InstInfo, ctx: &VlenCtx) -> Result<Self, String> {
+        let mut key = Vec::new();
+        let mut guards = Vec::new();
+        if let Some(prefix) = &info.form.prefix {
+            for part in prefix.parts() {
+                if part == "opsize" {
+                    continue;
+                }
+                let value = if part == "field" {
+                    info.inst
+                        .fields
+                        .as_ref()
+                        .and_then(|f| f.get("prefix"))
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    parse_u64(part).ok_or_else(|| format!("invalid prefix {part:?}"))?
+                };
+                if value == 0 {
+                    // 无前缀是“没有选择标记”，地址覆盖及 REX 不影响该选择。
+                    let selectors = model
+                        .conventions
+                        .prefix_scan
+                        .iter()
+                        .flatten()
+                        .filter(|e| e.selects_instruction())
+                        .map(|e| e.bounds())
+                        .collect::<Result<Vec<_>, _>>()?;
+                    for (lo, hi) in selectors {
+                        guards.push(quote! { !(#lo..=#hi).any(|b| __prefix_seen[usize::from(b)]) });
+                    }
+                } else {
+                    let byte =
+                        u8::try_from(value).map_err(|_| "prefix exceeds one byte".to_string())?;
+                    match model.prefix_for_byte(byte)? {
+                        Some(entry) if entry.width() == 1 => {
+                            guards.push(quote! { __prefix_seen[usize::from(#byte)] })
+                        }
+                        Some(_) => {
+                            return Err(format!(
+                                "[inst.{}]: multi-byte prefix requires its encoding effect",
+                                info.inst.name
+                            ));
+                        }
+                        None => {
+                            let offset = key.len();
+                            key.push((0xFF, byte));
+                            guards.push(quote! { bytes.get(__o + #offset) == Some(&#byte) });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(width) = ctx.decode_width_guard {
+            guards.push(quote! { __opsize == #width });
+        }
+        if ctx.decode_width_neq64 {
+            guards.push(quote! { __opsize != 8 });
+        }
+        let literal_len = key.len();
+        key.extend(vlen_decode_key(info, ctx));
+        Ok(Self {
+            key,
+            guard: quote! { true #(&& #guards)* },
+            literal_len,
+        })
+    }
+
+    /// 未被扫描表消费的字节保留在分派树里，候选体使用推进后的局部游标。
+    fn wrap(&self, body: TokenStream) -> TokenStream {
+        let guard = &self.guard;
+        let len = self.literal_len;
+        quote! { if #guard { let __o = __o + #len; #body } }
+    }
+}
+
 /// `pub(crate)`：由 `codegen::generate()` 按 `variable_length` 分派调用。
 pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<TokenStream, String> {
     let endian = model.meta.endian;
     let mut groups: Vec<(Vec<(u8, u8)>, TokenStream)> = Vec::new();
-    for info in infos {
+    // 相同字节键下，显式前缀的候选先于通用形态；否则普通 call 会吞掉
+    // TLS 松弛协议的前缀，导致 decode→encode 丢字节。相同优先级仍保持声明序。
+    let mut ordered: Vec<_> = infos.iter().collect();
+    ordered.sort_by_key(|info| {
+        std::cmp::Reverse(info.form.prefix.as_ref().map_or(0, |prefix| {
+            prefix
+                .parts()
+                .iter()
+                .filter(|part| {
+                    if part.as_str() == "field" {
+                        info.inst
+                            .fields
+                            .as_ref()
+                            .and_then(|f| f.get("prefix"))
+                            .is_some_and(|&v| v != 0)
+                    } else {
+                        parse_u64(part).is_some_and(|v| v != 0)
+                    }
+                })
+                .count()
+        }))
+    });
+    for info in ordered {
         let vn = &info.vn;
         let ctx = vlen_ctx(info, model)?;
-        let key = vlen_decode_key(info, &ctx);
+        let prefix = PrefixMatch::new(model, info, &ctx)?;
+        let key = prefix.key.clone();
         // EVEX 指令走独立 arm（62 + P0/P1/P2 guard）
         if ctx.evex.is_some() {
-            groups.push((key, gen_vlen_evex_decode_arm(model, info, &ctx, endian)?));
+            groups.push((
+                key,
+                prefix.wrap(gen_vlen_evex_decode_arm(model, info, &ctx, endian)?),
+            ));
             continue;
         }
         // VEX 指令走独立 arm（C4 + vex2/vex3 guard）
         if ctx.vex.is_some() {
-            groups.push((key, gen_vlen_vex_decode_arm(model, info, &ctx, endian)?));
+            groups.push((
+                key,
+                prefix.wrap(gen_vlen_vex_decode_arm(model, info, &ctx, endian)?),
+            ));
             continue;
         }
         // `+r` 形式：opcode 含 reg 低 3 位（50/58/B8/C8...）
         if let Some(base) = ctx.opcode_reg {
             groups.push((
                 key,
-                gen_vlen_opcode_reg_decode_arm(info, &ctx, base, endian)?,
+                prefix.wrap(gen_vlen_opcode_reg_decode_arm(info, &ctx, base, endian)?),
             ));
             continue;
         }
         let form = &info.form;
         let mut conds: Vec<TokenStream> = Vec::new();
-        // 前缀匹配条件：66/F2/F3/F0 → 扫描标志（无长度，顺序无关）；其他字节 →
-        // 显式字节检查（占 1 字节，escape/opcode 偏移 +1）。**多条前缀全部要满足**
-        // （`acquire lock` = F2 + F0 ⇒ `__pF2 && __pF0`）。
-        let (prefix_cond, prefix_len) = match &form.prefix {
-            None => (None, 0),
-            Some(p) => {
-                let parts = p.parts();
-                let single = parts.len() == 1;
-                let mut cs: Vec<TokenStream> = Vec::new();
-                let mut len = 0usize;
-                for part in parts {
-                    // `"opsize"` 由操作数宽度驱动（66 在别处发），这里无字节可判。
-                    if part == "opsize" {
-                        continue;
-                    }
-                    let v = if part == "field" {
-                        info.inst
-                            .fields
-                            .as_ref()
-                            .and_then(|f| f.get("prefix"))
-                            .copied()
-                            .unwrap_or(0)
-                    } else {
-                        parse_u64(part).unwrap_or(0)
-                    };
-                    // **单条来源里的 0 = "没有前缀"**（`prefix_cond_ts(0)` 断言四个前缀标志
-                    // 全假）——这条断言不能省：SSE 的 66/F2/F3 变体与无前缀变体同 opcode
-                    // （`ADDPD` 对 `ADDPS`），少了"无前缀"守卫，后者会先命中前者的字节。
-                    // 列表里的 0 没有说话（多个前缀的组合里不允许出现），跳过。
-                    if v == 0 && !single {
-                        continue;
-                    }
-                    let (c, l) = prefix_cond_ts(v);
-                    if let Some(c) = c {
-                        cs.push(c);
-                    }
-                    len += l;
-                }
-                let cond = if cs.is_empty() {
-                    None
-                } else {
-                    Some(quote! { #(#cs)&&* })
-                };
-                (cond, len)
-            }
-        };
-        if let Some(c) = prefix_cond {
-            conds.push(c);
-        }
-        // 宽度 guard：固定宽度 Reg 操作数（16/32/64）→ `__opsize == w`
-        //（取代旧 opsize/w 位区分条件——MOVD [gpr32] 与 MOVQ [gpr64] 同
-        // opcode 仅 REX.W 不同，靠此区分）。
-        if let Some(w) = ctx.decode_width_guard {
-            conds.push(quote! { __opsize == #w });
-        }
-        if ctx.decode_width_neq64 {
-            conds.push(quote! { __opsize != 8 });
-        }
-        // escape + opcode 匹配（prefix 显式字节已占 prefix_len）
-        let mut off = prefix_len;
+        // 前缀与宽度守卫由 PrefixMatch 统一包装，所有编码形态使用同一规则。
+        let mut off = 0usize;
         if let Some(esc) = &form.escape {
             for e in esc {
                 conds.push(quote! { bytes[__o + #off] == #e as u8 });
@@ -2104,6 +2415,7 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
             off += 1;
         }
         let total = off + ctx.imm_bytes;
+        let imm_bytes = ctx.imm_bytes;
         let len = total;
         let cond = if conds.is_empty() {
             quote! { true }
@@ -2129,24 +2441,36 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                     info.inst.name
                 )),
                 OperandKind::Reg => {
+                    if ctx.modrm.is_none() {
+                        let entries = register_encoding::entries(model, slot)?;
+                        let [(_, _, code)] = entries.as_slice() else {
+                            return Err(format!(
+                                "[inst.{}]: 无 ModRM 的寄存器槽 {} 必须声明单一固定身份",
+                                info.inst.name, slot.name
+                            ));
+                        };
+                        let view = ctx.reg_view.get(i).copied().flatten();
+                        return Ok(field_ctor_expr_view(slot, quote! { #code }, view));
+                    }
                     let mm = need_modrm()?;
                     let view = ctx.reg_view.get(i).copied().flatten();
                     let fe = |v: TokenStream| field_ctor_expr_view(slot, v, view);
                     // 与编码侧同一套索引推导（v14 的 6 张位置表收敛成 3 条规则）
                     if Some(i) == mm.reg {
                         Ok(fe(reg_field))
-                    } else if i == mm.rm {
+                    } else if Some(i) == mm.rm {
                         // 内存形式的 rm 是基址寄存器；寄存器形式直接取 rm 字段。
                         // `[base]` 简写里的这个槽**就是地址** ⇒ 按**地址类**建
                         //（`__acl`：带地址尺寸覆盖前缀时是覆盖宽度）——不能按数据槽的
                         // 宽度视图建，否则 `[RCX]` 编码、`[ECX]` 解码的宽度不对称，
                         // `0x67` 会凭空多出/丢掉（v20 V10 的宽度视图只对数据有意义）。
                         if mm.mem {
-                            Ok(quote! {
-                                <Reg as TryFrom<RegRef>>::try_from(
-                                    RegRef::new(__acl, __base),
-                                ).unwrap()
-                            })
+                            let decoded = register_encoding::decode_class(
+                                slot,
+                                quote! { __base },
+                                quote! { __acl },
+                            );
+                            Ok(quote! { (#decoded)? })
                         } else {
                             Ok(fe(rm_field))
                         }
@@ -2156,23 +2480,10 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                 }
                 OperandKind::Mem => {
                     let mm = need_modrm()?;
-                    if i == mm.rm && mm.memref {
+                    if Some(i) == mm.rm && mm.memref {
                         // `base` 是 Option：`__base_absent`（mod=00 + SIB.base=101）
                         // 就是 x86 的**无基址**绝对地址形态（v20 V10）。
-                        Ok(quote! {
-                            MemRef {
-                                base: if __base_absent {
-                                    None
-                                } else {
-                                    Some(<Reg as TryFrom<RegRef>>::try_from(
-                                        RegRef::new(__acl, __base),
-                                    ).unwrap())
-                                },
-                                disp: __disp,
-                                index: __index_reg,
-                                scale: __scale,
-                            }
-                        })
+                        Ok(memory_value(slot))
                     } else {
                         Err(format!(
                             "[inst.{}]: mem 操作数 {i} 不是 modrm.rm 指向的内存操作数",
@@ -2208,7 +2519,11 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                     })
                 }
                 OperandKind::Imm | OperandKind::Label => {
-                    let raw = imm_read_ts(imm_start, ctx.imm_bytes, endian);
+                    let raw = if ctx.modrm.is_some_and(|m| m.mem) {
+                        memory_immediate(ctx.imm_bytes, endian)
+                    } else {
+                        imm_read_ts(imm_start, ctx.imm_bytes, endian)
+                    };
                     let signed = slot.signed.unwrap_or(false);
                     let w = slot.width.unwrap_or(32);
                     if signed {
@@ -2245,12 +2560,13 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
             // 无 ModRM：opcode（+imm）直接匹配，无 reg/rm 提取。
             groups.push((
                 key,
-                quote! {
+                prefix.wrap(quote! {
                     if __o + #total <= bytes.len() && #cond {
-                        #(#binds)*
-                        return Some((#ctor, __o + #len - __virt));
+                        if let Some(inst) = (|| -> Option<Inst> { #(#binds)* Some(#ctor) })() {
+                            return Some((inst, __o + #len - __virt));
+                        }
                     }
-                },
+                }),
             ));
         } else if ctx.modrm.unwrap().is_mem() {
             // 内存形式：mod≠3 + SIB（index=4 无 index）+ disp8/disp32 + RIP-rel 拒绝。
@@ -2273,7 +2589,7 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
             );
             groups.push((
                 key,
-                quote! {
+                prefix.wrap(quote! {
                     if __o + #total <= bytes.len() && #cond {
                         let __modrm = bytes[__o + #modrm_idx];
                         let __mod = __modrm >> 6;
@@ -2282,28 +2598,34 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
                         // ModRM.reg 那 3 位，漏判就会全部解成**声明在前**的那一条
                         // （实测 `neg dword ptr [rax]` 解成 `NotMem32`）。
                         if #mod_guard #modrm_guard && !(__mod == 0 && (__modrm & 7) == 5) {
-                            let mut __o2 = __o + #len;
+                            let mut __o2 = __o + #modrm_idx + 1;
                             #mem_decode
                             if __sib_ok && __disp_ok {
-                                #(#binds)*
-                                return Some((#ctor, __o2 - __virt));
+                                if let Some(inst) = (|| -> Option<Inst> { #(#binds)* Some(#ctor) })() {
+                                    return Some((inst, __o2 + #imm_bytes - __virt));
+                                }
                             }
                         }
                     }
-                },
+                }),
             ));
         } else {
+            let address_guard = match ctx.modrm.unwrap().fixed_address {
+                Some((mode, rm)) => quote! { (__modrm & 0xc7) as u64 == ((#mode << 6) | #rm) },
+                None => quote! { (__modrm >> 6) == 3 },
+            };
             groups.push((
                 key,
-                quote! {
+                prefix.wrap(quote! {
                     if __o + #total <= bytes.len() && #cond {
                         let __modrm = bytes[__o + #modrm_idx];
-                        if (__modrm >> 6) == 3 #modrm_guard {
-                            #(#binds)*
-                            return Some((#ctor, __o + #len - __virt));
+                        if #address_guard #modrm_guard {
+                            if let Some(inst) = (|| -> Option<Inst> { #(#binds)* Some(#ctor) })() {
+                                return Some((inst, __o + #len - __virt));
+                            }
                         }
                     }
-                },
+                }),
             ));
         }
     }
@@ -2330,11 +2652,12 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
             #normalize
             let mut __o = 0usize;
             let mut __opsize: u16 = #default_opsize;
-            let mut __p66 = false;
+
+            let mut __prefix_seen = [false; 256];
             let mut __p_asz = false;
-            let mut __pF0 = false;
-            let mut __pF2 = false;
-            let mut __pF3 = false;
+
+
+
             let mut __rex_r: u32 = 0;
             let mut __rex_x: u32 = 0;
             let mut __rex_b: u32 = 0;
@@ -2359,11 +2682,12 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
             // （REX2 算 2——`0xD5` + payload，虚拟的那个 `0F` 不属于输入）。
             let mut __o = 0usize;
             let mut __opsize: u16 = #default_opsize;
-            let mut __p66 = false;
+
+            let mut __prefix_seen = [false; 256];
             let mut __p_asz = false;
-            let mut __pF0 = false;
-            let mut __pF2 = false;
-            let mut __pF3 = false;
+
+
+
             let mut __rex_r: u32 = 0;
             let mut __rex_x: u32 = 0;
             let mut __rex_b: u32 = 0;
@@ -2371,7 +2695,7 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
             let mut __m0 = false;
             #scan_loop
             let _ = (
-                __opsize, __p66, __p_asz, __pF0, __pF2, __pF3, __rex_r, __rex_x, __rex_b,
+                __opsize, __prefix_seen, __p_asz, __rex_r, __rex_x, __rex_b,
                 __rex2, __m0,
             );
             Err(__o)
@@ -2379,54 +2703,13 @@ pub(crate) fn gen_vlen_decode(infos: &[InstInfo], model: &IsaModel) -> Result<To
     })
 }
 
-/// 解析 "0x40..0x4F" / "0x40..=0x4F"（闭区间）→ (lo, hi)。
-fn parse_scan_range(s: &str) -> Option<(u64, u64)> {
-    let (lo_s, hi_s) = if let Some((a, b)) = s.split_once("..=") {
-        (a, b)
-    } else if let Some((a, b)) = s.split_once("..") {
-        (a, b)
-    } else {
-        return None;
-    };
-    let lo = parse_u64(lo_s.trim())?;
-    let hi = if let Some((a, b)) = hi_s.split_once("..=") {
-        let h = parse_u64(a.trim())?;
-        let e = parse_u64(b.trim())?;
-        // 罕见：双层 ..；直接取第一个
-        let _ = e;
-        h
-    } else {
-        parse_u64(hi_s.trim())?
-    };
-    // ".." 半开区间 → hi 减一；"..=" 闭区间 → 原值
-    let hi = if s.contains("..=") {
-        hi
-    } else {
-        hi.checked_sub(1)?
-    };
-    if lo > hi || hi > 0xFF {
-        return None;
-    }
-    Some((lo, hi))
-}
-
 /// 前缀扫描条目的字节匹配条件（`__b` = 当前字节）——扫描循环与 REX2 归一化前置步
 /// 共用一份（`0xD5` 也必须被"这就是个前缀"的判定覆盖，两侧不能各判一套）。
 fn scan_guard_ts(i: usize, e: &PrefixScanEntry) -> Result<TokenStream, String> {
-    let ctx = || format!("[conventions.prefix_scan][{i}]");
-    if let Some(b) = e.byte {
-        Ok(quote! { __b == #b as u8 })
-    } else if let Some(r) = &e.range {
-        let (lo, hi) = parse_scan_range(r).ok_or_else(|| {
-            format!(
-                "{}: bad range '{r}' (expect '0x40..0x4F' or '0x40..=0x4F')",
-                ctx()
-            )
-        })?;
-        Ok(quote! { ((#lo as u8)..=(#hi as u8)).contains(&__b) })
-    } else {
-        Err(format!("{}: entry needs `byte` or `range`", ctx()))
-    }
+    let (lo, hi) = e
+        .bounds()
+        .map_err(|e| format!("[conventions.prefix_scan][{i}]: {e}"))?;
+    Ok(quote! { (#lo..=#hi).contains(&__b) })
 }
 
 /// 生成变长解码的前缀扫描循环：每条目一个 `else if`，效果集驱动
@@ -2438,10 +2721,11 @@ fn gen_prefix_scan_loop(model: &IsaModel) -> Result<TokenStream, String> {
         let mut eff: Vec<TokenStream> = Vec::new();
         for fx in &e.effects {
             eff.push(match *fx {
-                PrefixEffect::Opsize16 => quote! { __p66 = true; __opsize = 2; },
-                PrefixEffect::Lock => quote! { __pF0 = true; },
-                PrefixEffect::Repe => quote! { __pF3 = true; },
-                PrefixEffect::Repne => quote! { __pF2 = true; },
+                PrefixEffect::Opsize(bits) => {
+                    let bytes = bits / 8;
+                    quote! { __opsize = #bytes; }
+                }
+                PrefixEffect::Marker => quote! {},
                 // 地址尺寸覆盖（x86 的 67）：地址寄存器改按覆盖宽度解（见
                 // `gen_mem_decode` 的 `__acl`）。位宽本身由模型侧选覆盖地址类
                 // （`__ADDR_CLASS_OVR`），这里只要"见过这个前缀"这一个事实。
@@ -2457,7 +2741,7 @@ fn gen_prefix_scan_loop(model: &IsaModel) -> Result<TokenStream, String> {
                 // R4/X4/B4 是 5 位寄存器字段的第 4 位（与低 3 位一起存进同一变量，
                 // 使用处直接 `| __rex_r`）。
                 PrefixEffect::Rex2 => quote! {
-                    let __b2 = *bytes.get(__o + 1).unwrap_or(&0);
+                    let __b2 = bytes[__o + 1];
                     __rex2 = true;
                     __m0 = (__b2 & 0x80) != 0;
                     __rex_r = ((((__b2 >> 2) & 1) as u32) << 3)
@@ -2471,14 +2755,19 @@ fn gen_prefix_scan_loop(model: &IsaModel) -> Result<TokenStream, String> {
             });
         }
         // 效果可能**多吃一个字节**（`rex2` 是 `0xD5` + payload 两字节）。
-        let width = 1 + e.effects.iter().map(|f| f.extra_bytes()).sum::<usize>();
+        let width = e.width();
         let guard = scan_guard_ts(i, e)?;
         let kw = if i == 0 {
             quote! { if }
         } else {
             quote! { else if }
         };
-        stmts.push(quote! { #kw #guard { #(#eff)* __o += #width; } });
+        stmts.push(quote! { #kw #guard {
+            // 不完整前缀不能消费超出输入的字节，也不能把缺失 payload 当零。
+            if bytes.len() - __o < #width { break; }
+            __prefix_seen[usize::from(__b)] = true;
+            #(#eff)* __o += #width;
+        } });
     }
     // **空前缀表**（非 x86 的 `prefix_scan` ISA，例如 W11 的变长夹具）：没有条目可扫 ⇒
     // 循环体只可能是"立刻停"。早先这里无条件发 `else { break; }`，表空时 `#(#stmts)*`
@@ -2512,12 +2801,9 @@ fn gen_prefix_scan_loop(model: &IsaModel) -> Result<TokenStream, String> {
 /// 谱没声明 `rex2` 前缀效果（非 x86）⇒ 返回空 TokenStream（生成物里一行不发）。
 fn gen_rex2_normalize(model: &IsaModel) -> Result<TokenStream, String> {
     let entries: Vec<PrefixScanEntry> = model.prefix_scan_entries();
-    if !entries
-        .iter()
-        .any(|e| e.effects.contains(&PrefixEffect::Rex2))
-    {
+    let Some(rex2_byte) = model.prefix_byte(PrefixEffect::Rex2)? else {
         return Ok(quote! {});
-    }
+    };
     let mut guards: Vec<(TokenStream, usize)> = Vec::new();
     for (i, e) in entries.iter().enumerate() {
         // REX2 条目**不进这个前置扫**：它是"要找的东西"，扫到它就停下（`else break`），
@@ -2526,7 +2812,7 @@ fn gen_rex2_normalize(model: &IsaModel) -> Result<TokenStream, String> {
             continue;
         }
         // 其余前缀按自己的**宽度**前进（普通前缀都是 1 字节；宽度由效果声明）。
-        let width = 1 + e.effects.iter().map(|f| f.extra_bytes()).sum::<usize>();
+        let width = e.width();
         guards.push((scan_guard_ts(i, e)?, width));
     }
     let mut arms: Vec<TokenStream> = Vec::new();
@@ -2538,15 +2824,17 @@ fn gen_rex2_normalize(model: &IsaModel) -> Result<TokenStream, String> {
         };
         arms.push(quote! { #kw #g { __v += #w; } });
     }
+    let scan = if arms.is_empty() {
+        quote! {}
+    } else {
+        quote! { while let Some(&__b) = bytes.get(__v) { #(#arms)* else { break; } } }
+    };
     Ok(quote! {
         // 扫过 REX2 **之外**的前缀，停在第一条"不是前缀"的字节上（REX2 就在那里）。
         let mut __v = 0usize;
-        while let Some(&__b) = bytes.get(__v) {
-            #(#arms)*
-            else { break; }
-        }
+        #scan
         // REX2 且 M0=1（payload bit7）：映射是 0F，补一个虚拟的 0F 字节。
-        if bytes.get(__v) == Some(&0xD5u8)
+        if bytes.get(__v) == Some(&#rex2_byte)
             && bytes.get(__v + 1).is_some_and(|p| p & 0x80 != 0)
         {
             __owned.reserve(bytes.len() + 1);
@@ -2557,20 +2845,6 @@ fn gen_rex2_normalize(model: &IsaModel) -> Result<TokenStream, String> {
         }
         let bytes: &[u8] = if __virt == 0 { bytes } else { &__owned };
     })
-}
-
-/// 固定前缀的匹配条件：(条件, 占用的指令长度偏移)。
-/// 66/F0/F2/F3 由前缀扫描消费（条件用标志，无长度）；其他前缀字节不在
-/// 扫描集 → 显式检查 bytes[__o]（占 1 字节）。
-fn prefix_cond_ts(v: u64) -> (Option<TokenStream>, usize) {
-    match v {
-        0 => (Some(quote! { !__p66 && !__pF0 && !__pF2 && !__pF3 }), 0),
-        0x66 => (Some(quote! { __p66 }), 0),
-        0xF0 => (Some(quote! { __pF0 }), 0),
-        0xF2 => (Some(quote! { __pF2 }), 0),
-        0xF3 => (Some(quote! { __pF3 }), 0),
-        other => (Some(quote! { bytes[__o] == #other as u8 }), 1),
-    }
 }
 
 /// 内存寻址的强制位移基址（conventions.modrm.force_disp_base，缺省空）。
@@ -2676,7 +2950,7 @@ fn gen_mem_decode(
     } else {
         quote! {
             // `[base]` 简写不接受 SIB 索引（否则会吞掉 MemRef 形式的索引寻址字节）。
-            if __index_reg.is_some() {
+            if __index_code.is_some() {
                 __sib_ok = false;
             }
         }
@@ -2735,7 +3009,7 @@ fn gen_mem_decode(
         #acl
         let mut __base: u32 = ((__modrm & 7) as u32) | #b_bit;
         let mut __base_absent = false;
-        let mut __index_reg: Option<Reg> = None;
+        let mut __index_code: Option<u32> = None;
         let mut __scale: u8 = 1;
         let mut __sib_ok = true;
         if (__modrm & 7) == 4 {
@@ -2749,13 +3023,9 @@ fn gen_mem_decode(
                 __base = ((__sib_byte & 7) as u32) | #b_bit;
                 #base_absent_detect
                 if __idx_full == 4 {
-                    __index_reg = None;
+                    __index_code = None;
                 } else {
-                    __index_reg = Some(
-                        <Reg as TryFrom<RegRef>>::try_from(
-                            RegRef::new(__acl, __idx_full),
-                        ).unwrap(),
-                    );
+                    __index_code = Some(__idx_full);
                 }
             } else {
                 __sib_ok = false;
@@ -2770,6 +3040,16 @@ fn gen_mem_decode(
 
 /// 读取尾部立即数（从 `__o + start` 起读 `bytes` 字节 → u64 原始值）。
 /// 端序由 `[meta].endian` 决定（little = 现状；big → 大端装配）。
+fn memory_immediate(width: usize, endian: Endian) -> TokenStream {
+    let raw = imm_read_ts(0, width, endian);
+    quote! { {
+        // SIB／位移长度是动态的；尾部不足只拒绝当前候选，不能越界读取。
+        let bytes = bytes.get(__o2..__o2.checked_add(#width)?)?;
+        let __o = 0usize;
+        #raw
+    } }
+}
+
 fn imm_read_ts(start: usize, bytes: usize, endian: Endian) -> TokenStream {
     let le = endian == Endian::Little;
     match bytes {
@@ -2828,6 +3108,35 @@ mod tests {
             arms: Vec::new(),
             edges,
         }
+    }
+
+    /// 同样长的单字节键，从一条扩到整个字节域：叶子都必须保留，语法嵌套不能随宽度增长。
+    #[test]
+    fn byte_dispatch_depth_is_independent_of_sibling_count() {
+        fn shape(last: u8) -> (usize, usize) {
+            let groups: Vec<_> = (0..=last)
+                .map(|value| (vec![(u8::MAX, value)], quote! { accept_leaf(#value); }))
+                .collect();
+            let nodes = build_dec_trie(&groups);
+            check_dec_trie_overlaps(&nodes).unwrap();
+            let mut pending = vec![(emit_dec_trie(&nodes, 0, 0), 0)];
+            let (mut depth, mut leaves) = (0, 0);
+            // 迭代读取 token 树，回归本身不依赖宿主栈预算。
+            while let Some((stream, level)) = pending.pop() {
+                depth = depth.max(level);
+                for token in stream {
+                    match token {
+                        proc_macro2::TokenTree::Group(g) => pending.push((g.stream(), level + 1)),
+                        proc_macro2::TokenTree::Ident(i) if i == "accept_leaf" => leaves += 1,
+                        _ => {}
+                    }
+                }
+            }
+            (depth, leaves)
+        }
+        let (one, count) = shape(0);
+        assert_eq!(count, 1);
+        assert_eq!(shape(u8::MAX), (one, 256));
     }
 
     /// 同一节点的两条边能命中同一字节（精确 0x80 与掩码 0x80..0x8F）→ 拒绝。

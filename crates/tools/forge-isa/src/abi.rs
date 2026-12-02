@@ -5,24 +5,24 @@
 //! | 命令 | 作用 |
 //! | --- | --- |
 //! | `abi list` | 列出内置约定与绑定（每份约定的关键事实、每个绑定的池） |
-//! | `abi check <谱>` | 从谱建**能力视图**（`forge_isa_dsl::abi_view`），对每个可用的内置绑定跑一组代表签名：报**硬错**（写错的名字/约定）与**缺口**（这台机器做不了，fail-closed） |
+//! | `abi check <谱>` | 从谱建资源视图，对每个可用内置绑定规划代表签名，报告数据错误与规划缺口 |
 //! | `abi plan <谱>` | 跑**一个**签名，打印 `AbiPlan` 的确定性文本 |
 //!
 //! 三条口径（与 `docs/reference/calling-conventions.md` 一致）：
 //!
-//! - **缺口不是错**：`MissingPool`/`Unsupported`/`CapabilityGap`/`PoolExhausted` 是
-//!   "这台 ISA 暂时做不了这件事"（fail-closed，不会产出错值），默认只报 `GAP`；
+//! - **缺口不是错**：`MissingPool`/`Unsupported`/`PoolExhausted` 是
+//!   当前规则或资源无法表达签名，默认只报 `GAP`；规划成功不保证指令可编码，
 //!   `--strict` 才让它们决定退出码。**硬错**（`UnresolvedReg`/`BadRules`/`Parse`）
 //!   一律退出 1——那是数据写错了。
 //! - 退出码：`0` 成功（可能有缺口）、`1` 硬错或 `--strict` 下有缺口、`2` 用法错误。
-//! - 寄存器编号 = `abi_view` 的"GPR 区 + FP 区"（与 `TargetRegInfo::num_gp_regs`/
-//!   `num_fp_regs` 对齐）；**绑定优先用寄存器名**，整数选择子是宿主编号语义。
+//! - 寄存器目录与后端生成器共用投影；目录下标与编码号独立。
+//!   绑定优先用寄存器名，整数选择子表示具名视图目录下标。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use forge_abi::{AbiError, AbiRegistry, AbiTarget, Capability, Elem, Signature, TyView, builtin};
+use forge_abi::{AbiError, AbiRegistry, AbiTarget, Elem, Signature, TyView, builtin};
 use forge_isa_dsl::abi_view::{self, MachineView};
 
 /// 主入口。`args` = 子命令之后的全部参数。
@@ -51,21 +51,19 @@ fn cmd_list(json: bool) -> Result<ExitCode, String> {
             }
             out.push_str(&format!(
                 "\n    {{\"name\": {}, \"position\": \"{:?}\", \"stack_align\": {}, \"shadow_bytes\": {}, \
-                 \"red_zone\": {}, \"variadic_stack_only\": {}, \"callee_saved\": \"{:?}\", \
-                 \"sret_pool\": {}, \"va_list\": \"{:?}\"}}",
+                 \"red_zone\": {}, \"variadic_stack_only\": {}, \"callee_saved\": {{\"pools\": [{}], \"includes_fp\": {}, \"includes_link\": {}}}, \
+                 \"sret\": {}, \"va_list\": {}}}",
                 q(name),
                 r.position,
                 r.stack_align,
                 r.shadow_bytes,
                 r.red_zone.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
                 r.variadic_stack_only,
-                r.callee_saved.mechanism,
-                r.hidden
-                    .sret_pool
-                    .as_ref()
-                    .map(|p| q(p))
-                    .unwrap_or_else(|| "null".into()),
-                r.hidden.va_list,
+                r.callee_saved.pools.iter().map(|p| q(p)).collect::<Vec<_>>().join(", "),
+                r.callee_saved.includes_fp,
+                r.callee_saved.includes_link,
+                serde_json::to_string(&r.hidden.sret).map_err(|e| e.to_string())?,
+                serde_json::to_string(&r.hidden.va_list).map_err(|e| e.to_string())?,
             ));
         }
         out.push_str("\n  ],\n  \"bindings\": [");
@@ -95,7 +93,7 @@ fn cmd_list(json: bool) -> Result<ExitCode, String> {
     for name in reg.conv_names() {
         let r = reg.rules(name).expect("已注册");
         println!(
-            "  {name:<8} 位置={:?} 栈对齐={} shadow={} 红区={} 变参走栈={} 保存={:?} sret池={} va_list={:?}",
+            "  {name:<8} 位置={:?} 栈对齐={} shadow={} 红区={} 变参走栈={} 保存池={:?} 保存fp={} 保存link={} sret={} va_list={:?}",
             r.position,
             r.stack_align,
             r.shadow_bytes,
@@ -103,8 +101,51 @@ fn cmd_list(json: bool) -> Result<ExitCode, String> {
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".into()),
             r.variadic_stack_only,
-            r.callee_saved.mechanism,
-            r.hidden.sret_pool.as_deref().unwrap_or("-"),
+            r.callee_saved.pools,
+            r.callee_saved.includes_fp,
+            r.callee_saved.includes_link,
+            r.hidden
+                .sret
+                .iter()
+                .map(|rule| {
+                    let input = match &rule.input {
+                        forge_abi::SretInput::Fixed(location) => {
+                            format!("fixed {}[{}]", location.pool, location.slot)
+                        }
+                        forge_abi::SretInput::Stack { align } => align
+                            .map(|align| format!("stack source-parameter align={align}"))
+                            .unwrap_or_else(|| "stack source-parameter pointer-align".into()),
+                        forge_abi::SretInput::SourceParameter {
+                            pool,
+                            start_align,
+                            on_exhaustion,
+                            fallback,
+                        } => {
+                            let fallback = match fallback {
+                                forge_abi::SretFallback::Stack { align } => align
+                                    .map(|align| format!("stack align={align}"))
+                                    .unwrap_or_else(|| "stack pointer-align".into()),
+                                forge_abi::SretFallback::Fixed(location) => {
+                                    format!("fixed {}[{}]", location.pool, location.slot)
+                                }
+                                forge_abi::SretFallback::Reject => "reject".into(),
+                            };
+                            format!(
+                                "source-parameter {pool} start={start_align:?} exhaustion={on_exhaustion:?} fallback={fallback}"
+                            )
+                        }
+                    };
+                    let mut text = format!("inreg={} {input}", rule.inreg);
+                    if let Some(echo) = &rule.echo {
+                        text.push_str(&format!(" → {}[{}]", echo.pool, echo.slot));
+                    }
+                    if rule.when != Default::default() {
+                        text.push_str(&format!(" when={:?}", rule.when));
+                    }
+                    text
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
             r.hidden.va_list,
         );
         if let Some(note) = &r.note {
@@ -165,28 +206,15 @@ fn cmd_check(args: &[String], json: bool) -> Result<ExitCode, String> {
         let target = ViewTarget::new(&view);
         println!("== {} ({})", view.isa, file.display());
         println!(
-            "   寄存器：GPR {} 个 + FP {} 个 = {}；固定用途 {} 个；scratch {} 个；链接寄存器 {}",
-            view.n_gpr,
-            view.n_fp,
-            view.n_gpr + view.n_fp,
+            "   寄存器视图：{} 个；不可分配 {} 个；scratch {} 个；链接寄存器 {}",
+            view.regs.len(),
             view.pinned.len(),
             view.scratch.len(),
             view.link
                 .and_then(|i| view.reg_name(i).map(|s| s.to_string()))
                 .unwrap_or_else(|| "-".into())
         );
-        let caps = abi_view::declared_capabilities(&view);
-        println!(
-            "   声明的能力：{}",
-            if caps.is_empty() {
-                "（无）".to_string()
-            } else {
-                caps.iter()
-                    .map(|(k, bits)| format!("{k}@{bits}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }
-        );
+        print_instructions(&view);
         for n in &view.notes {
             println!("   提示：{n}");
         }
@@ -280,36 +308,86 @@ fn cmd_check(args: &[String], json: bool) -> Result<ExitCode, String> {
             out_json.join(", ")
         );
     }
-    println!("\n合计：硬错 {hard}，缺口 {gaps}（缺口 = 这台机器做不了，fail-closed）");
+    println!("\n合计：硬错 {hard}，规划缺口 {gaps}（实际编译仍须验证指令与帧能力）");
     if hard > 0 || (strict && gaps > 0) {
         return Ok(ExitCode::from(1));
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// 硬错 vs 缺口：**数据写错**是硬错，**能力/池不够**是缺口。
+/// 指令声明逐条展示，不把控制流宽度、搬运方向或扩展条件折成一个最大位宽。
+fn print_instructions(view: &MachineView) {
+    println!(
+        "   指令声明（{} 条；不代表完整编译支持）：",
+        view.instructions.len()
+    );
+    for inst in &view.instructions {
+        let roles = inst
+            .roles
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let bits = inst
+            .data_bits
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "—".into());
+        let operands = inst
+            .operands
+            .iter()
+            .map(|op| {
+                let classes = op
+                    .slot
+                    .classes()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|c| format!("{c:?}"))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let registers = op
+                    .slot
+                    .registers
+                    .as_ref()
+                    .map(|r| format!(" registers={r:?}"))
+                    .unwrap_or_default();
+                format!(
+                    "{}:{:?}/{:?}[{}]{registers}",
+                    op.field, op.role, op.slot.kind, classes
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "     {} roles=[{roles}] data_bits={bits} requires=[{}] {operands}",
+            inst.name,
+            inst.requires.join(",")
+        );
+    }
+}
+
+/// 硬错 vs 缺口：数据写错是硬错，当前规则或寄存器池无法表达签名是规划缺口。
 fn level_of(e: &AbiError) -> Level {
     match e {
-        AbiError::UnresolvedReg { .. } | AbiError::BadRules { .. } | AbiError::Parse(_) => {
-            Level::Error
-        }
+        AbiError::UnresolvedReg { .. }
+        | AbiError::BadRules { .. }
+        | AbiError::Parse(_)
+        | AbiError::StackLayout { .. } => Level::Error,
         AbiError::MissingPool { .. }
         | AbiError::PoolExhausted { .. }
-        | AbiError::CapabilityGap { .. }
         | AbiError::Unsupported { .. } => Level::Gap,
     }
 }
 
 /// **变参自洽体检**（V5/V6）：把"这份约定的变参在这台机器上处于什么状态"报成一句话 + 硬错。
 ///
-/// 四条判据（口径见 `docs/archive/varargs-plan.md`）——全部按**形状数据**判，不按约定名分支：
+/// 四条判据（口径见 `docs/reference/calling-conventions.md`）——按形状数据判，不按约定名分支：
 ///
 /// 1. **形状名解析不动 = 硬错**：`hidden.va_list` 写了预置名就必须在内置表里（或直接写显式表）。
 /// 2. **形状缺数 = 硬错**：`size`/`align` 要 > 0、且 size 是 align 的整数倍
 ///    （否则调用方不知道该开多大）。
-/// 3. **自相矛盾 = 硬错**：取参规则说"游标就是地址"（没有基址、也没有溢出区 ⇒ 未命名实参只在
-///    栈上）却允许未命名实参进寄存器（`variadic_stack_only = false`）——那样游标指不到它们。
-/// 4. **池名解析不动 = 硬错**：`va_meta_pool`/`va_len_pool` 点到的池必须在这台机器上存在。
+/// 3. **自相矛盾 = 硬错**：地址游标允许寄存器实参时，保存区必须与栈实参连续，
+///    或由调用方 home 区提供同样的连续布局，否则游标无法遍历这些实参。
+/// 4. **池名解析不动 = 硬错**：元信息的目的池与统计池都必须在这台机器上存在。
 fn variadic_report(
     reg: &AbiRegistry,
     target: &dyn AbiTarget,
@@ -323,14 +401,20 @@ fn variadic_report(
     let h = &rules.hidden;
     // ④ 池名解析（写错名字/这台机器没有 ⇒ 硬错）
     let binding = reg.binding(isa, conv);
-    for (label, pool) in [("va_meta", &h.va_meta_pool), ("va_len", &h.va_len_pool)] {
-        let (Some(p), Some(b)) = (pool.as_deref(), binding) else {
-            continue;
+    for meta in &h.variadic {
+        let source = match &meta.value {
+            forge_abi::rules::VariadicSource::RegisterCount { pool }
+            | forge_abi::rules::VariadicSource::RegisterSpan { pool } => Some(pool),
+            _ => None,
         };
-        if let Err(e) = b.resolve_pool(p, target) {
-            hard.push(format!(
-                "{conv}：`hidden.va_{label}_pool = \"{p}\"` 在这台机器上解析不动（{e}）"
-            ));
+        for pool in std::iter::once(&meta.pool).chain(source) {
+            if let Some(b) = binding
+                && let Err(e) = b.resolve_pool(pool, target)
+            {
+                hard.push(format!(
+                    "{conv}：hidden.variadic 引用池 `{pool}` 无法解析（{e}）"
+                ));
+            }
         }
     }
     // 变参的形状（数据）：没声明 ⇒ 该约定不支持变参。
@@ -356,19 +440,20 @@ fn variadic_report(
             shape.size, shape.align
         ));
     }
-    // ③ "游标就是地址"（没有基址、也没有溢出区）⇒ 未命名实参必须只走栈——**除非**形状声明了
-    //    "保存区与栈实参连续"（v20 V7）：那时保存区就贴在入口 `sp` 上，一个线性游标从保存区
-    //    起点出发，先走完寄存器里的变参、再接着走栈上的变参（RISC-V 的 `va_list` 正是这个形态），
-    //    所以"游标就是地址"与"未命名实参进寄存器"并不矛盾。
+    // ③ 连续保存区位于入口 SP 之前；调用方 home 区位于栈实参之前。两者都可用线性
+    // 地址游标遍历，但只有前者增加本地保存深度。home 的范围与槽布局由 ABI 计划
+    // 校验器核对；此处只描述形状，不能把 frame_offset 当成本地 contiguous 的别名。
     let addr_only = shape.int_arg.base.is_none()
         && shape.int_arg.overflow.is_none()
-        && shape.float_arg.base.is_none();
+        && shape.float_arg.base.is_none()
+        && shape.float_arg.overflow.is_none();
     let contiguous_save = shape.save.is_some_and(|s| s.contiguous);
-    if addr_only && !rules.variadic_stack_only && !contiguous_save {
+    let home_save = shape.save.is_some_and(|s| s.frame_offset.is_some());
+    if addr_only && !rules.variadic_stack_only && !contiguous_save && !home_save {
         hard.push(format!(
             "{conv}：`va_list` 形状的游标就是栈地址（没有保存区/溢出区）但 \
              `variadic_stack_only = false` —— 未命名实参可能进寄存器，游标指不到\
-             （保存区要求与栈实参连续时没这个问题：见 `VaSaveDecl::contiguous`）"
+             （需声明连续保存区或调用方 home 区：见 `VaSaveDecl`）"
         ));
     }
     // ③b **可疑组合**（2026-10-01 加，写进 `ℹ` 行、不改退出码）：声明了**寄存器保存区**却让未命名
@@ -376,10 +461,12 @@ fn variadic_report(
     // （AAPCS64 的 `__gr_offs`/`__vr_offs`、RISC-V 的 vararg save area 都是这个模型）。
     // 这种组合是**自洽但可能不符合 psABI 定本**的写法：我们自己的调用方/被调方按同一份约定
     // 对齐时能跑，与外部编译器互调会错。实测先例：lp64d 曾如此，照定本核对后确认不符
-    // （见 `docs/archive/varargs-plan.md` §5；aapcs64 目前也是这个组合，待核）。
+    // （历史经过见 `docs/archive/varargs-plan.md` §5；当前 AAPCS64/RISC-V 均允许寄存器实参）。
     let suspect = shape.save.is_some() && rules.variadic_stack_only;
     let name = decl.preset_name().unwrap_or("<explicit>");
-    let kind = if addr_only && contiguous_save {
+    let kind = if addr_only && home_save {
+        "调用方 home 保存区 + 线性游标"
+    } else if addr_only && contiguous_save {
         // 线性游标 + 紧贴入口 sp 的保存区：psABI 的"单一线性游标"形态（RISC-V）。
         "保存区（与栈实参连续）+ 线性游标"
     } else if addr_only {
@@ -413,17 +500,37 @@ fn variadic_report(
 /// `check` 的代表签名：每个分类分支一条（与 `forge-abi` 的快照语料同源思路，
 /// 但这里独立成表——CLI 不该依赖测试里的语料）。
 fn probe_corpus(view: &MachineView) -> Vec<(String, Signature)> {
-    let addr = view.n_gpr.max(1); // 只用来说明"多少个整数参数才耗尽"，不参与分类
+    // 只控制耗尽探针的参数数目；去重后的编码号避免多宽度视图放大语料。
+    let register_count = view
+        .regs
+        .iter()
+        .map(|r| r.slot)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        .max(1) as u32;
     let (i8v, i32v, i64v, f32v, f64v, ptrv) = (
         TyView::int(1, 1),
         TyView::int(4, 4),
         TyView::int(8, 8),
-        TyView::float(4),
-        TyView::float(8),
-        TyView::ptr(8),
+        TyView::float(forge_ir::ir::types::FloatFmt::F32, 4, 4),
+        TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8),
+        // 与 abi plan 的类型解析使用同一目标地址宽度；GPR 容量不代表指针宽度。
+        TyView::ptr(u32::from(view.address_bits).div_ceil(8)),
     );
-    let v128 = TyView::vector(Elem::Float, 4, 4);
-    let v256 = TyView::vector(Elem::Float, 8, 4);
+    let v128 = TyView::vector(
+        Elem::Float {
+            format: forge_ir::ir::types::FloatFmt::F32,
+        },
+        4,
+        4,
+    );
+    let v256 = TyView::vector(
+        Elem::Float {
+            format: forge_ir::ir::types::FloatFmt::F32,
+        },
+        8,
+        4,
+    );
     let agg_ii = TyView::agg(8, vec![i64v.clone(), i64v.clone()]);
     let hfa1 = TyView::agg(4, vec![f32v.clone()]);
     let hfa2 = TyView::agg(4, vec![f32v.clone(), f32v.clone()]);
@@ -432,7 +539,7 @@ fn probe_corpus(view: &MachineView) -> Vec<(String, Signature)> {
         vec![f32v.clone(), f32v.clone(), f32v.clone(), f32v.clone()],
     );
     let agg24 = TyView::agg(1, vec![i8v.clone(); 24]);
-    let many: Vec<(String, TyView)> = (0..addr + 2)
+    let many: Vec<(String, TyView)> = (0..register_count + 2)
         .map(|i| (format!("a{i}"), i64v.clone()))
         .collect();
 
@@ -526,7 +633,7 @@ fn cmd_plan(args: &[String], json: bool) -> Result<ExitCode, String> {
 /// | 写法 | 类型 |
 /// | --- | --- |
 /// | `i8`/`i16`/`i32`/`i64`/`i128` | 整数（按名字给宽度） |
-/// | `f32`/`f64` | 浮点 |
+/// | `f16`/`bf16`/`f32`/`f64`/`f128`/`f<exp>_<mant>` | 精确浮点格式 |
 /// | `ptr` | 指针（宽度 = 本机地址宽） |
 /// | `v<N>` | 向量，N 字节、`f32` 元素 |
 /// | `agg<N>` | 不透明聚合 N 字节（整数成员 → **不是 HFA**） |
@@ -571,14 +678,29 @@ fn parse_ty(t: &str, addr_bytes: u32) -> Result<TyView, String> {
         }
         return Err(bad());
     }
-    if let Some(rest) = t.strip_prefix('f') {
-        if let Ok(bits) = rest.parse::<u32>()
-            && bits % 8 == 0
-            && bits > 0
-        {
-            return Ok(TyView::float(bits / 8));
-        }
-        return Err(bad());
+    if t.starts_with('f') || t == "bf16" {
+        use forge_ir::ir::types::FloatFmt;
+        let format = match t {
+            "f16" => FloatFmt::F16,
+            "bf16" => FloatFmt::BF16,
+            "f32" => FloatFmt::F32,
+            "f64" => FloatFmt::F64,
+            "f128" => FloatFmt::F128,
+            _ => {
+                let (exp, mant) = t
+                    .strip_prefix('f')
+                    .and_then(|s| s.split_once('_'))
+                    .ok_or_else(bad)?;
+                FloatFmt::new(
+                    exp.parse().map_err(|_| bad())?,
+                    mant.parse().map_err(|_| bad())?,
+                )
+            }
+        };
+        let bits = format.checked_total_bits().ok_or_else(bad)?;
+        // CLI 合成布局使用自然二幂对齐；格式身份不由这个对象布局反推。
+        let bytes = u32::from(bits).div_ceil(8);
+        return Ok(TyView::float(format, bytes, bytes.next_power_of_two()));
     }
     if t == "ptr" {
         return Ok(TyView::ptr(addr_bytes.max(1)));
@@ -588,17 +710,29 @@ fn parse_ty(t: &str, addr_bytes: u32) -> Result<TyView, String> {
             && bytes > 0
             && bytes % 4 == 0
         {
-            return Ok(TyView::vector(Elem::Float, bytes / 4, 4));
+            return Ok(TyView::vector(
+                Elem::Float {
+                    format: forge_ir::ir::types::FloatFmt::F32,
+                },
+                bytes / 4,
+                4,
+            ));
         }
         return Err(format!("`v<N>` 的 N 要是 4 的倍数（f32 元素），得到 `{t}`"));
     }
     if let Some(rest) = t.strip_prefix("hf64") {
         let n: u32 = rest.parse().map_err(|_| bad())?;
-        return Ok(TyView::agg(8, vec![TyView::float(8); n as usize]));
+        return Ok(TyView::agg(
+            8,
+            vec![TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8); n as usize],
+        ));
     }
     if let Some(rest) = t.strip_prefix("hfa") {
         let n: u32 = rest.parse().map_err(|_| bad())?;
-        return Ok(TyView::agg(4, vec![TyView::float(4); n as usize]));
+        return Ok(TyView::agg(
+            4,
+            vec![TyView::float(forge_ir::ir::types::FloatFmt::F32, 4, 4); n as usize],
+        ));
     }
     if let Some(rest) = t.strip_prefix("agg") {
         let bytes: u32 = rest.parse().map_err(|_| bad())?;
@@ -623,113 +757,102 @@ fn opaque_agg(bytes: u32) -> TyView {
 
 /// `MachineView` 的 `AbiTarget` 适配器：**只答能力，不答约定**。
 struct ViewTarget {
+    topology: forge_ir::RegTopology,
     isa: String,
-    count: u32,
-    names: Vec<Option<String>>,
-    /// 名字（含别名 `EAX`/`W0`/`ZMM0`…）→ 物理号。
+    names: Vec<String>,
     alias: BTreeMap<String, u32>,
-    widths: Vec<u8>,
-    /// 每个物理号的**寄存器类**（v23 M2：`AbiTarget::reg_class` 的返回面）。
-    ///
-    /// 由 `abi_view` 的类名串（`"GPR(8)"`/`"FPR(16)"`，其口径是**位**）还原；
-    /// 认不出的名字退回地址类（谱校验前不该发生）。
-    classes: Vec<forge_ir::RegClass>,
-    /// 整数区宽度（`reg_slot` 折类内号要它）——`MachineView` 的编号规则是
-    /// "GPR 区在前、FP 区紧随"。
-    n_gpr: u32,
-    pinned: Vec<bool>,
+    physical: Vec<forge_ir::PReg>,
+    pinned: Vec<u32>,
     allocatable: Vec<u32>,
+    allocations: Vec<forge_ir::PReg>,
     scratch: Vec<u32>,
     link: Option<u32>,
-    caps: BTreeMap<&'static str, u16>,
     addr_bytes: u32,
 }
 
 impl ViewTarget {
     fn new(view: &MachineView) -> Self {
-        let count = view.n_gpr + view.n_fp;
-        let pinned_set: Vec<u32> = view.pinned.clone();
-        let names: Vec<Option<String>> = (0..count)
-            .map(|i| view.reg_name(i).map(|s| s.to_string()))
-            .collect();
-        let mut widths = Vec::with_capacity(count as usize);
-        let mut classes = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let e = &view.regs[i as usize];
-            widths.push(e.width);
-            classes.push(
-                forge_ir::RegClass::from_name(&e.class).unwrap_or(forge_ir::RegClass::GPR(64)),
-            );
-        }
+        let class = |s: &str| forge_ir::RegClass::from_name(s).expect("validated register class");
         Self {
             isa: view.isa.clone(),
-            count,
-            names,
+            topology: forge_ir::RegTopology::new(view.storage.iter().map(|s| {
+                (
+                    forge_ir::PReg::new(s.slot, class(&s.class)),
+                    forge_ir::RegStorage::new(
+                        forge_ir::RegRegion::new(s.resource, s.value[0], s.value[1]),
+                        forge_ir::RegRegion::new(s.resource, s.write[0], s.write[1]),
+                    ),
+                )
+            }))
+            .expect("validated DSL physical topology"),
+            names: view.regs.iter().map(|r| r.name.clone()).collect(),
             alias: view.names.clone(),
-            widths,
-            classes,
-            n_gpr: view.n_gpr,
-            pinned: (0..count)
-                .map(|i| pinned_set.binary_search(&i).is_ok())
+            physical: view
+                .regs
+                .iter()
+                .map(|r| forge_ir::PReg::new(r.slot, class(&r.class)))
                 .collect(),
-            allocatable: (0..count)
-                .filter(|i| !pinned_set.binary_search(i).is_ok())
+            pinned: view.pinned.clone(),
+            allocatable: view
+                .regs
+                .iter()
+                .filter(|r| r.allocatable)
+                .map(|r| r.index)
+                .collect(),
+            allocations: view
+                .allocations
+                .iter()
+                .map(|(c, n)| forge_ir::PReg::new(*n, class(c)))
                 .collect(),
             scratch: view.scratch.clone(),
             link: view.link,
-            caps: abi_view::declared_capabilities(view),
-            addr_bytes: view.regs.first().map(|r| r.width as u32).unwrap_or(8),
+            addr_bytes: u32::from(view.address_bits).div_ceil(8),
         }
     }
-
     fn addr_bytes(&self) -> u32 {
         self.addr_bytes
     }
 }
 
 impl AbiTarget for ViewTarget {
+    fn register_topology(&self) -> forge_ir::RegTopology {
+        self.topology.clone()
+    }
+    fn pointer_layout(&self) -> TyView {
+        TyView::ptr(self.addr_bytes)
+    }
     fn isa_name(&self) -> &str {
         &self.isa
     }
     fn reg_count(&self) -> u32 {
-        self.count
+        self.physical.len() as u32
     }
     fn reg_name(&self, index: u32) -> Option<String> {
-        self.names.get(index as usize).cloned().flatten()
+        self.names.get(index as usize).cloned()
     }
     fn reg_class(&self, index: u32) -> forge_ir::RegClass {
-        self.classes
-            .get(index as usize)
-            .copied()
-            .unwrap_or(forge_ir::RegClass::GPR(64))
+        self.physical[index as usize].class
     }
     fn reg_slot(&self, index: u32) -> u32 {
-        if self.reg_class(index).is_fp() {
-            index.saturating_sub(self.n_gpr)
-        } else {
-            index
-        }
+        self.physical[index as usize].num
     }
     fn reg_index(&self, name: &str) -> Option<u32> {
         self.alias.get(name).copied()
     }
-    fn reg_width(&self, index: u32) -> u8 {
-        self.widths.get(index as usize).copied().unwrap_or(0)
-    }
     fn pinned(&self, index: u32) -> bool {
-        self.pinned.get(index as usize).copied().unwrap_or(true)
+        index as usize >= self.physical.len() || self.pinned.contains(&index)
     }
     fn allocatable(&self) -> Vec<u32> {
         self.allocatable.clone()
+    }
+    fn allocatable_views(&self) -> Vec<forge_ir::PReg> {
+        self.allocations.clone()
     }
     fn spill_scratch(&self) -> Vec<u32> {
         self.scratch.clone()
     }
     fn link_reg(&self) -> Option<u32> {
         self.link
-    }
-    fn cap(&self, cap: Capability) -> Option<u16> {
-        self.caps.get(cap.name()).copied()
     }
 }
 
@@ -778,11 +901,63 @@ mod tests {
     use super::*;
     use forge_abi::registry::AbiRegistry;
 
-    /// 只为 `variadic_report` 服务的**最小**目标：池解析只在声明了 `va_meta`/`va_len`
+    #[test]
+    fn signature_float_syntax_preserves_format_and_rejects_ambiguous_widths() {
+        use forge_ir::ir::types::FloatFmt;
+        for (name, format) in [
+            ("f16", FloatFmt::F16),
+            ("bf16", FloatFmt::BF16),
+            ("f7_16", FloatFmt::new(7, 16)),
+            ("f128", FloatFmt::F128),
+        ] {
+            let view = parse_ty(name, 2).unwrap();
+            assert_eq!(view.kind, forge_abi::TyKind::Float { format });
+            assert_eq!(view.size, u32::from(format.total_bits()).div_ceil(8));
+            assert!(view.align.is_power_of_two());
+        }
+        for invalid in ["f0", "f24", "f80", "f1_6", "f8_0", "f255_65535"] {
+            assert!(parse_ty(invalid, 2).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn probes_and_signature_parser_share_the_target_pointer_layout() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../isa/arm64.toml");
+        let mut view = abi_view::inspect(&path).unwrap();
+        // 保持 GPR 为 64 位，只改变地址模型，防止又从寄存器容量推导指针布局。
+        for bits in [8, 16, 32, 64] {
+            view.address_bits = bits;
+            let target = ViewTarget::new(&view);
+            assert_eq!(target.reg_class(target.reg_index("X0").unwrap()).bits(), 64);
+            let pointer = TyView::ptr(u32::from(bits) / 8);
+            assert_eq!(target.pointer_layout(), pointer);
+            let probes = probe_corpus(&view);
+            let sig = &probes.iter().find(|(name, _)| name == "ptr").unwrap().1;
+            assert_eq!(sig.params[0].1, pointer);
+            assert_eq!(sig.ret(), Some(&pointer));
+            let variadic = &probes
+                .iter()
+                .find(|(name, _)| name == "variadic")
+                .unwrap()
+                .1;
+            assert_eq!(variadic.params[0].1, pointer);
+            let parsed = parse_sig("ptr -> ptr", target.addr_bytes()).unwrap();
+            assert_eq!(parsed.params[0].1, pointer);
+            assert_eq!(parsed.ret(), Some(&pointer));
+        }
+    }
+
+    /// 只为 `variadic_report` 服务的**最小**目标：池解析只在声明了变参协议值
     /// 池时才走到，其余方法不会被调用（返回空/None 即可）。
     struct StubTarget;
 
     impl AbiTarget for StubTarget {
+        fn register_topology(&self) -> forge_ir::RegTopology {
+            Default::default()
+        }
+        fn pointer_layout(&self) -> TyView {
+            TyView::ptr(8)
+        }
         fn isa_name(&self) -> &str {
             "stub_isa"
         }
@@ -801,17 +976,11 @@ mod tests {
         fn reg_index(&self, _n: &str) -> Option<u32> {
             None
         }
-        fn reg_width(&self, _i: u32) -> u8 {
-            8
-        }
         fn pinned(&self, _i: u32) -> bool {
             false
         }
         fn allocatable(&self) -> Vec<u32> {
             Vec::new()
-        }
-        fn cap(&self, _c: Capability) -> Option<u16> {
-            None
         }
     }
 
@@ -881,7 +1050,7 @@ hidden = { va_list = "not_a_shape" }
         assert!(hard[0].contains("not_a_shape"), "{}", hard[0]);
     }
 
-    /// `va_meta_pool` 点到的池在这台机器上没有 ⇒ **硬错**（与绑定里其它池同一条口径）。
+    /// 元信息引用的池在这台机器上没有 ⇒ **硬错**（与绑定里其它池同一条口径）。
     #[test]
     fn variadic_report_flags_unresolvable_meta_pool() {
         let reg = reg_with(
@@ -889,7 +1058,7 @@ hidden = { va_list = "not_a_shape" }
 name = "bad_meta"
 parent = "c"
 variadic_stack_only = true
-hidden = { va_list = "win64_stack", va_meta_pool = "nope_pool" }
+hidden = { va_list = "win64_stack", variadic = [{ pool = "nope_pool", carrier = { integer = { bits = 8 } }, value = { kind = "constant", bytes = [0] } }] }
 "#,
             Some(
                 r#"
@@ -902,7 +1071,7 @@ int = ["RAX"]
         );
         let (hard, _) = variadic_report(&reg, &StubTarget, "stub_isa", "bad_meta");
         assert_eq!(hard.len(), 1, "{hard:?}");
-        assert!(hard[0].contains("va_meta_pool"), "{}", hard[0]);
+        assert!(hard[0].contains("hidden.variadic"), "{}", hard[0]);
     }
 
     /// 需要**寄存器保存区**的形态：只进 info（已知状态，不是错），不影响退出码。

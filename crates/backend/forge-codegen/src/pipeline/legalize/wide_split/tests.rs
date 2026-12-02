@@ -6,11 +6,57 @@
 use super::*;
 use crate::pipeline::legalize::{LegalizeCtx, LegalizeDriver};
 
+/// 墓碑可保留宽类型；合法化只忽略墓碑标记，不能把所有 Nop 都当已删除指令。
+#[test]
+fn tombstoned_wide_results_do_not_reject_live_scalar_code() {
+    for w in [8, 16, 32, 64] {
+        let types = TypeContext::new();
+        let wide_ty = types.int_ty(w * 2);
+        let mut b =
+            FunctionBuilder::new("dead_wide", types.clone(), FunctionSignature::new(&[], &[]));
+        let block = b.create_block_here();
+        let value = b.const_int(17, wide_ty);
+        b.ret(&[]);
+        let mut f = b.finish().unwrap();
+        let ValueDef::Inst(inst, _) = f.dfg.value_data(value).def else {
+            panic!("constant must be an instruction");
+        };
+        f.tombstone_inst(inst);
+        assert_eq!(f.dfg.value_type(value), Some(wide_ty));
+        assert!(is_fully_supported(&f, &types, w).is_ok());
+        assert!(guard_no_wide_left(&f, &types, w).is_ok());
+        let mut e = LimbEmitter::new(&mut f);
+        assert!(
+            !rewrite_one(
+                &mut e,
+                &mut Default::default(),
+                &mut Vec::new(),
+                inst,
+                w,
+                &types,
+            )
+            .unwrap()
+        );
+        drop(e);
+        // 刻意构造不合法的活 Nop，确保过滤不会掩盖真实的宽值形态错误。
+        f.make_inst(
+            Opcode::Nop,
+            block,
+            smallvec::smallvec![],
+            smallvec::smallvec![],
+            &[wide_ty],
+            InstFlags::NONE,
+        );
+        assert_eq!(is_fully_supported(&f, &types, w), Err(Opcode::Nop));
+    }
+}
+
 /// 跑一遍标量批（单元级，不经 JIT）。
 #[allow(dead_code)]
 fn run_scalar(func: &mut Function) {
     let machine = crate::arch::x86::TargetMachine::new();
-    let mut lctx = LegalizeCtx::new(&machine, "win64".to_string());
+    let registry = forge_abi::builtin::registry().unwrap();
+    let mut lctx = LegalizeCtx::new(&machine, &registry, "win64".to_string(), Default::default());
     LegalizeDriver::scalar()
         .run(func, &mut lctx)
         .expect("标量批必须成功");
@@ -26,8 +72,9 @@ mod jit {
     fn compile_run(m: &Module, name: &str) -> i64 {
         let mut jit = crate::jit::JitLoader::new(TargetMachine::new());
         jit.compile_module(m).expect("module compile");
-        let f: extern "C" fn() -> i64 = jit.get(name).expect("fn 存在");
-        f()
+        let f = jit.bind::<extern "C" fn() -> i64>(name).expect("fn 存在");
+        // SAFETY: 本模块的调用者提供封闭的整数运算 IR，没有外部内存访问。
+        unsafe { f.call() }
     }
 
     /// `(2^64 - 1) + 1`：低半全 1 + 1 ⇒ 进位必须传到高半 ⇒ 高半 = 1。
@@ -115,8 +162,10 @@ mod jit {
         .enumerate()
         {
             let name = format!("cmp{idx}");
-            let f: extern "C" fn() -> i64 = jit.get(name.as_str()).expect("fn");
-            assert_eq!(f(), want, "第 {idx} 个宽值比较不对");
+            let f = jit
+                .bind::<extern "C" fn() -> i64>(name.as_str())
+                .expect("fn");
+            assert_eq!(unsafe { f.call() }, want, "第 {idx} 个宽值比较不对");
         }
     }
 
@@ -247,12 +296,20 @@ mod jit {
         }
         let mut jit = crate::jit::JitLoader::new(TargetMachine::new());
         jit.compile_module(&m).expect("module compile");
-        let hi: extern "C" fn() -> i64 = jit.get("mul_hi").expect("mul_hi");
-        let lo: extern "C" fn() -> i64 = jit.get("mul_lo").expect("mul_lo");
-        assert_eq!((hi(), lo()), (12, 35), "(2^64+5)*(2^64+7) 的高/低肢");
+        let hi = jit
+            .bind::<extern "C" fn() -> i64>("mul_hi")
+            .expect("mul_hi");
+        let lo = jit
+            .bind::<extern "C" fn() -> i64>("mul_lo")
+            .expect("mul_lo");
+        assert_eq!(
+            unsafe { (hi.call(), lo.call()) },
+            (12, 35),
+            "(2^64+5)*(2^64+7) 的高/低肢"
+        );
     }
 
-    /// **sysv64 宽值形参拆成两个原生宽形参**（i128 整数对）。
+    /// ABI 先将 SysV64 i128 形参物化成载体，内部宽值再拆肢；两者职责分离。
     #[test]
     fn wide_param_splits_into_limbs() {
         let tc = TypeContext::new();
@@ -264,7 +321,16 @@ mod jit {
         fb.ret(&[z]);
         let mut func = fb.finish().expect("build");
         let machine = crate::arch::x86::TargetMachine::new();
-        let mut lctx = LegalizeCtx::new(&machine, "sysv64".to_string());
+        let registry = forge_abi::builtin::registry().unwrap();
+        let mut lctx = LegalizeCtx::new(
+            &machine,
+            &registry,
+            "sysv64".to_string(),
+            Default::default(),
+        );
+        LegalizeDriver::with_aggregates_except_va()
+            .run(&mut func, &mut lctx)
+            .expect("ABI 入口物化");
         LegalizeDriver::wide()
             .run(&mut func, &mut lctx)
             .expect("sysv64 入口 i128 应拆成两个 i64");
@@ -300,15 +366,18 @@ mod jit {
         m.add_function(fb.finish().expect("build"));
         let mut jit = crate::jit::JitLoader::new(TargetMachine::new());
         jit.compile_module(&m).expect("module compile");
-        let f: extern "C" fn(*const u8) -> i64 = jit.get("load_wide").expect("fn");
+        let f = jit
+            .bind::<extern "C" fn(*const u8) -> i64>("load_wide")
+            .expect("fn");
         // 内存里放 `0x0000_0000_0000_0009_0000_0000_0000_0003`（低 64 位 = 3，高 64 位 = 9）
         let mut buf = [0u8; 16];
         buf[0..8].copy_from_slice(&3u64.to_le_bytes());
         buf[8..16].copy_from_slice(&9u64.to_le_bytes());
-        assert_eq!(f(buf.as_ptr()), 9, "从指针读 i128 的高肢");
+        // SAFETY: buf 提供本函数读取的完整 16 字节，调用期间保持有效。
+        assert_eq!(unsafe { f.call(buf.as_ptr()) }, 9, "从指针读 i128 的高肢");
     }
 
-    /// **宽值除/余**：`wide_div` pass 的分肢长除法（v27 M6-79）。
+    /// **宽值除/余**：通用 `integer_div` 循环经 WideSplit 拆肢后实际执行。
     ///
     /// 形参 `(lo, hi, d)` 全是 i64：IR 里用 `zext(lo) | (zext(hi) << 64)` 拼出 128 位被除数、
     /// `zext(d)` 当除数 —— 值真的随运行期变化（不会被常量折叠），oracle 用本进程的原生
@@ -364,8 +433,10 @@ mod jit {
         let mut jit = crate::jit::JitLoader::new(TargetMachine::new());
         jit.compile_module(&m).expect("module compile");
         for (name, x, y, is_rem) in cases {
-            let f: extern "C" fn(i64, i64, i64) -> i64 = jit.get(name.as_str()).expect("fn");
-            let got = f(x as i64, (x >> 64) as i64, y as i64) as u64 as u128;
+            let f = jit
+                .bind::<extern "C" fn(i64, i64, i64) -> i64>(name.as_str())
+                .expect("fn");
+            let got = unsafe { f.call(x as i64, (x >> 64) as i64, y as i64) } as u64 as u128;
             let want = if is_rem { x % y } else { x / y };
             assert_eq!(
                 got,
@@ -512,8 +583,10 @@ mod jit {
         jit.compile_module(&m).expect("module compile");
         for (idx, (_, _, want)) in cases.iter().enumerate() {
             let name = format!("count{idx}");
-            let f: extern "C" fn() -> i64 = jit.get(name.as_str()).expect("fn");
-            assert_eq!(f(), *want, "第 {idx} 个位计数不对");
+            let f = jit
+                .bind::<extern "C" fn() -> i64>(name.as_str())
+                .expect("fn");
+            assert_eq!(unsafe { f.call() }, *want, "第 {idx} 个位计数不对");
         }
     }
 }

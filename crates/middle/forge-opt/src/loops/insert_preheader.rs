@@ -1,9 +1,8 @@
-//! insert_preheader pass（P1 剩余项）：为缺失 preheader 的循环插入规范
-//! preheader 块。
+//! 为缺失 preheader 的循环插入规范入口块。
 //!
 //! `LoopInfo::preheader` 只在 header 的**唯一循环外 pred** 时取到；当多个
-//! 循环外 pred（如 if 两边都进循环）直接落入 header 时，LICM 的外提目标
-//! 回退到 header（每迭代执行一次的位置）。本 pass 新建一个空块 ph：
+//! 循环外 pred（如 if 两边都进循环）直接落入 header 时，LICM 跳过该循环，
+//! 因为 header 内的指令仍会每轮执行。本 pass 新建一个空块 ph：
 //!
 //! ```text
 //!   pred1 ─┐                 pred1 ─┐
@@ -84,7 +83,8 @@ pub fn insert_preheaders(func: &mut Function) -> Result<PassResult, IrError> {
     for (header, outside) in to_fix {
         // ph 参数 = header 参数（pred 传给 ph 的 args 与 header 参数同型）
         let param_tys: Vec<TypeId> = func.dfg.block(header).params.to_vec();
-        let (ph, ph_params) = func.dfg.make_block_with_params(&param_tys);
+        // 入口支配 header；也必须出现在布局中，不能只在 DFG arena 分配。
+        let (ph, ph_params) = func.insert_block_before(header, &param_tys);
         // 循环外 pred 的边改指 ph（retarget 保留原 args——现在成为 ph 的参数实参）。
         // 就地改写终结符必须走 Function 的写入口（自动重登记 use 项；
         // `retarget_terminator` 只动目标块不动用值，重登记是恒等操作但契约不破）
@@ -173,6 +173,13 @@ mod tests {
             }
         }
         let ph = ph.expect("应存在跳 header 的新 preheader 块");
+        let layout_pos = func
+            .layout
+            .block_order
+            .iter()
+            .position(|&b| b == ph)
+            .unwrap();
+        assert_eq!(func.layout.block_order[layout_pos + 1], header);
 
         // left(1)/right(2) 的 Jump 目标改为 ph
         for p in [Block::new(1), Block::new(2)] {
@@ -221,7 +228,7 @@ mod tests {
         b.branch(c2, body, &[], exit, &[]);
 
         b.switch_to_block(body);
-        let v = b.load(p, TypeId::I32); // 不变 load
+        let v = b.load_with_flags(p, TypeId::I32, forge_ir::ir::mem_flags::MemFlags::NOTRAP);
         let _used = b.iadd(v, one);
         b.jump(header, &[]);
 

@@ -86,13 +86,18 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
         }
         ordered.sort_by_key(|(at, _, _)| *at);
         for (_, name, d) in ordered {
-            // ① 名字是终结 op ⇒ 终结层序列（吃 `insts`，`Ret` 还可带 `when = { ret_kind = … }`）。
+            // ① 名字是终结 op ⇒ 分支序列；返回值交付不再接受第二套模板。
             if crate::dsl::model::is_term_name(&name) {
+                if name == "Ret" {
+                    return Err(anchor_err("[lower.Ret] 已删除：返回值按 ABI 计划使用通用寄存器搬运，返回指令由尾声发射".into()));
+                }
                 for (key, present) in [
+                    ("when", d.when.is_some()),
                     ("match", d.r#match.is_some()),
                     ("vary", d.vary.is_some()),
                     ("temps", d.temps.is_some()),
                     ("dispatch", d.dispatch.is_some()),
+                    ("fixed_sequence", d.fixed_sequence.is_some()),
                     ("priority", d.priority.is_some()),
                     ("only_variants", d.only_variants.is_some()),
                 ] {
@@ -102,51 +107,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
                         )));
                     }
                 }
-                // v21 W6 乙：`when = { bank/width/by_ref/multi }` 只对 `Ret` 有意义
-                // （`Jmp`/`Br` 的序列与 IR 返回值类型无关 ✗）。键与取值由 `RetWhen` 的
-                // serde（`deny_unknown_fields` + 数据类型 ✗）把关 ✗。
-                // `Ret` **必须写** `when`：不写就等于"对所有返回形态生效"，
-                // 而向量/多值那几种还没下放 ⇒ 会静默不生效 ✗。
-                if name == "Ret" && d.when.is_none() {
-                    return Err(anchor_err(
-                        "[lower.Ret]: 必须写 `when = { … }`——按返回值的 IR 语义分支\
-                         （bank/width/by_ref/multi）；不写条件会让人以为所有形态都下放了"
-                            .to_string(),
-                    ));
-                }
-                // v21 W6 乙：`move`/`movef` 是**多值返回**的逐分量模板——只对 `[lower.Ret]`
-                // 且 `when.multi = true` 有意义（写了别的形态就是静默不生效 ✗）。
-                if d.r#move.is_some() || d.movef.is_some() {
-                    let is_multi_ret = name == "Ret"
-                        && d.when
-                            .as_ref()
-                            .and_then(|w| w.get("multi"))
-                            .and_then(|v| v.as_bool())
-                            == Some(true);
-                    if !is_multi_ret {
-                        return Err(anchor_err(format!(
-                            "[lower.{name}]: `move`/`movef` 是多值返回的逐分量搬运模板，                             只有 `[lower.Ret]` + `when = {{ multi = true }}` 才有意义"
-                        )));
-                    }
-                }
-                if d.when.is_some() && name != "Ret" {
-                    return Err(anchor_err(format!(
-                        "[lower.{name}]: `when` 只对 `[lower.Ret]` 有意义（按返回值的 IR 语义分支 ✗）"
-                    )));
-                }
                 // **同名多块按声明序累积**（此前是 `insert` ⇒ 后一块静默覆盖前一块 ✗）。
-                let when = match &d.when {
-                    Some(v) => Some(
-                        v.clone()
-                            .try_into::<crate::dsl::model::RetWhen>()
-                            .map_err(|e| {
-                                anchor_err(format!(
-                                    "[lower.{name}].when: 条件键不合法（bank/width/by_ref/multi ✗）：{e}"
-                                ))
-                            })?,
-                    ),
-                    None => None,
-                };
                 model
                     .lower_terms
                     .get_or_insert_with(Default::default)
@@ -154,9 +115,6 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
                     .or_default()
                     .push(crate::dsl::model::TermSeq {
                         insts: d.insts.clone(),
-                        when,
-                        r#move: d.r#move.clone(),
-                        movef: d.movef.clone(),
                     });
                 continue;
             }
@@ -167,6 +125,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
                         ("vary", d.vary.is_some()),
                         ("temps", d.temps.is_some()),
                         ("dispatch", d.dispatch.is_some()),
+                        ("fixed_sequence", d.fixed_sequence.is_some()),
                     ] {
                         if present {
                             return Err(anchor_err(format!(
@@ -194,6 +153,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
                     model.lowering.push(crate::dsl::model::Lowering {
                         op: name,
                         insts: d.insts.clone(),
+                        fixed_sequence: d.fixed_sequence.clone(),
                         when: d.when.clone(),
                         vary: d.vary.clone(),
                         temps: d.temps.clone(),
@@ -262,6 +222,8 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
             model.reloc.push(crate::dsl::model::RelocDef {
                 name,
                 semantics: body.semantics,
+                pc_relative: body.pc_relative,
+                page_bits: body.page_bits,
                 operand: body.operand,
                 addend: body.addend,
                 via: body.via,
@@ -302,17 +264,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
                 Some(b) => Some(to_bytes(b, "align")?),
                 None => None,
             };
-            let fp_save = match st.fp_save {
-                Some(b) => Some(u16::try_from(to_bytes(b, "fp_save")?).map_err(|_| {
-                    "[machine.stack].fp_save: 换算成字节后超出 u16（位值过大）".to_string()
-                })?),
-                None => None,
-            };
-            model.stack = Some(crate::dsl::model::StackSection {
-                slot,
-                align,
-                fp_save,
-            });
+            model.stack = Some(crate::dsl::model::StackSection { slot, align });
         }
         if let Some(t) = m_text {
             model.emit = Some(t);
@@ -346,6 +298,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
             model.spill.insert(
                 name,
                 crate::dsl::model::SpillTemplate {
+                    align: body.align,
                     class,
                     bytes: body.bytes,
                     load: body.load,

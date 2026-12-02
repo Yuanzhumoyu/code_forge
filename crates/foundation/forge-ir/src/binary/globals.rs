@@ -3,13 +3,13 @@
 //! - 全局/别名一律经 `Module::{add_global, add_global_alias, add_comdat}` 回放：
 //!   它们会同步重建名字索引表（`func_names`/`global_names`/`comdat_names`），
 //!   因此这三张表**不落盘**（落盘即双写源）；重名/重 comdat 由这些入口 fail-closed 拒绝。
-//! - 全局的字符串载荷（`init_expr_text`、ifunc 参数与 resolver、段名等）都是 `ImmStr`，
+//! - 全局的字符串载荷（`init_expression`、ifunc 参数与 resolver、段名等）都是 `ImmStr`，
 //!   一律走 STRINGS 段按内容往返。
 //! - MODULE 段只放"模块级事实"：`target_triple`（四段）、`source_filename`、`module_asm`。
 
 use crate::entity::TypeId;
 use crate::error::IrError;
-use crate::ir::function::{GlobalAlias, GlobalVariable, Module};
+use crate::ir::function::{GlobalAlias, GlobalInitExpression, GlobalVariable, Module};
 use crate::ir::symbol::{ComdatKind, Linkage, SymbolInfo};
 use crate::util::imm_str::ImmStr;
 
@@ -104,15 +104,7 @@ pub(crate) fn encode_symbol(out: &mut Vec<u8>, w: &mut Writer, s: &SymbolInfo) {
     }
     writer::put_option_tag(out, s.tls_model.is_some());
     if let Some(t) = s.tls_model {
-        writer::put_u8(
-            out,
-            match t {
-                crate::ir::symbol::TlsModel::GeneralDynamic => 0,
-                crate::ir::symbol::TlsModel::LocalDynamic => 1,
-                crate::ir::symbol::TlsModel::InitialExec => 2,
-                crate::ir::symbol::TlsModel::LocalExec => 3,
-            },
-        );
+        writer::put_u8(out, t.wire_tag());
     }
     writer::put_u8(out, u8::from(s.unnamed_addr));
     writer::put_u8(out, u8::from(s.can_discard));
@@ -162,13 +154,13 @@ pub(crate) fn decode_symbol(c: &mut Cursor<'_>, strings: &[ImmStr]) -> Result<Sy
         false => None,
         true => {
             let at = c.offset();
-            Some(match c.read_u8()? {
-                0 => TlsModel::GeneralDynamic,
-                1 => TlsModel::LocalDynamic,
-                2 => TlsModel::InitialExec,
-                3 => TlsModel::LocalExec,
-                other => return err(at, format!("未知 TLS 模型 tag {other}")),
-            })
+            let tag = c.read_u8()?;
+            Some(
+                TlsModel::from_wire_tag(u64::from(tag)).ok_or_else(|| IrError::BinaryDecode {
+                    offset: at,
+                    msg: format!("未知 TLS 模型 tag {tag}"),
+                })?,
+            )
         }
     };
     Ok(SymbolInfo {
@@ -198,9 +190,18 @@ pub(crate) fn encode_globals(module: &Module, w: &mut Writer) {
         if let Some(init) = &g.init {
             writer::put_len_prefixed(&mut body, init);
         }
-        writer::put_option_tag(&mut body, g.init_expr_text.is_some());
-        if let Some(t) = &g.init_expr_text {
-            put_str(&mut body, w, t);
+        // 判别值和文本不可分离；解码后不能把链接期占位字节当成已求值字节。
+        match &g.init_expression {
+            None => writer::put_u8(&mut body, 0),
+            Some(GlobalInitExpression::Evaluated(t)) => {
+                writer::put_u8(&mut body, 1);
+                put_str(&mut body, w, t);
+            }
+            Some(GlobalInitExpression::LinkTime { text, relocations }) => {
+                writer::put_u8(&mut body, 2);
+                put_str(&mut body, w, text);
+                super::data_relocation::encode(&mut body, w, relocations);
+            }
         }
         encode_symbol(&mut body, w, &g.symbol);
         writer::put_u8(&mut body, u8::from(g.is_constant));
@@ -254,7 +255,7 @@ pub(crate) fn encode_globals(module: &Module, w: &mut Writer) {
                 ComdatKind::Any => 0,
                 ComdatKind::ExactMatch => 1,
                 ComdatKind::Largest => 2,
-                ComdatKind::NoDuplicates => 3,
+                ComdatKind::NoDeduplicate => 3,
                 ComdatKind::SameSize => 4,
             },
         );
@@ -281,9 +282,15 @@ pub(crate) fn decode_globals(
             true => Some(c.read_len_prefixed()?.to_vec()),
             false => None,
         };
-        g.init_expr_text = match read_bool(&mut c)? {
-            true => Some(read_str(&mut c, strings)?),
-            false => None,
+        let expr_at = c.offset();
+        g.init_expression = match c.read_u8()? {
+            0 => None,
+            1 => Some(GlobalInitExpression::Evaluated(read_str(&mut c, strings)?)),
+            2 => Some(GlobalInitExpression::LinkTime {
+                text: read_str(&mut c, strings)?,
+                relocations: super::data_relocation::decode(&mut c, strings)?,
+            }),
+            other => return err(expr_at, format!("未知全局初值表达式 tag {other}")),
         };
         g.symbol = decode_symbol(&mut c, strings)?;
         g.is_constant = read_bool(&mut c)?;
@@ -370,7 +377,7 @@ pub(crate) fn decode_globals(
             0 => ComdatKind::Any,
             1 => ComdatKind::ExactMatch,
             2 => ComdatKind::Largest,
-            3 => ComdatKind::NoDuplicates,
+            3 => ComdatKind::NoDeduplicate,
             4 => ComdatKind::SameSize,
             other => return err(at, format!("未知 comdat kind tag {other}")),
         };

@@ -1,4 +1,0 @@
-# 由 cargo-forge init 生成：forge backend 需 nightly rustc（见
-# crates/tools/forge-rustc README；版本与 backend 构建所用 nightly 对齐）。
-[toolchain]
-channel = "nightly"

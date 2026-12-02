@@ -29,6 +29,7 @@ pub mod corpus;
 pub mod encoding;
 pub mod exec;
 pub mod par;
+pub mod provenance;
 pub mod report;
 pub mod targets;
 

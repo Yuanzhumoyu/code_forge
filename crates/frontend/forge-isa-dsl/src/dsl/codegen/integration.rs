@@ -4,32 +4,19 @@
 //! 组件：MachineInst impl、TargetEncoder/Decoder/Disassembler/Assembler、
 //! TargetABI、TargetFrameLowering、TargetLowering、TargetMachine 组装。
 //!
-//! 关键语义（与 v11 一致）：
+//! 关键语义：
 //! - Inst 寄存器字段为类型化 `Reg` 枚举（类型化重构：不再裸 u32）：
-//!   lowering 构造时占位 `Reg::from_index(0, class)`，regalloc 经 `inst_ops`
-//!   分配后 `set_reg_field` 回填物理索引（`Reg::from_index` 重建枚举），
-//!   encode 读 `to_index()`。
+//!   符号模板从操作数准入集合选择占位，regalloc 经 inst_ops 分配后传完整 PReg，
+//!   set_reg_field 根据物理拓扑转换编码视图；encode 使用槽的编码表。
 //! - `uses()/defs()` 返回寄存器字段的物理索引（回填后即分配结果）；regalloc
 //!   的活区间由 pipeline 聚合的 `inst_ops` 驱动（见 pipeline/liverange.rs），
 //!   MachineInst::uses/defs 仅作辅助查询。
 //! - effect 标签（指令 `effect` 键）驱动 is_branch/is_call/is_ret/effects。
 //!
-//! ## x86 缺省语义（其他 ISA 应显式覆盖）
-//! 下列 ABI/集成键的缺省值 = x86 指令名/语义。x86 是参考实现，缺省合理；
-//! riscv/demo 等已在 TOML `[abi]` 显式声明自己的指令（如 `move_inst =
-//! "MV"`、`call_inst = "JAL"`、`ret_mov_inst = "MV"`）。缺省清单：
-//! - `[abi].move_inst` 缺省 `"MOV_RM8_R64"`（整数收参/返参移动）
-//! - `[abi].ret_mov_inst` 缺省 `"MOV_RM8_R64"`
-//! - `[abi].call_inst` 缺省 `"CALL_RIP_REL"`（rel32 函数符号调用）
-//! - 浮点参数/返回移动硬编码 `MOVSD`/`MOVSS`（f64/f32；缺失 → 浮点路径
-//!   降级 Unsupported）
-//! - 尾声跳转：变长 ISA 缺省 `JMP_REL32`（0xE9 rel32）；定宽缺省 JAL
-//!   （[emit].epilogue_label 覆盖）
-//! - 条件码表/前缀扫描缺省 = x86 集（`cond_default`/`default_prefix_scan`，
-//!   见 codegen/asm.rs 与 dsl/model.rs）
-//!
-//! 新增 ISA 时若这些指令不存在，调用/参数/尾声路径会按缺省名查找失败并
-//! 报错（或降级 Unsupported）——优先在 TOML 显式声明。
+//! 机器事实来自谱的 machine、roles、data_width 和操作数结构，调用位置来自
+//! 独立 ABI 计划。缺失能力必须报错，不能按已有 ISA 的指令名或字长猜测。
+//! 指令 requires 同时服务 VCode 与直接帧发射；生成代码从 CodeSink 读取请求
+//! 能力，纯 encode 则保持交叉编码用途。
 
 use crate::dsl::pred::CmpOp;
 
@@ -101,8 +88,8 @@ pub(crate) fn compile_pred_guard(pred: &Pred, model: &IsaModel) -> TokenStream {
 /// 单个属性在**使用点**的取值表达式（v18 S8d）。
 ///
 /// - 核心属性（[`crate::dsl::pred::PRED_ATTRS`]）→
-///   `__ac_get(&mut __ac, 槽, || __a_<名>(op, args, results, &*ctx))`：
-///   只有该谓词真的被求值时才算，且同一次 `lower_inst` 调用里复用（`__AC::done` 位图）；
+///   `__ac.<属性名>(&*ctx)`：
+///   只有该谓词真的被求值时才算，且同一次 `lower_inst` 调用里复用（`__AC::done` 状态表）；
 /// - `[pred.<名>]` 派生属性 → **生成期展开**成它自己的谓词表达式（解析期已保证
 ///   `expr` 只引用核心属性），得到 `Some(1/0)`——同样没有运行时名字查找；
 /// - 未知属性 → `None`（恒假，与 `pred::eval` 一致；名字写错由校验器报错）。
@@ -129,7 +116,7 @@ fn attr_expr(name: &str, model: &IsaModel) -> TokenStream {
 /// 1. **按需**：属性只在真的被谓词求值时才算——`when` 里用不到 `elem`/`iconst` 的 op
 ///    一次都不算；
 /// 2. **无字符串分派**：谓词名在生成期已解析成具体方法调用（见 [`compile_pred_guard`]）；
-/// 3. **仍只算一次**：`done` 位图保证同一次调用内重复引用不重算；
+/// 3. **仍只算一次**：`done` 状态表保证同一次调用内重复引用不重算；
 /// 4. `op`/`args`/`results` 借进 `__AC`（都是共享引用，**不借 `ctx`**，所以后面的
 ///    `&mut ctx`（临时寄存器分配）不受影响），调用点因此能写得很短。
 pub(crate) fn gen_lowering_attrs() -> Result<TokenStream, String> {
@@ -138,25 +125,24 @@ pub(crate) fn gen_lowering_attrs() -> Result<TokenStream, String> {
     let mut methods = Vec::with_capacity(n);
     for (i, name) in attrs.iter().enumerate() {
         let m = format_ident!("{name}");
-        let slot = i as u8;
+        let slot = i;
         let body = core_attr_body(name)?;
         methods.push(quote! {
             /// 谓词属性（v18 S8d）：按需算，本次调用内算过就复用。
             #[inline]
             fn #m(&mut self, ctx: &crate::prelude::LowerCtx) -> Option<i64> {
-                let bit = 1u16 << #slot;
-                if self.done & bit == 0 {
-                    self.v[#slot as usize] = { #body };
-                    self.done |= bit;
+                if !self.done[#slot] {
+                    self.v[#slot] = { #body };
+                    self.done[#slot] = true;
                 }
-                self.v[#slot as usize]
+                self.v[#slot]
             }
         });
     }
     Ok(quote! {
-        /// 谓词属性源（v18 S8d）：`done` 位图 + 取值表 + 三个上下文借用。
+        /// 状态表与唯一属性目录等长；属性增加不受宿主整数或固定位图容量限制。
         struct __AC<'__x> {
-            done: u16,
+            done: [bool; #n],
             v: [Option<i64>; #n],
             op: &'__x crate::prelude::Opcode,
             args: &'__x [crate::prelude::XReg],
@@ -170,10 +156,31 @@ pub(crate) fn gen_lowering_attrs() -> Result<TokenStream, String> {
                 args: &'__x [crate::prelude::XReg],
                 results: &'__x [crate::prelude::XReg],
             ) -> Self {
-                Self { done: 0, v: [None; #n], op, args, results }
+                Self { done: [false; #n], v: [None; #n], op, args, results }
             }
 
             #(#methods)*
+
+            /// 无规则与候选规则不适用共用一份快照；诊断必须保留对象格式及 TLS 模型。
+            fn missing_rule_attrs(&mut self, ctx: &crate::prelude::LowerCtx) -> String {
+                let mut attrs = format!(
+                    " rd={:?} rs1_width={:?} rs2_width={:?} rd_vec={:?} rs1_vec={:?} elem={:?} cond={:?} imm0={:?}",
+                    self.rd(ctx), self.rs1_width(ctx), self.rs2_width(ctx),
+                    self.rd_vec(ctx), self.rs1_vec(ctx), self.elem(ctx), self.cond(ctx), self.imm0(ctx),
+                );
+                attrs.push_str(&format!(" format={:?} relocation={:?}", ctx.object_format, ctx.relocation_model));
+                if let Some(address) = ctx.current_tls {
+                    attrs.push_str(&format!(" tls_model={}", address.model.name()));
+                }
+                attrs.push_str(&format!(
+                    " args={:?} descs={:?}",
+                    self.args.len(),
+                    self.args.iter()
+                        .map(|x| ctx.desc_of(x).map(|d| (d.ty, d.class)))
+                        .collect::<Vec<_>>()
+                ));
+                attrs
+            }
         }
     })
 }
@@ -184,6 +191,8 @@ pub(crate) fn gen_lowering_attrs() -> Result<TokenStream, String> {
 /// （不是静默生成一个恒假的属性）。
 fn core_attr_body(name: &str) -> Result<TokenStream, String> {
     Ok(match name {
+        "relocation" => quote! { Some(ctx.relocation_model as i64) },
+        "format" => quote! { Some(ctx.object_format.map_or(-1, |format| format as i64)) },
         "rd" => quote! {
             self.results.first().and_then(|x| ctx.desc_of(x)).map(|d| {
                 if ctx.type_store.as_ref().is_some_and(|s| s.is_vector(d.ty)) {
@@ -265,6 +274,37 @@ fn core_attr_body(name: &str) -> Result<TokenStream, String> {
         "imm0" => quote! {
             ctx.current_immediates.first().copied().map(|v| v as i64)
         },
+        "atomic_width" => quote! {
+            {
+                let value = match self.op {
+                    crate::prelude::Opcode::AtomicLoad => self.results.first(),
+                    crate::prelude::Opcode::AtomicStore => self.args.first(),
+                    crate::prelude::Opcode::AtomicRmw | crate::prelude::Opcode::Cmpxchg => self.args.get(1),
+                    _ => None,
+                };
+                value.and_then(|v| ctx.desc_of(v)).and_then(|d| {
+                    ctx.type_store.as_ref().and_then(|s| {
+                        // 浮点原子要先做位图合法化，不能仅因同宽就分配到整数指令。
+                        let bytes = s.size_bytes(d.ty);
+                        (s.is_ptr(d.ty) || (s.is_int(d.ty) && s.scalar_bits(d.ty) == Some(bytes * 8)))
+                            .then_some(bytes)
+                            .filter(|bytes| ctx.current_atomic.and_then(|a| a.align).is_some_and(|a| a >= *bytes))
+                            .map(|bytes| i64::from(bytes) * 8)
+                    })
+                })
+            }
+        },
+        "atomic_order" => quote! { ctx.current_atomic.map(|a| a.ordering as i64) },
+        "atomic_failure_order" => {
+            quote! { ctx.current_atomic.and_then(|a| a.failure).map(|o| o as i64) }
+        }
+        "atomic_acquire" => quote! { ctx.current_atomic.map(|a| i64::from(a.requires_acquire())) },
+        "atomic_release" => quote! { ctx.current_atomic.map(|a| i64::from(a.requires_release())) },
+        "atomic_seq_cst" => quote! { ctx.current_atomic.map(|a| i64::from(a.requires_seq_cst())) },
+        "atomic_scope" => quote! { ctx.current_atomic.map(|a| a.scope as i64) },
+        "tls_model" => {
+            quote! { ctx.current_tls.map(|address| i64::from(address.model.wire_tag())) }
+        }
         // `iconst` = 当前指令常量池解析出的**真值**（signed i64）。
         // 与 `imm0` 的区别：Iconst 的 immediate 是 `Immediate::Const(cid)`
         // （builder 统一 `insert_int` 入池），imm0 只是池索引（正数）——
@@ -360,7 +400,13 @@ pub fn gen_reg_enum_only(model: &IsaModel) -> Result<TokenStream, String> {
 
 /// 生成集成层组件（Reg 枚举 + MachineInst + Encoder + Decoder + Disasm +
 /// Assembler + ABI + FrameLowering + Lowering + TargetMachine）。
-pub fn gen_integration(infos: &[InstInfo], model: &IsaModel) -> Result<TokenStream, String> {
+pub fn gen_integration(
+    infos: &[InstInfo],
+    model: &IsaModel,
+    host_abi: Option<&str>,
+    default_abi_target: Option<&str>,
+    runtime_symbols: Option<&str>,
+) -> Result<TokenStream, String> {
     let reg_enum = super::machine::gen_reg_enum(model)?;
     let machine_inst = super::machine::gen_machine_inst(infos, model)?;
     let encoder = super::machine::gen_encoder(infos, model)?;
@@ -373,8 +419,14 @@ pub fn gen_integration(infos: &[InstInfo], model: &IsaModel) -> Result<TokenStre
     let isa_info = gen_isa_info(model, infos)?;
     let reg_info = gen_reg_info(model)?;
     // v21 W8：定宽 ISA 的重定位补丁器由谱面生成（变长 ISA 返回空 token）。
-    let (reloc_patcher, reloc_patcher_method) = super::machine::gen_reloc_patcher(infos, model)?;
-    let target_machine = gen_target_machine(model, reloc_patcher_method)?;
+    let (reloc_patcher, reloc_patcher_method) = super::relocation::generate(infos, model)?;
+    let target_machine = gen_target_machine(
+        model,
+        reloc_patcher_method,
+        host_abi,
+        default_abi_target,
+        runtime_symbols,
+    )?;
     let supported_ops = gen_supported_ops(model);
     Ok(quote! {
         // ── TargetMachine 集成层（迭代 5/6）──
@@ -401,8 +453,8 @@ pub fn gen_integration(infos: &[InstInfo], model: &IsaModel) -> Result<TokenStre
 /// P1-16：能力集单一事实源——`[[lower.<op>]].op` 唯一集（排序去重）。
 ///
 /// forge-tests 的 `Capabilities` 由此派生（不再手写同步）；TOML 新增
-/// lowering op 后矩阵用例自动转绿。Call/CallIndirect（ABI 专用生成路径）
-/// 与 GEP 等无 `[[lower.<op>]]` 条目的 op 由消费方补充声明。
+/// lowering op 后矩阵用例自动转绿；Call/CallIndirect 也从声明派生，
+/// ABI 包装不另建单指令角色能力表。
 fn gen_supported_ops(model: &IsaModel) -> TokenStream {
     let mut ops: Vec<&str> = model.lowering.iter().map(|l| l.op.as_str()).collect();
     ops.sort_unstable();
@@ -460,6 +512,22 @@ fn gen_isa_info(model: &IsaModel, infos: &[InstInfo]) -> Result<TokenStream, Str
     let mode = model.meta.mode;
     let vl = model.is_variable_length();
     let n_insts = infos.len();
+    // 混合字长的指令边界由最大公约数决定，不能取最短指令或指针大小。
+    // 例如 3/4 字节混合编码允许任意字节边界，2/4 字节则要求 2 字节对齐。
+    let code_alignment = if model.encoding.kind == EncodingKind::PrefixScan {
+        1
+    } else {
+        model
+            .encoding_width_bytes()
+            .into_iter()
+            .reduce(|mut a, mut b| {
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                a
+            })
+            .unwrap_or(1)
+    };
     // 能力集按 `[encoding].kind` 三态派生（v18 S4）：
     // - fixed：单字长 → fixed_inst_size = 字长、min = max = 字长；
     // - mixed：字长集 → variable_length = true、min/max = 最窄/最宽字长；
@@ -491,6 +559,7 @@ fn gen_isa_info(model: &IsaModel, infos: &[InstInfo]) -> Result<TokenStream, Str
             fn version(&self) -> &'static str { #version_str }
             fn address_size(&self) -> u8 { #mode }
             fn endianness(&self) -> forge_ir::Endianness { #endian }
+            fn code_alignment(&self) -> u32 { #code_alignment }
             fn capabilities(&self) -> crate::machine::isa_info::IsaCapabilities {
                 crate::machine::isa_info::IsaCapabilities {
                     variable_length: #vl,
@@ -563,7 +632,7 @@ fn gen_reg_info(model: &IsaModel) -> Result<TokenStream, String> {
     let frame_sp_name = model.machine_frame().map(|f| f.sp.clone());
     let frame_fp_name = model.machine_frame().and_then(|f| f.fp.clone());
     let frame_declared = model.machine_frame().is_some();
-    let (sp_expr, sp_idx) = resolve_frame_reg(
+    let (sp_expr, _) = resolve_frame_reg(
         gpr_main,
         &name_to_idx,
         frame_sp_name.as_ref(),
@@ -571,7 +640,7 @@ fn gen_reg_info(model: &IsaModel) -> Result<TokenStream, String> {
         "[machine.frame].sp",
         frame_declared,
     )?;
-    let (fp_expr, fp_idx) = resolve_frame_reg(
+    let (fp_expr, _) = resolve_frame_reg(
         gpr_main,
         &name_to_idx,
         frame_fp_name.as_ref(),
@@ -579,144 +648,106 @@ fn gen_reg_info(model: &IsaModel) -> Result<TokenStream, String> {
         "[machine.frame].fp",
         frame_declared,
     )?;
-    // callee_saved：**谱面不再声明**（v21 W9 删除 `[machine].callee_saved_gpr` /
-    // `callee_save_slots`）——"被调方必须保住哪些"来自约定数据（`AbiPlan`），
-    // 序言/尾声按 `AllocResult::callee_saved_to_save`（= plan 的整张表）循环。
-    // 生成物这两个查询因此只是空表/0（`callee_save_slots` 走 trait 缺省）。
-    // allocatable：全量 0..count（排除 SP/FP + scratch + [machine].fixed）。
-    // reserved：不可分配寄存器（riscv X0=zero 写入无效、X1=ra 被 prologue/
-    // call 占用、X3/X4=gp/tp）——不排除会分配出垃圾（实测 subw x0 结果丢失）。
-    // spill scratch（[machine].scratch = R10/R11）必须排除——emission 的 spill
-    // load/store 用 scratch 寄存器，若 regalloc 把活跃 XReg 分配到 scratch，
-    // spill 重写会覆盖其值（t+= 循环崩溃：i 地址在 R11 被 spill load 覆盖）。
-    // 6i 曾尝试排除但触发循环 spill 暴露 spill bug；6k/6m/6n 修复后
-    // 重新排除（scatch 全时保留给 spill 机制）。
-    // v20 A5-3：机器事实读 `[machine]`（唯一来源；`[abi]` 同名旧键已删除）。
-    let scratch_names: &[String] = model.machine_scratch();
-    let reserved_names: &[String] = model.machine_reserved();
-    let scratch_list = resolve_reg_list(&name_to_idx, scratch_names, "[machine].scratch")?;
-    let reserved_list = resolve_reg_list(&name_to_idx, reserved_names, "[machine].fixed")?;
-    let scratch_idx: std::collections::HashSet<u32> = scratch_list.iter().copied().collect();
-    let reserved_idx: std::collections::HashSet<u32> = reserved_list.iter().copied().collect();
-    // 分配池的上限 = `[reg.<主 GPR 组>].alloc_count`（缺省 = 组大小）。APX 的 EGPR
-    // （r16..r31）**能编码但不该分配**：本后端不假设跑它的 CPU 支持 APX、ABI 也不认
-    // 它们——分配器一用，JIT 产物在没有 APX 的机器上就是非法指令（实测
-    // STATUS_ILLEGAL_INSTRUCTION）。见 `RegGroup::alloc_count`。
-    let gp_alloc_max = model.gpr_alloc_count()?;
-    let gp_alloc: Vec<TokenStream> = (0..gp_alloc_max)
-        .filter(|&i| {
-            i != sp_idx && i != fp_idx && !scratch_idx.contains(&i) && !reserved_idx.contains(&i)
+    // 名称目录、可分配类、scratch 与固定用途使用同一模型投影。
+    // 编码能力不等于分配能力；scratch 在所有共享视图中都必须排除。
+    let inventory = crate::dsl::register_alloc::inventory(model)?;
+    let storage_entries: Vec<_> = crate::dsl::register_alloc::topology(model)?
+        .into_iter()
+        .map(|storage| {
+            let class = storage.class;
+            let slot = storage.slot;
+            let resource = storage.resource;
+            let start = storage.start;
+            let end = storage.end;
+            let [write_start, write_end] = storage.write;
+            quote! {
+                (forge_ir::PReg::new(#slot, #class), forge_ir::RegStorage::new(
+                    forge_ir::RegRegion::new(#resource, #start, #end),
+                    forge_ir::RegRegion::new(#resource, #write_start, #write_end)))
+            }
         })
-        .map(|i| quote! { #i })
         .collect();
-    let fp_alloc: Vec<TokenStream> = (0..fpr_count).map(|i| quote! { #i }).collect();
-    // scratch：从 [machine].scratch 解析物理索引（spill load/store 用）。
-    let scratch: Vec<TokenStream> = scratch_list.into_iter().map(|i| quote! { #i }).collect();
-    // ── 类表（ISA 数据，2026-09-13）──────────────────────────────────────
-    // 分配器的类表 = **本函数生成的表**（编译期不再编造"未声明的类"）。
-    // 规则：把"宿主可能请求的类"逐个映射到同族物理寄存器文件——
-    //   GPR：类型系统整数宽度 {1,2,4,8}（≤ 主 GPR 宽）∪ 已声明 GPR 组宽 ∪ 地址/值池
-    //   FPR：浮点值池宽 ∪ 已声明且 ≤ 该宽的 FPR 组
-    //   VEC：`[meta].vector_tiers` 档位（池 = 浮点文件；无浮点文件时用已声明 VEC 组）
-    // 未声明的族不产生任何类（1 字节寄存器 ISA 只有 GPR(1)；i16/i32/i64 由值池门
-    // 在编译期拒绝）。x86/riscv64/arm64/demo 的**被请求类**集合与本表完全一致
-    // （已用 FGE_DEBUG_GEN dump + jit 矩阵验证行为不变）。
-    // **>16B 的宽向量档位**（v23 M3）：谱申报的档位里超过 16 字节的那些——
-    // 与宿主上界相交后由 `TargetRegInfo::wide_vector_bytes` 对外声明。
+    let gp_alloc = inventory
+        .allocations
+        .iter()
+        .find(|a| a.class == gpr_main)
+        .map(|a| a.slots.clone())
+        .unwrap_or_default();
+    let fpr_main = model.main_fpr_class()?;
+    let fp_alloc = inventory
+        .allocations
+        .iter()
+        .find(|a| Some(a.class) == fpr_main)
+        .map(|a| a.slots.clone())
+        .unwrap_or_default();
+    let scratch: Vec<_> = inventory
+        .scratch
+        .iter()
+        .map(|&(class, index)| {
+            quote! { forge_ir::PReg::new(#index, #class) }
+        })
+        .collect();
+    let register_views: Vec<_> = inventory
+        .views
+        .iter()
+        .map(|view| {
+            let name = &view.name;
+            let aliases = &view.aliases;
+            let class = view.class;
+            let slot = view.slot;
+            let pinned = view.pinned;
+            let allocatable = view.allocatable;
+            quote! {
+                crate::machine::reg_info::RegisterView {
+                    name: #name, aliases: &[#(#aliases),*],
+                    physical: forge_ir::PReg::new(#slot, #class),
+                    pinned: #pinned, allocatable: #allocatable,
+                }
+            }
+        })
+        .collect();
+    let link_register = match inventory.link {
+        Some((class, slot)) => quote! { Some(forge_ir::PReg::new(#slot, #class)) },
+        None => quote! { None },
+    };
+    // 分配策略留在 register_alloc，生成器只发射投影结果。
+    // 宽向量执行上限仍由后端能力约束，目录可见性不会自动打开执行能力。
     let wide_tiers: Vec<u16> = model
         .vector_tiers()
         .into_iter()
         .filter(|t| *t > 16)
         .collect();
     let mut class_entries: Vec<TokenStream> = Vec::new();
-    {
-        let mut gpr_widths: Vec<u16> = model
-            .reg
-            .keys()
-            .filter_map(|rc| match rc {
-                // 类表 `width` 字段是**字节**（`RegisterClassInfo.width: u8`）。
-                RegClass::GPR(w) => Some(*w / 8),
-                _ => None,
-            })
-            .collect();
-        for w in [1u16, 2, 4, 8] {
-            if w <= gpr_main.bytes() {
-                gpr_widths.push(w);
+    for allocation in &inventory.allocations {
+        let class = allocation.class;
+        let name = class.to_string();
+        let width = class.bytes();
+        let count = allocation.count;
+        let allocatable = &allocation.slots;
+        class_entries.push(quote! {
+            crate::machine::isa_info::RegisterClassInfo {
+                name: #name, count: #count as u16, width: #width, prefix: "",
+                reg_class: #class, allocatable: vec![#(#allocatable),*],
             }
-        }
-        gpr_widths.push(model.addr_class()?.bytes());
-        gpr_widths.push(model.value_gpr_class()?.bytes());
-        gpr_widths.sort_unstable();
-        gpr_widths.dedup();
-        for w in gpr_widths {
-            let w_bits = w * 8;
-            let cls = RegClass::GPR(w_bits);
-            let gname = cls.to_string();
-            class_entries.push(quote! {
-                crate::machine::isa_info::RegisterClassInfo {
-                    name: #gname,
-                    count: #gpr_count as u16,
-                    width: #w,
-                    prefix: "",
-                    reg_class: forge_ir::RegClass::GPR(#w_bits),
-                    allocatable: vec![#(#gp_alloc),*],
-                }
-            });
-        }
-        if let Some(fpr_main) = model.main_fpr_class()? {
-            // **有效的**宿主浮点值池类（与 `machine.rs` 的 `__VALUE_FPR_CLASS`
-            // 同规则：`value_fpr_class()` 缺省 FPR(8)）。riscv 这类"只有 fpr4 组、
-            // 但浮点值类为 FPR(8)"的 ISA 必须把 FPR(8) 也登记进类表，否则浮点值
-            // vreg 的类不在分配器配置里 —— riscv 矩阵 fcmp 系列实测错值。
-            let value_fpr_eff = model.value_fpr_class()?.unwrap_or(RegClass::FPR(64));
-            let mut fpr_widths: Vec<u16> = vec![value_fpr_eff.bytes(), fpr_main.bytes()];
-            for rc in model.reg.keys() {
-                if let RegClass::FPR(w) = rc {
-                    fpr_widths.push(*w / 8);
-                }
-            }
-            fpr_widths.sort_unstable();
-            fpr_widths.dedup();
-            for w in fpr_widths {
-                let w_bits = w * 8;
-                let gname = RegClass::FPR(w_bits).to_string();
-                // 池 = 浮点寄存器文件的分配序（`0..num_fp_regs`）：同一物理文件
-                // 的不同宽度视图共用池（x86 FPR(8)/FPR(16)/FPR(32) 共享 XMM/ZMM
-                // 编号空间；riscv FPR(4)/FPR(8) 共享 fa 编号空间）。
-                class_entries.push(quote! {
-                    crate::machine::isa_info::RegisterClassInfo {
-                        name: #gname,
-                        count: #fpr_count as u16,
-                        width: #w,
-                        prefix: "",
-                        reg_class: forge_ir::RegClass::FPR(#w_bits),
-                        allocatable: vec![#(#fp_alloc),*],
-                    }
-                });
-            }
-            for t in model.vector_tiers() {
-                let t_bits = t * 8;
-                let cls = RegClass::VEC(t_bits);
-                let gname = cls.to_string();
-                class_entries.push(quote! {
-                    crate::machine::isa_info::RegisterClassInfo {
-                        name: #gname,
-                        count: #fpr_count as u16,
-                        width: #t,
-                        prefix: "",
-                        reg_class: forge_ir::RegClass::VEC(#t_bits),
-                        allocatable: vec![#(#fp_alloc),*],
-                    }
-                });
-            }
-        }
+        });
     }
+    let asm_register_classes = super::asm_registers::generate(model, &inventory)?;
     Ok(quote! {
         pub struct RegInfo;
 
         impl crate::machine::reg_info::TargetRegInfo for RegInfo {
             type Reg = Reg;
 
+            #asm_register_classes
+
+            fn register_views(&self) -> Vec<crate::machine::reg_info::RegisterView> {
+                vec![#(#register_views),*]
+            }
+            fn register_topology(&self) -> forge_ir::RegTopology {
+                forge_ir::RegTopology::new([#(#storage_entries),*])
+                    .expect("validated target register topology")
+            }
+            fn link_register(&self) -> Option<forge_ir::PReg> { #link_register }
             fn num_gp_regs(&self) -> u32 { #gpr_count }
             fn num_fp_regs(&self) -> u32 { #fpr_count }
             fn register_classes(
@@ -760,15 +791,20 @@ fn gen_reg_info(model: &IsaModel) -> Result<TokenStream, String> {
                     crate::cpu::host_wide_vector_limit(),
                 )
             }
-            fn class_for_type(&self, ty: forge_ir::TypeId) -> Option<forge_ir::RegClass> {
+            fn class_for_type(&self, ty: forge_ir::TypeId, types: &forge_ir::TypeStore) -> Option<forge_ir::RegClass> {
                 // ① `[types]` 显式映射（ISA 数据，优先）；② 通用值池规则。
                 for (t, rc) in __TYPE_MAP {
                     if t == ty {
                         return Some(rc);
                     }
                 }
+                // 地址类是目标事实；不能用 TypeId::PTR 的历史 64 位缺省猜测。
+                if types.is_ptr(ty) {
+                    return Some(__ADDR_CLASS);
+                }
                 crate::machine::reg_info::class_for_type_in_pool(
                     ty,
+                    types,
                     __VALUE_GPR_CLASS,
                     __VALUE_FPR_POOL,
                     &__VECTOR_TIERS,
@@ -789,13 +825,12 @@ fn gen_reg_info(model: &IsaModel) -> Result<TokenStream, String> {
             fn allocatable_fp_order(&self) -> Vec<u32> {
                 vec![#(#fp_alloc),*]
             }
-            fn scratch_regs(&self) -> Vec<u32> {
+            fn scratch_regs(&self) -> Vec<forge_ir::PReg> {
                 vec![#(#scratch),*]
             }
             fn callee_saved(&self) -> Vec<u32> {
                 Vec::new()
             }
-            fn frame_pointer_overhead(&self) -> u32 { __FP_OVERHEAD_BYTES as u32 }
         }
     })
 }
@@ -849,75 +884,47 @@ fn resolve_frame_reg(
     ))
 }
 
-/// 解析物理寄存器名列表 → 索引列表；任一名字不在主 GPR 组内 → `Err`
-/// （历史实现 `filter_map` 静默丢弃未知名字 ⇒ regalloc 会分配被占用寄存器）。
-fn resolve_reg_list(
-    name_to_idx: &std::collections::HashMap<String, u32>,
-    names: &[String],
-    key: &str,
-) -> Result<Vec<u32>, String> {
-    let mut out = Vec::with_capacity(names.len());
-    for n in names {
-        match name_to_idx.get(n.as_str()) {
-            Some(&i) => out.push(i),
-            None => {
-                return Err(format!(
-                    "{key}: 物理寄存器名 \"{n}\" 不在主 GPR 组内（生成期 fail-closed）"
-                ));
-            }
-        }
-    }
-    Ok(out)
-}
-
 // ─────────────────────── TargetMachine ───────────────────────
 
 fn gen_target_machine(
     model: &IsaModel,
     reloc_patcher_method: TokenStream,
+    host_abi: Option<&str>,
+    default_abi_target: Option<&str>,
+    runtime_symbols: Option<&str>,
 ) -> Result<TokenStream, String> {
-    let isa_name_str = &model.meta.name;
-    // 能力表（v20 A3/V8）：**两个来源**——① `[inst.<名>].roles` 里那些
-    // 操作数结构说不出来的语义（调用/返回/跳转/帧/栈参数/保存恢复）；
-    // ② **搬运族派生**（`data_width` + 操作数结构 → 方向/寄存器族/宽度，
-    // 与 `forge-isa abi check` 的静态视图同源，都走 `moves::MoveTable`）。
-    // 无宽度语义的能力按地址宽折算。
-    let default_bits: u16 = model.addr_class().map(|c| c.bits()).unwrap_or(64);
-    let mut caps: Vec<(&'static str, u16)> = Vec::new();
-    let mut push_cap =
-        |name: &'static str, bits: u16| match caps.iter_mut().find(|(n, _)| *n == name) {
-            Some(e) => {
-                e.1 = e.1.max(bits);
-            }
-            None => caps.push((name, bits)),
-        };
-    for inst in &model.instructions {
-        for decl in &inst.roles {
-            if let Some(cap) = crate::abi_view::role_capability(decl.role()) {
-                push_cap(cap, default_bits);
+    let default_target_method = default_abi_target.map(|_| {
+        quote! {
+            fn default_abi_target(&self) -> Option<forge_ir::TargetTriple> {
+                __forge_default_abi_target_factory()
             }
         }
-    }
-    let infos = super::collect_inst_infos(model)?;
-    for (cap, bits, _insts) in super::moves::MoveTable::collect(&infos)?.capabilities() {
-        push_cap(cap, bits);
-    }
-    caps.sort_unstable_by_key(|(n, _)| *n);
-    // 生成 `match role { "gpr_mov" => Some(64), …, _ => None }`——**直接给出分支**，
-    // 不在生成物里留名字表 + 线性查找（查表只发生在编译期，运行期一次比较搞定）。
-    let cap_arms: Vec<TokenStream> = caps
-        .iter()
-        .map(|(name, bits)| quote! { #name => Some(#bits), })
-        .collect();
+    });
+    let runtime_symbols_method = runtime_symbols.map(|_| quote! {
+        fn runtime_symbols(&self) -> Option<std::sync::Arc<crate::machine::runtime_symbols::RuntimeSymbols>> {
+            __forge_runtime_symbols_factory()
+        }
+    });
+    let host_abi_method = match host_abi {
+        Some(_) => {
+            // 用户路径必须保留原样，不能参与下面的 crate → runtime 根路径改写。
+            // 在 expand_loaded 完成公共路径重写后注入实际工厂调用。
+            quote! {
+                fn host_abi(&self) -> Option<std::sync::Arc<crate::machine::host::HostAbi>> {
+                    __forge_host_abi_factory()
+                }
+            }
+        }
+        None => TokenStream::new(),
+    };
+    // 指令能力由具体搬运、帧与 lowering 入口按操作数验证，不生成按类别取
+    // 最大宽度的第二份目录；控制流角色也没有可用地址宽度代替的“搬运位宽”。
     // 目标机原生整数位宽（v27 M5 · 任意位宽整数的"最近位宽补位"依据）。
-    // 缺省 = 8/16/32/64（绝大多数 ISA）；谱里 `[machine] int_widths = [...]` 可覆盖。
+    // 空集合保留“未声明计算能力”，不能将汇编谱或窄目标默认为 64 位机器。
     let machine_sec = model.machine.as_ref();
-    let mut int_widths: Vec<u16> = machine_sec
+    let int_widths: Vec<u16> = machine_sec
         .map(|m| m.int_widths.clone())
         .unwrap_or_default();
-    if int_widths.is_empty() {
-        int_widths = vec![8, 16, 32, 64];
-    }
     let int_widths_vals: Vec<proc_macro2::TokenStream> =
         int_widths.iter().map(|w| quote! { #w }).collect();
     let multiword_carry = machine_sec.map(|m| m.multiword_carry).unwrap_or(false);
@@ -970,17 +977,12 @@ fn gen_target_machine(
             fn decoder(&self) -> Option<&std::sync::Arc<dyn crate::machine::decoder::TargetDecoder<Inst = Self::Inst>>> { Some(&self.decoder) }
 
             #reloc_patcher_method
-
-            /// ISA 申报的能力（谱里 `roles` 声明折算；与 `forge-isa abi check` 同源）。
-            fn role_bits(&self, role: &str) -> Option<u16> {
-                match role {
-                    #(#cap_arms)*
-                    _ => None,
-                }
-            }
+            #host_abi_method
+            #default_target_method
+            #runtime_symbols_method
 
             /// 目标机原生支持的整数位宽（升序）——legalize 的"最近位宽补位"依据。
-            /// 来源：`[machine] int_widths`；缺省 `[8, 16, 32, 64]`。
+            /// 来源：`[machine] int_widths`；未声明时为空，编译请求明确拒绝。
             fn int_widths(&self) -> &[u16] {
                 &[#(#int_widths_vals),*]
             }
@@ -991,17 +993,6 @@ fn gen_target_machine(
             }
         }
 
-        forge_isa_runtime::impl_erased_target_machine!(TargetMachine);
-
-        /// 注册该 ISA 后端到全局 Registry。
-        pub fn ensure_registered() {
-            static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-            INIT.get_or_init(|| {
-                if !crate::Registry::global().contains(#isa_name_str) {
-                    crate::Registry::global().register_backend(TargetMachine::new_arc());
-                }
-            });
-        }
     })
 }
 
@@ -1035,13 +1026,13 @@ pub(crate) fn parse_mem_template(
     };
     let disp: TokenStream = match disp_part {
         Some(d) => {
-            if let Some(e) = sym(&d) {
+            // 位移字面量属于 MemRef 的有符号坐标；不能经通用占位符生成 u32。
+            if let Ok(v) = d.parse::<i64>() {
+                quote! { #v }
+            } else if let Some(e) = sym(&d) {
                 e
             } else {
-                let v: i64 = d
-                    .parse()
-                    .map_err(|_| format!("{ctx}: mem disp '{d}' 无法解析"))?;
-                quote! { #v }
+                return Err(format!("{ctx}: mem disp '{d}' 无法解析"));
             }
         }
         None => quote! { 0i64 },
@@ -1056,10 +1047,12 @@ pub(crate) fn collect_phys_clobbers(
     infos: &[InstInfo],
     model: &IsaModel,
 ) -> Result<Vec<TokenStream>, String> {
-    // 主 GPR 组名 → 物理索引（元数据派生，缺组即 Err）。
-    let main = model.main_gpr_class()?;
-    let main_toks = quote! { #main };
-    let name_to_idx = model.name_to_idx(main)?;
+    let mut registers = std::collections::BTreeMap::new();
+    for &class in model.reg.keys() {
+        for (name, index) in model.name_to_idx(class)? {
+            registers.insert(name, (class, index));
+        }
+    }
     let mut out: Vec<TokenStream> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for t in insts {
@@ -1072,14 +1065,44 @@ pub(crate) fn collect_phys_clobbers(
             //（如 `[sp + N]` 的 `sp`、`lock`、`byte`）——自由模板无法逐 token
             // 判类，故名称正确性由 `validate_widths` 在**结构化字段**上把关
             //（[abi] 的 sp/fp/scratch/reserved/callee_saved/ret_regs/…），
-            // 不在这里猜。类 = 主 GPR 类（元数据派生）。
-            if let Some(&idx) = name_to_idx.get(part)
+            // 不在这里猜。类和编号来自同一份寄存器声明。
+            if let Some(&(class, idx)) = registers.get(part)
                 && seen.insert(part.to_uppercase())
             {
-                out.push(quote! { (#idx, #main_toks) });
+                out.push(quote! { forge_ir::RegClobber::all(#idx, #class) });
             }
         }
     }
     let _ = infos;
     Ok(out)
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+
+    #[test]
+    fn generated_code_alignment_follows_encoding_not_address_size() {
+        let mut model = crate::dsl::parse(include_str!(
+            "../../../../../backend/forge-codegen/tests/isa/demo_mixed16_32.toml"
+        ))
+        .unwrap();
+        for pointer_bits in [8, 16, 32, 64, 128] {
+            model.meta.mode = pointer_bits;
+            for (kind, widths, fixed, expected) in [
+                (EncodingKind::Mixed, vec![16, 32], None, 2u32),
+                (EncodingKind::Mixed, vec![24, 32], None, 1),
+                (EncodingKind::Fixed, vec![], Some(24), 3),
+                (EncodingKind::Fixed, vec![], Some(100), 13),
+                (EncodingKind::PrefixScan, vec![], None, 1),
+            ] {
+                model.encoding.kind = kind;
+                model.encoding.widths = widths;
+                model.encoding.bits = fixed;
+                let code = gen_isa_info(&model, &[]).unwrap().to_string();
+                let expected = quote! { fn code_alignment(&self) -> u32 { #expected } }.to_string();
+                assert!(code.contains(&expected), "{pointer_bits}: {code}");
+            }
+        }
+    }
 }

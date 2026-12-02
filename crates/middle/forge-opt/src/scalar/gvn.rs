@@ -8,12 +8,15 @@
 //!
 //! - **全局 CSE**: 跨基本块消除冗余计算（支配树作用域栈）
 //! - **常量折叠**: GVN 过程中自动简化纯常量操作
-//! - **Memory Load GVN**: 相同地址的 load 在无中间 store/kill 时被消除
+//! - **Memory Load GVN**: 精确范围、类型和端序一致，且无可能别名写入或排序屏障时复用
 //! - **交换律**: 自动规范化交换律操作的参数顺序
+//!
+//! 内存值的可用性比纯表达式更严格：支配树祖先不代表所有 CFG 路径上内存未改变。
+//! 汇合块和循环头清空继承的 load 候选，仅沿无歧义路径传播；未知地址保守失效。
 //!
 //! # 示例
 //!
-//! ```ignore
+//! ```text
 //! // Before GVN:
 //! entry:  v2 = iadd v0, v1     // a+b
 //!         branch cond, then, else
@@ -83,7 +86,7 @@ pub fn global_value_numbering(func: &mut Function) -> Result<PassResult, IrError
     // Scope stack: top of stack is current block's scope
     let mut scopes: Vec<HashMap<ExprKey, Value>> = vec![];
     // Constant map: Value → (Big value, TypeId)
-    let mut const_map: SecondaryMap<Value, (Big, TypeId)> = SecondaryMap::new();
+    let mut const_map: SecondaryMap<Value, ConstValue> = SecondaryMap::new();
 
     // DFS from entry block
     let entry_id = func.entry();
@@ -114,36 +117,19 @@ pub fn global_value_numbering(func: &mut Function) -> Result<PassResult, IrError
     Ok(result)
 }
 
-/// Attempt constant folding for an instruction. If all operands are known constants, evaluate.
-/// Returns `Some((big_value, ty))` if fold succeeded.
+/// 常量求值使用实际 SSA 结果类型；转换和比较的输出类型可能不同于输入。
 fn try_const_fold(
     opcode: &Opcode,
     mapped_operands: &[Value],
     immediates: &[Immediate],
-    const_map: &SecondaryMap<Value, (Big, TypeId)>,
-) -> Option<(Big, TypeId)> {
-    // 第三十五轮:统一走 const_fold::fold_opcode 权威实现(sccp.rs:277 先例;
-    // 原 9 个 opcode 手写求值与 fold_opcode 逐行等价,truncate_to_type/
-    // bit_mask 双份 helper 消除)。除零:fold_opcode 返回 Err——统一为 None
-    // 保守跳过(与 gvn 原行为一致)。
+    ty: TypeId,
+    const_map: &SecondaryMap<Value, ConstValue>,
+) -> Option<ConstValue> {
     let const_ops: smallvec::SmallVec<[ConstValue; 4]> = mapped_operands
         .iter()
-        .map(|v| {
-            let (big, ty) = const_map.get(*v)?;
-            Some(ConstValue::Int(big.clone(), *ty))
-        })
-        .collect::<Option<smallvec::SmallVec<[ConstValue; 4]>>>()?;
-    let ty = const_ops.first().map(|c| match c {
-        ConstValue::Int(_, t) => *t,
-        ConstValue::Float(_, t) => *t,
-        ConstValue::Bool(_) => TypeId::I16,
-    })?;
-    let folded = super::const_fold::fold_opcode(opcode, &const_ops, immediates, ty).ok()??;
-    match folded {
-        ConstValue::Int(v, t) => Some((v, t)),
-        ConstValue::Float(v, t) => Some((v, t)),
-        ConstValue::Bool(_) => None,
-    }
+        .map(|v| const_map.get(*v).cloned())
+        .collect::<Option<_>>()?;
+    super::const_fold::fold_opcode(opcode, &const_ops, immediates, ty).ok()?
 }
 
 /// Look up an expression key across all scopes (top-down).
@@ -164,92 +150,76 @@ fn gvn_dfs(
     dom_children: &SecondaryMap<Block, Vec<Block>>,
     scopes: &mut Vec<HashMap<ExprKey, Value>>,
     replacements: &mut SecondaryMap<Value, Value>,
-    const_map: &mut SecondaryMap<Value, (Big, TypeId)>,
+    const_map: &mut SecondaryMap<Value, ConstValue>,
     to_kill: &mut Vec<Inst>,
     result: &mut PassResult,
     alias: &AliasAnalysis,
 ) {
+    // 支配关系不代表所有入边都没有写入。仅沿单一前驱的支配边继承 load，
+    // 汇合点及循环头必须重新建立内存可用表达式。
+    // 失效作用于整个祖先栈且退出子树后不恢复：这会牺牲兄弟分支的部分复用机会，
+    // 但不会把仅在一条 CFG 路径上有效的内存值错误传播到另一条路径。
+    let predecessors = func.predecessors();
+    let preds = predecessors.get(block_id).map(Vec::as_slice).unwrap_or(&[]);
+    if preds.len() != 1 || func.dominator_tree().idom(block_id) != preds.first().copied() {
+        for scope in scopes.iter_mut() {
+            scope.retain(|key, _| !super::cse::is_load_op(&key.opcode));
+        }
+    }
     // 1. Enter block: push new scope
     scopes.push(HashMap::new());
 
     // 2. Process all instructions in this block
     // inst_ids 需复制一份：循环内要调用借用**整个 DFG** 的方法
     // （`value_data`/`set_value_type`），不能再借用 `blocks` 字段
-    let inst_ids: Vec<Inst> = func.dfg.block(block_id).inst_order.clone();
+    let mut inst_ids: Vec<Inst> = func.dfg.block(block_id).inst_order.clone();
+    // 终结符不在 inst_order 中。AsmBr/Invoke 的内存效果必须在进入后继前使 load 失效。
+    inst_ids.extend(func.dfg.block_terminator(block_id));
 
     for inst_id in &inst_ids {
         // P1-5：只读快照（kill 分支做别名查询时不得持有 dfg.insts 的 &mut）
-        let (snap_opcode, snap_result) = {
+        let (effects, access, snap_result) = {
             let inst = &func.dfg.inst_data(*inst_id);
-            (inst.opcode, inst.results.first().copied())
+            (
+                MemoryEffects::of(inst),
+                alias.access(func, inst),
+                inst.results.first().copied(),
+            )
         };
-        let inst_result = match snap_result {
-            Some(v) => v,
-            None => {
-                // 无结果指令：内存写 kill load 表达式。
-                // P0-4：kill 集合覆盖全部 may-write（Fstore/Call/CallIndirect/
-                // AtomicRmw/Cmpxchg），不只 Store。
-                // P1-5：store/原子按别名精化（只 kill may-alias load）；
-                // 调用可能写任意内存 → kill 全部 load。
-                if matches!(snap_opcode, Opcode::Call | Opcode::CallIndirect) {
-                    for scope in scopes.iter_mut() {
-                        scope.retain(|key, _| !super::cse::is_load_op(&key.opcode));
+        // 内存效果独立于返回值数量；有返回值的 call/RMW 也必须使 load 失效。
+        if effects.ordered || effects.writes {
+            for scope in scopes.iter_mut() {
+                scope.retain(|key, _| {
+                    if effects.ordered {
+                        !super::cse::is_load_op(&key.opcode)
+                    } else {
+                        !super::cse::killed_by_write(key, access.map(|a| a.region), alias, func)
                     }
-                } else if matches!(
-                    snap_opcode,
-                    Opcode::Store | Opcode::Fstore | Opcode::AtomicRmw | Opcode::Cmpxchg
-                ) {
-                    let wloc = alias.location_of_access(func, func.dfg.inst_data(*inst_id));
-                    for scope in scopes.iter_mut() {
-                        scope.retain(|key, _| !super::cse::killed_by_write(key, wloc, alias, func));
-                    }
-                }
-                continue;
+                });
             }
+            continue;
+        }
+        let Some(inst_result) = snap_result else {
+            continue;
         };
 
         // 先读类型：`value_data` 借用整个 DFG，需在取 `&mut insts[..]` 之前算完
         let ty = func.dfg.value_data(inst_result).ty;
         let inst = func.dfg.inst_mut(*inst_id);
 
-        // Handle Iconst / Fconst: record in constant map
-        match &inst.opcode {
-            Opcode::Iconst => {
-                if let Some(cid) = inst.immediates.first().and_then(|i| i.as_const())
-                    && let Some(big) = func.constants.as_big(cid)
-                {
-                    const_map.insert(inst_result, (big, ty));
-                }
-                continue;
+        // 共享读取器按浮点类型解码 Bits；NaN 留给原运算处理。
+        if matches!(inst.opcode, Opcode::Iconst | Opcode::Fconst) {
+            if let Some(cid) = inst.immediates.first().and_then(|i| i.as_const())
+                && let Some(value) = ConstValue::decode(&func.constants, cid, inst.opcode, ty)
+            {
+                const_map.insert(inst_result, value);
             }
-            Opcode::Fconst => {
-                if let Some(cid) = inst.immediates.first().and_then(|i| i.as_const())
-                    && let Some(big) = func.constants.as_big(cid)
-                {
-                    const_map.insert(inst_result, (big, ty));
-                }
-                continue;
-            }
-            _ => {}
+            continue;
         }
 
         // P0-6：多结果指令（overflow 系）不进消重表——只映射 results[0]，
         // results[1]（flag）会悬空指向被 kill 的指令。
         if inst.results.len() > 1 {
-            continue;
-        }
-
-        // P0-3：volatile load 不参与 GVN（可观察语义）。
-        if super::cse::is_load_op(&inst.opcode)
-            && inst
-                .mem_flags
-                .contains(forge_ir::ir::mem_flags::MemFlags::VOLATILE)
-        {
-            continue;
-        }
-
-        // Skip non-GVN-able instructions（P1-5：load 在 kill 精化下可消重）
-        if !super::cse::is_cse_candidate(&inst.opcode) && !super::cse::is_load_op(&inst.opcode) {
             continue;
         }
 
@@ -260,25 +230,40 @@ fn gvn_dfs(
             .map(|v| replacements.get(*v).copied().unwrap_or(*v))
             .collect();
 
-        // === Constant folding ===
+        // 常量的传播、写回和求值保持同一类型契约，并同步清除旧操作数的使用记录。
         if !super::cse::is_load_op(&inst.opcode)
-            && let Some((folded_val, folded_ty)) =
-                try_const_fold(&inst.opcode, &mapped_operands, &inst.immediates, const_map)
+            && let Some(folded) = try_const_fold(
+                &inst.opcode,
+                &mapped_operands,
+                &inst.immediates,
+                ty,
+                const_map,
+            )
+            && let Some((opcode, cid)) = folded.encode(&mut func.constants)
         {
-            // Replace current instruction with a constant
-            let cid = func.constants.intern_big(folded_val.clone());
-            inst.opcode = Opcode::Iconst;
+            func.use_lists.remove_inst(*inst_id);
+            let inst = func.dfg.inst_mut(*inst_id);
+            inst.opcode = opcode;
             inst.operands.clear();
-            inst.immediates.clear();
-            inst.immediates.push(Immediate::Const(cid));
-            func.dfg.set_value_type(inst_result, folded_ty);
-            const_map.insert(inst_result, (folded_val, folded_ty));
+            inst.immediates = smallvec::smallvec![Immediate::Const(cid)];
+            const_map.insert(inst_result, folded);
             result.instructions_removed += 1;
             result.changed = true;
             continue;
         }
 
-        let key = super::cse::expr_key(&inst.opcode, &mapped_operands, &inst.immediates, ty);
+        // 能否求值与能否消重是两个问题。求值器只处理有定义的常量操作，
+        // 其余指令仍由 CSE 候选表决定是否进入表达式表。
+        if !super::cse::is_cse_candidate(&inst.opcode) && !super::cse::is_load_op(&inst.opcode) {
+            continue;
+        }
+        let key = super::cse::expr_key(
+            &inst.opcode,
+            &mapped_operands,
+            &inst.immediates,
+            ty,
+            inst.mem_flags,
+        );
 
         // === Memory Load GVN ===（P1-5：Load/Fload——kill 精化后真正生效；
         // 跨块复用前提：地址为同一 SSA 值且支配，且无中间 may-alias 写）

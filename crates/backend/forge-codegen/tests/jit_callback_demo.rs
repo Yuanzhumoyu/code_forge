@@ -1,3 +1,4 @@
+#![cfg(feature = "jit")]
 //! v32 M3：JIT 函数通过**函数指针参数**回调宿主函数。
 use forge_codegen::jit::JitLoader;
 use forge_codegen::x86;
@@ -27,6 +28,7 @@ fn jit_calls_host_callback() {
     let f = jit
         .bind::<extern "C" fn(Cb, i64) -> i64>("apply")
         .expect("bind");
-    assert_eq!(f.call(double as Cb, 21), 42);
+    // SAFETY: double 是匹配签名的静态函数，callee 只用传入整数调用该函数。
+    assert_eq!(unsafe { f.call(double as Cb, 21) }, 42);
     println!("jit_callback(double, 21)=42");
 }

@@ -18,7 +18,7 @@ use crate::error::IrError;
 
 use crate::analysis::debug_info::SourceLocation;
 use crate::entity::*;
-use crate::ir::function::Function;
+use crate::ir::function::{Function, ParamAttributes};
 use crate::ir::immediate::Immediate;
 use crate::ir::inst_flags::InstFlags;
 use crate::ir::mem_flags::MemFlags;
@@ -30,7 +30,7 @@ use smallvec::SmallVec;
 // === 指令构建宏（IRBuilder 方法样板）===
 // 二元/一元运算的类型断言 + upcast + emit1 高度重复，用宏生成：
 // - `int_binop!`     整数二元（结果 = upcast）
-// - `int_binop_ub!`  整数二元（带 MAY_UB：div/rem/sat）
+// - `int_binop_ub!`  整数二元（带 MAY_UB：sat）
 // - `float_binop!`   浮点二元（结果 = upcast）
 // - `unop_int!` / `unop_float!`  一元
 // - `overflow_binop!`  溢出二元（返回 (value, overflow_i1)）
@@ -133,6 +133,7 @@ pub struct FunctionBuilder {
     block_open: bool,
     /// Current source location — applied to all instructions emitted until changed.
     current_loc: Option<SourceLocation>,
+    instruction_trace: bool,
 }
 
 impl FunctionBuilder {
@@ -147,12 +148,25 @@ impl FunctionBuilder {
             cur_block: Block(0),
             block_open: false,
             current_loc: None,
+            instruction_trace: false,
         }
+    }
+
+    /// 开启或关闭本构建器的逐指令追踪；默认关闭，不读取进程环境。
+    pub fn with_instruction_trace(mut self, enabled: bool) -> Self {
+        self.instruction_trace = enabled;
+        self
     }
 
     /// 取只读类型上下文（查或建类型用），不改变构建器状态。
     pub fn type_ctx(&self) -> &TypeContext {
         &self.ctx
+    }
+
+    /// 声明函数参数属性，索引与签名参数一致；应在创建入口前设置。
+    /// sret 描述输出地址的 ABI 身份，不能通过参数名字或普通指针类型推断。
+    pub fn set_param_attrs(&mut self, attrs: Vec<ParamAttributes>) {
+        self.func.param_attrs = attrs;
     }
 
     /// 设置目标的 IR 数据布局（指针宽度/端序/对齐）。
@@ -193,6 +207,11 @@ impl FunctionBuilder {
     /// `func.dfg`（P3.1：`func` 字段已收为 `pub(crate)`）。
     pub fn value_type(&self, value: Value) -> Option<TypeId> {
         self.func.dfg.value_type(value)
+    }
+
+    /// 构建期间查询稳定的定义身份，供源位置/调试对象登记使用。
+    pub fn value_def(&self, value: Value) -> Option<crate::ValueDef> {
+        self.func.dfg.value_def(value).copied()
     }
 
     // --- 块管理 ---
@@ -326,10 +345,9 @@ impl FunctionBuilder {
 // 指令方法（单层 FunctionBuilder —— 原 IRBuilder 方法体并入）
 // ============================================================
 impl FunctionBuilder {
-    /// 创建带参数类型的基本块（无参数名）。
+    /// 创建带参数类型的基本块（无参数名），并切换到该块。
     pub fn create_block_with_tys(&mut self, param_tys: &[TypeId]) -> (Block, Vec<Value>) {
-        let (block, param_values) = self.func.dfg.make_block_with_params(param_tys);
-        self.func.layout.push(block);
+        let (block, param_values) = self.func.append_block(param_tys);
         if self.func.entry_block.is_none() {
             self.func.entry_block = Some(block);
         }
@@ -339,8 +357,7 @@ impl FunctionBuilder {
     }
     /// 建一个游离块，不切换当前块。
     pub fn create_block(&mut self) -> Block {
-        let block = self.func.dfg.make_block();
-        self.func.layout.push(block);
+        let (block, _) = self.func.append_block(&[]);
         if self.func.entry_block.is_none() {
             self.func.entry_block = Some(block);
         }
@@ -353,7 +370,7 @@ impl FunctionBuilder {
         self.switch_to_block(id);
         id
     }
-    /// 建带参数值的块，不切换当前块。
+    /// 建带参数值的块，并切换到该块；非空参数名会绑定到对应值。
     pub fn create_block_with_params(&mut self, params: &[(TypeId, &str)]) -> (Block, Vec<Value>) {
         let param_tys: Vec<TypeId> = params.iter().map(|(t, _)| *t).collect();
         let (block, values) = self.create_block_with_tys(&param_tys);
@@ -406,10 +423,32 @@ impl FunctionBuilder {
         flags: InstFlags,
         mem_flags: MemFlags,
     ) -> SmallVec<[Value; 2]> {
-        // 每指令查询环境变量是热路径浪费（Windows 上每次都是真实环境块扫描）——
-        // 用 OnceLock 缓存一次查询结果。
-        static TRACE_IR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *TRACE_IR.get_or_init(|| std::env::var_os("FORGE_TRACE_IR").is_some()) {
+        self.emit_with_meta(
+            opcode,
+            operands,
+            immediates,
+            result_tys,
+            flags,
+            mem_flags,
+            &[],
+            None,
+        )
+    }
+
+    /// 内存语义与参数属性在建指令时一起写入，void 调用也无需靠返回值寻找指令补属性。
+    #[allow(clippy::too_many_arguments)]
+    fn emit_with_meta(
+        &mut self,
+        opcode: Opcode,
+        operands: Vec<Value>,
+        immediates: Vec<Immediate>,
+        result_tys: &[TypeId],
+        flags: InstFlags,
+        mem_flags: MemFlags,
+        param_attrs: &[ParamAttributes],
+        call: Option<crate::CallSite>,
+    ) -> SmallVec<[Value; 2]> {
+        if self.instruction_trace {
             eprintln!("[ir] {:?} ops={:?} imms={:?}", opcode, operands, immediates);
         }
         assert!(self.block_open);
@@ -428,10 +467,14 @@ impl FunctionBuilder {
             SmallVec::new(),
             self.current_loc.clone(),
         );
+        self.func.dfg.inst_mut(inst).param_attrs = SmallVec::from_iter(param_attrs.iter().cloned());
+        if let Some(call) = call {
+            self.func.dfg.inst_mut(inst).call = Some(Box::new(call));
+        }
         self.func.use_lists.record_inst(inst, &operands);
         SmallVec::from_iter(self.func.dfg.inst_results(inst).iter().copied())
     }
-    /// 发射一条指令的唯一底层入口（其余方法都走它）：校验类型后建值并返回。
+    /// 单结果指令的底层构造入口；显式类型由调用方提供，完整校验由 Verifier 执行。
     pub fn emit1(
         &mut self,
         opcode: Opcode,
@@ -443,15 +486,7 @@ impl FunctionBuilder {
         self.emit(opcode, operands, immediates, &[result_ty], flags)[0]
     }
 
-    /// debug-only：按 `ops.toml` 声明的 `type_rule` 检查指令形状
-    /// （与 `Verifier` 共用 `type_rules::check_shape`，不是第二份实现）。
-    ///
-    /// **当前未在 `emit` 里调用**——实证冲突（2026-09-14）：builder 刻意允许
-    /// "混合宽度操作数 + 结果类型 upcast"（`iadd(i8, i64) → i64`，见
-    /// `tests::test_int_binary_upcast_result_ty` 等 5 个测试），而 verifier 的
-    /// `BinopSame` 规则要求两个操作数同类型。二者职责不同：builder 是宽松构造层
-    /// （类别维度由各方法的 `assert!(t.is_int())` 把关，比 verifier 更严），
-    /// verifier 是严格校验层。保留本函数作为**可选工具**，不在发射路径上强制。
+    /// 查询已构造值的类型；缺失表示 builder 调用方使用了无效值。
     fn type_of(&self, v: Value) -> TypeId {
         self.func
             .dfg
@@ -493,10 +528,11 @@ impl FunctionBuilder {
         self.emit1(Opcode::Isub, vec![a, b], vec![], t, InstFlags::NONE)
     }
     int_binop!(imul, Imul);
-    int_binop_ub!(udiv, Udiv);
-    int_binop_ub!(sdiv, Sdiv);
-    int_binop_ub!(urem, Urem);
-    int_binop_ub!(srem, Srem);
+    // 除零及 MIN/-1 都有确定结果，构建器不得重新附加 MAY_UB。
+    int_binop!(udiv, Udiv);
+    int_binop!(sdiv, Sdiv);
+    int_binop!(urem, Urem);
+    int_binop!(srem, Srem);
     int_binop!(band, Band);
     int_binop!(bor, Bor);
     int_binop!(bxor, Bxor);
@@ -544,32 +580,31 @@ impl FunctionBuilder {
         );
         self.emit1(Opcode::Sshr, vec![a, b], vec![], at, InstFlags::NONE)
     }
-    /// Opcode::Icmp 的构建入口：整数比较：结果 i1。
+    /// 整数／指针比较：标量结果 i1，向量结果为同形状 i1 向量。
     pub fn icmp(&mut self, cond: IntCC, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            self.ty_is_int(at) && self.ty_is_int(bt),
-            "icmp only support int"
-        );
+        let result = super::comparison::result_type(&self.ctx, Opcode::Icmp, at, bt)
+            .expect("icmp requires matching integer or pointer operands");
         self.emit1(
             Opcode::Icmp,
             vec![a, b],
             vec![Immediate::IntCC(cond)],
-            TypeId::BOOL,
+            result,
             InstFlags::NONE,
         )
     }
-    /// Opcode::Fcmp 的构建入口：浮点比较：结果 i1。
+    /// 浮点比较的每个 lane 返回 i1，语义位宽不随浮点寄存器宽度改变。
     pub fn fcmp(&mut self, cond: FloatCC, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(at.is_float() && bt.is_float(), "fcmp only support float");
+        let result = super::comparison::result_type(&self.ctx, Opcode::Fcmp, at, bt)
+            .expect("fcmp requires matching floating operands");
         self.emit1(
             Opcode::Fcmp,
             vec![a, b],
             vec![Immediate::FloatCC(cond)],
-            TypeId::BOOL,
+            result,
             InstFlags::NONE,
         )
     }
@@ -623,12 +658,36 @@ impl FunctionBuilder {
             InstFlags::NONE,
         )
     }
+    /// 对当前线程的 TLS 对象取址；访问模型必须显式指定，不随宿主架构推测。
+    pub fn tls_addr(&mut self, global: GlobalId, model: crate::TlsModel) -> Value {
+        self.emit1(
+            Opcode::TlsAddr,
+            vec![],
+            crate::TlsAddress { global, model }.immediates().to_vec(),
+            TypeId::PTR,
+            InstFlags::NONE,
+        )
+    }
+
     /// Opcode::Alloca 的构建入口：栈上分配：立即数给元素类型与个数，结果是对象地址（帧槽），函数入口生效。
     pub fn alloca(&mut self, ty: TypeId, count: u32) -> Value {
+        self.alloca_aligned(ty, u64::from(count), 0)
+    }
+
+    /// 静态对象分配；align=0 随目标类型布局，显式对齐必须由后端保证实际地址。
+    /// count=0 的对象无有效字节，后端仍可给它分配独立的可寻址槽。
+    pub fn alloca_aligned(&mut self, ty: TypeId, count: u64, align: u32) -> Value {
         self.emit1(
             Opcode::Alloca,
             vec![],
-            vec![Immediate::Type(ty), Immediate::Uint(count as u64)],
+            crate::AllocaInfo {
+                element: ty,
+                count,
+                align,
+                address_space: 0,
+            }
+            .immediates()
+            .to_vec(),
             TypeId::PTR,
             InstFlags::NONE,
         )
@@ -654,6 +713,17 @@ impl FunctionBuilder {
     /// 会把 FPR 值当 GPR 编码，值错乱）。
     pub fn fload(&mut self, addr: Value, ty: TypeId) -> Value {
         self.emit1(Opcode::Fload, vec![addr], vec![], ty, InstFlags::NONE)
+    }
+    /// 浮点访问同样可以是 volatile；不能为携带标志而改用整数 Load。
+    pub fn fload_with_flags(&mut self, addr: Value, ty: TypeId, flags: MemFlags) -> Value {
+        self.emit_with_mem(
+            Opcode::Fload,
+            vec![addr],
+            vec![],
+            &[ty],
+            InstFlags::NONE,
+            flags,
+        )[0]
     }
     /// Opcode::Load 的构建入口：内存读取：唯一操作数是地址，结果类型由结果槽声明。
     pub fn load_with_flags(&mut self, addr: Value, ty: TypeId, mem_flags: MemFlags) -> Value {
@@ -685,9 +755,7 @@ impl FunctionBuilder {
     /// 内联汇编（v27 M2.5/S2a）：带**寄存器约束**。
     ///
     /// `constraints` 是紧凑文本（`"i,g;o,g;io,g"`：`i`/`o`/`io` = in/out/inout，
-    /// 第二段是寄存器类/显式寄存器）；`operands` 与约束**一一对应**，out/inout 的
-    /// 操作数由 asm **就地写回**（因此本指令没有结果——vreg 在 asm 期间是活跃的，
-    /// 就地写回在分配器看来就是同一个活跃寄存器被改写）。
+    /// 第二段是寄存器类/显式寄存器）。i/io 依次读取输入，o/io 依次定义输出 SSA 值。
     pub fn inline_asm_with(
         &mut self,
         constraints: &str,
@@ -710,41 +778,41 @@ impl FunctionBuilder {
         .collect()
     }
 
-    /// 带**外部标签**的内联汇编（v27 M6-94）：`labels` = （文本里的标签名, 块下标）。
-    ///
-    /// IR 立即数布局 = `[String 约束, String 文本, (String 名字, Uint 块下标)*]`。
-    /// 后半段是 rustc `asm!` 的 `label` 操作数（目标基本块）：汇编器在文本标签表里
-    /// 找不到这些名字时，从这张表取值（值与文本标签回填值同空间 = IR 块下标）。
-    pub fn inline_asm_with_labels(
+    /// 带标签汇编是终结符；所有目标以 Block 出边建模，不接受裸整数标签号。
+    /// 自身无 SSA 输出；有输出约束时每条边指向以 asm_result 开头的专用捕获块。
+    pub fn asm_br(
         &mut self,
         constraints: &str,
         text: &str,
-        labels: &[(&str, u64)],
-        in_operands: &[Value],
-        out_tys: &[TypeId],
-    ) -> Vec<Value> {
+        inputs: &[Value],
+        fallthrough: Option<(Block, &[Value])>,
+        labels: &[(&str, Block, &[Value])],
+    ) {
         let (c, s) = {
             let mut ctx = self.ctx.borrow_mut();
             (ctx.intern_str(constraints), ctx.intern_str(text))
         };
-        let mut imms = vec![Immediate::String(c), Immediate::String(s)];
-        for (name, block) in labels {
-            let nid = {
-                let mut ctx = self.ctx.borrow_mut();
-                ctx.intern_str(name)
-            };
-            imms.push(Immediate::String(nid));
-            imms.push(Immediate::Uint(*block));
+        let mut edges = Vec::new();
+        if let Some((block, args)) = fallthrough {
+            edges.push((self.ctx.borrow_mut().intern_str(""), block, args));
         }
-        self.emit(
-            Opcode::InlineAsm,
-            in_operands.to_vec(),
-            imms,
-            out_tys,
+        for &(name, block, args) in labels {
+            edges.push((self.ctx.borrow_mut().intern_str(name), block, args));
+        }
+        self.func
+            .asm_br(self.cur_block, c, s, inputs, fallthrough.is_some(), &edges);
+        self.finish_terminator();
+    }
+
+    /// 捕获当前出口上的第 index 个输出；必须在普通指令之前按序构建全部捕获。
+    pub fn asm_result(&mut self, index: u32, ty: TypeId) -> Value {
+        self.emit1(
+            Opcode::AsmResult,
+            vec![],
+            vec![Immediate::Uint(u64::from(index))],
+            ty,
             InstFlags::SIDE_EFFECT,
         )
-        .into_iter()
-        .collect()
     }
 
     /// 浮点 store：value 为 F32/F64 时用 Fstore（后端按类型分派到
@@ -756,6 +824,17 @@ impl FunctionBuilder {
             vec![],
             &[],
             InstFlags::SIDE_EFFECT,
+        );
+    }
+    /// 保留浮点寄存器类别和内存可观察性。
+    pub fn fstore_with_flags(&mut self, value: Value, addr: Value, flags: MemFlags) {
+        self.emit_with_mem(
+            Opcode::Fstore,
+            vec![value, addr],
+            vec![],
+            &[],
+            InstFlags::SIDE_EFFECT,
+            flags,
         );
     }
     /// store + 内存访问标志。参数顺序与 [`IRBuilder::store`] 一致：`(value, addr)`。
@@ -802,7 +881,7 @@ impl FunctionBuilder {
         );
         self.emit1(Opcode::Vmul, vec![a, b], vec![], at, InstFlags::NONE)
     }
-    /// Opcode::Vextract 的构建入口：抽取单个 lane：立即数给 lane 下标，结果是元素类型的标量，无副作用。
+    /// 抽取单个 lane；index 是整数 SSA 操作数，常量与变量使用相同 IR 形状。
     pub fn vextract(&mut self, vec: Value, index: Value) -> Value {
         let t = self.type_of(vec);
         assert!(self.ctx.is_vector(t), "vextract only support vector");
@@ -820,7 +899,7 @@ impl FunctionBuilder {
             InstFlags::NONE,
         )
     }
-    /// Opcode::Vinsert 的构建入口：插入单个 lane：立即数给 lane 下标，结果由原向量与该标量合成，无副作用。
+    /// 插入单个 lane；index 是整数 SSA 操作数，结果保持向量类型。
     pub fn vinsert(&mut self, vec: Value, elem: Value, index: Value) -> Value {
         let t = self.type_of(vec);
         assert!(self.ctx.is_vector(t), "vinsert only support vector");
@@ -833,23 +912,69 @@ impl FunctionBuilder {
             InstFlags::NONE,
         )
     }
-    /// Opcode::ShuffleVector 的构建入口：lane 重排：立即数给 lane 下标掩码，结果长度等于掩码长度，无副作用。
+    /// 固定向量两源混洗；掩码索引两源拼接空间，结果 lane 数等于掩码长度。
     pub fn shuffle_vector(&mut self, a: Value, b: Value, mask: &[u32]) -> Value {
         let t = self.type_of(a);
-        assert!(self.ctx.is_vector(t), "shuffle_vector only support vector");
+        assert!(
+            self.ctx.is_vector(t) && self.type_of(b) == t,
+            "shuffle_vector requires same-typed fixed vectors"
+        );
+        let element = self.ctx.element_type(t).expect("shuffle element type");
+        let len = u32::try_from(mask.len()).expect("shuffle mask length exceeds u32");
+        assert!(len != 0, "shuffle mask must be nonempty");
+        let result_ty = self.ctx.vector_ty(element, len);
         let immediates: Vec<Immediate> = mask.iter().map(|&m| Immediate::Uint(m as u64)).collect();
         self.emit1(
             Opcode::ShuffleVector,
             vec![a, b],
             immediates,
-            t,
+            result_ty,
             InstFlags::NONE,
         )
     }
 
     // --- 原子操作 ---
 
-    /// Opcode::AtomicRmw 的构建入口：原子读改写：立即数给操作码（交换、加减、位运算等），内存序走 MemFlags。
+    /// 原子读取的独立入口；即使结果未用也保留同步与观察语义。
+    pub fn atomic_load(&mut self, addr: Value, ty: TypeId, access: crate::AtomicAccess) -> Value {
+        self.emit_with_mem(
+            Opcode::AtomicLoad,
+            vec![addr],
+            vec![
+                Immediate::Uint(access.ordering as u64),
+                Immediate::Uint(access.scope as u64),
+                Immediate::Uint(u64::from(access.align)),
+            ],
+            &[ty],
+            InstFlags::ATOMIC | InstFlags::SIDE_EFFECT,
+            if access.volatile {
+                MemFlags::VOLATILE
+            } else {
+                MemFlags::NONE
+            },
+        )[0]
+    }
+
+    pub fn atomic_store(&mut self, value: Value, addr: Value, access: crate::AtomicAccess) {
+        self.emit_with_mem(
+            Opcode::AtomicStore,
+            vec![value, addr],
+            vec![
+                Immediate::Uint(access.ordering as u64),
+                Immediate::Uint(access.scope as u64),
+                Immediate::Uint(u64::from(access.align)),
+            ],
+            &[],
+            InstFlags::ATOMIC | InstFlags::SIDE_EFFECT,
+            if access.volatile {
+                MemFlags::VOLATILE
+            } else {
+                MemFlags::NONE
+            },
+        );
+    }
+
+    /// 原子读改写返回旧值；默认跨线程范围并保证值大小的对齐。
     pub fn atomic_rmw(
         &mut self,
         op: crate::ir::opcode::AtomicRmwOp,
@@ -861,12 +986,17 @@ impl FunctionBuilder {
         self.emit1(
             Opcode::AtomicRmw,
             vec![ptr, val],
-            vec![Immediate::Uint(op as u64), Immediate::Uint(ordering as u64)],
+            vec![
+                Immediate::Uint(op as u64),
+                Immediate::Uint(ordering as u64),
+                Immediate::Uint(crate::SynchronizationScope::CrossThread as u64),
+                Immediate::Uint(u64::from(self.ctx.size_bytes(t))),
+            ],
             t,
             InstFlags::ATOMIC | InstFlags::SIDE_EFFECT,
         )
     }
-    /// Opcode::Cmpxchg 的构建入口：原子比较交换：返回旧值与 i1 成功标志两个结果，有副作用，内存序走 MemFlags。
+    /// 返回旧值。机器实现必须使用强 CAS（weak 允许更强实现），才能由 old == cmp 推导成功。
     pub fn cmpxchg(
         &mut self,
         ptr: Value,
@@ -877,7 +1007,6 @@ impl FunctionBuilder {
         weak: bool,
     ) -> Value {
         let t = self.type_of(cmp);
-        // Cmpxchg returns a 2-element struct { old_value, success_flag }
         self.emit1(
             Opcode::Cmpxchg,
             vec![ptr, cmp, new],
@@ -885,6 +1014,8 @@ impl FunctionBuilder {
                 Immediate::Uint(ordering_success as u64),
                 Immediate::Uint(ordering_failure as u64),
                 Immediate::Uint(weak as u64),
+                Immediate::Uint(crate::SynchronizationScope::CrossThread as u64),
+                Immediate::Uint(u64::from(self.ctx.size_bytes(t))),
             ],
             t,
             InstFlags::ATOMIC | InstFlags::SIDE_EFFECT,
@@ -892,10 +1023,22 @@ impl FunctionBuilder {
     }
     /// Opcode::Fence 的构建入口：内存屏障：立即数给内存序，有副作用，编译期访存不可跨过它重排。
     pub fn fence(&mut self, ordering: crate::ir::opcode::Ordering) {
+        self.fence_in_scope(ordering, crate::SynchronizationScope::CrossThread);
+    }
+
+    /// SingleThread 仍是优化器屏障；机器层可省略硬件屏障，不能删去 IR 语义。
+    pub fn fence_in_scope(
+        &mut self,
+        ordering: crate::Ordering,
+        scope: crate::SynchronizationScope,
+    ) {
         self.emit(
             Opcode::Fence,
             vec![],
-            vec![Immediate::Uint(ordering as u64)],
+            vec![
+                Immediate::Uint(ordering as u64),
+                Immediate::Uint(scope as u64),
+            ],
             &[],
             InstFlags::SIDE_EFFECT,
         );
@@ -1169,6 +1312,26 @@ impl FunctionBuilder {
             InstFlags::NONE,
         )
     }
+    /// 浮点向零截断并饱和到有符号目标范围；NaN 返回零。
+    pub fn fptosi_sat(&mut self, v: Value, to: TypeId) -> Value {
+        self.emit1(
+            Opcode::FptosiSat,
+            vec![v],
+            vec![Immediate::Type(to)],
+            to,
+            InstFlags::NONE,
+        )
+    }
+    /// 浮点向零截断并饱和到无符号目标范围；NaN 和负数返回零。
+    pub fn fptoui_sat(&mut self, v: Value, to: TypeId) -> Value {
+        self.emit1(
+            Opcode::FptouiSat,
+            vec![v],
+            vec![Immediate::Type(to)],
+            to,
+            InstFlags::NONE,
+        )
+    }
     /// Opcode::Uitofp 的构建入口：无符号整数到浮点：按 IEEE 舍入，不 trap，也无溢出标志。
     pub fn uitofp(&mut self, v: Value, to: TypeId) -> Value {
         self.emit1(
@@ -1262,12 +1425,13 @@ impl FunctionBuilder {
         let at = self.type_of(a);
         let bt = self.type_of(b);
         let ct = self.type_of(c);
+        // 三项必须具有同一浮点格式；类型目录也包含用户定义的浮点格式。
+        // 不按内置 TypeId 白名单识别，也不只为前两项推导一个未实际转换的结果类型。
         assert!(
-            at.is_float() && bt.is_float() && ct.is_float(),
-            "fma only support float"
+            at == bt && at == ct && self.func.types.borrow().is_float(at),
+            "fma requires three values of the same float type"
         );
-        let t = self.upcast_ty(at, bt).unwrap();
-        self.emit1(Opcode::Fma, vec![a, b, c], vec![], t, InstFlags::NONE)
+        self.emit1(Opcode::Fma, vec![a, b, c], vec![], at, InstFlags::NONE)
     }
     float_binop!(fmin, Fmin);
     float_binop!(fmax, Fmax);
@@ -1451,16 +1615,27 @@ impl FunctionBuilder {
     pub fn nop(&mut self) {
         self.emit(Opcode::Nop, vec![], vec![], &[], InstFlags::NONE);
     }
+    /// 终结符与普通指令共享 builder 的位置上下文。
+    fn finish_terminator(&mut self) {
+        let term = self
+            .func
+            .dfg
+            .block_terminator(self.cur_block)
+            .expect("terminator just created");
+        self.func.dfg.inst_mut(term).loc = self.current_loc.clone();
+        self.block_open = false;
+    }
+
     /// Opcode::Ret 的构建入口：函数返回：操作数是返回值，void 函数没有操作数，属于终结指令。
     pub fn ret(&mut self, values: &[Value]) {
         self.func.ret(self.cur_block, values);
-        self.block_open = false;
+        self.finish_terminator();
     }
 
     /// Opcode::Jmp 的构建入口：无条件跳转：立即数给目标块，属于终结指令，不带任何条件。
     pub fn jump(&mut self, target: Block, args: &[Value]) {
         self.func.jump(self.cur_block, target, args);
-        self.block_open = false;
+        self.finish_terminator();
     }
     /// Opcode::Br 的构建入口：条件分支：操作数 0 是 i1 条件，立即数给 then 与 else 两个块。
     pub fn branch(
@@ -1479,12 +1654,12 @@ impl FunctionBuilder {
             else_block,
             else_args,
         );
-        self.block_open = false;
+        self.finish_terminator();
     }
     /// Opcode::Unreachable 的构建入口：不可达：执行到即为 UB，属于终结指令，也用于标记不可能到达的路径。
     pub fn unreachable(&mut self) {
         self.func.unreachable(self.cur_block);
-        self.block_open = false;
+        self.finish_terminator();
     }
     /// Opcode::Switch 的构建入口：多路分支：操作数 0 是判别值，立即数给 case 值与块的对照表以及默认块。
     pub fn switch(
@@ -1495,16 +1670,42 @@ impl FunctionBuilder {
     ) {
         self.func
             .switch(self.cur_block, discriminant, default, [], cases);
-        self.block_open = false;
+        self.finish_terminator();
     }
     /// Opcode::Call 的构建入口：直接调用：立即数通道给被调函数，操作数是实参。
     pub fn call(&mut self, func: FuncRef, args: &[Value], ret_tys: &[TypeId]) -> Vec<Value> {
-        self.emit(
+        self.call_with_attrs(func, args, ret_tys, &[])
+    }
+
+    /// 直接调用并声明参数 ABI 属性；属性索引与 args 一致，空尾部视为默认属性。
+    pub fn call_with_attrs(
+        &mut self,
+        func: FuncRef,
+        args: &[Value],
+        ret_tys: &[TypeId],
+        attrs: &[ParamAttributes],
+    ) -> Vec<Value> {
+        self.call_with_site(func, args, ret_tys, attrs, crate::CallSite::default())
+    }
+
+    /// 在创建指令时附加完整调用接口；零返回值也保留约定、固定前缀和返回属性。
+    pub fn call_with_site(
+        &mut self,
+        func: FuncRef,
+        args: &[Value],
+        ret_tys: &[TypeId],
+        attrs: &[ParamAttributes],
+        site: crate::CallSite,
+    ) -> Vec<Value> {
+        self.emit_with_meta(
             Opcode::Call,
             args.to_vec(),
             vec![Immediate::Func(func)],
             ret_tys,
             InstFlags::SIDE_EFFECT,
+            MemFlags::NONE,
+            attrs,
+            Some(site),
         )
         .to_vec()
     }
@@ -1533,13 +1734,13 @@ impl FunctionBuilder {
             unwind_block,
             unwind_args,
         );
-        self.block_open = false;
+        self.finish_terminator();
     }
 
     /// resume 终结符（LLVM `resume <ty> %l`；重新抛出异常）。
     pub fn resume(&mut self, value: Value) {
         self.func.resume(self.cur_block, value);
-        self.block_open = false;
+        self.finish_terminator();
     }
 
     /// landingpad 指令（LLVM `landingpad <ty> cleanup`；返回异常值）。
@@ -1555,14 +1756,40 @@ impl FunctionBuilder {
 
     /// Opcode::CallIndirect 的构建入口：间接调用：操作数 0 是被调函数指针，其余是实参，有副作用且不可被 DCE 删除。
     pub fn call_indirect(&mut self, ptr: Value, args: &[Value], ret_tys: &[TypeId]) -> Vec<Value> {
+        self.call_indirect_with_attrs(ptr, args, ret_tys, &[])
+    }
+
+    /// 间接调用的属性仅覆盖实参，不包含操作数 0 的函数地址。
+    pub fn call_indirect_with_attrs(
+        &mut self,
+        ptr: Value,
+        args: &[Value],
+        ret_tys: &[TypeId],
+        attrs: &[ParamAttributes],
+    ) -> Vec<Value> {
+        self.call_indirect_with_site(ptr, args, ret_tys, attrs, crate::CallSite::default())
+    }
+
+    /// 间接调用显式声明其接口；参数属性索引不包含目标地址。
+    pub fn call_indirect_with_site(
+        &mut self,
+        ptr: Value,
+        args: &[Value],
+        ret_tys: &[TypeId],
+        attrs: &[ParamAttributes],
+        site: crate::CallSite,
+    ) -> Vec<Value> {
         let mut operands = vec![ptr];
         operands.extend_from_slice(args);
-        self.emit(
+        self.emit_with_meta(
             Opcode::CallIndirect,
             operands,
             vec![],
             ret_tys,
             InstFlags::SIDE_EFFECT,
+            MemFlags::NONE,
+            attrs,
+            Some(site),
         )
         .to_vec()
     }
@@ -1655,7 +1882,10 @@ mod tests {
         let e = fb.vextract(v, zero);
         assert_eq!(fb.func.dfg.value_type(e), Some(TypeId::F32));
         fb.ret(&[e]);
-        fb.finish().expect("build");
+        let function = fb.finish().expect("build");
+        crate::Verifier::with_ctx(function.types.clone())
+            .verify(&function)
+            .unwrap();
     }
 
     /// vconst_array：数组 → 动态向量常量，类型为 vector_ty(elem, N)。
@@ -1686,6 +1916,27 @@ mod tests {
 
         fb.ret(&[]);
         fb.finish().expect("build");
+    }
+
+    /// lane 索引是 SSA 值；构造器与完整校验器对 extract/insert 的形状必须一致。
+    #[test]
+    fn vector_lane_operations_verify_with_dynamic_index() {
+        let mut b = FunctionBuilder::new(
+            "lanes",
+            TypeContext::new(),
+            FunctionSignature::new(
+                &[(TypeId::V128, "v"), (TypeId::I32, "index")],
+                &[TypeId::V128],
+            ),
+        );
+        let (_, args) = b.create_entry_block();
+        let element = b.vextract(args[0], args[1]);
+        let result = b.vinsert(args[0], element, args[1]);
+        b.ret(&[result]);
+        let function = b.finish().unwrap();
+        crate::Verifier::with_ctx(function.types.clone())
+            .verify(&function)
+            .unwrap();
     }
 
     /// vconst 泛型 u128：16 字节完整存储（不截断）——<1 x i128> 数据可查。
@@ -1775,7 +2026,9 @@ mod tests {
         let y = fb.constant(2.0f64);
         let r = fb.fmin(x, y);
         assert_eq!(fb.func.dfg.value_type(r), Some(TypeId::F64));
-        let r2 = fb.fma(x, y, y);
+        // FMA 三项必须同格式；需要升位时先显式转换，不能只改结果类型。
+        let wide_x = fb.fpext(x, TypeId::F64);
+        let r2 = fb.fma(wide_x, y, y);
         assert_eq!(fb.func.dfg.value_type(r2), Some(TypeId::F64));
         fb.ret(&[r]);
     }

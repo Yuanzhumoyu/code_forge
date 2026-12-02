@@ -1,6 +1,6 @@
 # forge 通用性审计（v28）
 
-> 状态：`[active]`（2026-10-31 建立；随 M0–M7 推进回写）
+> 状态：`[active]`（2026-10-31 建立；2026-11-05 更新插件 v5、请求配置与所有权）
 > 范围：ISA-DSL 接入面、`forge-rustc` 目标/宽度假设、动态插件与动态产物、已知被
 > `#[ignore]` 的正确性缺陷。
 > 方法：只读代码 + 现有测试/文档交叉核对；每条给出**可复核的文件:行**（行号随迭代
@@ -53,6 +53,10 @@
   `ensure_all` + alloc shim 表）与 `backend_hooks.rs`（管线工厂/调用点钩子）。
   `arch/mod.rs` 只 `include!`，`pipeline_hooks.rs` 只调生成函数，`compile.rs` 查
   目标表，`alloc_runtime::SUPPORTED_ARCHES` 删除。新增 ISA 只改 TOML + manifest 一条。
+- **2026-11-09 当前接线**：目标前缀与实际编译器共同发布，统一通过
+  Registry::backend_for_target 取得 Arc；删除 manifest 的独立 TARGETS 查询及
+  target_registry 转发模块。后端发现名与实际 ISA 分开，ABI 和宿主参照使用机器
+  身份；静态适配器和插件均允许自定义发现名，不以字符串泄漏补造生命周期。
 
 ### GEN-03 动态插件不可用
 
@@ -66,12 +70,11 @@
 - `crates/tools/forge-rustc/src/compile.rs:122-131` 的 `isa_name_for_target` 不认识
   插件声明的目标；插件也没有导出目标表的 ABI。
 - 全仓没有插件加载测试（`PluginLoader` 只有空加载/未设环境变量两条单测）。
-- **✅ 已修（2026-10-31，M3）**：v2 ABI（`__forge_isa_compile_raw`/`__forge_isa_name`/
-  `__forge_isa_targets`/可选 ABI 数据）+ 宿主 `PluginBackend: ErasedTargetMachine` 适配器 +
-  runtime `target_registry`；`isa_name_for_target` 回落查询插件表；loader 用 `Box::leak`
-  保持 Library 存活。插件编译走**原始字节 C ABI**（宿主分配缓冲区），避免 Rust 容器跨
-  dylib 由错误分配器释放。真 dylib 夹具
-  `crates/tools/forge-plugin/tests/plugin_v2.rs` 已验证加载 → 编译 → 本机执行。
+- **现状（2026-11-05）**：旧版本已由[插件协议 v5](plugin-protocol.md) 替换。
+  IR、选项、签名上下文和产物均使用版本化字节流；单次编译结果由插件拥有并释放。
+  后端共享 Library 所有权，后端、目标前缀与 ABI 数据在初始化成功后事务发布，
+  不再泄漏 loader 或使用跨库 Rust IR 布局。真实 cdylib 和独立协议参照测试位于
+  `crates/tools/forge-plugin/tests/plugin_protocol.rs`；跨平台和完整目标/ABI 验收仍待完成。
 
 ### GEN-04 rustc 的 64 位假设
 
@@ -106,10 +109,11 @@
 
 ### GEN-07 外部宿主 tm 无零胶水
 
-- `examples/isa-host-demo/src/lib.rs:15-23` 与 `tests/host_surface.rs`：只覆盖
-  `parts = ["encode","decode","asm"]`；`parts=["tm"]` 需要宿主自己
-  `register_pipeline` + `register_isa_call_planner`（见 `pipeline_hooks.rs`），否则
-  `ErasedTargetMachine::compile` 永远 `Unsupported`。
+- 2026-11-09：删除运行层工厂表及 `register_generated_isa`。外部 `TargetMachine`
+  可直接交给 `CompileSession` 或编译层 `MachineCompiler`；后者拥有实际 `Arc<M>`，
+  不要求 `Clone`，无需修改发行清单或二次注册。按名称发现时只注册该编译器一次。
+- `erased_compiler` 覆盖清单外、同名不同配置的机器及注册表释放后的所有权；
+  `plugin_snapshot` 同时检查模块目标与私有 ABI 穿过静态擦除和插件协议边界。
 
 ### GEN-08 文档/守卫腐化
 

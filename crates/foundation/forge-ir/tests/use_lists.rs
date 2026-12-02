@@ -5,7 +5,8 @@
 //! `refresh_inst_uses` 是在**改写之后**调用，于是旧操作数的记录根本删不掉，
 //! 留下陈旧 use 项（`use-list for v1: inst i2 operand 1 mismatch`，
 //! 由 codegen 聚合展开用例 `gep_array_index`/`gep_dynamic_index` 抓到）。
-//! 现在改为 `UseLists::forget_inst`（按 `user == inst` 清扫，与操作数内容无关）。
+//! 现在 `UseLists::remove_inst` 按指令索引摘除旧边，与当前操作数内容无关，
+//! 也不再扫描整个值表或共享同一值的其他使用者。
 //! 本文件把语义钉住：就地改写操作数后 `refresh_inst_uses` 必须让 use-lists
 //! 与 DFG 完全一致。
 
@@ -64,14 +65,14 @@ fn refresh_after_operand_rewrite_is_consistent() {
     );
 }
 
-/// `forget_inst` 删除该指令的**全部**记录（不只是当前操作数对应的位置）。
+/// `remove_inst` 删除该指令的**全部**记录（不只是当前操作数对应的位置）。
 #[test]
-fn forget_inst_removes_all_entries_of_that_user() {
+fn remove_inst_removes_all_entries_of_that_user() {
     let (mut func, a, bv, s_inst) = build_add();
     // 先就地改写，制造"按当前操作数删不掉旧记录"的局面
     func.dfg.inst_mut(s_inst).operands = smallvec::smallvec![a, a];
 
-    let removed = func.use_lists.forget_inst(s_inst);
+    let removed = func.use_lists.remove_inst(s_inst);
     assert_eq!(removed, 2, "按 user 清扫：两条记录全删（含已陈旧的 %b）");
     assert_eq!(func.use_lists.use_count(a), 0);
     assert_eq!(func.use_lists.use_count(bv), 0);
@@ -272,4 +273,114 @@ fn verifier_detects_stale_terminator_use() {
     assert!(func.use_lists.verify(&func.dfg).is_ok());
     assert_eq!(func.use_lists.use_count(x), 2, "entry 的 %x 陈旧记录被摘除");
     assert_eq!(func.use_lists.use_count(cond), 2, "cond 槽 + then_args");
+}
+
+/// 无关指令结果不被使用；共享参数同时出现在两个槽位和返回值中。
+/// 这样删除与改写都保持有效 SSA，可用完整 Verifier 独立核对。
+fn build_fanout(count: usize) -> (Function, Value, Value, Vec<Inst>) {
+    let signature =
+        FunctionSignature::new(&[(TypeId::I32, "a"), (TypeId::I32, "b")], &[TypeId::I32]);
+    let mut builder = FunctionBuilder::new("fanout", TypeContext::new(), signature);
+    let (_, parameters) = builder.create_entry_block();
+    let (a, b) = (parameters[0], parameters[1]);
+    let results: Vec<_> = (0..count).map(|_| builder.iadd(a, a)).collect();
+    builder.ret(&[a]);
+    let function = builder.finish().unwrap();
+    let instructions = results
+        .into_iter()
+        .map(|value| match function.dfg.value_def(value) {
+            Some(ValueDef::Inst(inst, 0)) => *inst,
+            other => panic!("预期指令结果，实际 {other:?}"),
+        })
+        .collect();
+    (function, a, b, instructions)
+}
+
+fn verify_function(function: &Function) {
+    Verifier::with_ctx(function.types.clone())
+        .verify(function)
+        .expect("实际 DFG 与所有使用边必须一致");
+}
+
+fn use_sites(function: &Function, value: Value) -> Vec<(Inst, u32)> {
+    function
+        .use_lists
+        .uses(value)
+        .map(|use_| (use_.user, use_.operand_idx))
+        .collect()
+}
+
+#[test]
+fn removing_chain_head_middle_and_tail_preserves_other_users() {
+    let (mut function, a, b, instructions) = build_fanout(257);
+    // 返回值占据链尾；依次删除首、中、尾及倒数的重复操作数，覆盖双向摘链。
+    function.set_return_values(function.entry(), [b]);
+    for inst in [instructions[0], instructions[128], instructions[256]] {
+        function.kill_inst(inst);
+        assert_eq!(function.use_lists.remove_inst(inst), 0);
+        verify_function(&function);
+    }
+    let expected: Vec<_> = instructions
+        .into_iter()
+        .filter(|inst| !function.dfg.inst_data(*inst).is_tombstone())
+        .flat_map(|inst| [(inst, 0), (inst, 1)])
+        .collect();
+    assert_eq!(use_sites(&function, a), expected);
+    verify_function(&function);
+}
+
+#[test]
+fn rauw_preserves_existing_and_moved_order_without_changing_self_uses() {
+    let (mut function, a, b, instructions) = build_fanout(257);
+    let changed = instructions[128];
+    function.dfg.inst_mut(changed).operands[0] = b;
+    function.use_lists.replace_operand(a, b, changed, 0);
+    verify_function(&function);
+    let old_sites = use_sites(&function, a);
+    let mut expected = use_sites(&function, b);
+    expected.extend_from_slice(&old_sites);
+    assert_eq!(function.replace_all_uses(a, b), old_sites.len());
+    assert_eq!(use_sites(&function, b), expected);
+    assert!(!function.use_lists.has_uses(a));
+    assert_eq!(function.replace_all_uses(b, b), 0);
+    assert_eq!(use_sites(&function, b), expected);
+    // 迁移后的指令索引仍可用于改写，重复槽位不能互相覆盖。
+    function.dfg.inst_mut(changed).operands[1] = a;
+    function.refresh_inst_uses(changed);
+    assert_eq!(use_sites(&function, a), vec![(changed, 1)]);
+    verify_function(&function);
+}
+
+#[test]
+fn removing_value_then_refreshing_users_restores_every_operand() {
+    let (mut function, a, _, _) = build_fanout(257);
+    let users = function.use_lists.user_insts(a);
+    assert_eq!(function.use_lists.remove_value(a), 515);
+    assert!(function.use_lists.verify(&function.dfg).is_err());
+    for inst in users {
+        assert_eq!(function.use_lists.remove_inst(inst), 0);
+        function.refresh_inst_uses(inst);
+    }
+    assert_eq!(function.use_lists.use_count(a), 515);
+    verify_function(&function);
+}
+
+#[test]
+fn cloned_and_cleared_lists_have_independent_edge_ownership() {
+    let (original, a, b, instructions) = build_fanout(257);
+    let expected = use_sites(&original, a);
+    let mut cloned = original.clone();
+    cloned.kill_inst(instructions[128]);
+    cloned.replace_all_uses(a, b);
+    verify_function(&cloned);
+    assert_eq!(use_sites(&original, a), expected);
+    verify_function(&original);
+    cloned.use_lists.clear();
+    assert!(!cloned.use_lists.has_uses(a));
+    assert!(!cloned.use_lists.has_uses(b));
+    let live: Vec<_> = cloned.dfg.insts().map(|(inst, _)| inst).collect();
+    for inst in live {
+        cloned.refresh_inst_uses(inst);
+    }
+    verify_function(&cloned);
 }

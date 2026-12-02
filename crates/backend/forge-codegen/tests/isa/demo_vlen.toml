@@ -41,8 +41,8 @@ signed = true
 # v21 W4：stream 形态 —— `segments` 的**书写序 = 发射序**。
 [form.RR]
 segments = [
-  { kind = "opcode", fields = ["u8[7:0]:opcode"] },
-  { kind = "modrm", fields = ["u2[7:6]:mod", "u3[5:3]:reg", "u3[2:0]:rm"] },
+  { kind = "opcode", fields = ["opcode[7:0]"] },
+  { kind = "modrm", fields = ["mod[7:6]", "reg[5:3]", "rm[2:0]"] },
 ]
 
 # 变长 ISA 的寄存器落点靠 `bind` 显式给（字段名 `reg`/`rm` 与操作数名 `src`/`dst` 不同名）。
@@ -51,14 +51,14 @@ form = "RR"
 opcode = 0x01
 # 寄存器形式：mod 固定 11（同时让 `mod` 位域有引用，不至于被 lint 判成"只声明不用"）。
 match = { mod = 3 }
-asm = "add {@rm:r:inout}{dst:r:inout}, {@reg:r}{src:r}"
+asm = "add {dst:r:inout@rm}, {src:r@reg}"
 effect = ["Pure"]
 
 [inst.SUB]
 form = "RR"
 opcode = 0x02
 match = { mod = 3 }
-asm = "sub {@rm:r:inout}{dst:r:inout}, {@reg:r}{src:r}"
+asm = "sub {dst:r:inout@rm}, {src:r@reg}"
 effect = ["Pure"]
 
 # 立即数形态：**指令级** `segments`（与 x86 `RET_IMM16` 同一写法）：`opcode_reg` 段把目的
@@ -81,11 +81,11 @@ effect = ["Pure"]
 
 # 机器事实（变长 ISA：栈槽 8 位、对齐 16 位）。
 [machine]
+int_widths = [8]
 gpr = "gpr8"
 addr = "gpr8"
 value_gpr = "gpr8"
 scratch = ["R6", "R7"]
-padding = 0
 
 [machine.stack]
 slot = 8

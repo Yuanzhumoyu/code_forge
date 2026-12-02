@@ -1,0 +1,56 @@
+# 非 x86 变长序列：2／3 字节指令混合，局部分支以指令末尾为 PC 基准。
+[meta]
+name = "sequence_vlen"
+endian = "little"
+mode = 16
+
+[encoding]
+kind = "prefix_scan"
+max_len = 3
+
+[reg.gpr8]
+prefix = "R"
+count = 4
+
+[operand.r]
+kind = "reg"
+class = "gpr8"
+
+[operand.imm8]
+kind = "imm"
+bits = 8
+signed = true
+
+[operand.imm16]
+kind = "imm"
+bits = 16
+signed = true
+
+[operand.target]
+kind = "label"
+bits = 8
+signed = true
+
+[inst.SHORT]
+segments = [{ kind = "opcode_reg", value = 0x10 }, { kind = "imm", value = 8 }]
+asm = "short {dst:r:out}, {imm:imm8}"
+effect = ["Pure"]
+
+[inst.WIDE]
+segments = [{ kind = "opcode_reg", value = 0x18 }, { kind = "imm", value = 16 }]
+asm = "wide {dst:r:out}, {imm:imm16}"
+effect = ["Pure"]
+
+[form.BR]
+segments = [{ kind = "opcode", fields = ["opcode[7:0]"] }, { kind = "imm", fields = ["target[7:0]"] }]
+
+[inst.JUMP]
+form = "BR"
+opcode = 0x40
+asm = "jump {target:target}"
+effect = ["Jump"]
+
+[machine]
+int_widths = [8]
+addr = "gpr8"
+value_gpr = "gpr8"

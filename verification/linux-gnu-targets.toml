@@ -1,0 +1,24 @@
+# 具体系统夹具的数据；通用准备器不根据目标名字推断位宽、路径或 ABI。
+repository = 'https://deb.debian.org/debian'
+suite = 'trixie'
+# 完整Rust程序由Clang驱动链接；GCC开发包提供crtbegin/crtend与静态展开库。
+# 包名属于本Debian发行夹具的数据，不进入通用编译或架构分派代码。
+packages = ['libc6', 'libc6-dev', 'libgcc-s1']
+
+# 只交付普通／PIE／静态程序用的 GCC 驱动输入；不声明 sanitizer 等可选运行库。
+[compiler]
+package = 'libgcc-14-dev'
+library_root = 'usr/lib/gcc'
+files = ['crtbegin.o', 'crtend.o', 'crtbeginS.o', 'crtendS.o', 'crtbeginT.o', 'libgcc.a', 'libgcc_eh.a', 'libgcc_s.so']
+
+[[targets]]
+triple = 'x86_64-unknown-linux-gnu'
+debian_architecture = 'amd64'
+library_directory = 'usr/lib/x86_64-linux-gnu'
+loader = 'lib64/ld-linux-x86-64.so.2'
+
+[[targets]]
+triple = 'aarch64-unknown-linux-gnu'
+debian_architecture = 'arm64'
+library_directory = 'usr/lib/aarch64-linux-gnu'
+loader = 'lib/ld-linux-aarch64.so.1'

@@ -158,6 +158,9 @@ pub enum VerifyError {
         what: String,
         ty: TypeId,
     },
+    InvalidLayout {
+        detail: String,
+    },
     /// IR 里引用了**签名表范围之外**的 `SigRef`（v3 S3）；语义同上，只是句柄是签名。
     BadSigRef {
         what: String,
@@ -394,6 +397,7 @@ impl std::fmt::Display for VerifyError {
                      (坏 IR 的类型句柄；TypeStore::entry_opt({ty}) == None)"
                 )
             }
+            VerifyError::InvalidLayout { detail } => write!(f, "{detail}"),
             VerifyError::BadSigRef { what, sr } => {
                 write!(
                     f,
@@ -576,6 +580,15 @@ impl Verifier {
         let ctx = self.ctx.clone();
         let store_guard = ctx.as_ref().map(|c| c.borrow());
         let types: Option<&TypeStore> = store_guard.as_deref();
+        // 先验证布局，避免后面的类型检查在递归类型或零对齐上崩溃。
+        if let Some(store) = types
+            && let Err(error) = store.validate_layouts()
+        {
+            self.errors.push(VerifyError::InvalidLayout {
+                detail: error.to_string(),
+            });
+            return Err(self.errors.clone());
+        }
 
         self.check_operand_counts(&func.dfg);
         self.check_types(&func.dfg, types);
@@ -593,6 +606,27 @@ impl Verifier {
         // 变成崩溃"而不是诊断）。结构类检查（上面那批）不看类型存储，先跑完一起报。
         if self.check_type_refs(func, types) {
             self.check_immediates(func, types);
+            // 捕获依附一条实际 CFG 出边；结果仍由普通 SSA 支配检查约束。
+            let mut captured = HashSet::new();
+            for (block, _) in func.dfg.blocks() {
+                if func.dfg.term_kind(block) == Some(TermKind::AsmBr) {
+                    match func.asm_output_captures(block) {
+                        Ok(edges) => captured.extend(edges.into_iter().flatten()),
+                        Err(error) => self.errors.push(VerifyError::InvalidImmediate {
+                            inst: func.dfg.block_terminator(block).unwrap(),
+                            detail: error.to_string(),
+                        }),
+                    }
+                }
+            }
+            for (inst, data) in func.dfg.insts() {
+                if data.opcode == Opcode::AsmResult && !captured.contains(&inst) {
+                    self.errors.push(VerifyError::InvalidImmediate {
+                        inst,
+                        detail: "AsmResult has no owning AsmBr output edge".into(),
+                    });
+                }
+            }
             self.check_block_params(func);
             self.check_path_termination(func);
         }
@@ -661,6 +695,27 @@ impl Verifier {
                 check_ty(&mut self.errors, "block param", *ty);
             }
         }
+        // 调用描述内的类型也是该函数 TypeStore 的句柄；先验证再比较，
+        // 错误缓存或转换 pass 不能借元数据绕过类型引用检查。
+        for (_, inst) in func.dfg.insts() {
+            if let Some(call) = &inst.call {
+                if let Some(sig) = &call.signature {
+                    for &ty in &sig.params {
+                        check_ty(&mut self.errors, "call signature", ty);
+                    }
+                }
+                for attr in &call.ret_attrs {
+                    for ty in [attr.byval, attr.sret].into_iter().flatten() {
+                        check_ty(&mut self.errors, "call return attribute", ty);
+                    }
+                }
+            }
+            for attr in &inst.param_attrs {
+                for ty in [attr.byval, attr.sret].into_iter().flatten() {
+                    check_ty(&mut self.errors, "call parameter attribute", ty);
+                }
+            }
+        }
 
         !self.errors.iter().any(|e| {
             matches!(
@@ -709,13 +764,12 @@ impl Verifier {
             let expected = instruction.opcode.expected_operand_count();
             let found = instruction.operands.len();
             if expected > 0 && found != expected {
-                // Skip variable-count opcodes (Call, CallIndirect, GEP, ShuffleVector,
+                // Skip variable-count opcodes (Call, CallIndirect, GEP,
                 // Vbroadcast, Vconcat — 后两者 expected_operand_count 返回 0 占位)
                 match instruction.opcode {
                     Opcode::Call
                     | Opcode::CallIndirect
                     | Opcode::GetElementPtr
-                    | Opcode::ShuffleVector
                     | Opcode::Vbroadcast
                     | Opcode::Vconcat => continue,
                     _ => {}
@@ -746,21 +800,6 @@ impl Verifier {
                         user: inst,
                         block: instruction.block,
                     });
-                }
-            }
-
-            // Verify icmp/fcmp results are Bool
-            if matches!(instruction.opcode, Opcode::Icmp | Opcode::Fcmp) {
-                for &r in &instruction.results {
-                    if let Some(&ty) = defined.get(r)
-                        && ty != self.bool_ty()
-                    {
-                        self.errors.push(VerifyError::TypeMismatch {
-                            inst,
-                            expected: "bool".to_string(),
-                            found: format!("t{}", ty.0),
-                        });
-                    }
                 }
             }
 
@@ -833,6 +872,9 @@ impl Verifier {
         match op.type_rule() {
             TypeRule::None => {}
             TypeRule::BinopSame
+            | TypeRule::IntUnary
+            | TypeRule::IntShift
+            | TypeRule::ByteReverse
             | TypeRule::BinopPtrOff
             | TypeRule::Same3
             | TypeRule::CmpInt
@@ -856,6 +898,15 @@ impl Verifier {
                 for v in violations {
                     use crate::ir::type_rules::ShapeViolation as SV;
                     match v {
+                        SV::IntegerRequired { found } => {
+                            mismatch(self, inst, "integer".into(), format!("t{}", found.0))
+                        }
+                        SV::WholeBytesRequired { bits } => mismatch(
+                            self,
+                            inst,
+                            "integer width divisible by 8".into(),
+                            format!("{bits} bits"),
+                        ),
                         SV::OperandTypeMismatch { expected, found } => mismatch(
                             self,
                             inst,
@@ -891,6 +942,12 @@ impl Verifier {
                                 self.errors.push(VerifyError::FcmpOperandNotFloat { inst });
                             }
                         }
+                        SV::CompareResult { expected, found } => mismatch(
+                            self,
+                            inst,
+                            format!("i1 predicate with shape {expected:?}"),
+                            format!("t{}", found.0),
+                        ),
                     }
                 }
             }
@@ -936,6 +993,12 @@ impl Verifier {
                 }
             }
             TypeRule::Call | TypeRule::CallIndirect => {
+                if instruction.call.is_none() {
+                    self.errors.push(VerifyError::CallInvalidTarget {
+                        inst,
+                        detail: "missing CallSite".into(),
+                    });
+                }
                 // **直接调用（`Call`）的被调方在立即数通道**（`Immediate::Func`），
                 // 操作数只有实参——所以"至少 1 个操作数"这条检查对零参数调用是**错的**。
                 // v27 M6 实测：`-C opt-level=2` 下 `pick()`（无参）被优化管线校验时
@@ -997,12 +1060,14 @@ impl Verifier {
         //（"指针在分类上也是整数"），若先判 int，`inttoptr`/`ptrtoint` 的
         // ptr 侧永远被归成 `Int` ⇒ 这两条转换规则的类检查**恒失败**
         //（v27 M5 排查 `__rust_realloc` 时实测：`dst=Some(Int)/要求 Ptr`）。
+        // 有类型表时类别也必须查表：动态 i3/i24 与自定义浮点并非内建 TypeId，
+        // 只查询其位宽而仍按内建 ID 分类，会把合法转换误报为未知类别。
         let class_of = |ty: TypeId| -> Option<TypeClass> {
             if Self::is_pointer_ty(types, ty) {
                 Some(TypeClass::Ptr)
-            } else if ty.is_int() {
+            } else if types.map_or_else(|| ty.is_int(), |store| store.is_int(ty)) {
                 Some(TypeClass::Int)
-            } else if ty.is_float() {
+            } else if types.map_or_else(|| ty.is_float(), |store| store.is_float(ty)) {
                 Some(TypeClass::Float)
             } else if types.map(|store| store.is_vector(ty)).unwrap_or(false) {
                 Some(TypeClass::Vector)
@@ -1097,9 +1162,8 @@ impl Verifier {
 
     /// 立即数/常量有效性：ConstId 可解析、extract_value/insert_value 索引越界、
     /// switch case 值重复。
-    /// GEP struct 索引校验：索引遍历 indexed_ty（immediates[0]），struct 位置
-    /// 的索引必须是 i32（LLVM LangRef）；常量索引推进类型，非常量索引后无法
-    /// 继续推导（跳过后续 struct 检查——保守不误报）。
+    /// GEP 首个索引按完整对象步进，后续索引才进入字段或元素。
+    /// struct 位置必须是 i32 常量；数组与向量的动态索引仍保留确定的元素类型。
     fn check_gep_indices(
         &mut self,
         func: &Function,
@@ -1114,25 +1178,32 @@ impl Verifier {
         let Some(ts) = types else {
             return;
         };
-        let total_idx = instruction.operands.len().saturating_sub(1);
         let mut cur = *indexed;
         for (k, v) in instruction.operands.iter().skip(1).enumerate() {
-            // 标量位置：LLVM 拒绝继续索引（"indexing into scalar"）——只允许
-            // 作为最后一个索引（数组元素访问的末位索引到达标量合法）。
-            if !ts.is_aggregate(cur) {
-                if k + 1 < total_idx {
+            if k == 0 {
+                continue;
+            }
+            match ts.entry_opt(cur) {
+                Some(TypeEntry::Struct { .. }) => {}
+                Some(
+                    TypeEntry::Array { elem, .. }
+                    | TypeEntry::Vector { elem, .. }
+                    | TypeEntry::ScalableVector { elem, .. },
+                ) => {
+                    cur = *elem;
+                    continue;
+                }
+                _ => {
                     self.errors.push(VerifyError::TypeMismatch {
                         inst,
-                        expected: "aggregate type for further index".into(),
+                        expected: "aggregate or vector type for further index".into(),
                         found: format!("scalar {cur:?}"),
                     });
+                    return;
                 }
-                return;
             }
-            let is_struct = ts.element_type(cur).is_none();
             // struct 位置：索引必须是 i32（LLVM LangRef：结构体索引仅 i32 常量）
-            if is_struct
-                && let Some(ty) = func.dfg.value_type(*v)
+            if let Some(ty) = func.dfg.value_type(*v)
                 && ty != TypeId::I32
             {
                 self.errors.push(VerifyError::TypeMismatch {
@@ -1142,7 +1213,7 @@ impl Verifier {
                 });
                 return;
             }
-            // 推进类型（常量索引；非常量索引后无法推导——保守跳过）。
+            // 结构体只能以常量字段号推进；先查存在性，坏句柄不能导致 panic。
             // 越界访问一律报错而非 panic：`check_uses` 只记录错误不中止，
             // 因此坏 IR 仍可能走到这里（历史实现直接 `values[v.0]`/`insts[ii.0]`
             // 会 panic——公开 API 不得 panic）。
@@ -1166,9 +1237,10 @@ impl Verifier {
                 _ => None,
             };
             let next = match idx_const {
-                Some(c) if is_struct => ts.aggregate_elem_type(cur, c as u32),
-                Some(_) => ts.element_type(cur),
-                None if is_struct => {
+                Some(c) => u32::try_from(c)
+                    .ok()
+                    .and_then(|index| ts.aggregate_elem_type(cur, index)),
+                None => {
                     // S4.1：struct 位置非常量索引——LLVM 拒绝（LangRef：
                     // struct 索引必须是 i32 常量）
                     self.errors.push(VerifyError::TypeMismatch {
@@ -1178,13 +1250,16 @@ impl Verifier {
                     });
                     return;
                 }
-                // 数组/向量位置非常量索引合法（`i8*` 指针运算）——类型不可
-                // 推导，保守跳过
-                None => None,
             };
             match next {
                 Some(t) => cur = t,
-                None => return,
+                None => {
+                    self.errors.push(VerifyError::InvalidImmediate {
+                        inst,
+                        detail: "GEP struct index out of range".into(),
+                    });
+                    return;
+                }
             }
         }
     }
@@ -1192,6 +1267,36 @@ impl Verifier {
     fn check_immediates(&mut self, func: &Function, types: Option<&TypeStore>) {
         let dfg = &func.dfg;
         for (inst, instruction) in dfg.insts() {
+            if instruction.opcode == Opcode::InlineAsm && instruction.immediates.len() != 2 {
+                self.errors.push(VerifyError::InvalidImmediate {
+                    inst,
+                    detail: "InlineAsm requires constraints and text only; use AsmBr for labels"
+                        .into(),
+                });
+            }
+            // 标签名属于字符串表；CFG 目标则始终是 Block，与目标指针和指令宽度无关。
+            if instruction.opcode == Opcode::AsmBr
+                && let Some(view) = dfg.term_asm_br(instruction.block)
+                && let Some(store) = types
+            {
+                let mut names = HashSet::new();
+                for (index, edge) in view.edges.iter().enumerate() {
+                    let name = store.lookup_str(edge.name);
+                    let valid = if view.fallthrough && index == 0 {
+                        name.is_empty()
+                    } else {
+                        !name.is_empty() && names.insert(name)
+                    };
+                    if !valid {
+                        self.errors.push(VerifyError::InvalidImmediate {
+                            inst,
+                            detail:
+                                "AsmBr labels must be nonempty and unique; fallthrough is unnamed"
+                                    .into(),
+                        });
+                    }
+                }
+            }
             // 比较条件 immediate（v3 S1：条件从变体载荷归一到 immediate 通道）
             // —— `Icmp`/`Fcmp` 必须恰好带一条对应类型的条件，缺/错都 fail-closed。
             if let Some(kind) = instruction.opcode.cond_kind() {
@@ -1238,8 +1343,8 @@ impl Verifier {
             if instruction.opcode == Opcode::GetElementPtr {
                 self.check_gep_indices(func, inst, instruction, types);
             }
-            // atomicrmw 操作数类型约束（LLVM：add/sub/xchg 等须整数，
-            // fadd/fsub 须浮点）
+            // RMW 的运算决定值域：xchg 可传整数/指针/浮点，fadd/fsub 仅浮点，
+            // 其余操作仅整数。不能把指针算术当作整数 RMW 偷渡。
             if instruction.opcode == Opcode::AtomicRmw
                 && let Some(Immediate::Uint(op)) = instruction.immediates.first()
             {
@@ -1250,12 +1355,14 @@ impl Verifier {
                 );
                 if let Some(&val_ty) = instruction.operands.get(1)
                     && let Some(ty) = dfg.value_type(val_ty)
-                    && let Some(val_is_float) = types.map(|store| store.is_float(ty))
+                    && let Some(store) = types
                 {
-                    let mismatch = if float_ops {
-                        !val_is_float
+                    let mismatch = if *op == R::Xchg as u64 {
+                        !(store.is_int(ty) || store.is_float(ty) || store.is_ptr(ty))
+                    } else if float_ops {
+                        !store.is_float(ty)
                     } else {
-                        val_is_float
+                        !store.is_int(ty)
                     };
                     if mismatch {
                         self.errors.push(VerifyError::TypeMismatch {
@@ -1269,34 +1376,119 @@ impl Verifier {
                     }
                 }
             }
-            // 原子指令内存序合法性（LLVM：cmpxchg succ/fail 不能是 unordered(0)，
-            // 且 fail 不能是 release(4)/acq_rel(5)）
-            if matches!(
-                instruction.opcode,
-                Opcode::AtomicRmw | Opcode::Cmpxchg | Opcode::Fence
-            ) {
-                let ord_from = |i: usize| {
-                    instruction
-                        .immediates
-                        .get(i)
-                        .and_then(|im| im.as_u64())
-                        .map(|v| v as i64)
-                };
-                let bad = match instruction.opcode {
-                    Opcode::Cmpxchg => {
-                        // Unordered(1) 不允许（LLVM：cmpxchg 须 monotonic 或更强）；
-                        // fail 序（immediates[1]）不能是 release(4)/acq_rel(5)
-                        ord_from(1).is_some_and(|v| v == 4 || v == 5)
-                            || ord_from(0) == Some(1)
-                            || ord_from(1) == Some(1)
-                    }
-                    _ => false,
-                };
-                if bad {
+            if instruction.opcode == Opcode::OutgoingArgAddr {
+                let valid = instruction.operands.is_empty()
+                    && matches!(instruction.immediates.as_slice(), [Immediate::Uint(n)] if *n <= u64::from(u32::MAX))
+                    && instruction.results.len() == 1
+                    && func.dfg.value_type(instruction.results[0]) == Some(TypeId::PTR);
+                if !valid {
                     self.errors.push(VerifyError::InvalidImmediate {
                         inst,
-                        detail: "cmpxchg ordering must be monotonic or stronger (fail cannot be release/acq_rel)".to_string(),
+                        detail: "outgoing_arg_addr requires no operands, one u32 byte-count Uint and one PTR result".into(),
                     });
+                }
+            }
+            if instruction.opcode == Opcode::TlsAddr
+                && let Err(detail) = crate::TlsAddress::decode_inst(instruction, dfg)
+            {
+                self.errors.push(VerifyError::InvalidImmediate {
+                    inst,
+                    detail: detail.into(),
+                });
+            }
+            if instruction.opcode == Opcode::ShuffleVector
+                && let Some(types) = types
+                && let Err(detail) = crate::VectorShuffle::decode_inst(instruction, dfg, types)
+            {
+                self.errors.push(VerifyError::InvalidImmediate {
+                    inst,
+                    detail: detail.into(),
+                });
+            }
+            if instruction.opcode == Opcode::Alloca {
+                let valid = instruction.operands.is_empty()
+                    && instruction.results.len() == 1
+                    && func.dfg.value_type(instruction.results[0]) == Some(TypeId::PTR);
+                let detail = crate::AllocaInfo::decode(&instruction.immediates)
+                    .err()
+                    .or_else(|| {
+                        (!valid).then_some("alloca requires no operands and one PTR result")
+                    });
+                if let Some(detail) = detail {
+                    self.errors.push(VerifyError::InvalidImmediate {
+                        inst,
+                        detail: detail.into(),
+                    });
+                }
+            }
+            // 解码、类型与对齐共同构成原子契约；不能接受“有 atomic 标志”的普通访存。
+            match instruction.atomic_info() {
+                Err(detail) => self.errors.push(VerifyError::InvalidImmediate {
+                    inst,
+                    detail: detail.into(),
+                }),
+                Ok(None) => {
+                    if instruction.flags.contains(crate::InstFlags::ATOMIC) {
+                        self.errors.push(VerifyError::InvalidImmediate {
+                            inst,
+                            detail: "atomic flag requires an explicit atomic opcode".into(),
+                        });
+                    }
+                }
+                Ok(Some(info)) => {
+                    if !(instruction.mem_flags - crate::ir::mem_flags::MemFlags::VOLATILE)
+                        .is_empty()
+                    {
+                        self.errors.push(VerifyError::InvalidImmediate {
+                            inst, detail: "atomic memory flags permit only volatile; ordering, scope and alignment are explicit".into(),
+                        });
+                    }
+                    if let Some(align) = info.align {
+                        let (address, value) = match instruction.opcode {
+                            Opcode::AtomicLoad => {
+                                (instruction.operands.first(), instruction.results.first())
+                            }
+                            Opcode::AtomicStore => {
+                                (instruction.operands.get(1), instruction.operands.first())
+                            }
+                            _ => (instruction.operands.first(), instruction.operands.get(1)),
+                        };
+                        if let Some(address_ty) = address.and_then(|v| dfg.value_type(*v))
+                            && !Self::is_pointer_ty(types, address_ty)
+                        {
+                            self.errors.push(VerifyError::LoadAddrNotPointer { inst });
+                        }
+                        if let (Some(store), Some(ty)) =
+                            (types, value.and_then(|v| dfg.value_type(*v)))
+                        {
+                            let bytes = store.size_bytes(ty);
+                            let valid_type = match store.get(ty) {
+                                TypeEntry::Int { bits } => *bits >= 8 && bits.is_power_of_two(),
+                                TypeEntry::Pointer { .. } => true,
+                                TypeEntry::Float { .. } => matches!(
+                                    instruction.opcode,
+                                    Opcode::AtomicLoad | Opcode::AtomicStore | Opcode::AtomicRmw
+                                ),
+                                _ => false,
+                            };
+                            if !valid_type || !bytes.is_power_of_two() || align < bytes {
+                                self.errors.push(VerifyError::TypeMismatch {
+                                    inst, expected: "atomic scalar with power-of-two byte size and alignment >= size".into(),
+                                    found: format!("{ty:?}, size={bytes}, align={align}"),
+                                });
+                            }
+                            if matches!(instruction.opcode, Opcode::Cmpxchg | Opcode::AtomicRmw)
+                                && instruction.results.first().and_then(|v| dfg.value_type(*v))
+                                    != Some(ty)
+                            {
+                                self.errors.push(VerifyError::TypeMismatch {
+                                    inst,
+                                    expected: format!("{ty:?}"),
+                                    found: "atomic result differs from value type".into(),
+                                });
+                            }
+                        }
+                    }
                 }
             }
             // 算术标志合法性：nsw/nuw 仅 add/sub/mul/shl；exact 仅 udiv/sdiv/lshr/ashr
@@ -1716,6 +1908,36 @@ impl Verifier {
 
     fn check_terminators(&mut self, dfg: &DataFlowGraph) {
         for (block, _block_data) in dfg.blocks() {
+            if dfg.term_kind(block) == Some(TermKind::AsmBr) {
+                let term = dfg.block_terminator(block).unwrap();
+                if let Some(view) = dfg.term_asm_br(block) {
+                    for edge in view.edges {
+                        if let Some(target) = dfg.block_opt(edge.target) {
+                            if edge.args.len() != target.params.len() {
+                                self.errors.push(VerifyError::BlockParamCountMismatch {
+                                    inst: term,
+                                    block,
+                                    expected: target.params.len(),
+                                    found: edge.args.len(),
+                                });
+                            } else {
+                                Self::check_arg_types(
+                                    &mut self.errors,
+                                    dfg,
+                                    edge.target,
+                                    edge.args,
+                                    target,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    self.errors.push(VerifyError::InvalidImmediate {
+                        inst: term,
+                        detail: "invalid AsmBr encoding".into(),
+                    });
+                }
+            }
             // 块从未设置终结符（构建遗漏）→ MissingTerminator。
             // FunctionBuilder::finish 有防御，但手构 dfg 的函数可绕过，verify 必须兜底。
             if dfg.term_kind(block).is_none() {
@@ -1980,13 +2202,10 @@ impl Verifier {
                     continue;
                 }
                 // 结果数必须与 opcode 元数据一致（Store/Trap 无结果、overflow 双结果）。
-                // **`Call`/`CallIndirect` 例外**：它们的结果数由**被调方签名**决定（void 调用
-                // 是 0 个结果），opcode 元数据里的固定值只对定长操作码有意义——与
-                // `check_operand_counts` 里对这两个 opcode 的豁免同理。此前没豁免，
-                // 于是任何"调用 `!`/`()` 返回的函数"都被判成 ResultCountMismatch
-                // （v27 M5 接上优化管线、verifier 真正跑起来后才暴露）。
+                // Call 的结果由签名决定，InlineAsm 的结果由约束决定（在目标汇编
+                // 展开时核对 in/out/inout）。这些变长操作不能套 opcode 的固定结果数。
                 let expected_results = match inst.opcode {
-                    Opcode::Call | Opcode::CallIndirect => inst.results.len(),
+                    Opcode::Call | Opcode::CallIndirect | Opcode::InlineAsm => inst.results.len(),
                     op => op.result_count() as usize,
                 };
                 if inst.results.len() != expected_results {
@@ -2060,6 +2279,7 @@ impl Verifier {
                 // 从未设置终结符的块（`None`）是构建遗漏 → PathWithoutReturn
                 // （`check_terminators` 另报 MissingTerminator，两处独立兜底）
                 && kind != Some(TermKind::Unreachable)
+                && kind != Some(TermKind::AsmBr)
             {
                 self.errors
                     .push(VerifyError::PathWithoutReturn { last_block: block });
@@ -2076,11 +2296,12 @@ impl Verifier {
             if !inst.is_tombstone() {
                 continue;
             }
-            let bad: [(&str, bool); 4] = [
+            let bad: [(&str, bool); 5] = [
                 ("operands", !inst.operands.is_empty()),
                 ("immediates", !inst.immediates.is_empty()),
                 ("metadata", !inst.metadata().is_empty()),
                 ("param_attrs", !inst.param_attrs.is_empty()),
+                ("call", inst.call.is_some()),
             ];
             for (what, is_bad) in bad {
                 if is_bad {

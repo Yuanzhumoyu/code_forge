@@ -2,21 +2,82 @@
 ambiguity.arm64 = ADR,ADRP,ADRP_SYM,ADR_SYM,FMOV_D,FMOV_S,LDURD,LDURS,MOVKW_G0_RELO,MOVKW_G1_RELO,MOVKW_G2_RELO,MOVKW_G3_RELO,MOVKX_G0_RELO,MOVKX_G1_RELO,MOVKX_G2_RELO,MOVKX_G3_RELO,MOVNW_G0_RELO,MOVNW_G1_RELO,MOVNW_G2_RELO,MOVNW_G3_RELO,MOVNX_G0_RELO,MOVNX_G1_RELO,MOVNX_G2_RELO,MOVNX_G3_RELO,MOVWIMM_SYM_G0,MOVWIMM_SYM_G1,MOVWIMM_SYM_G2,MOVWIMM_SYM_G3,MOVXIMM_SYM_G0,MOVXIMM_SYM_G1,MOVXIMM_SYM_G2,MOVXIMM_SYM_G3,MOVZW_G0_RELO,MOVZW_G1_RELO,MOVZW_G2_RELO,MOVZW_G3_RELO,MOVZX_G0_RELO,MOVZX_G1_RELO,MOVZX_G2_RELO,MOVZX_G3_RELO,STURD,STURS
 ambiguity.riscv64 = ADDI,ADDI_GLOBAL,AUIPC,AUIPC_GLOBAL
 ambiguity.x86 = ADC_R_IMM32,ADC_R_IMM8S,ADD_R_IMM32,ADD_R_IMM8S,AND_R_IMM32,AND_R_IMM8S,CMP_R_IMM32,CMP_R_IMM8S,LEA_R64_SIB,LEA_RBP_OFF,MOV64_RR,MOVABS_GLOBAL,MOVQ_FREG_XMM,MOVQ_XMM_FREG,MOVSD,MOVSD_XMM_FREG,MOV_R8_RM64,MOV_REG_IMM64,MOV_RM8_R64,MOV_RM_R,MOV_RM_R_24,MOV_R_RM,OR_R_IMM32,OR_R_IMM8S,SBB_R_IMM32,SBB_R_IMM8S,SUB_R_IMM32,SUB_R_IMM8S,VADDPS_ZMM_MASK,VADDPS_ZMM_MASKZ,VMOVUPS_MR,VMOVUPS_RM,VMOVUPS_ZMM_MEM,VMOVUPS_ZMM_MR,XOR_R_IMM32,XOR_R_IMM8S
-encoding.digest = ecccaab008a55fcd,43703182b4055c4b,510ab4b2485513e0
-lint.op_gap.arm64.toml = 71, 6, 9, 32
-lint.op_gap.riscv64.toml = 69, 6, 9, 34
-lint.op_gap.x86.toml = 100, 6, 9, 3
+# x86 新增 CMP_RM8_R 的派生编码；AArch64/RISC-V 编码集合未变。
+# 2026-11-08：前缀样本按地址角色选宽度，窄数据样本保留完整地址类。
+# 2026-11-12：新增双精度符号指令与 AArch64 平方根，旧生成计数已单独核对。
+# 2026-11-15：x86 增加八条 TLS 指令；新字节经 LLVM 独立核对，另两份谱的摘要未变。
+# AArch64 新增十二条 TLS 指令；四模型字节和原生字段经 GNU 独立对照，x86/RV64 摘要未变。
+# 2026-11-18：归档原计数与指纹精确重现，5105 份共有样本字节未变；
+# 新增／替换的 80 份编码逐件通过环境发现的 LLVM 汇编器核对，再同步三份摘要。
+# 2026-11-20：RV64搬运重命名为MOV_GPR，W移位声明迁至根谱改变枚举顺序；
+# 与既有完整编码表逐件核对5,185项，含两项声明重命名，机器码全部不变。
+# 2026-11-25：新增PCMPEQB／PAND／PMOVMSKB六份派生编码均经LLVM逐件核对，
+# 含REX2高寄存器形式；5188份旧机器码及顺序不变，另两份谱摘要不变。
+# CPUID、XGETBV及XCHG六份编码经LLVM逐件解码／汇编核对，5194份旧编码与顺序不变。
+# 累加器XCHG的87长形式另验ModRM字段；LLVM文本规范化为等价的90+r短形式。
+encoding.digest = 953ada37b7b157d8,2757bd2912fc4279,95104b22b794545c
+# 2026-11-08：六种数值转换由通用合法化处理，含两个新饱和 op。
+# x86/arm64 原有四种转换，RV64 原有两种；后者的 Sitofp/Uitofp 缺口随之关闭。
+# AArch64 补齐 Bnot，基础位图运算的缺口减少一项。
+# 2026-11-11：四种饱和加减迁入计算肢合法化；x86/RV64 各移出四种 op，
+# AArch64 的四项饱和缺口关闭。分类总数不变，机器码执行另由饱和门禁验收。
+# 八种标量选择／指针操作迁入通用合法化：x86/RV64 各移出 8 项，AArch64 补齐 8 项归属。
+# Fmin/Fmax 迁入通用浮点选择；RV64 补六种标量 lowering，AArch64 补 Fsqrt。
+# 四种取整迁入共享合法化：x86 移出四项，AArch64 移出两项并补齐另两项，RV 补齐四项。
+# TlsAddr 进入发行谱所需 op 的并集；AArch64 四模型规则关闭一项缺口，RV64 仍保留它。
+# 2026-11-20：完整组合谱核对；ShuffleVector 由共享标量化处理，宿主管线为53项。
+# 能力清单只表示入口归属，RV32／RV64 的实际 ABI 执行另由独立 LLVM 门禁验收。
+# Call／CallIndirect 已迁入目标模板：各谱覆盖+2，宿主管线-2，真实缺口不变。
+lint.op_gap.arm64.toml = 62, 7, 51, 6
+lint.op_gap.riscv32.toml = 50, 7, 51, 18
+lint.op_gap.riscv64.toml = 50, 7, 51, 18
+# TlsAddr 新增显式目标规则；统计覆盖不代表任意格式或窄指针均能执行。
+lint.op_gap.x86.toml = 65, 7, 51, 3
 lint.refs.arm64.toml = 31
+lint.refs.riscv32.toml = 12
 lint.refs.riscv64.toml = 19
-lint.refs.x86.toml = 5
-lint.unassigned_bits.arm64.toml = 314
+lint.refs.x86.toml = 7
+# 新增 TLS_DESC_CALL 与 BLR 共用固定零段[0,5)、[10,16)，独立 LLVM 编码已核对。
+lint.unassigned_bits.arm64.toml = 315
+lint.unassigned_bits.riscv32.toml = 14
 lint.unassigned_bits.riscv64.toml = 13
 lint.unassigned_bits.x86.toml = 0
-lint.vary_candidates.arm64.toml = 74
-lint.vary_candidates.riscv64.toml = 31
-lint.vary_candidates.x86.toml = 57
-projection.native.riscv64 = 174
-projection.rv32.riscv64 = 141
-roundtrip.derived = 1550,624,2808
-spec_totals = x86:302,riscv64:174,arm64:666
-﻿# 门禁钉死值快照（B2）：刷新 = FORGE_PIN_WRITE=1 cargo test -p forge-codegen --lib
+# 2026-11-07：转换规则统一读取类型位宽，删除固定宽度分派；x86 增加全宽 Sshr。
+# movsx/movzx 仍是汇编指令组，但已无 lowering 引用；编码与汇编面保持有效。
+# 四种除法规则移入通用循环，每个目标减少四组同形候选。
+# AArch64 四种数值转换不再有独立 lowering，减少四组同形候选。
+# 取整迁移减少 AArch64 两组、x86 四组同形候选；指令编码集合不变。
+# 完整组合谱重算同形建议；保留独立调用／TLS语义，不将建议当作执行能力。
+lint.vary_candidates.arm64.toml = 58
+lint.vary_candidates.riscv32.toml = 22
+# RV64 三种算术取消 W 分派、两种浮点转整数移入管线，共减少五组候选。
+# 四组新浮点规则各有 f32/f64 形态；两份其他谱移除 min/max 候选，AArch64 新增 sqrt。
+lint.vary_candidates.riscv64.toml = 22
+# 2026-11-07：x86 字节比较新增专用 opcode 与 lowering，形成一组同形候选。
+# x86 删除数值转换后减少五组同形候选，基础编码指令仍保留。
+# 2026-11-11：删除 SaddSat/SsubSat 的 32/64 位重复规则，各少一组同形候选。
+# 四模型新增两条形状建议；固定调用契约和 TLS 语义须保留，不能只按模板形状合并。
+lint.vary_candidates.x86.toml = 45
+# 默认档新增 16 条；RV32 保留 FMA 与 W 原子顺序，排除九条仅 RV64 的双字原子。
+projection.native.riscv64 = 192
+# 2026-11-20：RV32排除64位GPR的FMV_X_D/FMV_D_X及AMOADD_D，保留D浮点运算。
+projection.rv32.riscv64 = 147
+# 严格档清单：Load/Store的标量宽度与向量字节数谓词相交，向量特化用priority裁决；
+# AArch64另有Undef的浮点元素／整数宽度交叉。默认档保持零诊断，RV两根谱严格档也为零。
+lint.strict_overlap.arm64.toml = 32
+lint.strict_overlap.riscv32.toml = 0
+lint.strict_overlap.riscv64.toml = 0
+lint.strict_overlap.x86.toml = 22
+# CMP_RM8_R 新增一条指令、两种派生寄存器往返样例，原有指令未删除。
+# 2026-11-12：RV64 新增 FSGNJN_D/FSGNJX_D，AArch64 新增 FSQRT_S/FSQRT_D，
+# 每条有两个寄存器编号样本；x86 指令和派生编码保持不变。
+# 2026-11-15：八条 TLS 指令增加 54 份派生样本；原 1552 份均保留并通过闭环。
+# AArch64 十二条 TLS 指令新增65份寄存器与立即数边界样本，完整往返均通过。
+# x86 FMA 增 4 份，RV64 FMA 与原子顺序增 40 份；GOT／TLSDESC 迁移使 AArch64 净增 5 份。
+# RV64 有符号高位替换 4 份边界标签，不改变枚举总数；全部新字节已独立核对。
+roundtrip.derived = 1625,668,2907
+# 核对生成物：原 304 条完整保留，八条 TLS 各新增两个自测视图，总数 312。
+# 逐件核对当前生成物：AArch64 传统动态五条迁移为描述符四条，695→694。
+# TLSDESC 共用动态页取址与 ADD，新增描述符 LDR；传统 GD/LD 五条迁移为四条。
+# FMA 新增 x86 两条、RV64 四条；RV64 LR／SC 新增十二条显式 aq／rl 组合，旧指令保留。
+spec_totals = x86:321,riscv64:192,arm64:694

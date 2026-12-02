@@ -13,13 +13,14 @@
 //! 门禁 = **计数棘轮**：各桶计数必须与 `asm/ratchet/<isa>.txt` 逐项相等（多一个 = 新缺陷，
 //! 少一个 = 修好了/漏跑，两个方向都红）；红桶样例（人核过的方言缺口）留在棘轮文件里。
 //!
-//! 语料没下载（`asm/parse/...` 缺）⇒ 该档 `ASM-SKIP` 并说明原因，**不假绿**。
+//! 必需语料未下载或无法读取时直接失败，不能把缺测计为解析通过。
 
 use forge_tests::asm::{self, IsaReport, SUITES};
+#[path = "common/asm_targets.rs"]
+mod asm_targets;
 
 /// 跑一个 ISA 的全部 suite。
-fn run_isa(isa: &str) -> IsaReport {
-    let target = asm::targets::target_for(isa).expect("三架构都有适配器");
+fn run_isa(isa: &str, target: &dyn asm::targets::AssemblyTarget) -> IsaReport {
     let mut report = IsaReport {
         isa: isa.to_string(),
         ..Default::default()
@@ -34,29 +35,43 @@ fn run_isa(isa: &str) -> IsaReport {
                     .suites
                     .push(IsaReport::from_files(suite.key, reports));
             }
-            Err(e) => asm::report::emit_event(
-                "ASM-SKIP",
-                &format!("{isa}/{}: 语料不在（{e}）", suite.key),
-            ),
+            Err(e) => panic!("{isa}/{}: 必需语料读取失败：{e}", suite.key),
         }
     }
     report.corpus_present = !report.suites.is_empty();
     report
 }
 
+/// 上游 intel-syntax-invalid-basereg.s 是负例。地址尺寸要求基址与索引一致，
+/// 与结果寄存器宽度无关；32 位地址配 64 位结果仍应正常解析。
+#[test]
+fn address_register_widths_follow_the_operand_contract() {
+    let target = asm_targets::x86();
+    for source in ["lea rax, [rdi + rdx]", "lea rax, [edi + edx]"] {
+        assert!(target.parse(source).is_ok(), "{source}");
+    }
+    for source in ["lea rax, [rdi + edx]", "lea rax, [edi + rdx]"] {
+        assert!(target.parse(source).is_err(), "{source}");
+    }
+}
+
 /// 计数棘轮（三架构）。
 #[test]
 fn corpus_parse_counts_match_the_ratchet() {
-    if !asm::corpus::corpus_present() {
-        eprintln!(
+    forge_test_model::report_test("corpus_parse_counts_match_the_ratchet", check_corpus);
+}
+
+fn check_corpus() -> forge_test_model::Outcome {
+    if !asm::corpus::corpus_present().unwrap_or_else(|error| panic!("{error}")) {
+        panic!(
             "ASM-CORPUS-MISSING: asm/parse 下没有语料（B1 起语料是**本地缓存**，不入 git）——\
-             先跑 `node crates/tools/forge-tests/asm/fetch.mjs` 拉取；本测试跳过"
+             先跑 `node crates/tools/forge-tests/asm/fetch.mjs` 拉取"
         );
-        return;
     }
-    let reports: Vec<IsaReport> = ["x86", "riscv64", "aarch64"]
+    let targets = asm_targets::corpus_targets();
+    let reports: Vec<IsaReport> = targets
         .iter()
-        .map(|isa| run_isa(isa))
+        .map(|(isa, target)| run_isa(isa, target.as_ref()))
         .collect();
     // 机读记分板**先写全部三档**（含逐文件计数）：它是**语料取舍的唯一事实源**
     // （`asm/fetch.mjs` 按逐文件计数从上游全集里算 vendored 集），而棘轮不一致会
@@ -74,13 +89,7 @@ fn corpus_parse_counts_match_the_ratchet() {
         }
     }
     for report in &reports {
-        if !report.corpus_present {
-            println!(
-                "ASM-SKIP {}: 语料未下载——跑 `node crates/tools/forge-tests/asm/fetch.mjs`",
-                report.isa
-            );
-            continue;
-        }
+        assert!(report.corpus_present, "{} 没有必需语料套件", report.isa);
         let path = asm::corpus_root()
             .join("ratchet")
             .join(format!("{}.txt", report.isa));
@@ -96,6 +105,13 @@ fn corpus_parse_counts_match_the_ratchet() {
             asm::report::emit_event("ASM-FAIL", &format!("{}: 棘轮不一致", report.isa));
             panic!("{e}");
         }
+    }
+    if std::env::var_os("FORGE_ASM_WRITE_RATCHET").is_some() {
+        forge_test_model::Outcome::Unavailable {
+            reason: "已更新解析棘轮，未比较原基线；需要独立运行验证".into(),
+        }
+    } else {
+        forge_test_model::Outcome::Checked
     }
 }
 
@@ -144,8 +160,12 @@ fn curated_positive_lines_parse() {
         ("aarch64", "ret"),
     ];
     let mut bad = Vec::new();
+    let targets = asm_targets::corpus_targets();
     for (isa, text) in CASES {
-        let t = asm::targets::target_for(isa).expect("适配器存在");
+        let (_, t) = targets
+            .iter()
+            .find(|(name, _)| name == isa)
+            .expect("用例已提供适配器");
         if let Err(e) = t.parse(text) {
             bad.push(format!("{isa}: `{text}` → {e:?}"));
         }
@@ -159,6 +179,7 @@ fn curated_positive_lines_parse() {
 }
 #[test]
 fn scan_probe_is_wired_for_all_three_isas() {
+    let targets = asm_targets::corpus_targets();
     // 探针 = 生成物的线性扫描第一步（`could_be_instruction`）：它是**必要条件**——
     // `false` 必须意味着"这段一定不是本 ISA 的指令"，`true` 不保证整条能汇编。
     for (isa, known, unknown) in [
@@ -178,7 +199,10 @@ fn scan_probe_is_wired_for_all_three_isas() {
             "definitely_not_an_instruction x0, x1",
         ),
     ] {
-        let t = asm::targets::target_for(isa).expect("适配器存在");
+        let (_, t) = targets
+            .iter()
+            .find(|(name, _)| *name == isa)
+            .expect("用例已提供适配器");
         assert!(
             t.could_be_instruction(known),
             "{isa}: `{known}` 的首段应当能对上（探针说不可能）"

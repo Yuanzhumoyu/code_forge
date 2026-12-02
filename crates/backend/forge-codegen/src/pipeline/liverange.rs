@@ -256,8 +256,9 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
     vcode: &crate::VCode<I>,
     inst_ops: &[smallvec::SmallVec<[crate::machine::lowering::OperandBind; 2]>],
     param_xregs: &[XReg],
-    // 函数名：只服务诊断（`FORGE_TRACE_LIVE_FN` 过滤），不参与任何计算。
+    // 函数名只服务诊断标题；过滤由显式 diagnostics 决定，不参与活区间计算。
     func_name: &str,
+    diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
 ) -> HashMap<XReg, LiveInterval> {
     // 收集所有块（迭代器不暴露 len）
     let blocks: Vec<_> = vcode.blocks().collect();
@@ -266,7 +267,7 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
     // 构建 IR Block → VCode block index 的映射
     let mut ir_block_to_vblock: SecondaryMap<Block, usize> = SecondaryMap::new();
     for (idx, block) in blocks.iter().enumerate() {
-        if crate::pipeline::trace::knob("FORGE_TRACE_LIVE") {
+        if diagnostics.enabled(crate::Trace::Live) {
             eprintln!("[live] vblock{idx} -> ir {:?}", block.ir_block);
         }
         ir_block_to_vblock.insert(block.ir_block, idx);
@@ -360,7 +361,7 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
     }
 
     // [调试] FORGE_TRACE_LIVE：dump 所有活区间（定位循环块参数/常量断裂）
-    if crate::pipeline::trace::knob("FORGE_TRACE_LIVE") {
+    if diagnostics.enabled(crate::Trace::Live) {
         let mut v: Vec<_> = intervals.iter().collect();
         v.sort_by_key(|(x, _)| x.index());
         for (x, i) in &v {
@@ -376,7 +377,7 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
             if inst.is_branch() {
                 for target_ir in inst.branch_targets().iter() {
                     let mapped = ir_block_to_vblock.get(*target_ir);
-                    if crate::pipeline::trace::knob("FORGE_TRACE_LIVE") {
+                    if diagnostics.enabled(crate::Trace::Live) {
                         eprintln!(
                             "[live] branch b{block_idx} {inst:?} target_ir={target_ir:?} -> vblock={mapped:?}"
                         );
@@ -413,7 +414,7 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
 
     // 诊断：`FORGE_TRACE_LIVE=1` 打印 CFG 后继表——活区间断裂最常见的根因是
     // 某条分支没报告 target ⇒ `live_out` 偏小 ⇒ 两个同时活着的值被分到同一寄存器。
-    if crate::pipeline::trace::knob("FORGE_TRACE_LIVE") {
+    if diagnostics.enabled(crate::Trace::Live) {
         for (i, succs) in block_succs.iter().enumerate() {
             eprintln!(
                 "[live] succ[b{i}] = {succs:?}（末指令 {:?}）",
@@ -453,10 +454,7 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
     // 诊断：`FORGE_TRACE_LIVE=1` 打印每块的 uses/defs 与数据流结果。
     // （2026-10-27 定位"preheader 常量在循环体里被复用"时补：只看 succ 与区间
     // 看不出**是哪一块的 uses 漏了**，这里把活集原样打出来。）
-    let live_wanted = crate::pipeline::trace::knob("FORGE_TRACE_LIVE")
-        && std::env::var("FORGE_TRACE_LIVE_FN")
-            .ok()
-            .is_none_or(|w| func_name.contains(&w));
+    let live_wanted = diagnostics.enabled(crate::Trace::Live);
     if live_wanted {
         eprintln!("[live] === fn: {func_name}");
         for b in 0..num_blocks {

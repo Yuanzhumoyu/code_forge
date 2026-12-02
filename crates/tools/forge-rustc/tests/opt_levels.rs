@@ -69,10 +69,11 @@ fn run_with(src: &Path, dll: &Path, extra: &[&str], out: &Path) -> Result<i32, S
         .arg(src)
         .arg("-o")
         .arg(out)
-        // 无 std：自定入口 + 控制台子系统（与 e2e 同口径）。
+        // 无 std：自定入口 + 控制台子系统（与 e2e 同口径）。固定工具链的 core
+        // 对象仍引用 MSVC 异常处理器，须由 vcruntime 兑现，不能以 panic=abort 省略。
         .args([
             "-C",
-            "link-args=/ENTRY:mainCRTStartup /SUBSYSTEM:CONSOLE /DEFAULTLIB:kernel32.lib",
+            "link-args=/ENTRY:mainCRTStartup /SUBSYSTEM:CONSOLE /DEFAULTLIB:kernel32.lib /DEFAULTLIB:vcruntime.lib",
         ])
         .output()
         .map_err(|e| format!("启动 rustc 失败：{e}"))?;

@@ -42,6 +42,8 @@ fn source_gaps(root: &std::path::Path) -> BTreeMap<String, Vec<String>> {
     // 运行时的 trait 默认实现在构造缺口错误；v26 M4：生成器发射进生成物的 fail-closed 站点
     // 也带缺口 ID —— 那是"这份谱做不了"的那一类）。
     let mut stack = vec![
+        // 数据表达式在共享 IR 层拒绝缺失提供者，JIT 与对象消费同一错误身份。
+        root.join("crates/foundation/forge-ir/src/ir"),
         root.join("crates/backend/forge-codegen/src"),
         root.join("crates/foundation/forge-isa-runtime/src"),
         root.join("crates/frontend/forge-isa-dsl/src/dsl"),
@@ -49,12 +51,10 @@ fn source_gaps(root: &std::path::Path) -> BTreeMap<String, Vec<String>> {
         root.join("crates/tools/forge-rustc/src"),
     ];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
+        let entries = forge_test_model::filesystem::read_dir(&dir);
+        for e in entries {
             let p = e.path();
-            if p.is_dir() {
+            if forge_test_model::filesystem::is_directory(&e) {
                 stack.push(p);
                 continue;
             }
@@ -65,9 +65,7 @@ fn source_gaps(root: &std::path::Path) -> BTreeMap<String, Vec<String>> {
             if p.file_name().is_some_and(|n| n == "gaps.rs") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
+            let text = forge_test_model::filesystem::read_text(&p);
             let rel = p
                 .strip_prefix(root)
                 .unwrap_or(&p)

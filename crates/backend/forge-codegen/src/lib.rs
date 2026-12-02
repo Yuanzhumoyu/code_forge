@@ -27,19 +27,15 @@
 // （demo 夹具迁到 tests/ 正是踩到这一点）。
 pub use forge_ir::IrError;
 use forge_ir::*;
-/// 动态插件 C ABI 版本（v28 M3+）。影响 `export_isa_plugin!` 导出的符号/布局；
+/// 动态插件 C ABI 版本（v36：请求使用快照 v21，签名使用 FGPLAN10；在解码前拒绝 v35 的旧载荷）。影响 `export_isa_plugin!` 导出的符号/布局；
 /// 加载器要求精确相等，不做静默兼容。
-pub const PLUGIN_ABI_VERSION: u32 = 2;
+pub const PLUGIN_ABI_VERSION: u32 = 36;
 pub use forge_isa_runtime::{
-    AVX512_ENV_LOCK, AllocResult, CodeSink, CompiledFunction, LowerCtx, MemRef, Registry,
-    RelocKind, Relocation, alloc_result, avx_available, avx2_available, avx512_available,
-    avx512_hardware_available, emit, machine, output_types, prelude, registry, target_registry,
-    vcode,
+    AVX512_ENV_LOCK, AddressBase, AllocResult, CodeSink, CompiledFunction, LowerCtx, MemRef,
+    RelocKind, Relocation, RelocationTarget, StackObjectLocation, SymbolRef, alloc_result,
+    avx_available, avx2_available, avx512_available, avx512_hardware_available, emit, machine,
+    output_types, prelude, vcode,
 };
-
-// ISA TOML 变更探针：build.rs 生成，内容含 isa/*.toml 的修改时间——
-// TOML 变化会触发本 crate 重编（否则 proc-macro 读文件不触发，见 build.rs）。
-include!(concat!(env!("OUT_DIR"), "/isa_probe.rs"));
 
 // ============================================================
 // Prelude — types needed by DSL-generated code (isa_from_file!)
@@ -65,8 +61,13 @@ pub use forge_ir as ir;
 // ============================================================
 // lowering → VCode → emit 管线 + 寄存器分配
 // ============================================================
+pub mod erased;
 pub mod pipeline;
-pub mod pipeline_hooks;
+pub mod registry;
+pub use erased::{CompileInput, ErasedCompiler, FunctionRequest, MachineCompiler};
+pub use forge_isa_runtime::TargetSpec;
+pub use forge_isa_runtime::object;
+pub use registry::Registry;
 pub mod plugin_abi;
 
 // ============================================================
@@ -97,7 +98,7 @@ pub use forge_isa_runtime::vcode::{VBlockId, VCode, VCodeBlock};
 // ============================================================
 // Machine re-exports (v19 — primary API)
 // ============================================================
-pub use forge_isa_runtime::machine::cfi::{CfiOp, FunctionCfi, scan_x86_prologue};
+pub use forge_isa_runtime::machine::cfi::{CfiEntry, CfiOp, FunctionCfi};
 pub use forge_isa_runtime::machine::encoder::EncodeError;
 pub use forge_isa_runtime::machine::encoder::TargetEncoder;
 pub use forge_isa_runtime::machine::inst::{EffectKind, MachineInst};
@@ -106,27 +107,35 @@ pub use forge_isa_runtime::machine::isa_info::IsaInfo;
 pub use forge_isa_runtime::machine::isa_info::RegisterClassInfo;
 pub use forge_isa_runtime::machine::lowering::InstPacket;
 pub use forge_isa_runtime::machine::reloc_patcher::RelocPatcher;
-pub use forge_isa_runtime::machine::target::{ErasedTargetMachine, TargetMachine};
+pub use forge_isa_runtime::machine::target::TargetMachine;
 pub use pipeline::alloc_config::RegAllocConfig;
+pub use pipeline::artifact::{
+    CompiledArtifact, ExecutionResources, RelocationCapability, RuntimeCapability, RuntimeResolver,
+};
 pub use pipeline::compiler::CompileSession;
+pub use pipeline::context::CompileContext;
+pub use pipeline::data::{CompiledGlobal, DataAccess, DataContract, DataInitializer};
 pub use pipeline::error::CompileError;
+pub use pipeline::executor::{
+    CancellationToken, CompileExecutor, CompileResources, CompileScheduler, ExecutionLimits,
+    ExecutionStats,
+};
 pub use pipeline::options::{
-    CompileOptions, Parallelism, VerifyLevel, default_opt_level, set_default_opt_level,
+    CompileOptions, DiagnosticOptions, OptimizerOptions, Parallelism, PassVerify, RelocationModel,
+    TargetFeatures, Trace, VerifyLevel,
 };
 pub use pipeline::regalloc_bt::BacktrackingAllocator;
-pub use pipeline::session::{CompiledModule, CompiledUnit};
-pub use pipeline::signature::JitSignatureInfo;
+pub use pipeline::session::{CompiledImport, CompiledModule, CompiledModuleParts, CompiledUnit};
+pub use pipeline::signature::{FunctionContract, JitSig};
 pub use pipeline::stage::Stage;
 
 // ============================================================
 // Runtime re-exports
 // ============================================================
 
-/// 机器能力门控用例的**可见性事件**（`FORGE_JIT_EVENTS=<文件>` 时追加一行
-/// `<事件> <用例>`）。libtest 会吞掉**通过**测试的 stdout/stderr，于是
-/// 「无 AVX-512F 就 skip」这类用例在 CI 日志里与真跑过完全无法区分（两者都只
-/// 打印 `... ok`）——落盘事件 + CI 的 `if: always()` 步骤是唯一判据（与 e2e 的
-/// `FORGE_E2E_EVENTS` 同模式）。写失败静默：可见性辅助不得影响测试结论。
+/// 向量生成及硬件检测的辅助事件，`FORGE_JIT_EVENTS=<文件>` 时追加
+/// `<事件> <用例>`。实际执行测试另交付共享结果协议供 gate 验收；
+/// 此诊断文件不代替执行证据，写失败仍不改变编译结论。
 pub fn jit_event(kind: &str, case: &str) {
     // 落盘实现只有一份（v26 M1 下沉）：本函数只决定**格式**（`<事件> <用例>`，CI 依赖）。
     forge_isa_runtime::diagnostics::emit_text("jit", &format!("{kind} {case}"));

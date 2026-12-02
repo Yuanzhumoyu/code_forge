@@ -1,0 +1,118 @@
+# 16 位指针与大端 100 位指令独立；只验证外部目标的 TLS 字段发射，不声称系统取址。
+[meta]
+name = "tls100"
+endian = "big"
+mode = 16
+
+[encoding]
+kind = "fixed"
+bits = 100
+
+[reg.gpr16]
+names = ["r0", "r1"]
+
+[operand.offset]
+kind = "imm"
+bits = 16
+signed = true
+
+[operand.marker]
+kind = "imm"
+encode = "marker"
+symbol = { allow = true, require = true }
+
+[operand.r16]
+kind = "reg"
+class = "gpr16"
+
+[form.T]
+fields = ["opcode[99:92]", "offset[79:64]"]
+
+[form.C]
+fields = ["opcode[99:92]", "src[79:64]"]
+
+[machine]
+int_widths = [16]
+addr = "gpr16"
+value_gpr = "gpr16"
+
+[asm.reloc.thread]
+semantics = "tls_thread_offset"
+operand = "offset"
+addend = 257
+
+[asm.reloc.module]
+semantics = "tls_module_offset"
+operand = "offset"
+addend = 257
+
+[asm.reloc.got_thread]
+semantics = "tls_got_thread_offset"
+pc_relative = true
+operand = "offset"
+addend = 257
+
+[asm.reloc.dynamic]
+semantics = "tls_got_dynamic_index"
+pc_relative = true
+operand = "offset"
+addend = 257
+
+[asm.reloc.got_module]
+semantics = "tls_got_module_index"
+pc_relative = false
+operand = "offset"
+addend = 257
+
+[asm.reloc.descriptor]
+semantics = "tls_got_descriptor"
+pc_relative = true
+operand = "offset"
+addend = 257
+
+[asm.reloc.descriptor_call]
+semantics = "tls_descriptor_call"
+operand = "marker"
+addend = 257
+
+[inst.THREAD]
+form = "T"
+opcode = 1
+asm = "thread {offset:offset}"
+reloc = "thread"
+
+[inst.MODULE]
+form = "T"
+opcode = 2
+asm = "module {offset:offset}"
+reloc = "module"
+
+[inst.GOT_THREAD]
+form = "T"
+opcode = 3
+asm = "got_thread {offset:offset}"
+reloc = "got_thread"
+
+[inst.DYNAMIC]
+form = "T"
+opcode = 4
+asm = "dynamic {offset:offset}"
+reloc = "dynamic"
+
+[inst.GOT_MODULE]
+form = "T"
+opcode = 5
+asm = "got_module {offset:offset}"
+reloc = "got_module"
+
+[inst.DESCRIPTOR]
+form = "T"
+opcode = 6
+asm = "descriptor {offset:offset}"
+reloc = "descriptor"
+
+[inst.DESCRIPTOR_CALL]
+form = "C"
+opcode = 7
+asm = "descriptor_call {symbol:marker}, {src:r16}"
+reloc = "descriptor_call"

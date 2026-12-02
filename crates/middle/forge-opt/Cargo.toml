@@ -7,8 +7,9 @@ edition = "2024"
 description = "Forge Optimizer: extensible IR optimization framework with 15+ passes"
 
 [dependencies]
+forge-compile-model = { path = "../../foundation/forge-compile-model" }
 forge-ir = { path = "../../foundation/forge-ir" }
-smallvec = "1"
+smallvec = "1.16.4"
 dashu = "0.6.0"
 log = "0.4"
 rayon = { version = "1", optional = true }

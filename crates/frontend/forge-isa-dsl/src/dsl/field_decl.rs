@@ -1,35 +1,8 @@
-//! v21 字段声明（`[form.<名>].fields` / `[inst.<名>].fields`）——**就地**声明位域的
-//! 类型、位区间、接口名与默认值，取代 `[conventions.bitfields]` + `opcode_field` +
-//! `operand_fields` 三处往返（设计文档 §6.2）。
+//! 紧凑字段声明：`名字[:类型][位区间][=默认值]`，位区间的方括号必须成对出现。
 //!
-//! 本模块只做**解析**与**降级**：把声明展开成内部已有的 [`Bitfield`] 表示。
-//! **不接线到 TOML 反序列化**（W2.2a：纯新增、暂无读者；编码器/生成物一行不动）。
-//!
-//! # 语法
-//!
-//! ```text
-//! field      = type ( "|" type )* "[" span [ "->" chunk ( "," chunk )* ] "]"
-//!              [ ":" name ] [ "=" value ]
-//! type       = "u" N | "i" N | <寄存器组名> | <操作数槽名>
-//! span       = bit | bit ":" bit
-//! chunk      = bit | bit ":" bit
-//! ```
-//!
-//! 两种形态：
-//!
-//! - **连续**：`u7[6:0]:opcode=0x33` —— 词位段就是 `[6:0]`，值位段缺省 = `[6:0]`
-//!   （值的最低位落在词的最低位）。
-//! - **散射**：`i13[12:1 -> 31,30:25,11:8,7]:imm_b` —— 冒号前是**值位段**
-//!   （本字段承载的值位，低位在前），`->` 后是若干**词位块**，按"值低位 → 值高位"
-//!   依次放置。
-//!
-//! # 为什么需要 `->`（实测依据）
-//!
-//! riscv 的 S/B/J 型立即数是散射的，且**值自身 bit 0 不参与编码**（2 字节对齐），
-//! 于是既有 `pieces.shift` 不是从 0 连续开始（`imm_b` = {1,5,11,12}、`imm_j` =
-//! {1,11,12,20}，见 `isa/riscv64.toml`）。"值序从 bit 0 起"的隐含约定表达不了这个
-//! 空缺，所以值位段显式写出来；`i13[12:1 -> 31,30:25,11:8,7]` 与既有
-//! `pieces = [{31,1,12},{25,6,5},{8,4,1},{7,1,11}]` **逐段等价**（见本模块单测）。
+//! `opcode[6:0]` 从编码位区间推导无符号位宽；`rd:gpr64[11:7]` 显式保留寄存器类型。
+//! 散射字段写成 `imm:i13[12:1->11:8,30:25,7,31]`：箭头左侧是值位区间，
+//! 右侧是指令位块，按值的低位到高位排列。`_` 表示匿名字段，仅供允许匿名的消费方使用。
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -38,129 +11,102 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::model::{Bitfield, BitfieldPiece};
 
-/// 字段的类型（联合用 `|` 分隔；W2 只做校验，不替换 `ops` 的类型来源）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldType {
-    /// `u<N>`：N 位无符号数据。
     U(u32),
-    /// `i<N>`：N 位有符号数据。
     I(u32),
-    /// 寄存器组名（`[reg.*]` 表头）或操作数槽名（`[operand.<名字>]`）——
-    /// 具体是哪一个在接线后由 model 校验。
     Named(String),
 }
 
-/// 一条字段声明。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDecl {
-    /// 类型联合（至少一个）。
     pub types: Vec<FieldType>,
-    /// **值位段** `(hi, lo)`：本字段承载的值位（含）。
+    /// 值位区间 `(高位, 低位)`，两端均包含。
     pub value: (u32, u32),
-    /// **词位块**：按"值低位 → 值高位"排列；`(hi, lo)`，单 bit 时 `hi == lo`。
+    /// 指令位块，按对应值位从低到高排列。
     pub chunks: Vec<(u32, u32)>,
-    /// 接口名（`asm`/`Inst` 字段名/`match` 引用它）；缺省 = 匿名常量槽。
     pub name: Option<String>,
-    /// 默认编码值；缺省 = 0。
     pub default: Option<i64>,
 }
 
 impl FieldDecl {
-    /// 字段承载的位数（= 值位段宽度 = 各词位块宽度之和）。
     pub fn bits(&self) -> u32 {
         self.value.0 - self.value.1 + 1
     }
 
-    /// 解析一条声明。错误消息只描述本声明（TOML 层没有 span，与既有诊断口径一致）。
     pub fn parse(src: &str) -> Result<Self, String> {
         let s = src.trim();
-        if s.is_empty() {
-            return Err("空声明".into());
+        let (head, body) = s
+            .split_once('[')
+            .ok_or_else(|| format!("缺少 `[位区间]`：字段写成 `名字[:类型][位区间]`（`{s}`）"))?;
+        let (layout, tail) = body
+            .split_once(']')
+            .ok_or_else(|| format!("字段位区间的 `[` 没有闭合（`{s}`）"))?;
+        let (name, ty) = match head.split_once(':') {
+            Some((name, ty)) => (name.trim(), Some(ty.trim())),
+            None => (head.trim(), None),
+        };
+        if !is_ident(name) {
+            return Err(format!("非法字段名 `{name}`（`{s}`）"));
         }
-        // ① 类型与 `[...]` 分离：括号内不允许嵌套。
-        let open = s
-            .find('[')
-            .ok_or_else(|| format!("缺少 `[位区间]`：`{s}`"))?;
-        let close = s[open..]
-            .find(']')
-            .map(|i| open + i)
-            .ok_or_else(|| format!("`[` 没有闭合：`{s}`"))?;
-        let head = s[..open].trim();
-        let body = s[open + 1..close].trim();
-        let tail = s[close + 1..].trim();
-
-        // ② 类型联合。
-        let mut types = Vec::new();
-        for t in head.split('|') {
-            let t = t.trim();
-            if t.is_empty() {
-                return Err(format!("类型写法有空的联合分支：`{s}`"));
-            }
-            types.push(parse_type(t).map_err(|e| format!("{e}（`{s}`）"))?);
-        }
-        if types.is_empty() {
-            return Err(format!("缺少字段类型：`{s}`"));
-        }
-
-        // ③ 值位段与词位块。
-        let (value, chunks) = match body.split_once("->") {
-            None => {
-                // 连续形态：词位段就是 `[hi:lo]`，值位段**归一化**为 `[宽度-1 : 0]`
-                //（值的最低位落在词的最低位）——`[11:7]` 是 5 位值、不是 shift 7。
-                let w = parse_span(body.trim()).map_err(|e| format!("{e}（`{s}`）"))?;
-                let width = w.0 - w.1 + 1;
-                ((width - 1, 0), vec![w])
-            }
-            Some((v, ws)) => {
-                let v = parse_span(v.trim()).map_err(|e| format!("值位段：{e}（`{s}`）"))?;
-                let mut chunks = Vec::new();
-                for c in ws.split(',') {
-                    let c = c.trim();
-                    if c.is_empty() {
-                        return Err(format!("`->` 后有空词位块：`{s}`"));
-                    }
-                    chunks.push(parse_span(c).map_err(|e| format!("词位块：{e}（`{s}`）"))?);
-                }
-                (v, chunks)
+        let default = match tail.trim() {
+            "" => None,
+            tail => {
+                let value = tail.strip_prefix('=').ok_or_else(|| {
+                    format!("`]` 后只允许 `=默认值`；字段名应写在 `[` 前面（`{s}`）")
+                })?;
+                Some(parse_value(value)?)
             }
         };
-        let width: u32 = chunks.iter().map(|(hi, lo)| hi - lo + 1).sum();
+        let (value, chunks) = match layout.split_once("->") {
+            None => {
+                let word = parse_span(layout)?;
+                let width = word.0 - word.1 + 1;
+                ((width - 1, 0), vec![word])
+            }
+            Some((value, words)) => {
+                let value = parse_span(value)?;
+                let chunks = words
+                    .split(',')
+                    .map(parse_span)
+                    .collect::<Result<Vec<_>, _>>()?;
+                (value, chunks)
+            }
+        };
+        let width = chunks.iter().try_fold(0u32, |sum, (hi, lo)| {
+            sum.checked_add(hi - lo + 1)
+                .ok_or_else(|| format!("字段位宽溢出（`{s}`）"))
+        })?;
         let vwidth = value.0 - value.1 + 1;
         if width != vwidth {
             return Err(format!(
                 "值位段宽 {vwidth} 位 ≠ 词位块总宽 {width} 位（`{s}`）"
             ));
         }
-
-        // ④ `: 名字` 与 `= 默认值`。
-        let (name, rest) = match tail.split_once('=') {
-            Some((n, v)) => (n.trim(), Some(v.trim())),
-            None => (tail, None),
-        };
-        let name = {
-            let n = name.trim();
-            if n.is_empty() {
-                None
-            } else if let Some(stripped) = n.strip_prefix(':') {
-                let id = stripped.trim();
-                if id.is_empty() {
-                    return Err(format!("`:` 后没有名字：`{s}`"));
-                }
-                Some(id.to_string())
-            } else {
-                return Err(format!("`]` 之后只允许 `: 名字` 或 `= 值`：`{s}`"));
+        for (i, &(hi, lo)) in chunks.iter().enumerate() {
+            if chunks[..i].iter().any(|&(h, l)| lo <= h && l <= hi) {
+                return Err(format!("词位块重叠（`{s}`）"));
             }
+        }
+        let types = match ty {
+            None => vec![FieldType::U(width)],
+            Some(ty) => ty
+                .split('|')
+                .map(|ty| parse_type(ty.trim()))
+                .collect::<Result<Vec<_>, _>>()?,
         };
-        let default = match rest {
-            None => None,
-            Some(v) => Some(parse_value(v).map_err(|e| format!("{e}（`{s}`）"))?),
-        };
-
+        if types
+            .iter()
+            .enumerate()
+            .any(|(i, ty)| types[..i].contains(ty))
+        {
+            return Err(format!("类型联合包含重复分支（`{s}`）"));
+        }
         Ok(Self {
             types,
             value,
             chunks,
-            name,
+            name: (name != "_").then(|| name.to_string()),
             default,
         })
     }
@@ -216,26 +162,26 @@ impl fmt::Display for FieldDecl {
                 format!("{hi}:{lo}")
             }
         };
-        write!(f, "{ty}[")?;
+        write!(f, "{}", self.name.as_deref().unwrap_or("_"))?;
+        if self.types != [FieldType::U(self.bits())] {
+            write!(f, ":{ty}")?;
+        }
+        write!(f, "[")?;
         let plain = self.chunks.len() == 1
             && self.value.1 == 0
             && self.value.0 == self.chunks[0].0 - self.chunks[0].1;
         if plain {
             write!(f, "{}", span(self.chunks[0]))?;
         } else {
-            write!(f, "{}", span(self.value))?;
-            let ws = self
+            let words = self
                 .chunks
                 .iter()
                 .map(|c| span(*c))
                 .collect::<Vec<_>>()
                 .join(",");
-            write!(f, " -> {ws}")?;
+            write!(f, "{}->{words}", span(self.value))?;
         }
         write!(f, "]")?;
-        if let Some(n) = &self.name {
-            write!(f, ":{n}")?;
-        }
         if let Some(v) = self.default {
             write!(f, "={v}")?;
         }
@@ -269,6 +215,9 @@ fn parse_span(s: &str) -> Result<(u32, u32), String> {
         }
         Some((h, l)) => (parse_u32(h.trim())?, parse_u32(l.trim())?),
     };
+    if hi == u32::MAX {
+        return Err(format!("位序号 `{s}` 过大"));
+    }
     if hi < lo {
         return Err(format!("位区间 `{s}` 的高位小于低位"));
     }
@@ -277,6 +226,9 @@ fn parse_span(s: &str) -> Result<(u32, u32), String> {
 
 /// 解析字段类型：`u<N>` / `i<N>` / 名字。
 fn parse_type(s: &str) -> Result<FieldType, String> {
+    if !is_ident(s) {
+        return Err(format!("非法字段类型 `{s}`"));
+    }
     for (prefix, ctor) in [("u", 0u8), ("i", 1u8)] {
         if let Some(rest) = s.strip_prefix(prefix) {
             if let Ok(n) = rest.parse::<u32>() {
@@ -292,6 +244,9 @@ fn parse_type(s: &str) -> Result<FieldType, String> {
             // `imm12` 这类以 u/i 开头的名字不是类型关键字（要求整串是 `u<数字>`）。
             if rest.is_empty() {
                 return Err(format!("类型 `{s}` 缺少位宽"));
+            }
+            if rest.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("类型 `{s}` 的位宽溢出"));
             }
         }
     }
@@ -312,19 +267,40 @@ fn parse_u32(s: &str) -> Result<u32, String> {
 
 /// 解析 `= 值`：十进制（可带负号）/ `0x` / `0b`。
 fn parse_value(s: &str) -> Result<i64, String> {
-    let t = s.trim();
-    if let Some(r) = t.strip_prefix('-') {
-        let v = parse_value(r)?;
-        return Ok(-v);
-    }
-    let v = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        i64::from_str_radix(h, 16)
-    } else if let Some(b) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-        i64::from_str_radix(b, 2)
-    } else {
-        t.parse::<i64>()
+    let text = s.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text),
     };
-    v.map_err(|e| format!("`{t}` 不是合法默认值：{e}"))
+    let (radix, digits) = if let Some(digits) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        (16, digits)
+    } else if let Some(digits) = digits
+        .strip_prefix("0b")
+        .or_else(|| digits.strip_prefix("0B"))
+    {
+        (2, digits)
+    } else {
+        (10, digits)
+    };
+    let error = || format!("`{text}` 不是合法默认值");
+    let magnitude = u64::from_str_radix(digits, radix).map_err(|_| error())?;
+    let value = if negative {
+        -(i128::from(magnitude))
+    } else {
+        i128::from(magnitude)
+    };
+    i64::try_from(value).map_err(|_| error())
+}
+
+fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
 /// 把一个 form/指令的 `fields` 声明列表降级成**内部位域表**（§4.0 的 ①）。
@@ -336,7 +312,7 @@ pub fn lower_bitfields(decls: &[FieldDecl]) -> Result<BTreeMap<String, Bitfield>
         let name = d
             .name
             .clone()
-            .ok_or_else(|| format!("fields[{i}]：只能无名常量槽才允许省略名字（本片尚未支持）"))?;
+            .ok_or_else(|| format!("fields[{i}]：form/指令字段需要名字，不能使用匿名字段 `_`"))?;
         if out.insert(name.clone(), d.to_bitfield()).is_some() {
             return Err(format!("fields[{i}]：字段名 `{name}` 重复"));
         }
@@ -507,7 +483,7 @@ pub fn lower_field_syntax(m: &mut super::model::IsaModel) -> Result<(), String> 
         .iter()
         .filter_map(|f| f.fields.clone().map(|d| (f.name.clone(), d)))
         .collect();
-    // v21 W4.3：**变长 ISA 的显式字段绑定**也要落地——`{@reg:gpr}{dst:gpr:out}, {@rm:gpr}{src:gpr}`
+    // v21 W4.3：**变长 ISA 的显式字段绑定**也要落地——`{dst:gpr:out@reg}, {src:gpr@rm}`
     // 说的是"哪个操作数进 ModRM 的 reg/rm 字段"（定宽 ISA 走 `operand_fields`）。
     for inst in &mut m.instructions {
         let Some(fname) = inst.form.clone() else {
@@ -534,6 +510,12 @@ pub fn lower_field_syntax(m: &mut super::model::IsaModel) -> Result<(), String> 
             .clone()
             .unwrap_or_default()
             .iter()
+            .filter(|entry| {
+                let slot = entry.split(':').nth(1).unwrap_or("");
+                !m.operand_slots
+                    .iter()
+                    .any(|s| s.name == slot && s.is_marker())
+            })
             .map(|e| e.split(':').next().unwrap_or("").trim().to_string())
             .collect();
         if ops.is_empty() {
@@ -541,6 +523,19 @@ pub fn lower_field_syntax(m: &mut super::model::IsaModel) -> Result<(), String> 
         }
         let decls = decls_of.get(&fname).cloned().unwrap_or_default();
         let bind = inst.bind.clone().unwrap_or_default();
+        if inst.ops.as_ref().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                let mut pieces = entry.split(':');
+                let name = pieces.next().unwrap_or("");
+                let slot = pieces.next().unwrap_or("");
+                bind.contains_key(name)
+                    && m.operand_slots
+                        .iter()
+                        .any(|s| s.name == slot && s.is_marker())
+            })
+        }) {
+            return Err(format!("[inst.{}]: marker has no field binding", inst.name));
+        }
         // **vlen 不走定宽的位置绑定**：`bind_operands` 要求"每个操作数都能找到一个字段"
         // （定宽 ISA 的位域编码确实如此），但 vlen 的段字段是**各段自己的字节布局**
         // （`opcode`/`mod`/`reg`/`rm`），操作数与它们的对应由 `modrm` 的 reg/rm 与
@@ -703,7 +698,7 @@ mod tests {
 
     #[test]
     fn parse_contiguous_with_name_and_default() {
-        let d = FieldDecl::parse("u7[6:0]:opcode=0x33").unwrap();
+        let d = FieldDecl::parse("opcode[6:0]=0x33").unwrap();
         assert_eq!(d.types, vec![FieldType::U(7)]);
         assert_eq!(d.value, (6, 0));
         assert_eq!(d.chunks, vec![(6, 0)]);
@@ -714,7 +709,7 @@ mod tests {
 
     #[test]
     fn parse_union_type_and_no_default() {
-        let d = FieldDecl::parse("gpr64|gpr32[11:7]:rd").unwrap();
+        let d = FieldDecl::parse("rd:gpr64|gpr32[11:7]").unwrap();
         assert_eq!(
             d.types,
             vec![
@@ -729,16 +724,13 @@ mod tests {
 
     #[test]
     fn parse_negative_and_binary_default() {
-        assert_eq!(FieldDecl::parse("i8[7:0]:x=-8").unwrap().default, Some(-8));
-        assert_eq!(
-            FieldDecl::parse("u1[21]:one21=0b1").unwrap().default,
-            Some(1)
-        );
+        assert_eq!(FieldDecl::parse("x:i8[7:0]=-8").unwrap().default, Some(-8));
+        assert_eq!(FieldDecl::parse("one21[21]=0b1").unwrap().default, Some(1));
     }
 
     #[test]
     fn parse_anonymous_constant_slot() {
-        let d = FieldDecl::parse("u1[21]=0").unwrap();
+        let d = FieldDecl::parse("_[21]=0").unwrap();
         assert_eq!(d.name, None);
         assert_eq!(d.default, Some(0));
     }
@@ -749,7 +741,7 @@ mod tests {
     /// 新语法：值位段 [12:1]（bit 0 不参与），词位块按值低位→高位列出。
     #[test]
     fn scatter_matches_riscv_imm_b_pieces() {
-        let d = FieldDecl::parse("i13[12:1 -> 11:8,30:25,7,31]:imm_b").unwrap();
+        let d = FieldDecl::parse("imm_b:i13[12:1->11:8,30:25,7,31]").unwrap();
         assert_eq!(d.bits(), 12);
         let got = d.to_bitfield();
         let pieces = got.pieces.expect("散射");
@@ -770,7 +762,7 @@ mod tests {
     /// J 型（`imm_j`：shift {1,11,12,20}）同样逐段等价。
     #[test]
     fn scatter_matches_riscv_imm_j_pieces() {
-        let d = FieldDecl::parse("i21[20:1 -> 30:21,20,19:12,31]:imm_j").unwrap();
+        let d = FieldDecl::parse("imm_j:i21[20:1->30:21,20,19:12,31]").unwrap();
         let got = d.to_bitfield();
         let pieces = got.pieces.expect("散射");
         let mut got3: Vec<(u32, u32, u32)> = pieces
@@ -786,28 +778,28 @@ mod tests {
 
     #[test]
     fn rejects_width_mismatch_and_bad_range() {
+        assert!(FieldDecl::parse("_[11:7->3:0]").unwrap_err().contains("≠"));
         assert!(
-            FieldDecl::parse("u5[11:7 -> 3:0]")
-                .unwrap_err()
-                .contains("≠")
-        );
-        assert!(
-            FieldDecl::parse("u5[7:11]")
+            FieldDecl::parse("_:u5[7:11]")
                 .unwrap_err()
                 .contains("高位小于低位")
         );
         assert!(FieldDecl::parse("u5").unwrap_err().contains("缺少"));
-        assert!(FieldDecl::parse("u0[3:0]").unwrap_err().contains("正整数"));
+        assert!(
+            FieldDecl::parse("_:u0[3:0]")
+                .unwrap_err()
+                .contains("正整数")
+        );
     }
 
     /// 连续形态的值位段**归一化**：`[11:7]` 是 5 位值（shift 0），不是 shift 7。
     #[test]
     fn contiguous_span_is_normalised() {
-        let d = FieldDecl::parse("gpr64[11:7]:rd").unwrap();
+        let d = FieldDecl::parse("rd:gpr64[11:7]").unwrap();
         assert_eq!(d.value, (4, 0), "值位段 = [宽度-1 : 0]");
         assert_eq!(d.bits(), 5);
         // 单块但**有前导空缺**（值 bit 0 不参与）⇒ 必须走 pieces。
-        let gap = FieldDecl::parse("i12[12:1 -> 11:0]:off").unwrap();
+        let gap = FieldDecl::parse("off:i12[12:1->11:0]").unwrap();
         let p = gap.to_bitfield().pieces.expect("有前导空缺 ⇒ pieces");
         assert_eq!((p[0].offset, p[0].width, p[0].shift), (0, 12, 1));
     }
@@ -816,19 +808,61 @@ mod tests {
     #[test]
     fn display_round_trips() {
         for (src, canonical) in [
-            ("u7[6:0]:opcode=0x33", "u7[6:0]:opcode=51"),
-            ("gpr64|gpr32[11:7]:rd", "gpr64|gpr32[11:7]:rd"),
+            ("opcode[6:0]=0x33", "opcode[6:0]=51"),
+            ("rd:gpr64|gpr32[11:7]", "rd:gpr64|gpr32[11:7]"),
             (
-                "i13[12:1 -> 11:8,30:25,7,31]:imm_b",
-                "i13[12:1 -> 11:8,30:25,7,31]:imm_b",
+                "imm_b:i13[12:1->11:8,30:25,7,31]",
+                "imm_b:i13[12:1->11:8,30:25,7,31]",
             ),
-            ("u1[21]", "u1[21]"),
+            ("_[21]", "_[21]"),
         ] {
             let d = FieldDecl::parse(src).unwrap();
             assert_eq!(d.to_string(), canonical, "规范形式");
             let again = FieldDecl::parse(&d.to_string()).unwrap();
             assert_eq!(again, d, "parse∘Display 是恒等");
             assert_eq!(again.to_string(), canonical, "Display 幂等");
+        }
+    }
+
+    #[test]
+    fn inferred_width_is_canonical_and_layout_is_preserved() {
+        let explicit = FieldDecl::parse(" opcode : u7[6 : 0] ").unwrap();
+        assert_eq!(explicit.to_string(), "opcode[6:0]");
+        assert_eq!(explicit, FieldDecl::parse("opcode[6:0]").unwrap());
+        let scatter = FieldDecl::parse("imm[12:1->11:8,30:25,7,31]").unwrap();
+        assert_eq!(scatter.types, [FieldType::U(12)]);
+        assert_eq!(scatter.value, (12, 1));
+        assert_eq!(FieldDecl::parse(&scatter.to_string()).unwrap(), scatter);
+    }
+
+    #[test]
+    fn malformed_fields_fail_without_panicking() {
+        for text in [
+            "u7[6:0]:opcode",
+            "opcode@6:0",
+            "[6:0]",
+            "a[6:0",
+            "a[6:0]]",
+            "a[[6:0]]",
+            "a[6:0]extra",
+            "a b[6:0]",
+            "a:[6:0]",
+            "a:u7|u7[6:0]",
+            "a[4294967295:0]",
+            "a:u4294967296[6:0]",
+            "a[7:0->3:0,3:0]",
+            "a[7:0->3:0,]",
+            "a[7:0]=--1",
+            "a[7:0]=9223372036854775808",
+            "a[7:0]=-9223372036854775809",
+        ] {
+            assert!(FieldDecl::parse(text).is_err(), "应拒绝非法字段：{text}");
+        }
+        for text in [
+            "a:i64[63:0]=-9223372036854775808",
+            "a:i64[63:0]=-0x8000000000000000",
+        ] {
+            assert_eq!(FieldDecl::parse(text).unwrap().default, Some(i64::MIN));
         }
     }
 
@@ -840,7 +874,7 @@ mod tests {
         for (label, src) in [
             (
                 "isa/riscv64.toml",
-                include_str!("../../../../../isa/riscv64.toml"),
+                crate::dsl::test_spec_source("riscv64.toml").as_str(),
             ),
             (
                 "isa/arm64.toml",
@@ -958,7 +992,7 @@ mod tests {
             ("x86", include_str!("../../../../../isa/x86.toml"), false),
             (
                 "riscv64",
-                include_str!("../../../../../isa/riscv64.toml"),
+                crate::dsl::test_spec_source("riscv64.toml").as_str(),
                 true,
             ),
             ("arm64", include_str!("../../../../../isa/arm64.toml"), true),
@@ -1060,7 +1094,7 @@ mod tests {
         for (label, src, max) in [
             (
                 "riscv64",
-                include_str!("../../../../../isa/riscv64.toml"),
+                crate::dsl::test_spec_source("riscv64.toml").as_str(),
                 RISCV_MAX,
             ),
             (
@@ -1125,14 +1159,14 @@ mod tests {
             fields: Vec<FieldDecl>,
         }
         let src = r#"
-fields = ["u7[6:0]:opcode=0x33", "gpr64[11:7]:rd", "i13[12:1 -> 11:8,30:25,7,31]:imm_b"]
+fields = ["opcode[6:0]=0x33", "rd:gpr64[11:7]", "imm_b:i13[12:1->11:8,30:25,7,31]"]
 "#;
         let h: Holder = toml::from_str(src).unwrap();
         assert_eq!(h.fields.len(), 3);
         assert_eq!(h.fields[0].name.as_deref(), Some("opcode"));
         assert_eq!(h.fields[2].bits(), 12);
         // 解析失败必须变成 TOML 反序列化错误（接线后即声明期诊断）。
-        let bad: Result<Holder, _> = toml::from_str("fields = [\"u5[7:11]\"]");
+        let bad: Result<Holder, _> = toml::from_str("fields = [\"_:u5[7:11]\"]");
         assert!(bad.is_err());
     }
 
@@ -1141,11 +1175,11 @@ fields = ["u7[6:0]:opcode=0x33", "gpr64[11:7]:rd", "i13[12:1 -> 11:8,30:25,7,31]
     #[test]
     fn positional_fallback_matches_v18_operand_fields() {
         let decls = vec![
-            FieldDecl::parse("u7[6:0]:opcode").unwrap(),
-            FieldDecl::parse("u5[11:7]:rd").unwrap(),
-            FieldDecl::parse("u5[19:15]:rs1").unwrap(),
-            FieldDecl::parse("u5[24:20]:rs2").unwrap(),
-            FieldDecl::parse("u3[14:12]:funct3").unwrap(),
+            FieldDecl::parse("opcode[6:0]").unwrap(),
+            FieldDecl::parse("rd[11:7]").unwrap(),
+            FieldDecl::parse("rs1[19:15]").unwrap(),
+            FieldDecl::parse("rs2[24:20]").unwrap(),
+            FieldDecl::parse("funct3[14:12]").unwrap(),
         ];
         let ops = vec!["dst".to_string(), "src".to_string(), "src2".to_string()];
         assert_eq!(
@@ -1167,9 +1201,9 @@ fields = ["u7[6:0]:opcode=0x33", "gpr64[11:7]:rd", "i13[12:1 -> 11:8,30:25,7,31]
     #[test]
     fn bind_by_same_name_and_by_explicit_map() {
         let decls = vec![
-            FieldDecl::parse("gpr64[11:7]:rd").unwrap(),
-            FieldDecl::parse("u3[14:12]:funct3").unwrap(),
-            FieldDecl::parse("u5[19:15]:rs1").unwrap(),
+            FieldDecl::parse("rd:gpr64[11:7]").unwrap(),
+            FieldDecl::parse("funct3[14:12]").unwrap(),
+            FieldDecl::parse("rs1[19:15]").unwrap(),
         ];
         let ops = vec!["dst".to_string(), "rs1".to_string()];
         let mut bind = BTreeMap::new();

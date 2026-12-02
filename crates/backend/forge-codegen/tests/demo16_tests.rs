@@ -13,13 +13,14 @@ use forge_ir::{FunctionBuilder, FunctionSignature, RegClass, TypeContext, TypeId
 #[test]
 fn metadata_uses_two_byte_class_and_slot() {
     let tm = TargetMachine::new();
+    let types = forge_ir::TypeStore::new();
     assert_eq!(
-        tm.reg_info().class_for_type(TypeId::PTR),
+        tm.reg_info().class_for_type(TypeId::PTR, &types),
         Some(RegClass::GPR(16)),
         "地址类必须来自 gpr16（类宽度按位），而不是写死的 64 位"
     );
     assert_eq!(
-        tm.reg_info().class_for_type(TypeId::I16),
+        tm.reg_info().class_for_type(TypeId::I16, &types),
         Some(RegClass::GPR(16))
     );
 }
@@ -37,7 +38,10 @@ fn compile_i16_function_on_two_byte_pool() {
 
     common::ensure_demo_conventions();
     let compiler = CompileSession::new(TargetMachine::new());
-    let cf = compiler.compile(&func).expect("i16 函数必须可编译");
+    let cf = compiler
+        .compile(&func)
+        .expect("i16 函数必须可编译")
+        .function;
     assert!(!cf.code.is_empty(), "生成代码非空");
     assert_eq!(cf.code.len() % 4, 0, "定宽 4 字节指令序列");
 

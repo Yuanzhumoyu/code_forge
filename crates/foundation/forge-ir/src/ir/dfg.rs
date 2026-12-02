@@ -18,7 +18,6 @@ use crate::ir::metadata::AttachedMetadata;
 use crate::ir::opcode::Opcode;
 use crate::ir::terminator::TermKind;
 use smallvec::SmallVec;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 // ============================================================
 // ValueDef — Value 的来源
@@ -65,7 +64,9 @@ pub struct Instruction {
     pub flags: InstFlags,
     /// Memory access flags — meaningful for Load/Store; MemFlags::NONE otherwise.
     pub mem_flags: MemFlags,
-    /// call 实参属性（与 operands[1..] 对齐；非 call 指令为空）。
+    /// 调用描述。非调用指令为 None，克隆和二进制往返必须完整保留。
+    pub call: Option<Box<super::call::CallSite>>,
+    /// call 实参属性（直接调用对应 operands；间接调用跳过目标地址）。
     pub param_attrs: SmallVec<[crate::ir::function::ParamAttributes; 4]>,
     /// call-site 函数属性（`call ... nounwind`；仅 call 指令）。
     pub fn_attrs: crate::ir::function::FunctionAttributes,
@@ -215,27 +216,19 @@ fn imm_uint(imms: &[Immediate], i: usize) -> Option<usize> {
 /// （[`crate::analysis::AnalysisManager`]）按它判新鲜 ⇒ 读者不可能拿到改图之前的
 /// 分析结果；也不需要调用方"记得失效"。
 ///
-/// `AtomicU64`（而非 `Cell`）：`&DataFlowGraph` 也要能读（缓存自校验发生在 `&self`
-/// 读路径上），且 `DataFlowGraph` 必须保持 `Sync`（多线程共享 `&Function`）。
-/// `Clone` 是手写的"复制当前值"——`AtomicU64` 本身不是 `Clone`，而克隆出的 DFG
-/// 必须带着**独立**的计数器（共享计数器会让克隆体的改图错误地作废原函数的缓存）。
-#[derive(Debug, Default)]
-pub struct CfgRevision(AtomicU64);
+/// 结构写入独占 `&mut DataFlowGraph`，因此修订号不需要内部可变性或宿主的 64 位原子指令。
+/// 并发读者只通过共享引用取值；克隆会复制当前修订号，两个图之后各自推进。
+#[derive(Clone, Debug, Default)]
+pub struct CfgRevision(u64);
 
 impl CfgRevision {
-    fn bump(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+    fn bump(&mut self) {
+        self.0 = self.0.wrapping_add(1);
     }
 
-    /// 取底层原始值（常量池句柄或立即数值的裸表示）。
+    /// 读取该图当前的结构修订号，不改变任何缓存。
     pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-impl Clone for CfgRevision {
-    fn clone(&self) -> Self {
-        Self(AtomicU64::new(self.get()))
+        self.0
     }
 }
 
@@ -282,7 +275,7 @@ impl DataFlowGraph {
         }
     }
 
-    /// 控制流结构修订号（只增不减）。
+    /// 当前控制流结构修订号；只用于比较同一图修改前后的版本。
     pub fn cfg_revision(&self) -> u64 {
         self.cfg_revision.get()
     }
@@ -362,6 +355,7 @@ impl DataFlowGraph {
             metadata,
             loc,
             param_attrs: SmallVec::new(),
+            call: matches!(opcode, Opcode::Call | Opcode::CallIndirect).then(Box::default),
             fn_attrs: crate::ir::function::FunctionAttributes::NONE,
             tombstone: false,
         };
@@ -423,6 +417,7 @@ impl DataFlowGraph {
         self.insts[new_inst.0 as usize].param_attrs =
             self.insts[inst.0 as usize].param_attrs.clone();
         self.insts[new_inst.0 as usize].fn_attrs = self.insts[inst.0 as usize].fn_attrs;
+        self.insts[new_inst.0 as usize].call = self.insts[inst.0 as usize].call.clone();
         // 记录旧结果 → 新结果映射（链式克隆/后续 RAUW 使用）
         let new_results: Vec<Value> = self.inst_results(new_inst).to_vec();
         for (old, &new) in self.insts[inst.0 as usize]
@@ -533,6 +528,7 @@ impl DataFlowGraph {
             metadata: SmallVec::new(),
             loc: None,
             param_attrs: SmallVec::new(),
+            call: None,
             fn_attrs: crate::ir::function::FunctionAttributes::NONE,
             tombstone: false,
         });
@@ -574,6 +570,7 @@ impl DataFlowGraph {
         // 只会误导 dump 与诊断（"删了但看起来还带 TBAA/融合标签"）。
         i.metadata.clear();
         i.param_attrs.clear();
+        i.call = None;
         i.fn_attrs = crate::ir::function::FunctionAttributes::NONE;
     }
 
@@ -801,6 +798,13 @@ impl DataFlowGraph {
                     push(u);
                 }
             }
+            Some(TermKind::AsmBr) => {
+                if let Some(view) = self.term_asm_br(b) {
+                    for edge in view.edges {
+                        push(edge.target);
+                    }
+                }
+            }
             _ => {}
         }
         out
@@ -1002,55 +1006,6 @@ impl DataFlowGraph {
     /// 是否为显式 `unreachable`。
     pub fn term_is_unreachable(&self, b: Block) -> bool {
         self.term_kind(b) == Some(TermKind::Unreachable)
-    }
-
-    /// 传给 `target` 的实参（非该目标的分支则空切片）。
-    pub fn term_args_to(&self, b: Block, target: Block) -> &[Value] {
-        match self.term_kind(b) {
-            Some(TermKind::Jump) => match self.term_jump(b) {
-                Some((t, args)) if t == target => args,
-                _ => &[],
-            },
-            Some(TermKind::Branch) => match self.term_branch(b) {
-                Some((_, t, targs, e, eargs)) => {
-                    if t == target {
-                        targs
-                    } else if e == target {
-                        eargs
-                    } else {
-                        &[]
-                    }
-                }
-                None => &[],
-            },
-            Some(TermKind::Switch) => match self.term_switch(b) {
-                Some(v) => {
-                    if v.default_block == target {
-                        v.default_args
-                    } else {
-                        v.cases
-                            .iter()
-                            .find(|c| c.target == target)
-                            .map(|c| c.args)
-                            .unwrap_or(&[])
-                    }
-                }
-                None => &[],
-            },
-            Some(TermKind::Invoke) => match self.term_invoke(b) {
-                Some((_, _, _, n, nargs, u, uargs)) => {
-                    if n == target {
-                        nargs
-                    } else if u == target {
-                        uargs
-                    } else {
-                        &[]
-                    }
-                }
-                None => &[],
-            },
-            _ => &[],
-        }
     }
 
     /// 按规范序遍历终结符用值（= 终结符指令的 operands 顺序）。

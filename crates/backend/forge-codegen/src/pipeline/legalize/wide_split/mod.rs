@@ -5,10 +5,11 @@
 //!
 //! 为什么不"拆半再递归"（LLVM 的 `ExpandIntegerResult` 做法）：本 IR 没有整数子区间
 //! 提取/拼接（`bitcast [i64;2] ↔ i128` 实测 `[cap:SPEC_LOWERING_RULE_MISSING]`），所以
-//! 只能**一次拆到位**。逐 op 的实现就是一个 `for k in 0..n` 循环，`n = 2` 即 i128 形态。
+//! 只能**一次拆到位**。各操作按 n 肢处理；两肢表示 2W 位，不能假定为 i128。
 //!
-//! **与 `wide_mem` 的关系**：本 pass 先跑；只有在它能**完整**处理该函数时才动手，否则整函数
-//! 回退给 `wide_mem`（槽载体）。这样每一步都可交付、可回退，避免一个函数里混用两种表示。
+//! 不支持的宽值形态明确报错。ABI 先完成跨调用边界的物化，
+//! 本 pass 再拆分内部宽值，最后由 IntWidth 处理非原生窄整数。
+//! 指针与整数位图在目标位宽处转换；指针宽于计算肢时经私有对象交换位模式。
 
 use super::*;
 
@@ -19,30 +20,57 @@ pub(super) use forge_ir::util::big::Big;
 pub(super) use forge_ir::*;
 
 mod arith;
+#[cfg(test)]
+mod arithmetic_tests;
+pub(super) mod bit_ops;
+#[cfg(test)]
+mod bit_ops_tests;
 mod bitcount;
+mod checked;
+#[cfg(test)]
+pub(super) mod checked_tests;
 mod cmp;
+#[cfg(test)]
+mod comparison_tests;
+mod control_flow;
+#[cfg(test)]
+mod control_flow_tests;
+#[cfg(test)]
+pub(super) mod conversion_tests;
+#[cfg(test)]
+mod division_tests;
 mod emit;
-mod mem;
+mod guard;
+pub(super) mod mem;
+#[cfg(test)]
+mod mem_tests;
 mod mul;
-mod ret_pack;
-mod shift;
+mod pointer;
+pub(super) mod saturating;
+#[cfg(test)]
+mod saturating_tests;
+pub(super) mod shift;
+#[cfg(test)]
+mod shift_tests;
 #[cfg(test)]
 mod tests;
 
 use arith::{
     add_sub, bitwise, const_limbs, ext_from_narrow, not_limbs, reduce_narrow, select_wide,
 };
+pub(super) use checked::is_checked;
 use cmp::compare;
+use control_flow::normalize_branch_conditions;
 use emit::{LimbEmitter, mask_of};
+use guard::guard_no_wide_left;
 use mem::{load_limbs, store_limbs};
 use mul::mul_limbs;
-use shift::{shift_const, shift_runtime};
 
 /// 一个宽值的 n 个肢（下标 0 = 最低肢）。
 type Limbs = smallvec::SmallVec<[Value; 4]>;
 
 /// 软上限：超过就 fail-closed（64 肢 @W=64 = 4096 位；O(n²) 算法再宽已不现实）。
-const MAX_WIDE_BITS: u32 = 4096;
+pub(super) const MAX_WIDE_BITS: u32 = 4096;
 
 /// 肢数。
 fn limb_count(bits: u32, w: u32) -> usize {
@@ -62,215 +90,197 @@ impl<M: TargetMachine> LegalizePass<M> for WideSplitPass {
     }
 
     fn run(&self, func: &mut Function, ctx: &mut LegalizeCtx<'_, M>) -> Result<ChangeSet, IrError> {
-        let Some(&wmax) = ctx.machine.int_widths().iter().max() else {
-            return Ok(ChangeSet::default());
-        };
-        let w = wmax as u32;
-        let types_ctx = func.types.clone();
+        let caps = crate::pipeline::integer_caps::IntegerCaps::for_machine(ctx.machine)?;
+        // 前面的数值展开也会产生浮点位图；进入宽整数拆肢前统一物化跨载体位重解释。
+        let mut changes = super::float_materialize::expand(
+            func,
+            u32::from(ctx.machine.reg_info().value_gpr_class().bits()),
+        )?;
+        changes.merge(split(func, caps.limb_bits())?);
+        Ok(changes)
+    }
+}
 
-        // ① 收集宽值（指令结果 + 块参数）；超上限/不可行 ⇒ 整函数回退给 wide_mem
-        let mut wide: Vec<Value> = Vec::new();
-        // 宽值**块参数**（phi）：先记下来，稍后两阶段拆肢（见下面的 ③.5）。
-        let mut wide_phis: Vec<(Block, usize, Value)> = Vec::new();
-        // 入口宽值参数：sysv64 的 i128 是整数对，必须拆成两个原生宽形参。
-        let mut entry_wide: Vec<(usize, Value, TypeId)> = Vec::new();
-        {
-            let store = types_ctx.borrow();
-            let entry = func.entry();
-            for (b, bd) in func.dfg.blocks() {
-                for (idx, &pv) in bd.param_values.iter().enumerate() {
-                    if !is_wide_int(&store, func.dfg.value_type(pv).unwrap_or(TypeId::VOID), w) {
-                        continue;
-                    }
-                    if b == entry {
-                        entry_wide.push((idx, pv, func.dfg.value_type(pv).unwrap_or(TypeId::VOID)));
-                        continue;
-                    }
-                    wide_phis.push((b, idx, pv));
+/// 仅处理函数内部算术；ABI 边界须已变成有类型的载体与对象访存。
+pub(super) fn split(func: &mut Function, w: u32) -> Result<ChangeSet, IrError> {
+    let mut changes = pointer::normalize(func, w);
+    changes.merge(normalize_branch_conditions(func, w));
+    let types_ctx = func.types.clone();
+
+    // ① 收集宽值（指令结果 + 块参数）；超上限或不可行时明确报错。
+    let mut wide: Vec<Value> = Vec::new();
+    // 宽值**块参数**（phi）：先记下来，稍后两阶段拆肢（见下面的 ③.5）。
+    let mut wide_phis: Vec<(Block, usize, Value)> = Vec::new();
+    {
+        let store = types_ctx.borrow();
+        let entry = func.entry();
+        for (b, bd) in func.dfg.blocks() {
+            for (idx, &pv) in bd.param_values.iter().enumerate() {
+                if !is_wide_int(&store, func.dfg.value_type(pv).unwrap_or(TypeId::VOID), w) {
+                    continue;
                 }
-                for &ii in bd.inst_order.iter() {
-                    for r in func.dfg.inst_data(ii).results.iter() {
-                        let ty = func.dfg.value_type(*r).unwrap_or(TypeId::VOID);
-                        if !is_wide_int(&store, ty, w) {
-                            continue;
-                        }
-                        let bits = store.scalar_bits(ty).unwrap_or(0);
-                        if bits > MAX_WIDE_BITS {
-                            return Err(wide_shape_unsupported("宽值位宽超过软上限 4096"));
-                        }
-                        wide.push(*r);
+                if b == entry {
+                    // 入口必须先按 ABI 对象片段物化；算术肢不能代替传输载体。
+                    return Err(wide_shape_unsupported("入口宽值尚未按 ABI 片段物化"));
+                }
+                wide_phis.push((b, idx, pv));
+            }
+            for &ii in bd.inst_order.iter() {
+                let inst = func.dfg.inst_data(ii);
+                // 聚合展开保留墓碑的结果身份供后续映射使用；其类型不代表活指令。
+                if inst.is_tombstone() {
+                    continue;
+                }
+                for r in inst.results.iter() {
+                    let ty = func.dfg.value_type(*r).unwrap_or(TypeId::VOID);
+                    if !is_wide_int(&store, ty, w) {
+                        continue;
                     }
+                    let bits = store.scalar_bits(ty).unwrap_or(0);
+                    if bits > MAX_WIDE_BITS {
+                        return Err(wide_shape_unsupported("宽值位宽超过软上限 4096"));
+                    }
+                    wide.push(*r);
                 }
             }
         }
-        if wide.is_empty() && wide_phis.is_empty() && entry_wide.is_empty() {
-            return Ok(ChangeSet::default());
-        }
+    }
+    let has_scalar_expansion = func.dfg.insts().any(|(_, i)| {
+        !i.is_tombstone()
+            && (is_checked(i.opcode)
+                || saturating::handles(i.opcode)
+                || bit_ops::handles(i.opcode)
+                || shift::needs_expansion(func, i, w))
+    });
+    if wide.is_empty() && wide_phis.is_empty() && !has_scalar_expansion {
+        return Ok(changes);
+    }
 
-        let ret_xmm = ctx.edges.as_ref().is_some_and(|e| {
-            matches!(
-                &e.ret,
-                Some(forge_abi::RetLoc::Reg { reg })
-                    if matches!(reg.class, forge_ir::RegClass::FPR(128))
-            )
-        });
-        let ret_pair = matches!(
-            ctx.edges.as_ref().and_then(|e| e.ret.as_ref()),
-            Some(forge_abi::RetLoc::RegPair { .. })
-        );
-        let ret_ok = ret_xmm || ret_pair;
-        // ② 可行性：本 pass 不覆盖的形态**明确失败**（绝不静默把宽值留给 isel）
-        if let Err(op) = is_fully_supported(func, &types_ctx, w, ret_ok) {
-            return Err(wide_shape_unsupported(&format!(
-                "宽值指令形态 {op:?} 未覆盖（操作数或结果是宽整数）"
-            )));
+    // 同目标多条边可能传不同宽值。先拆边，下面按前驱回填肢才有唯一来源；
+    // 不能把第一条边的实参复制到所有出口（8/16/32 位肢同样受影响）。
+    if !wide_phis.is_empty() {
+        let mut split = None;
+        if crate::pipeline::param_copies::split_param_edges(func, &mut split) {
+            *func = split.expect("edge splitting owns the function");
         }
+    }
 
-        // ③ 逐值建肢 + 改写使用点（迭代到不动点：SSA 定义可能跨块，无法保证按拓扑序遍历）
-        let mut parts: forge_ir::entity::map::SecondaryMap<Value, Limbs> =
-            forge_ir::entity::map::SecondaryMap::new();
-        let mut e = LimbEmitter::new(func);
-        let mut kills: Vec<Inst> = Vec::new();
-        // ③.4 **入口宽值参数拆肢**：sysv64 的 i128 形参就是两个整数寄存器
-        //（win64 by-ref 已在 agg_param 变成 ptr，不会走到这里）。签名与 entry
-        // 块参数一起换成 n 个原生宽形参；旧值 → 肢。
-        if !entry_wide.is_empty() {
-            let entry = e.func.entry();
-            let limb_ty = e.limb_ty(w);
-            entry_wide.sort_by_key(|(idx, _, _)| std::cmp::Reverse(*idx));
-            let mut wide_n: std::collections::BTreeMap<usize, usize> =
-                std::collections::BTreeMap::new();
-            for (idx, pv, ty) in entry_wide.iter().copied() {
-                let bits = types_ctx.borrow().scalar_bits(ty).unwrap_or(0);
+    // ② 可行性：本 pass 不覆盖的形态**明确失败**（绝不静默把宽值留给 isel）
+    if let Err(op) = is_fully_supported(func, &types_ctx, w) {
+        return Err(wide_shape_unsupported(&format!(
+            "宽值指令形态 {op:?} 未覆盖（操作数或结果是宽整数）"
+        )));
+    }
+
+    // ③ 逐值建肢 + 改写使用点（迭代到不动点：SSA 定义可能跨块，无法保证按拓扑序遍历）
+    let mut parts: forge_ir::entity::map::SecondaryMap<Value, Limbs> =
+        forge_ir::entity::map::SecondaryMap::new();
+    let mut e = LimbEmitter::new(func);
+    let mut kills: Vec<Inst> = Vec::new();
+    // ③.5(a) **宽值块参数（phi）拆肢——前半**（v27 M6-74）。
+    //
+    // 为什么必须先于不动点循环：使用点在循环里通过 `reg(parts, v)` 取肢，而它对未知值
+    // 返回**空肢** ⇒ phi 的肢句柄必须在循环**之前**登记好。肢的**内容**（前驱实参的肢）
+    // 则要等循环跑完才算得出来，所以回填在前驱侧留到 (b)。
+    //
+    // 逐块**从后往前**：替换会改变同块后续参数的下标，倒序才能保证 `idx` 仍有效。
+    let mut phi_limbs: Vec<(Block, usize, Value)> = Vec::new();
+    if !wide_phis.is_empty() {
+        let limb_ty = e.limb_ty(w);
+        let mut by_block: std::collections::BTreeMap<u32, (Block, Vec<(usize, Value)>)> =
+            std::collections::BTreeMap::new();
+        for &(b, idx, pv) in wide_phis.iter() {
+            by_block
+                .entry(b.index())
+                .or_insert_with(|| (b, Vec::new()))
+                .1
+                .push((idx, pv));
+        }
+        for (_bk, (b, mut items)) in by_block {
+            items.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
+            for (idx, pv) in items {
+                let bits = types_ctx
+                    .borrow()
+                    .scalar_bits(e.func.dfg.value_type(pv).unwrap_or(TypeId::VOID))
+                    .unwrap_or(0);
                 let n = limb_count(bits, w);
                 let tys: Vec<TypeId> = std::iter::repeat_n(limb_ty, n).collect();
-                let limbs = e.func.split_block_param_shallow(entry, idx, &tys);
-                if limbs.len() != n {
-                    return Err(wide_shape_unsupported("入口宽值参数拆肢失败"));
-                }
-                wide_n.insert(idx, n);
-                parts.insert(pv, limbs.iter().copied().collect());
-            }
-            let old_sig = e
-                .func
-                .types
-                .borrow()
-                .get_signature(e.func.signature)
-                .clone();
-            let mut new_params = Vec::new();
-            let mut new_attrs = Vec::new();
-            for (i, (t, name)) in old_sig.params.iter().enumerate() {
-                let attrs = e.func.param_attrs.get(i).cloned().unwrap_or_default();
-                let n = wide_n.get(&i).copied().unwrap_or(1);
-                for _ in 0..n {
-                    let ty = if n > 1 { limb_ty } else { *t };
-                    new_params.push((ty, name.clone()));
-                    new_attrs.push(attrs.clone());
-                }
-            }
-            let new_sig = FunctionSignature {
-                params: new_params,
-                returns: old_sig.returns.clone(),
-                calling_convention: old_sig.calling_convention,
-                variadic: old_sig.variadic,
-            };
-            e.func.signature = e.func.types.borrow_mut().register_signature(new_sig);
-            e.func.param_attrs = new_attrs;
-        }
-        // ③.5(a) **宽值块参数（phi）拆肢——前半**（v27 M6-74）。
-        //
-        // 为什么必须先于不动点循环：使用点在循环里通过 `reg(parts, v)` 取肢，而它对未知值
-        // 返回**空肢** ⇒ phi 的肢句柄必须在循环**之前**登记好。肢的**内容**（前驱实参的肢）
-        // 则要等循环跑完才算得出来，所以回填在前驱侧留到 (b)。
-        //
-        // 逐块**从后往前**：替换会改变同块后续参数的下标，倒序才能保证 `idx` 仍有效。
-        let mut phi_limbs: Vec<(Block, usize, Value)> = Vec::new();
-        if !wide_phis.is_empty() {
-            let limb_ty = e.limb_ty(w);
-            let mut by_block: std::collections::BTreeMap<u32, (Block, Vec<(usize, Value)>)> =
-                std::collections::BTreeMap::new();
-            for &(b, idx, pv) in wide_phis.iter() {
-                by_block
-                    .entry(b.index())
-                    .or_insert_with(|| (b, Vec::new()))
-                    .1
-                    .push((idx, pv));
-            }
-            for (_bk, (b, mut items)) in by_block {
-                items.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
-                for (idx, pv) in items {
-                    let bits = types_ctx
-                        .borrow()
-                        .scalar_bits(e.func.dfg.value_type(pv).unwrap_or(TypeId::VOID))
-                        .unwrap_or(0);
-                    let n = limb_count(bits, w);
-                    let tys: Vec<TypeId> = std::iter::repeat_n(limb_ty, n).collect();
-                    let limbs = e.func.split_block_param_shallow(b, idx, &tys);
-                    if limbs.len() == n {
-                        phi_limbs.push((b, idx, pv));
-                        parts.insert(pv, limbs.iter().copied().collect());
-                    }
+                let limbs = e.func.split_block_param_shallow(b, idx, &tys);
+                if limbs.len() == n {
+                    phi_limbs.push((b, idx, pv));
+                    parts.insert(pv, limbs.iter().copied().collect());
                 }
             }
         }
-
-        // 已处理的指令：**必须**记住，否则不动点循环会反复处理同一条（死循环）。
-        let mut done: std::collections::HashSet<Inst> = std::collections::HashSet::new();
-        loop {
-            let mut progress = false;
-            let blocks: Vec<Block> = e.func.dfg.blocks().map(|(b, _)| b).collect();
-            for b in blocks {
-                let insts: Vec<Inst> = e.func.dfg.block(b).inst_order.clone();
-                for ii in insts {
-                    if done.contains(&ii) {
-                        continue;
-                    }
-                    if rewrite_one(&mut e, &mut parts, &mut kills, ii, w, &types_ctx)? {
-                        done.insert(ii);
-                        progress = true;
-                    }
-                }
-            }
-            if !progress {
-                break;
-            }
-        }
-
-        // ③.5(b) **宽值块参数（phi）拆肢——后半**：把每条入边上的宽实参换成它的肢。
-        for (b, idx, _pv) in phi_limbs.iter() {
-            let preds: Vec<Block> = e.func.predecessors().get(*b).cloned().unwrap_or_default();
-            for pred in preds {
-                let Some(arg) = terminator_arg(e.func, pred, *b, *idx) else {
-                    continue;
-                };
-                let repl: Vec<Value> = parts
-                    .get(arg)
-                    .map(|l: &Limbs| l.iter().copied().collect())
-                    .unwrap_or_default();
-                if !repl.is_empty() {
-                    e.func.splice_terminator_args(pred, *b, *idx, &repl);
-                }
-            }
-        }
-
-        ret_pack::pack_i128_return(&mut e, &parts, ret_xmm, ret_pair)?;
-        // ④ 清理原宽指令（此时已无使用者），再跑泄漏守卫
-        for ii in kills {
-            e.kill(ii);
-        }
-        guard_no_wide_left(e.func, &types_ctx, w)?;
-
-        Ok(ChangeSet {
-            new_insts: e.created,
-            new_values: e.created,
-            new_consts: e.consts,
-            sret: false,
-        })
     }
+
+    // 已处理的指令：**必须**记住，否则不动点循环会反复处理同一条（死循环）。
+    let mut done: std::collections::HashSet<Inst> = std::collections::HashSet::new();
+    loop {
+        let mut progress = false;
+        let blocks: Vec<Block> = e.func.dfg.blocks().map(|(b, _)| b).collect();
+        for b in blocks {
+            let insts: Vec<Inst> = e.func.dfg.block(b).inst_order.clone();
+            for ii in insts {
+                if done.contains(&ii) {
+                    continue;
+                }
+                if rewrite_one(&mut e, &mut parts, &mut kills, ii, w, &types_ctx)? {
+                    done.insert(ii);
+                    progress = true;
+                }
+            }
+        }
+        // 本轮只遍历快照；批量提交后，下一轮才能处理新产生的可展开指令。
+        e.commit();
+        if !progress {
+            break;
+        }
+    }
+
+    // ③.5(b) **宽值块参数（phi）拆肢——后半**：把每条入边上的宽实参换成它的肢。
+    for (b, idx, _pv) in phi_limbs.iter() {
+        let preds: Vec<Block> = e.func.predecessors().get(*b).cloned().unwrap_or_default();
+        for pred in preds {
+            let Some(arg) = terminator_arg(e.func, pred, *b, *idx) else {
+                continue;
+            };
+            let repl: Vec<Value> = parts
+                .get(arg)
+                .map(|l: &Limbs| l.iter().copied().collect())
+                .unwrap_or_default();
+            if !repl.is_empty() {
+                e.func.splice_terminator_args(pred, *b, *idx, &repl);
+            }
+        }
+    }
+
+    // ④ 清理原宽指令（此时已无使用者），再跑泄漏守卫
+    for ii in kills {
+        e.kill(ii);
+    }
+    guard_no_wide_left(e.func, &types_ctx, w)?;
+
+    changes.merge(ChangeSet {
+        new_insts: e.created,
+        new_values: e.created,
+        new_consts: e.consts,
+        sret: false,
+    });
+    Ok(changes)
 }
 
 /// 读 `pred` 终结符传给 `target` 的第 `idx` 个实参（四种分支形态）。
 fn terminator_arg(func: &Function, pred: Block, target: Block, idx: usize) -> Option<Value> {
+    if let Some(view) = func.dfg.term_asm_br(pred) {
+        return view
+            .edges
+            .into_iter()
+            .find(|e| e.target == target)?
+            .args
+            .get(idx)
+            .copied();
+    }
     use forge_ir::ir::terminator::TermKind;
     match func.dfg.term_kind(pred)? {
         TermKind::Jump => {
@@ -317,19 +327,17 @@ fn terminator_arg(func: &Function, pred: Block, target: Block, idx: usize) -> Op
     }
 }
 
-/// 本 pass 的处理能力判断：**任何**一处不支持就让整函数回退给 `wide_mem`。
+/// 本 pass 的处理能力判断：任何一处不支持都在改写前报错。
 fn is_fully_supported(
     func: &Function,
     types_ctx: &forge_ir::ir::types::TypeContext,
     w: u32,
-    ret_ok: bool,
 ) -> Result<(), Opcode> {
     let store = types_ctx.borrow();
     for (b, bd) in func.dfg.blocks() {
         // `ret` 的宽操作数不在 `inst.operands`（终结符单独存），必须单独看，
         // 否则会绕过可行性判断、直到泄漏守卫才报（M1b 实测）。
-        if !ret_ok
-            && let Some(vals) = func.dfg.term_return_values(b)
+        if let Some(vals) = func.dfg.term_return_values(b)
             && vals
                 .iter()
                 .any(|v| is_wide_int(&store, func.dfg.value_type(*v).unwrap_or(TypeId::VOID), w))
@@ -338,6 +346,9 @@ fn is_fully_supported(
         }
         for &ii in bd.inst_order.iter() {
             let d = func.dfg.inst_data(ii);
+            if d.is_tombstone() {
+                continue;
+            }
             let touches =
                 d.results.iter().chain(d.operands.iter()).any(|v| {
                     is_wide_int(&store, func.dfg.value_type(*v).unwrap_or(TypeId::VOID), w)
@@ -357,18 +368,17 @@ fn is_fully_supported(
                 | Opcode::Ireduce
                 | Opcode::Sextend
                 | Opcode::Uextend
-                | Opcode::Clz
-                | Opcode::Ctz
                 | Opcode::Load
                 | Opcode::Store
                 | Opcode::Select
                 | Opcode::Bnot
                 | Opcode::Imul => true,
-                // 移位：常量与运行期移位量都支持
-                Opcode::Ishl | Opcode::Ushr | Opcode::Sshr => true,
+                op if is_checked(op) => true,
+                op if saturating::handles(op) => true,
+                op if bit_ops::handles(op) => true,
+                op if shift::handles(op) => true,
                 // 返回打包用栈缓冲（Alloca/Store/Load），不依赖 Vinsert lane 规则
                 Opcode::Alloca => true,
-                Opcode::Ret => ret_ok,
                 _ => false, // Div/Rem/Call/… ⇒ 回退
             };
             if !ok {
@@ -381,7 +391,7 @@ fn is_fully_supported(
     Ok(())
 }
 
-/// 某个值是否由一条 `Iconst` 定义，是则返回其常量值。
+/// 读取 Iconst 自身位宽内的无符号位图；更宽的 Big 常量交给拆肢路径。
 fn constant_of(func: &Function, v: Value) -> Option<u128> {
     let ValueDef::Inst(ci, _) = func.dfg.value_data(v).def else {
         return None;
@@ -390,11 +400,18 @@ fn constant_of(func: &Function, v: Value) -> Option<u128> {
     if d.opcode != Opcode::Iconst {
         return None;
     }
-    match d.immediates.first()? {
-        Immediate::Const(cid) => func.constants.bits(*cid).map(|bv| bv.bits),
-        Immediate::Int(val) => Some(*val as u128),
-        _ => None,
+    let bits = func.types.borrow().scalar_bits(func.dfg.value_type(v)?)?;
+    if bits > 128 {
+        return None;
     }
+    let raw = match d.immediates.first()? {
+        Immediate::Const(cid) => func.constants.bits(*cid)?.bits,
+        Immediate::Int(val) => *val as u128,
+        _ => return None,
+    };
+    // 常量池采用符号扩展规范形。高位非零的 i32 计数不能当作 u128 再取模：
+    // 例如 0x80000000 % 31 = 2，符号扩展后的 u128 % 31 则为 6。
+    Some(forge_ir::ir::constant::mask_to_bits(raw, bits))
 }
 
 /// 处理一条指令；返回是否"动了手"。
@@ -406,6 +423,9 @@ fn rewrite_one(
     w: u32,
     types_ctx: &forge_ir::ir::types::TypeContext,
 ) -> Result<bool, IrError> {
+    if e.func.dfg.inst_data(ii).is_tombstone() {
+        return Ok(false);
+    }
     let d = e.func.dfg.inst_data(ii).clone();
     let store = types_ctx.borrow();
     let ty_of = |v: Value| e.func.dfg.value_type(v).unwrap_or(TypeId::VOID);
@@ -421,7 +441,13 @@ fn rewrite_one(
         .copied()
         .filter(|v| is_wide_int(&store, ty_of(*v), w))
         .collect();
-    if wide_results.is_empty() && wide_operands.is_empty() {
+    if wide_results.is_empty()
+        && wide_operands.is_empty()
+        && !is_checked(d.opcode)
+        && !saturating::handles(d.opcode)
+        && !bit_ops::handles(d.opcode)
+        && !shift::needs_expansion(e.func, &d, w)
+    {
         return Ok(false);
     }
     // ready：所有宽操作数的肢都已就绪
@@ -431,6 +457,44 @@ fn rewrite_one(
     }
     fn reg(parts: &forge_ir::entity::map::SecondaryMap<Value, Limbs>, v: Value) -> Limbs {
         parts.get(v).cloned().unwrap_or_default()
+    }
+    if bit_ops::handles(d.opcode) {
+        bit_ops::rewrite(e, parts, ii, w)?;
+        kills.push(ii);
+        return Ok(true);
+    }
+    if shift::needs_expansion(e.func, &d, w) {
+        shift::rewrite(e, parts, ii, w)?;
+        kills.push(ii);
+        return Ok(true);
+    }
+    if is_checked(d.opcode) || saturating::handles(d.opcode) {
+        let bits = store.scalar_bits(ty_of(d.operands[0])).unwrap();
+        let result_ty = ty_of(d.results[0]);
+        let mut operands = Vec::new();
+        for &v in &d.operands {
+            operands.push(if bits > w {
+                reg(parts, v)
+            } else {
+                ext_from_narrow(e, ii, v, w, 1, false, bits)
+            });
+        }
+        let result = if saturating::handles(d.opcode) {
+            saturating::lower(e, ii, &operands[0], &operands[1], w, bits, d.opcode)
+        } else {
+            let (result, flag) =
+                checked::lower(e, ii, &operands[0], &operands[1], w, bits, d.opcode);
+            e.func.replace_all_uses(d.results[1], flag);
+            result
+        };
+        if bits > w {
+            parts.insert(d.results[0], result);
+        } else {
+            let value = reduce_narrow(e, ii, &result, w, result_ty);
+            e.func.replace_all_uses(d.results[0], value);
+        }
+        kills.push(ii);
+        return Ok(true);
     }
 
     match d.opcode {
@@ -533,6 +597,22 @@ fn rewrite_one(
             };
             let a = reg(parts, src);
             let to_ty = ty_of(r);
+            if is_wide_int(&store, to_ty, w) {
+                parts.insert(
+                    r,
+                    arith::resize_limbs(
+                        e,
+                        ii,
+                        &a,
+                        w,
+                        store.scalar_bits(ty_of(src)).unwrap(),
+                        store.scalar_bits(to_ty).unwrap(),
+                        false,
+                    ),
+                );
+                kills.push(ii);
+                return Ok(true);
+            }
             let out = reduce_narrow(e, ii, &a, w, to_ty);
             e.rewrite_in_place(ii, Opcode::Copy, &[out]);
             Ok(true)
@@ -546,7 +626,19 @@ fn rewrite_one(
             };
             let bits = store.scalar_bits(ty_of(r)).unwrap_or(0);
             let n = limb_count(bits, w);
-            let ls = ext_from_narrow(e, ii, src, w, n, d.opcode == Opcode::Sextend, bits);
+            let ls = if is_wide_int(&store, ty_of(src), w) {
+                arith::resize_limbs(
+                    e,
+                    ii,
+                    &reg(parts, src),
+                    w,
+                    store.scalar_bits(ty_of(src)).unwrap(),
+                    bits,
+                    d.opcode == Opcode::Sextend,
+                )
+            } else {
+                ext_from_narrow(e, ii, src, w, n, d.opcode == Opcode::Sextend, bits)
+            };
             parts.insert(r, ls);
             kills.push(ii);
             Ok(true)
@@ -569,31 +661,7 @@ fn rewrite_one(
             let ls = reg(parts, src);
             let ptr = d.operands[1];
             store_limbs(e, ii, &ls, ptr, w, bits);
-            // **不要 kill**：原 store 已被就地改写成"存最后一个肢"，把它 Nop 掉会丢掉那次写。
-            Ok(true)
-        }
-        Opcode::Clz | Opcode::Ctz => {
-            // 位计数：结果宽度由指令结果类型定——窄（内建返回 `u32`）⇒ 截断后改 `Copy`；
-            // 宽（`Clz i128 → i128`）⇒ 拼成 n 肢当宽值。
-            let Some(src) = wide_operands.first().copied() else {
-                return Ok(false);
-            };
-            let Some(r) = d.results.first().copied() else {
-                return Ok(false);
-            };
-            let a = reg(parts, src);
-            let bits = store.scalar_bits(ty_of(src)).unwrap_or(0);
-            let rt = ty_of(r);
-            let rt_bits = store.scalar_bits(rt).unwrap_or(0);
-            let leading = d.opcode == Opcode::Clz;
-            if rt_bits > w {
-                let ls = bitcount::count_limbs(e, ii, &a, w, bits, leading);
-                parts.insert(r, ls);
-                kills.push(ii);
-            } else {
-                let out = bitcount::count_scalar(e, ii, &a, w, bits, leading, rt);
-                e.rewrite_in_place(ii, Opcode::Copy, &[out]);
-            }
+            kills.push(ii);
             Ok(true)
         }
         Opcode::Bnot => {
@@ -618,77 +686,6 @@ fn rewrite_one(
             kills.push(ii);
             Ok(true)
         }
-        Opcode::Ishl | Opcode::Ushr | Opcode::Sshr => {
-            let Some(r) = wide_results.first().copied() else {
-                return Ok(false);
-            };
-            let a = reg(parts, wide_operands[0]);
-            let bits = store.scalar_bits(ty_of(r)).unwrap_or(0);
-            let ls = match constant_of(e.func, d.operands[1]) {
-                Some(amt) => shift_const(e, ii, &a, amt as u64, d.opcode, w, bits),
-                None => {
-                    // 移位量可能是**窄**类型（如 `u128 << u32`）：它是单肢，没有高位肢。
-                    let amt_v = d.operands[1];
-                    let amt_limbs = match parts.get(amt_v) {
-                        Some(ls) => ls.clone(),
-                        None => smallvec::smallvec![amt_v],
-                    };
-                    shift_runtime(e, ii, &a, &amt_limbs, d.opcode, w, bits)
-                }
-            };
-            parts.insert(r, ls);
-            kills.push(ii);
-            Ok(true)
-        }
         _ => Ok(false),
     }
-}
-
-/// 泄漏守卫：任何**活着的**整数 `bits > W` ⇒ 明确失败（不静默回退成宽 GPR）。
-///
-/// **只扫活值**（指令结果/操作数 + 块参数）：`kill` 清空 `results` 后，`dfg.values()` 里仍留着
-/// 已死值的条目（类型还是宽类型），全量扫描会误报。
-fn guard_no_wide_left(
-    func: &Function,
-    types_ctx: &forge_ir::ir::types::TypeContext,
-    w: u32,
-) -> Result<(), IrError> {
-    let store = types_ctx.borrow();
-    // 用法表：**没有使用者的宽值不算泄漏**——ABI 边界改写会把原来的形参值摘掉
-    // （换成指针 + load），旧值仍留在块参数表里但已没人用。判"还在参与"才是有意义的判据。
-    let check = |v: Value| -> Result<(), IrError> {
-        // 没有使用者的宽值不算泄漏（返回值也走 use_lists ⇒ 真被用着就一定有使用者）。
-        if !func.use_lists.has_uses(v) {
-            return Ok(());
-        }
-        let Some(t) = func.dfg.value_type(v) else {
-            return Ok(());
-        };
-        if matches!(t, TypeId::VOID) {
-            return Ok(());
-        }
-        if is_wide_int(&store, t, w) {
-            // **诊断价值**：说清"剩下的是谁"。只报"泄漏"会让下一个人从头猜（本轮实测踩到）。
-            return Err(wide_shape_unsupported(&format!(
-                "宽值未完全 split（泄漏守卫）：值 {v:?} 类型 {t:?}（{} 位）",
-                store.size_bytes(t) * 8
-            )));
-        }
-        Ok(())
-    };
-    for (_, bd) in func.dfg.blocks() {
-        for &pv in bd.param_values.iter() {
-            check(pv)?;
-        }
-        for &ii in bd.inst_order.iter() {
-            let d = func.dfg.inst_data(ii);
-            for &r in d.results.iter() {
-                check(r)?;
-            }
-            for &o in d.operands.iter() {
-                check(o)?;
-            }
-        }
-    }
-    Ok(())
 }

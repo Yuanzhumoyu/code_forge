@@ -1,0 +1,31 @@
+# 同一编码协议，仅改变地址与值寄存器类；不是 64 位寄存器的窄视图。
+include = ["frame_addr32.toml"]
+
+[[override]]
+key = "machine.int_widths"
+value = [16]
+
+[[override]]
+key = "meta.name"
+value = "frame_addr16"
+[[override]]
+key = "meta.mode"
+value = 16
+[[override]]
+key = "reg"
+value = { gpr16 = { names = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7"] } }
+[[override]]
+key = "operand.r.class"
+value = "gpr16"
+[[override]]
+key = "machine.gpr"
+value = "gpr16"
+[[override]]
+key = "machine.addr"
+value = "gpr16"
+[[override]]
+key = "machine.value_gpr"
+value = "gpr16"
+[[override]]
+key = "machine.spill.gpr.class"
+value = "gpr16"

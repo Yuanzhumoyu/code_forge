@@ -26,15 +26,17 @@
 pub mod ir_view;
 pub mod link;
 pub mod plan;
+mod revision;
 pub mod rules_pod;
 pub mod ty;
 
 pub use ir_view::{MAX_DEPTH, MAX_MEMBERS};
-pub use link::{LinkFormat, LinkReloc, LinkRelocTable};
+pub use link::{LinkBitRange, LinkEncoding, LinkFormat, LinkReloc, LinkRelocTable};
 pub use plan::{
-    AbiPlan, ArgLoc, CalleeSaveMechanism, CalleeSavedPlan, DeclAttrs, Extension, HiddenSlots,
-    Placement, Purpose, RegRef, RetLoc, StackLayout, VaArea, VaArgRule, VaArgRules, VaField,
-    VaSaveArea, VaSaveSlot, ty_text,
+    AbiPlan, ArgLoc, ArgumentCopy, CalleeSavedPlan, Carrier, Clobber, DeclAttrs, Extension,
+    HiddenSlots, Placement, PointerLoc, Purpose, RegRef, RegisterPart, RetLoc, StackLayout, VaArea,
+    VaArgRule, VaArgRules, VaField, VaSaveArea, VaSaveSlot, VaStart, VariadicValue, ty_text,
 };
+pub use revision::AbiRevision;
 pub use rules_pod::{CalleePop, PositionRule, resolve_callee_pop};
-pub use ty::{Elem, TyKind, TyView};
+pub use ty::{Elem, TyField, TyKind, TyView};

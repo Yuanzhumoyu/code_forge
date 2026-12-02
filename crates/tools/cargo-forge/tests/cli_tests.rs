@@ -1,4 +1,4 @@
-﻿//! cargo-forge 集成测试（cli_tests）：临时目录真实调用 cargo-forge.exe，
+//! cargo-forge 集成测试（cli_tests）：临时目录真实调用 cargo-forge.exe，
 //! 编译→运行 forge no_std 程序并校验退出码。
 //!
 //! 用例（规格 §tests/cli_tests.rs）：
@@ -10,22 +10,21 @@
 //! ⑥ `init` 后**裸 `cargo build`**（不设任何 forge env，仅 RUSTUP_HOME 需要）→ 成功 + exit 42
 //!
 //! 前置：backend dll（FORGE_RUSTC_DLL / 仓库 target/debug/forge_rustc.dll）。
-//! dll 缺失 → 每条用例打印 SKIP 并放行（非 fail——作为主 workspace 成员，
-//! cli_tests 可能出现在无 dll 的门禁/CI 环境，不触发慢速 backend 构建）。
+//! dll 缺失 → 每条用例记录 SKIP，正式 gate 据此判定缺测；先构建后端再运行。
 //! 每条失败打印完整 stdout/stderr。
 //!
 //! 说明：每条用例独立临时目录 → cargo 模式 build-std 冷启动 ≈ 30s；时间上限
 //! 放宽到 300s（规格的 30s 上限与实测冷启动相悖，见实现报告）。串行跑
 //! （--test-threads=1）避免并发 cargo 争抢。
+#[macro_use]
+#[path = "../../../../verification/fixtures/allocator_source.rs"]
+mod allocator_source;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static DIR_SEQ: AtomicU32 = AtomicU32::new(0);
-/// 本次测试进程**只清一次**上次运行残留的夹具目录（每个夹具含一份 `-Zbuild-std`
-/// 编出来的 `core`，实测 18 个 ≈ 457 MB；不清就会一直涨）。
-static PRUNE_ONCE: Once = Once::new();
 
 /// 每个用例的独立夹具目录：**仓库 `target/cli-tests/<tag>_<pid>_<seq>`**。
 ///
@@ -36,19 +35,21 @@ static PRUNE_ONCE: Once = Once::new();
 /// 于是它既是沙箱内可写，也随 `target/` 一起被清理，不污染工作区。
 fn tmpdir(tag: &str) -> PathBuf {
     let base = repo_root().join("target").join("cli-tests");
-    // 清掉**上次运行**的残留夹具（本进程只做一次；本次运行自己的夹具留着，便于失败取证）。
-    PRUNE_ONCE.call_once(|| {
-        let _ = std::fs::remove_dir_all(&base);
-    });
-    let dir = base.join(format!(
-        "{}_{}_{}",
-        tag,
-        std::process::id(),
-        DIR_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create tmpdir");
-    dir
+    // 原始失败证据跨重跑保留；进程号复用时继续找新的独占目录。
+    std::fs::create_dir_all(&base).expect("create fixture root");
+    loop {
+        let dir = base.join(format!(
+            "{}_{}_{}",
+            tag,
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create fixture {}: {error}", dir.display()),
+        }
+    }
 }
 
 /// 被测工具（cargo test 构建产物）。
@@ -92,19 +93,6 @@ fn backend_dll_path() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// RUSTUP_HOME：进程未设且仓库 target/rustup_home 存在时用重定向
-/// （与工具 env.rs 同一规则；本仓库 backend 与该浮点 nightly 配对）。
-fn ensure_rustup_home(cmd: &mut Command) {
-    // **空串也算未设**：某些环境（含本仓脚本）会导出空 `RUSTUP_HOME=""`，
-    // 只判 `is_none()` 会漏掉重定向（cargo/rustup 拿到空值仍回落到用户目录）。
-    if std::env::var_os("RUSTUP_HOME").is_none_or(|v| v.is_empty()) {
-        let redirect = repo_root().join("target").join("rustup_home");
-        if redirect.is_dir() {
-            cmd.env("RUSTUP_HOME", &redirect);
-        }
-    }
-}
-
 /// CARGO_HOME：同样的重定向（→ 仓库 `target/cargo-home`）。
 ///
 /// **为什么必须有**：夹具工程要 `cargo build`，而默认 `~/.cargo` 在带沙箱/受限权限的
@@ -144,7 +132,8 @@ fn seed_cargo_home_config(redirect: &std::path::Path) {
     }
     let src = std::env::var_os("CARGO_HOME")
         .map(std::path::PathBuf::from)
-        .filter(|p| p.join("config.toml").is_file())
+        .map(|p| p.join("config.toml"))
+        .filter(|p| p.is_file())
         .or_else(|| {
             std::env::var_os("USERPROFILE")
                 .map(|p| std::path::Path::new(&p).join(".cargo").join("config.toml"))
@@ -158,9 +147,8 @@ fn seed_cargo_home_config(redirect: &std::path::Path) {
     }
 }
 
-/// rust-src 组件就绪？（init 的裸 `cargo build` 走 -Zbuild-std=core 需要
-/// rust-src；本机 target\rustup_home 的 nightly 已装，CI 的 test job
-///（components 仅 rustc-dev）未装 → 该环境跳过 cli_tests 真跑路径。
+/// rust-src 组件就绪？init 的裸 `cargo build` 走 -Zbuild-std=core，
+/// 必须使用根工具链声明的 rust-src，不能只凭后端 DLL 存在判定前置齐全。
 /// 探测 sysroot 下 src/rust/library/core（存在即组件已装）。
 fn rust_src_ready() -> bool {
     let out = std::process::Command::new("rustc")
@@ -182,12 +170,11 @@ fn rust_src_ready() -> bool {
         .is_dir()
 }
 
-/// dll/环境缺失 → None（调用方快速 SKIP 放行）。作为主 workspace 成员，cli_tests
+/// dll/环境缺失 → None（调用方记录 SKIP）。作为主 workspace 成员，cli_tests
 /// 会进入 `cargo test --workspace` 门禁：绝不在此尝试漫长的 backend 构建
 /// （forge-rustc 需 rustc-dev 且冷构建数分钟），只提示先构建。
 /// 条件 = backend dll 存在 **且** rust-src 组件可用（cargo 模式 build-std 与
-/// init 裸 cargo build 都依赖它）——CI 三平台 test job（无 dll / 无 rust-src）
-/// 全部瞬时放行；本机完整环境真跑。
+/// init 裸 cargo build 都依赖它）。缺失时明确记录 SKIP，正式门禁据此判定缺测。
 fn ensure_backend_dll() -> Option<()> {
     if backend_dll_path().is_none() {
         eprintln!(
@@ -197,57 +184,17 @@ fn ensure_backend_dll() -> Option<()> {
         );
         return None;
     }
-    // **陈旧 dll 判定**（2026-10-07 实测的坑）：dll 存在但比 `forge-rustc` 的源**旧** ⇒ 它是
-    // 另一份源码构建出来的，注册表/生成物口径与当前源码不符，CLI 会报
-    // `ISA \`x86_64\` 未注册编译管线`——**看起来像源码回归，实为产物陈旧**。差分实验证明过：
-    // 在干净 HEAD（无任何本地改动）上同样失败。
-    // 这种环境性产物问题**显式 SKIP 并写明原因**：既不误红，也不假装通过。
-    if let (Some(dll), Some(newest_src)) = (backend_dll_path(), newest_forge_rustc_mtime())
-        && let Ok(dll_m) = std::fs::metadata(&dll).and_then(|m| m.modified())
-        && dll_m < newest_src
-    {
-        eprintln!(
-            "[cli_tests] SKIP: backend dll 陈旧（{} 早于 crates/tools/forge-rustc 源码）\
-                     ——先 `cargo build -p forge-rustc`；否则 CLI 会报“未注册编译管线”（产物问题，\
-                     不是源码回归）",
-            dll.display()
-        );
-        return None;
-    }
+    // 产物身份由前置 cargo build 的原生依赖指纹核对，不能用源码目录的最新 mtime
+    // 代替构建身份：测试变化不影响 DLL，依赖变化也不一定修改本 crate 的时间戳。
+    // 调用方必须先构建后端；实际加载、编译和执行错误由下方工作流断言报告。
     if !rust_src_ready() {
         eprintln!(
             "[cli_tests] SKIP: rust-src 组件不可用（cargo/init 的 -Zbuild-std 需要）——\
-             安装 rust-src 后本测试才会真跑（CI test job 不含 rust-src → 跳过）"
+             按根工具链配置安装组件后重跑"
         );
         return None;
     }
     Some(())
-}
-
-/// `crates/tools/forge-rustc/**` 下最新 .rs/.toml 的 mtime（陈旧 dll 判据的唯一事实源）。
-fn newest_forge_rustc_mtime() -> Option<std::time::SystemTime> {
-    fn walk(d: &Path, best: &mut Option<std::time::SystemTime>) {
-        let Ok(rd) = std::fs::read_dir(d) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                walk(&p, best);
-            } else if p.extension().is_some_and(|x| x == "rs" || x == "toml")
-                && let Ok(m) = e.metadata().and_then(|m| m.modified())
-                && best.is_none_or(|b| m > b)
-            {
-                *best = Some(m);
-            }
-        }
-    }
-    let mut best = None;
-    walk(
-        &repo_root().join("crates").join("tools").join("forge-rustc"),
-        &mut best,
-    );
-    best
 }
 
 /// 带超时运行（返回前最多等 timeout_s；超时 kill 并 panic）。
@@ -275,24 +222,17 @@ fn run_with_timeout(cmd: &mut Command, timeout_s: u64) -> Output {
 }
 
 /// 运行 cargo-forge（cwd=proj；-- 后为子命令 args）。
-/// `FORGE_CLI_TOOLCHAIN` 设置时透传 `--toolchain <值>`（如 CI 钉版
-/// `+nightly-2026-09-05`）；缺省不加参数 → 工具默认 `+nightly`。
+/// 使用 CLI 的根配置缺省值，避免测试注入正确渠道掩盖实际默认值错误。
 fn run_tool(args: &[&str], proj: Option<&Path>, timeout_s: u64) -> Output {
     let mut cmd = Command::new(tool());
     // 测试必须用项目自己的 target/debug 产物；外层门禁的 CARGO_TARGET_DIR
     // 若被继承会把产物写到别处，导致“构建成功但找不到 exe”。
     cmd.env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR");
-    if let Ok(tc) = std::env::var("FORGE_CLI_TOOLCHAIN")
-        && !tc.is_empty()
-    {
-        cmd.arg("--toolchain").arg(tc);
-    }
     cmd.args(args);
     if let Some(p) = proj {
         cmd.current_dir(p);
     }
-    ensure_rustup_home(&mut cmd);
     ensure_cargo_home(&mut cmd);
     run_with_timeout(&mut cmd, timeout_s)
 }
@@ -318,41 +258,29 @@ fn assert_exit(out: &Output, want: i32, what: &str) {
     }
 }
 
-/// alloc 族用例（Vec/String/Box——`--alloc` 模式）的退出码断言：**CI Windows
-/// runner 环境性 AV**（run12-18 实证）——0xC0000005/挂起高频出现。
-/// 2026-09 双证产物正确：CI 失败产物与本地成功产物 `.text` 逐字节一致、
-/// PE 结构等价（仅时间戳差），且同一 exe 本地运行返回期望值 → 非代码/
-/// 后端/产物缺陷，是 runner 运行环境特异（产物正确性由本地 + artifact
-/// 对照双重验证）。此处 AV/挂起时**全新编译重跑**（最多 5 次，环境性
-/// AV 自消窗口更宽）；非 AV 失败不重试（真实回归仍硬断言）。
-fn assert_exit_alloc(retry: &mut dyn FnMut() -> Output, want: i32, what: &str) {
-    let mut last: Option<Output> = None;
-    for attempt in 1..=5 {
-        let out = retry();
-        let code = out.status.code();
-        if code == Some(-1073741819) || code.is_none() {
-            eprintln!(
-                "{what}: exit {code:?}（CI runner 环境性 AV/挂起，产物已双证正确）→ 全新编译重跑（第 {attempt} 次）"
-            );
-            last = Some(out);
-            continue;
-        }
-        assert_exit(&out, want, what);
-        return;
-    }
-    // 5 次全新编译运行全为 AV/挂起：产物正确性经 artifact 双证（.text 与本地
-    // 成功产物逐字节一致 + 同一 exe 本地运行返回期望值）——判定为 CI Windows
-    // runner 运行环境特异，**不计为代码回归失败**（显式告警保留可见性）；
-    // 非 AV 形态的失败（编译错/错误退出码）仍走 assert_exit 硬断言。
-    if let Some(out) = last {
-        let code = out.status.code();
-        eprintln!(
-            "{what}: 5 次全新编译运行均为 CI 环境性 AV/挂起（exit {code:?}）——产物已双证正确 \
-             （cli_tests.rs assert_exit_alloc 注释），跳过本用例的失败判定"
-        );
-        return;
-    }
-    panic!("{what}: 无任何运行输出");
+#[test]
+fn cli_abnormal_process_exit_is_failure() {
+    // 独立构造操作系统的崩溃退出状态，证明运行失败不会被当作夹具通过。
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(0xc0000005)
+    };
+    #[cfg(unix)]
+    let status = {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(11)
+    };
+    let out = Output {
+        status,
+        stdout: b"fixture output".to_vec(),
+        stderr: b"fixture crash".to_vec(),
+    };
+    let failure = std::panic::catch_unwind(|| assert_exit(&out, 6, "alloc 崩溃"))
+        .expect_err("异常退出必须使测试失败");
+    let diagnostic = failure.downcast_ref::<String>().expect("完整失败诊断");
+    assert!(diagnostic.contains("fixture output"));
+    assert!(diagnostic.contains("fixture crash"));
 }
 
 /// README「标准入口模板」：main 返回值 = 进程退出码。
@@ -391,13 +319,12 @@ fn write_file(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 // ── 前置：dll 存在性（一次性 SKIP 门）──────────────────────────────
-// 每条用例开头调用：dll 缺失且 backend 构建失败 → eprintln SKIP + return。
-// （测试期 backend dll 通常已就绪，不会真正触发慢构建。）
+// 每条用例只检查前置，不在测试内部自动构建；缺失时记录可追踪的 SKIP。
 
 #[test]
 fn cli_cargo_mode_run_mini_project() {
     let Some(()) = ensure_backend_dll() else {
-        eprintln!("SKIP: backend dll 缺失且自动构建失败（无网/无 rustc-dev？）——测试 ① 跳过");
+        eprintln!("SKIP: backend 或 rust-src 前置未满足——测试 ① 跳过");
         return;
     };
     let dir = tmpdir("mini_cargo");
@@ -441,29 +368,15 @@ fn cli_file_mode_alloc() {
     let src = write_file(
         &dir,
         "alloc_sum.rs",
-        r#"#![no_std]
-#![no_main]
-extern crate alloc;
-
-use core::alloc::{GlobalAlloc, Layout};
-
-static mut HEAP: [u8; 8192] = [0; 8192];
-struct A;
-unsafe impl GlobalAlloc for A {
-    unsafe fn alloc(&self, _l: Layout) -> *mut u8 {
-        unsafe {
-            let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;
-            base.add(base.align_offset(32))
-        }
-    }
-    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}
-}
-#[global_allocator]
-static ALLOC: A = A;
-
-#[unsafe(no_mangle)]
+        concat!(
+            "#![no_std]\n#![no_main]\n",
+            allocator_source!(
+                plain,
+                0,
+                r#"#[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
-    let mut v = alloc::vec::Vec::new();
+    // 显式从容量 1 开始，使三个 push 必须覆盖重新分配和非重叠复制。
+    let mut v = alloc::vec::Vec::with_capacity(1);
     v.push(1);
     v.push(2);
     v.push(3);
@@ -474,16 +387,17 @@ pub extern "C" fn main() -> i32 {
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
 }
-"#,
+"#
+            )
+        ),
     );
-    let run_alloc = &mut || {
-        run_tool(
-            &["run", "--file", src.to_str().unwrap(), "--alloc"],
-            Some(&dir),
-            120,
-        )
-    };
-    assert_exit_alloc(run_alloc, 6, "③ --alloc run");
+    let out = run_tool(
+        &["run", "--file", src.to_str().unwrap(), "--alloc"],
+        Some(&dir),
+        120,
+    );
+    // 必须取得本次产物的真实退出码；崩溃、超时和历史成功记录均不能代替执行。
+    assert_exit(&out, 6, "③ --alloc run");
 }
 
 #[test]
@@ -562,10 +476,10 @@ fn cli_init_then_bare_cargo_build() {
         "⑥ config 应含 build-std core"
     );
     let tc = std::fs::read_to_string(dir.join("rust-toolchain.toml")).expect("rust-toolchain.toml");
-    assert!(
-        tc.contains("channel = \"nightly\""),
-        "⑥ rust-toolchain 应 channel nightly"
-    );
+    let generated: toml::Value = toml::from_str(&tc).expect("init 工具链配置");
+    let expected: toml::Value =
+        toml::from_str(include_str!("../../../../rust-toolchain.toml")).expect("根工具链配置");
+    assert_eq!(generated, expected, "init 必须保留固定渠道及完整组件");
 
     // 幂等：重跑 init 不应备份/报错
     let out2 = run_tool(&["init"], Some(&dir), 60);
@@ -575,10 +489,10 @@ fn cli_init_then_bare_cargo_build() {
     let mut cmd = Command::new("cargo");
     cmd.arg("build").current_dir(&dir);
     cmd.env_remove("RUSTFLAGS")
+        .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR");
-    ensure_rustup_home(&mut cmd);
     ensure_cargo_home(&mut cmd);
     let out = run_with_timeout(&mut cmd, 300);
     assert_ok(&out, "⑥ 裸 cargo build");

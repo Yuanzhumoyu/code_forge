@@ -1,0 +1,6 @@
+# 端序只影响指令编码；类间位重解释仍保留同一有效位模式。
+include = ["scalar_bitcast16.toml"]
+
+[[override]]
+key = "meta.endian"
+value = "big"

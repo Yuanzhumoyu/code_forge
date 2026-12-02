@@ -1,0 +1,5 @@
+# Narrow result-pointer fixture: address, stored value and instruction widths are independent.
+include = ["demo16.toml"]
+
+[[lower.Store]]
+insts = ["ST16 {0}, {1}, 0"]

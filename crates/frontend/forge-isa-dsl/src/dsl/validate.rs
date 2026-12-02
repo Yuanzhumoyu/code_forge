@@ -4,6 +4,9 @@
 //! 换算成精确 `行:列`。**S1 起收集全部错误**：每个"按节"的校验器各报一条，
 //! 逐条校验器（指令 / lowering / 模板）对每条声明各报一条，最后由 `Diags` 一次渲染。
 
+use super::codegen::lowering::{
+    lowering_width_hint, pattern_width_hint, rewrite_pattern_templates, template_features,
+};
 use super::diag::{DeclIndex, Diags};
 use super::model::*;
 use super::shared::parse_u64;
@@ -63,6 +66,24 @@ pub fn apply_variants(
     m: &mut IsaModel,
     params: &BTreeMap<String, i64>,
 ) -> Result<Projection, String> {
+    // 根谱默认值与显式选择使用同一投影入口；先分别验证，不能让显式覆盖
+    // 掩盖根谱写错的默认值。共享声明未提供默认值时仍保留未投影视角。
+    let declared = m.meta.variants.clone().unwrap_or_default();
+    for (key, value) in &m.meta.variant_defaults {
+        if !declared
+            .get(key)
+            .is_some_and(|domain| domain.contains(value))
+        {
+            return Err(format!(
+                "[meta].variant_defaults: `{key} = {value}` 不属于 variants 声明域"
+            ));
+        }
+    }
+    let mut selected = m.meta.variant_defaults.clone();
+    selected.extend(params.iter().map(|(key, value)| (key.clone(), *value)));
+    let params = &selected;
+    // 能力分派必须先验证整个声明域，不能让未选中的非法列表躲过校验。
+    validate_integer_widths(m)?;
     // 字段值的**变体分派**（出路 2 第②步）：把 `fields_variant` 按 params 解析后合并进 `fields`。
     // **必须排在下面那个"空参数直接返回"之前**：设计承诺是"不传参数 ⇒ 用 `default`" ✓
     // ⇒ 解析要**无条件执行**；放到早退之后会变成"原生视角不解析"、`imm12` 落成 0
@@ -93,7 +114,6 @@ pub fn apply_variants(
             ..Projection::default()
         });
     }
-    let declared = m.meta.variants.clone().unwrap_or_default();
     for (k, v) in params {
         let Some(domain) = declared.get(k) else {
             let known = if declared.is_empty() {
@@ -110,6 +130,12 @@ pub fn apply_variants(
                 "[meta].variants: 参数 `{k} = {v}` 不在声明域 {domain:?} 内"
             ));
         }
+    }
+    if let Some(machine) = &mut m.machine
+        && let Some(variant) = &machine.int_widths_variant
+        && let Some(value) = params.get(&variant.param)
+    {
+        machine.int_widths = variant.by[value].clone();
     }
     let mut dropped_decls: Vec<(String, usize)> = Vec::new();
     // ① 指令（含模板展开出的实例）：`only_variants` 里**给了值**的参数不匹配 ⇒ 整条丢掉；
@@ -240,6 +266,7 @@ pub fn validate_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags, opts: &Validat
         );
     }
     collect(d, idx, validate_meta(m));
+    collect(d, idx, validate_required_features(m));
     collect(d, idx, validate_variant_gates(m));
     collect(d, idx, validate_encoding(m));
     collect(d, idx, validate_regs(m));
@@ -250,6 +277,13 @@ pub fn validate_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags, opts: &Validat
     collect(d, idx, validate_pseudos(m));
     collect(d, idx, validate_relocs(m));
     collect(d, idx, validate_operand_slots(m));
+    for slot in &m.operand_slots {
+        collect(
+            d,
+            idx,
+            crate::dsl::codegen::register_encoding::entries(m, slot).map(|_| ()),
+        );
+    }
     collect(d, idx, validate_forms(m));
     validate_instructions_all(m, idx, d);
     validate_move_widths(m, idx, d);
@@ -264,6 +298,26 @@ pub fn validate_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags, opts: &Validat
     }
 }
 
+/// 编码器和完整机器生成器共用名称校验；扩展名称不绑定任何指针/寄存器位宽。
+fn validate_required_features(m: &IsaModel) -> Result<(), String> {
+    for inst in &m.instructions {
+        for name in &inst.requires {
+            if name.is_empty()
+                || name.starts_with('-')
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            {
+                return Err(format!(
+                    "[inst.{}].requires: invalid CPU feature name {name:?}",
+                    inst.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `--strict-overlap`：同 op 的两条规则**取值域相交、但互不包含**（部分重叠）时报出来。
 ///
 /// 与"死规则"检测共用同一套判定域机器（`pred::domain_of`/`subsumes`/`overlaps`）：
@@ -276,6 +330,10 @@ pub fn validate_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags, opts: &Validat
 /// 保守边界与死规则一致：任一侧含 `or`/`not`（`Opaque`）⇒ 不报。
 fn validate_lowering_overlap(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
     for (op, rules) in m.lowering_by_op() {
+        let features: Vec<_> = rules
+            .iter()
+            .map(|r| template_features(m, &r.insts, lowering_width_hint(r)).ok())
+            .collect();
         let mut domains: Vec<super::pred::RuleDomain> = Vec::with_capacity(rules.len());
         for r in &rules {
             // 谓词解析错误已由 `validate_lowering_all` 逐条报过，这里静默跳过。
@@ -287,8 +345,13 @@ fn validate_lowering_overlap(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
         }
         for (j, dj) in domains.iter().enumerate() {
             for (i, di) in domains[..j].iter().enumerate() {
-                if super::pred::subsumes(di, dj) {
-                    continue; // 死规则：已由 validate_lowering_order 报出走人
+                let (Some(fi), Some(fj)) = (&features[i], &features[j]) else {
+                    continue; // 解析错误由普通校验报告。
+                };
+                if (super::pred::subsumes(di, dj) && fi.subsumes(fj))
+                    || (super::pred::subsumes(dj, di) && fj.subsumes(fi))
+                {
+                    continue; // 包含关系：死规则或合法的特化 + 回退。
                 }
                 if super::pred::overlaps(di, dj) {
                     // 用**独立诊断码**：`push_anchored` 会按消息前缀判成 `DSL-LOWER`，
@@ -599,12 +662,48 @@ fn validate_meta(m: &IsaModel) -> Result<(), String> {
     Ok(())
 }
 
-/// `only_variants` 的声明一致性（v19 V5）：六处声明里提到的参数名必须在
-/// `[meta].variants` 里声明过，取值必须是声明域的子集。
-///
-/// **为什么硬报**：未声明的参数永远不会出现在 `params` 里 ⇒ `variants_keep` 永远返回真
-/// ⇒ 标了 `only_variants` 却**从不生效**（最难查的一类：看起来"变体机制没起作用"）；
-/// 取值超出声明域同理（那个取值永远传不进来）。
+/// 校验完整能力声明；投影只能选择已校验列表，不能从模式或寄存器名推断整数宽度。
+fn validate_integer_widths(m: &IsaModel) -> Result<(), String> {
+    let Some(machine) = &m.machine else {
+        return Ok(());
+    };
+    let check = |widths: &[u16]| {
+        if widths.first() == Some(&0) || widths.windows(2).any(|w| w[0] >= w[1]) {
+            Err(format!(
+                "[machine].int_widths must be nonzero and strictly ascending (got {widths:?})"
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    // 空列表可描述只有汇编能力的目标，宿主编译准入负责拒绝它。
+    check(&machine.int_widths)?;
+    if let Some(variant) = &machine.int_widths_variant {
+        let domain = m
+            .meta
+            .variants
+            .as_ref()
+            .and_then(|v| v.get(&variant.param))
+            .ok_or_else(|| {
+                format!(
+                    "[machine].int_widths_variant: 未声明的参数 {}",
+                    variant.param
+                )
+            })?;
+        if domain.len() != variant.by.len() || domain.iter().any(|v| !variant.by.contains_key(v)) {
+            return Err(format!(
+                "[machine].int_widths_variant: by 必须恰好覆盖参数 {} 的声明域 {domain:?}",
+                variant.param
+            ));
+        }
+        for widths in variant.by.values() {
+            check(widths)?;
+        }
+    }
+    Ok(())
+}
+
+/// `only_variants` 只能引用已声明的参数及域内取值，否则门控永远不能生效。
 fn validate_variant_gates(m: &IsaModel) -> Result<(), String> {
     let declared = m.meta.variants.clone().unwrap_or_default();
     let known = || {
@@ -789,9 +888,6 @@ fn validate_widths(m: &IsaModel) -> Result<(), String> {
     if m.slot_bytes()? == 0 {
         return Err("[machine.stack].slot must be > 0".into());
     }
-    if m.fp_overhead_bytes()? == 0 && m.stack.as_ref().and_then(|s| s.fp_save).is_some() {
-        return Err("[machine.stack].fp_save must be > 0".into());
-    }
     if m.stack.as_ref().and_then(|s| s.slot).is_some() && m.slot_bytes()? == 0 {
         return Err("[machine.stack].slot must be > 0".into());
     }
@@ -822,32 +918,18 @@ fn validate_widths(m: &IsaModel) -> Result<(), String> {
             let rc: RegClass = name.parse().map_err(|e: String| {
                 format!("[machine].{key} = \"{name}\" 不是合法的寄存器组名：{e}")
             })?;
-            if !m.reg.contains_key(&rc) {
+            if !(m.reg.contains_key(&rc)
+                || key == "value_fpr" && super::register_alloc::sources(m)?.contains_key(&rc))
+            {
                 return Err(format!(
                     "[machine].{key} = \"{name}\" 没有对应的 [reg.{name}] 寄存器组"
                 ));
             }
         }
     }
-    // 原生整数位宽（v27 M5）：非 0、严格升序（legalize 的"最近位宽补位"按它做二分/向上取整）。
-    // 空表示用缺省 `[8, 16, 32, 64]`，合法。
-    if let Some(mach) = m.machine.as_ref() {
-        let ws = &mach.int_widths;
-        if !ws.is_empty() {
-            let mut prev = 0u16;
-            for w in ws {
-                if *w == 0 {
-                    return Err("[machine].int_widths must be > 0（位宽至少 1 位）".into());
-                }
-                if *w <= prev {
-                    return Err(format!(
-                        "[machine].int_widths must be strictly ascending (got {ws:?})"
-                    ));
-                }
-                prev = *w;
-            }
-        }
-    }
+    validate_integer_widths(m)?;
+    // 校验与发射共用资源投影，CLI 检查也能发现重复视图及越界的写入范围。
+    let _ = super::register_alloc::topology(m)?;
     // 向量档位：升序、非 0、去重（生成代码按"最小的 ≥ 请求字节数的档位"选择）。
     if let Some(tiers) = &m.meta.vector_tiers {
         if tiers.is_empty() {
@@ -864,6 +946,14 @@ fn validate_widths(m: &IsaModel) -> Result<(), String> {
                 ));
             }
             prev = *t;
+            let bits = t
+                .checked_mul(8)
+                .ok_or("vector tier width overflows register class")?;
+            if !super::register_alloc::sources(m)?.contains_key(&RegClass::VEC(bits)) {
+                return Err(format!(
+                    "[meta].vector_tiers: vec{bits} has no declared physical view"
+                ));
+            }
         }
     }
     if let Some(bits) = m.encoding.default_opsize {
@@ -925,45 +1015,40 @@ fn validate_types(m: &IsaModel) -> Result<(), String> {
     Ok(())
 }
 
-/// 溢出模板覆盖校验（R5）：**每个比宿主浮点值池更宽的浮点/向量类**都必须有
-/// 服务它的 `[machine.spill.<模板名>]`（`class` 宽度 ≥ 该类）——生成器的 FPR 溢出按
-/// `class` 宽度分派，缺档会在**编译期**（IR 编译时）才报 `Unsupported`，读 TOML 的人很难定位。
-///
-/// 这里把它提前到 DSL 校验期：点名"哪个类需要哪个宽度的模板"。（没有浮点组、或只有
-/// 标量宽度的 ISA 不需要任何档位。）
+/// 覆盖义务按物理资源计算：一份模板只服务其载体的同起点视图。
+/// 完全没有模板的独立文件可以用于不溢出的函数；使用时由帧接口报告能力缺失。
 fn validate_spill_coverage(m: &IsaModel) -> Result<(), String> {
-    let width_of = |c: &RegClass| -> u16 {
-        match c {
-            RegClass::FPR(b) | RegClass::VEC(b) => b.div_ceil(8),
-            _ => 0,
+    let topology = super::register_alloc::topology(m)?;
+    let inventory = super::register_alloc::inventory(m)?;
+    for allocation in inventory.allocations {
+        for slot in allocation.slots {
+            let value = topology
+                .iter()
+                .find(|s| s.class == allocation.class && s.slot == slot)
+                .unwrap();
+            let templates: Vec<_> = m
+                .spill
+                .values()
+                .filter(|t| {
+                    topology.iter().any(|s| {
+                        s.class == t.class && s.resource == value.resource && s.start == value.start
+                    })
+                })
+                .collect();
+            if templates.is_empty() {
+                continue;
+            }
+            let width = allocation.class.bytes();
+            if !templates.iter().any(|t| {
+                let bytes = t.bytes.unwrap_or(t.class.bytes());
+                bytes >= width
+            }) {
+                return Err(format!(
+                    "[reg.{}] 编码号 {slot} 的物理资源没有模板覆盖 {width} 字节",
+                    allocation.class
+                ));
+            }
         }
-    };
-    let scalar = m.value_fpr_class()?.map(|c| c.bytes()).unwrap_or(0);
-    // 有"服务浮点/向量族"的模板才谈档位（否则整条路径是 no-op）。
-    let has_any = m
-        .spill
-        .values()
-        .any(|t| matches!(t.class, RegClass::FPR(_) | RegClass::VEC(_)));
-    if !has_any {
-        return Ok(());
-    }
-    let declared_tiers: BTreeSet<u16> = m
-        .spill
-        .values()
-        .map(|t| width_of(&t.class))
-        .filter(|w| *w > 0)
-        .collect();
-    for rc in m.reg.keys() {
-        // 类宽是**位**（payload 口径），溢出档与浮点值池都是**字节** ⇒ 这里换算。
-        let w = width_of(rc);
-        if w == 0 || w <= scalar || declared_tiers.contains(&w) {
-            continue;
-        }
-        return Err(format!(
-            "[reg.{rc}] 宽 {w} 字节 > 浮点值池 {scalar} 字节，但没有任何 `[machine.spill.<模板名>]`\
-             的 `class` 覆盖 {w} 字节——生成器按 class 宽度分派，缺档会在 IR 编译期才报 Unsupported\
-             （此处提前点名）"
-        ));
     }
     Ok(())
 }
@@ -1005,7 +1090,8 @@ fn validate_reg_names(m: &IsaModel) -> Result<(), String> {
     }
     for (name, t) in &m.spill {
         if let Some(b) = &t.base {
-            check(std::slice::from_ref(b), &format!("[spill.{name}].base"))?;
+            super::register_alloc::named(m, b)
+                .map_err(|e| format!("[machine.spill.{name}].base: {e}"))?;
         }
     }
     for inst in &m.instructions {
@@ -1137,6 +1223,7 @@ fn validate_conventions(m: &IsaModel) -> Result<(), String> {
         }
     }
     if let Some(ps) = &conv.prefix_scan {
+        super::prefix::validate(m)?;
         for (i, e) in ps.iter().enumerate() {
             let path = format!("[conventions.prefix_scan][{i}]");
             if e.byte.is_none() && e.range.is_none() {
@@ -1466,11 +1553,30 @@ fn validate_derives(m: &IsaModel) -> Result<(), String> {
 fn validate_relocs(m: &IsaModel) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for r in &m.reloc {
+        let relative = r
+            .semantics
+            .address_is_relative(r.pc_relative)
+            .map_err(|error| format!("[asm.reloc.{}]: {error}", r.name))?;
+        // 页投影在地址计算之前完成，仅普通相对地址允许；TLS提供者仍拥有其数学语义。
+        if r.page_bits >= 64
+            || (r.page_bits != 0 && (!relative || r.semantics.tls_kind().is_some()))
+        {
+            return Err(format!(
+                "[asm.reloc.{}]: page_bits requires an ordinary relative address and must be below 64",
+                r.name
+            ));
+        }
         if r.name.trim().is_empty() {
             return Err("[asm.reloc.<名>]: name must not be empty".into());
         }
         if !seen.insert(r.name.clone()) {
             return Err(format!("[asm.reloc.{}]: 重定位名重复", r.name));
+        }
+        if r.semantics == RelocSemantics::TlsDescriptorCall && r.operand.is_none() {
+            return Err(format!(
+                "[asm.reloc.{}]: descriptor call requires a marker operand",
+                r.name
+            ));
         }
         // 有 `operand` = 立即数槽重定位；省略 = 仅给 label 槽的外部引用命名
         //（v27 M6-98，`BL` 的 call26 走这条）。
@@ -1486,6 +1592,24 @@ fn validate_relocs(m: &IsaModel) -> Result<(), String> {
                     "[asm.reloc.{}]: `operand` 指向的槽 '{op}' 必须是 imm 槽（重定位值要写进\
                      一个数值槽），实际是 {:?}",
                     r.name, slot.kind
+                ));
+            }
+            if r.semantics == RelocSemantics::TlsDescriptorCall && !slot.is_marker() {
+                return Err(format!(
+                    "[asm.reloc.{}]: descriptor call requires encode = \"marker\"; it has no numeric bit field",
+                    r.name
+                ));
+            }
+            if slot.is_marker() && r.via.is_some() {
+                return Err(format!(
+                    "[asm.reloc.{}]: marker cannot transform a numeric value",
+                    r.name
+                ));
+            }
+            if slot.is_marker() && r.semantics != RelocSemantics::TlsDescriptorCall {
+                return Err(format!(
+                    "[asm.reloc.{}]: numeric relocation semantics cannot use a marker",
+                    r.name
                 ));
             }
         }
@@ -1677,7 +1801,7 @@ fn validate_operand_slots(m: &IsaModel) -> Result<(), String> {
             }
             OperandKind::Imm => {
                 match s.width {
-                    None => {
+                    None if !s.is_marker() => {
                         return Err(format!("{path}: imm slot requires `width` (value bits)"));
                     }
                     Some(0) => {
@@ -1828,6 +1952,35 @@ fn validate_operand_slots(m: &IsaModel) -> Result<(), String> {
         // `slice` 还要求"各字段宽度之和 == 槽宽"（切完不剩也不缺）。
         match (&s.encode, &s.fields) {
             (None, None) => {}
+            (Some(SlotEncode::Marker), None) => {
+                if s.kind != OperandKind::Imm || !s.require_symbol.unwrap_or(false) {
+                    return Err(format!(
+                        "{path}: marker requires an imm slot with symbol.require = true"
+                    ));
+                }
+                if s.width.is_some()
+                    || s.signed.is_some()
+                    || s.min.is_some()
+                    || s.max.is_some()
+                    || s.unit.is_some()
+                    || s.float.is_some()
+                    || s.wrap.is_some()
+                    || s.names.is_some()
+                    || s.imm_fns.is_some()
+                {
+                    return Err(format!(
+                        "{path}: marker has no numeric width, range, unit or transformation"
+                    ));
+                }
+                if m.is_prefix_scan() {
+                    return Err(format!(
+                        "{path}: marker requires a fixed or mixed instruction encoding"
+                    ));
+                }
+            }
+            (Some(SlotEncode::Marker), Some(_)) => {
+                return Err(format!("{path}: marker has no fields"));
+            }
             (Some(enc), Some(fields)) => {
                 if !matches!(s.kind, OperandKind::Imm | OperandKind::Label) {
                     return Err(format!(
@@ -1861,6 +2014,26 @@ fn validate_operand_slots(m: &IsaModel) -> Result<(), String> {
                     total = total.saturating_add(w);
                 }
                 match enc {
+                    SlotEncode::Marker => unreachable!("marker validated separately"),
+                    SlotEncode::ReverseUnsigned => {
+                        // 源值与机器字段是不同的区间；禁止叠加符号、缩放或自定义值域。
+                        if s.kind != OperandKind::Imm
+                            || !(1..=62).contains(&total)
+                            || s.width != Some(total)
+                            || s.unit() != 1
+                            || s.signed == Some(true)
+                            || s.min.is_some()
+                            || s.max.is_some()
+                            || s.wrap == Some(true)
+                            || s.symbols == Some(true)
+                            || s.names.is_some()
+                            || s.float == Some(true)
+                        {
+                            return Err(format!(
+                                "{path}: reverse_unsigned 需要与字段总宽匹配的 1..=62 位无符号纯立即数"
+                            ));
+                        }
+                    }
                     SlotEncode::Slice => {
                         // 位切片：切完不剩也不缺。
                         let sw = s.width.unwrap_or(0);
@@ -2202,20 +2375,7 @@ fn validate_instructions_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
     }
     for inst in &m.instructions {
         if let Err(msg) = check_instruction(m, inst) {
-            // 模板展开出的实例：把错误锚回**模板声明**（`[family.<名>]`），
-            // 而不是一个在源里根本不存在的 `[inst.实例名]`。
-            let msg = match &inst.from_template {
-                Some(t) => {
-                    // v21 W5：族降级来的实例锚到**源里真实存在的** `[family.X]` 节
-                    // （`push_anchored` 按节名找行，锚到内部载体名会找不到节、行号退化成 1）。
-                    // v21 统一族节名之后，族降级与直接声明锚的是同一个 `[family.<名>]` 节。
-                    let sec = format!("[family.{t}]");
-                    // 只换 `[inst.X]` 前缀：v21 W10 之后不再有"裸节名"形态的消息
-                    //（旧面 `[inst.<名>]` 已撤，第二处 replacen 随之删除）。
-                    msg.replacen(&format!("[inst.{}]", inst.name), &sec, 1)
-                }
-                None => msg,
-            };
+            // 声明索引已登记展开行的位置与宏来源，保留实例名才能定位具体变体。
             d.push_anchored(idx, &msg);
         }
     }
@@ -2277,21 +2437,47 @@ fn check_instruction(m: &IsaModel, inst: &Instruction) -> Result<(), String> {
         .map(|f| f.keys.clone())
         .unwrap_or_default();
     let enc = inst.enc.over(&preset);
+    // 每个元数据槽都必须由这条指令的重定位声明消费，避免生成后静默丢失符号。
+    for op in &uses {
+        if m.operand_slots
+            .iter()
+            .any(|s| s.name == op.slot && s.is_marker())
+            && !inst
+                .reloc
+                .as_deref()
+                .and_then(|name| m.reloc.iter().find(|r| r.name == name))
+                .is_some_and(|r| r.operand.as_deref() == Some(op.slot.as_str()))
+        {
+            return Err(format!(
+                "[inst.{}]: marker operand {} requires its own relocation",
+                inst.name, op.slot
+            ));
+        }
+    }
     let is_fixed = enc.opcode_field.is_some();
     if is_fixed {
         let of_len = enc.operand_fields.as_ref().map(|f| f.len()).unwrap_or(0);
-        if uses.len() > of_len {
+        let encoded_uses: Vec<_> = uses
+            .iter()
+            .filter(|op| {
+                m.operand_slots
+                    .iter()
+                    .find(|s| s.name == op.slot)
+                    .is_none_or(|s| !s.is_marker())
+            })
+            .collect();
+        if encoded_uses.len() > of_len {
             return Err(format!(
                 "[inst.{}]: {} operands exceed operand_fields count {}",
                 inst.name,
-                uses.len(),
+                encoded_uses.len(),
                 of_len
             ));
         }
         // 多字段落点的操作数：`operand_fields` 里写的是**首字段**（其余字段由槽的
         // `fields` 声明）——写别的会让"表单说的落点"与"槽摊开的落点"不一致。
         if let Some(ofs) = enc.operand_fields.as_ref() {
-            for (i, op) in uses.iter().enumerate() {
+            for (i, op) in encoded_uses.iter().enumerate() {
                 let Some(slot) = m.operand_slots.iter().find(|s| s.name == op.slot) else {
                     continue;
                 };
@@ -2463,6 +2649,12 @@ fn validate_lowering_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
         }
     }
     collect(d, idx, validate_lowering_order(m));
+    collect(
+        d,
+        idx,
+        super::codegen::lowering::validate_fixed_sequences(m),
+    );
+    collect(d, idx, super::codegen::label_sequence::validate(m));
 }
 
 /// 死规则检测：按**裁决序**（`IsaModel::lowering_by_op`）逐对判断前序规则是否
@@ -2473,6 +2665,10 @@ fn validate_lowering_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
 /// 都能归一化），含 `or`/`not` 的规则记为 Opaque 并跳过——保守，宁可漏报也不误报。
 fn validate_lowering_order(m: &IsaModel) -> Result<(), String> {
     for (op, rules) in m.lowering_by_op() {
+        let features = rules
+            .iter()
+            .map(|r| template_features(m, &r.insts, lowering_width_hint(r)))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut domains: Vec<super::pred::RuleDomain> = Vec::with_capacity(rules.len());
         for r in &rules {
             let pred = match &r.when {
@@ -2482,8 +2678,8 @@ fn validate_lowering_order(m: &IsaModel) -> Result<(), String> {
             domains.push(super::pred::domain_of(pred.as_ref()));
         }
         for (j, dj) in domains.iter().enumerate() {
-            for di in domains[..j].iter() {
-                if super::pred::subsumes(di, dj) {
+            for (i, di) in domains[..j].iter().enumerate() {
+                if super::pred::subsumes(di, dj) && features[i].subsumes(&features[j]) {
                     return Err(format!(
                         "[[lower.{op}]]: 第 {} 条规则是死规则——裁决序里排在它前面的规则\
                          已覆盖它的全部取值域（priority 降 / 谓词叶子数降 / 声明序升）。\
@@ -2599,9 +2795,15 @@ fn validate_patterns(m: &IsaModel) -> Result<(), String> {
     let order = m.pattern_order()?;
     let mut trees: Vec<super::match_tree::MatchNode> = Vec::with_capacity(order.len());
     let mut domains: Vec<super::pred::RuleDomain> = Vec::with_capacity(order.len());
+    let mut features = Vec::with_capacity(order.len());
     for &i in &order {
         let p = &m.pattern[i];
-        trees.push(super::match_tree::parse(&p.r#match)?);
+        let tree = super::match_tree::parse(&p.r#match)?;
+        let mut vars = Vec::new();
+        super::match_tree::leaf_vars(&tree, &mut vars);
+        let templates = rewrite_pattern_templates(&p.insts, &vars);
+        features.push(template_features(m, &templates, pattern_width_hint(p))?);
+        trees.push(tree);
         let pred = match &p.when {
             None => None,
             Some(v) => Some(super::pred::parse(v)?),
@@ -2610,7 +2812,10 @@ fn validate_patterns(m: &IsaModel) -> Result<(), String> {
     }
     for (j, &pj) in order.iter().enumerate() {
         for (di, &pi) in order[..j].iter().enumerate() {
-            if trees[di] == trees[j] && super::pred::subsumes(&domains[di], &domains[j]) {
+            if trees[di] == trees[j]
+                && super::pred::subsumes(&domains[di], &domains[j])
+                && features[di].subsumes(&features[j])
+            {
                 return Err(format!(
                     "[[lower.{}]] 是死模式——裁决序里靠前的 [[lower.{}]]                      （同一匹配树，priority 降 / Op 节点数降 / when 叶子数降 / 声明序升）                     已覆盖它的全部取值域。删掉它，或给它更高的 priority",
                     m.pattern[pj].name.as_deref().unwrap_or("<op>"),
@@ -2659,18 +2864,13 @@ fn validate_abi(m: &IsaModel) -> Result<(), String> {
 /// `[machine.spill.<模板名>]` 校验（S1：引用名 + `{N}` 占位符 + 基址寄存器名）。
 fn validate_spill_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
     let refs = declared_refs(m);
-    // v21 W9：`class` 必须指向**已声明的类**——已声明的 `[reg.<名>]` 组名，或
-    // `[meta].vector_tiers` 里的向量档（如 `vec512`）。写错不再静默 no-op。
-    let mut declared_classes: BTreeSet<String> = m.reg.keys().map(|rc| rc.to_string()).collect();
-    // 向量档：`[meta].vector_tiers` 是**字节**（缺省 16/32/64），类名是 `vec<位>`。
-    for t in m
-        .meta
-        .vector_tiers
-        .clone()
-        .unwrap_or_else(|| vec![16, 32, 64])
-    {
-        declared_classes.insert(format!("vec{}", t as u32 * 8));
-    }
+    // 溢出模板只能引用具名编码组或显式值视图，不能凭向量档位虚构物理资源。
+    let declared_classes: BTreeSet<String> = m
+        .reg
+        .iter()
+        .flat_map(|(class, group)| std::iter::once(class).chain(&group.views))
+        .map(ToString::to_string)
+        .collect();
     for (name, s) in &m.spill {
         let cls = s.class.to_string();
         if !declared_classes.contains(&cls) {
@@ -2678,7 +2878,7 @@ fn validate_spill_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
                 idx,
                 &format!(
                     "[machine.spill.{name}].class: 寄存器类 \"{cls}\" 未声明——\
-                     必须是已声明的 [reg.<名>] 组名，或 [meta].vector_tiers 里的向量档（如 vec512）"
+                     必须是已声明的 [reg.<名>] 组名或 views 值视图"
                 ),
             );
         }
@@ -2708,22 +2908,15 @@ fn validate_spill_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
                 }
             }
         }
-        if let Some(base) = &s.base {
-            let mut declared: BTreeSet<String> = BTreeSet::new();
-            for (rc, g) in &m.reg {
-                if let Ok(names) = super::shared::group_names(g) {
-                    declared.extend(names);
-                }
-                let _ = rc;
-            }
-            if !declared.contains(base.as_str()) {
-                d.push_anchored(
+        if let Some(base) = &s.base
+            && super::register_alloc::named(m, base).is_err()
+        {
+            d.push_anchored(
                     idx,
                     &format!(
                         "[machine.spill.{name}].base: 物理寄存器名 \"{base}\" 不在任何已声明 [reg.*] 组内"
                     ),
                 );
-            }
         }
     }
 }

@@ -15,7 +15,12 @@
 | `demo_mixed16_32.toml` | **混合字长**（`[encoding] kind = "mixed"`，`widths = [16, 32]`）：低 2 位判别短/长编码，解码按字长升序分组 |
 | `include_root.toml` + `include_base.toml` | **多文件组合**（v18 S7d）：根文件 `include` 片段 + `[[override]]` 覆盖 `[meta].version`；两份谱的指令合成一个模块（用例 `tests/include_tests.rs`） |
 
-宿住方式见 `tests/common/mod.rs`：`forge_dsl::isa_from_file!("…")` 让生成代码落在测试
+ISA 声明集中在 `tests/isa/declarations/`，构建脚本只跟踪该目录及谱的全部来源。
+普通测试通过 `include!("isa/declarations/<测试名>.rs")` 引入自己需要的声明；
+新增文件自动被发现，不必修改构建脚本。保持宏参数只声明一次，避免普通测试保存
+触发发行库重编，也避免将全部夹具编入每个测试。
+
+共享宿住方式见 `tests/common/mod.rs`：`forge_dsl::isa_from_file!("…")` 让生成代码落在测试
 crate 里、路径一律指运行时 crate（`forge_isa_runtime::…`，v19 V1b 起；没有 `krate` 参数）。
 `include_root.toml` 在那里被展开**两次**：一次默认（全部件），一次用
 `name = "include_enc"` + `parts = ["encode"]`（同一份谱只生成编码器，证明部件选择

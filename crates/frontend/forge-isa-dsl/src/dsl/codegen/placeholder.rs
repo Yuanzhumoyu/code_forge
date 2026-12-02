@@ -3,11 +3,11 @@
 //! **设计目标**：新增占位符只写谱内数据，不改本文件。本文件只保留：
 //!
 //! 1. **原语源**（固定的机器/ABI 事实）：符号寄存器、临时寄存器、帧偏移、
-//!    常量池、立即数、条件码、终结块、返回槽、sret；
-//! 2. **原语函数**（纯整数/位表达式）：`bits/sext/zext/round/sat_sub/shufps/
+//!    常量池、立即数、条件码、终结块、返回槽；
+//! 2. **原语函数**（纯整数/位表达式）：`bits/sext/zext/round/sat_sub/
 //!    vconst_*`；
 //! 3. **表达式解析/求值**：字面量、`+ - * / & | ^ << >>`、一元 `- ~`、括号；
-//! 4. 由表达式派生的 kind / 临时寄存器 / xreg / `mentions`（sret/ret/…）。
+//! 4. 由表达式派生的 kind / 临时寄存器 / xreg。
 //!
 //! 谱里这样定义（`[placeholder.<名>]`）：
 //!
@@ -32,8 +32,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) enum PhKind {
     Reg,
     Imm,
+    /// 保留身份的符号键，只能进入立即数或标签槽，不能参与整数运算。
+    Symbol,
     Cond,
-    /// 内存操作数（占位符自己产 `MemRef`，如 `{sret}`）。
+    /// 内存操作数（由地址表达式构造 `MemRef`）。
     Mem,
 }
 
@@ -42,26 +44,6 @@ pub(crate) enum PhKind {
 pub(crate) enum PhTemp {
     Gpr,
     Fpr,
-}
-
-/// 一个占位符在生成期被引用的“副作用”（用来决定是否要预生成 `__ret_dst` 等局部）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Mentions {
-    pub sret: bool,
-    pub ret: bool,
-    pub retf: bool,
-    pub retn: bool,
-    pub cond: bool,
-}
-
-impl Mentions {
-    fn merge(&mut self, o: Mentions) {
-        self.sret |= o.sret;
-        self.ret |= o.ret;
-        self.retf |= o.retf;
-        self.retn |= o.retn;
-        self.cond |= o.cond;
-    }
 }
 
 /// 原语源（固定集合）。**新增 ISA 不应往这里加东西**：先看能否用现有原语组合。
@@ -75,60 +57,21 @@ struct Prim {
     temp_class: Option<PhTemp>,
     xreg: &'static str,
     ctor: fn(&OperandSlot) -> TokenStream,
-    mentions: Mentions,
 }
 
-const NONE: Mentions = Mentions {
-    sret: false,
-    ret: false,
-    retf: false,
-    retn: false,
-    cond: false,
-};
-const RET: Mentions = Mentions {
-    sret: false,
-    ret: true,
-    retf: false,
-    retn: false,
-    cond: false,
-};
-const RETF: Mentions = Mentions {
-    sret: false,
-    ret: false,
-    retf: true,
-    retn: false,
-    cond: false,
-};
-const RETN: Mentions = Mentions {
-    sret: false,
-    ret: false,
-    retf: false,
-    retn: true,
-    cond: false,
-};
-const SRET: Mentions = Mentions {
-    sret: true,
-    ret: false,
-    retf: false,
-    retn: false,
-    cond: false,
-};
-const COND: Mentions = Mentions {
-    sret: false,
-    ret: false,
-    retf: false,
-    retn: false,
-    cond: true,
-};
-
 fn sym_ctor(slot: &OperandSlot) -> TokenStream {
-    field_ctor_expr(slot, quote! { 0u32 })
+    if slot.kind != OperandKind::Reg {
+        return field_ctor_expr(slot, quote! { 0u32 });
+    }
+    let classes = slot.classes().unwrap_or_default();
+    let accepts = super::register_encoding::accepts_expr(slot, quote! { reg });
+    // 符号字段尚无物理身份；从槽的真实可编码集合取占位，不能假定存在编号 0。
+    quote! { __register_placeholder(&[#(#classes),*], |reg| #accepts)? }
 }
 
 /// 生成期没有真实槽（校验/临时收集/token 分类）时给一个占位 ctor。
 fn field_ctor(slot: Option<&OperandSlot>) -> TokenStream {
-    slot.map(|s| field_ctor_expr(s, quote! { 0u32 }))
-        .unwrap_or_else(|| quote! { 0u32 })
+    slot.map(sym_ctor).unwrap_or_else(|| quote! { 0u32 })
 }
 
 /// 原语表。`name` 不带花括号。
@@ -144,7 +87,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "rd",
             ctor: sym_ctor,
-            mentions: NONE,
         },
         Prim {
             name: "out2",
@@ -155,7 +97,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "rd2",
             ctor: sym_ctor,
-            mentions: NONE,
         },
         Prim {
             name: "g",
@@ -166,7 +107,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: Some(PhTemp::Gpr),
             xreg: "__g",
             ctor: sym_ctor,
-            mentions: NONE,
         },
         Prim {
             name: "f",
@@ -177,7 +117,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: Some(PhTemp::Fpr),
             xreg: "__f",
             ctor: sym_ctor,
-            mentions: NONE,
         },
         Prim {
             name: "cond",
@@ -188,94 +127,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "__cond",
             ctor: sym_ctor,
-            mentions: COND,
-        },
-        // ── 返回槽 / sret ──
-        Prim {
-            name: "ret",
-            kind: PhKind::Reg,
-            loose: false,
-            token_kind: "reg",
-            temp: None,
-            temp_class: None,
-            xreg: "0u32",
-            ctor: |_| quote! { __ret_dst },
-            mentions: RET,
-        },
-        Prim {
-            name: "ret_src",
-            kind: PhKind::Reg,
-            loose: false,
-            token_kind: "reg",
-            temp: None,
-            temp_class: None,
-            xreg: "__ret_src",
-            ctor: sym_ctor,
-            mentions: RET,
-        },
-        Prim {
-            name: "retf",
-            kind: PhKind::Reg,
-            loose: false,
-            token_kind: "reg",
-            temp: None,
-            temp_class: None,
-            xreg: "0u32",
-            ctor: |_| quote! { __retf_dst },
-            mentions: RETF,
-        },
-        Prim {
-            name: "retf_src",
-            kind: PhKind::Reg,
-            loose: false,
-            token_kind: "reg",
-            temp: None,
-            temp_class: None,
-            xreg: "__retf_src",
-            ctor: sym_ctor,
-            mentions: RETF,
-        },
-        Prim {
-            name: "retN",
-            kind: PhKind::Reg,
-            loose: false,
-            token_kind: "reg",
-            temp: None,
-            temp_class: None,
-            xreg: "0u32",
-            ctor: |_| quote! { __retN },
-            mentions: RETN,
-        },
-        Prim {
-            name: "retN_src",
-            kind: PhKind::Reg,
-            loose: false,
-            token_kind: "reg",
-            temp: None,
-            temp_class: None,
-            xreg: "__retN_src",
-            ctor: sym_ctor,
-            mentions: RETN,
-        },
-        Prim {
-            name: "sret",
-            kind: PhKind::Mem,
-            loose: false,
-            token_kind: "mem",
-            temp: None,
-            temp_class: None,
-            xreg: "0u32",
-            ctor: |_| {
-                quote! {
-                    MemRef {
-                        base: Some(__sret),
-                        disp: 0,
-                        index: None,
-                        scale: 1,
-                    }
-                }
-            },
-            mentions: SRET,
         },
         // ── 帧/地址意图 ──
         Prim {
@@ -287,7 +138,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "0u32",
             ctor: |_| quote! { ctx.current_offset as i64 },
-            mentions: NONE,
         },
         Prim {
             name: "alloca",
@@ -298,7 +148,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "0u32",
             ctor: |_| quote! { ctx.current_alloca_offset as i64 },
-            mentions: NONE,
         },
         Prim {
             name: "global",
@@ -308,8 +157,18 @@ fn primitives() -> &'static [Prim] {
             temp: None,
             temp_class: None,
             xreg: "0u32",
-            ctor: |_| quote! { ctx.current_global.map(|g| -(g.index() as i64) - 1).unwrap_or(0) },
-            mentions: NONE,
+            ctor: |_| quote! { ctx.address_token()? },
+        },
+        // 直接调用按表恢复 Function 身份；模块编号和负键不能互相解释。
+        Prim {
+            name: "callee",
+            kind: PhKind::Symbol,
+            loose: false,
+            token_kind: "num",
+            temp: None,
+            temp_class: None,
+            xreg: "0u32",
+            ctor: |_| quote! { ctx.function_token()? },
         },
         // ── 常量池 ──
         Prim {
@@ -327,7 +186,6 @@ fn primitives() -> &'static [Prim] {
                         .unwrap_or(0)
                 }
             },
-            mentions: NONE,
         },
         Prim {
             name: "fconst",
@@ -344,7 +202,6 @@ fn primitives() -> &'static [Prim] {
                         .unwrap_or(0) as i64
                 }
             },
-            mentions: NONE,
         },
         Prim {
             name: "imm0",
@@ -355,7 +212,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "0u32",
             ctor: |_| quote! { ctx.current_immediates.first().copied().unwrap_or(0) as i64 },
-            mentions: NONE,
         },
         // ── 条件码 / 终结块 ──
         Prim {
@@ -367,7 +223,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "0u32",
             ctor: |_| quote! { __cc },
-            mentions: NONE,
         },
         Prim {
             name: "cc_inv",
@@ -378,7 +233,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "0u32",
             ctor: |_| quote! { __cc_inv },
-            mentions: NONE,
         },
         Prim {
             name: "true",
@@ -389,7 +243,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "0u32",
             ctor: |_| quote! { __true_block },
-            mentions: NONE,
         },
         Prim {
             name: "false",
@@ -400,7 +253,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "0u32",
             ctor: |_| quote! { __false_block },
-            mentions: NONE,
         },
         Prim {
             name: "target",
@@ -411,7 +263,6 @@ fn primitives() -> &'static [Prim] {
             temp_class: None,
             xreg: "0u32",
             ctor: |_| quote! { __target_block },
-            mentions: NONE,
         },
     ];
     PRIMS
@@ -426,7 +277,6 @@ pub(crate) struct Resolved {
     pub token_kind: &'static str,
     pub xreg: TokenStream,
     pub temps: Vec<(String, PhTemp)>,
-    pub mentions: Mentions,
 }
 
 /// 占位符表：原语 + 谱内定义 + 内置旧名别名。
@@ -511,7 +361,6 @@ impl PlaceholderTable {
                 token_kind: "reg",
                 xreg,
                 temps: Vec::new(),
-                mentions: NONE,
             }));
         }
         // {gN}/{fN} 编号临时
@@ -524,7 +373,6 @@ impl PlaceholderTable {
                 token_kind: "reg",
                 xreg: quote! { #id },
                 temps: vec![(var, cls)],
-                mentions: NONE,
             }));
         }
         if let Some(p) = primitives().iter().find(|p| p.name == name) {
@@ -545,7 +393,6 @@ impl PlaceholderTable {
                 token_kind: p.token_kind,
                 xreg,
                 temps,
-                mentions: p.mentions,
             }));
         }
         if let Some(expr) = self.def(name) {
@@ -568,6 +415,7 @@ impl PlaceholderTable {
     ) -> Result<Node, String> {
         match expr {
             Expr::Int(v) => Ok(Node::imm(quote! { (#v as i64) })),
+            Expr::String(_) => Err("字符串只能作为 symbol 或 runtime 的名字参数".into()),
             Expr::Ident(name) => match self.resolve_name(name, slot, stack)? {
                 Some(r) => Ok(Node::from_resolved(r)),
                 None => Err(format!("表达式引用了未知名字 `{name}`")),
@@ -611,8 +459,6 @@ impl PlaceholderTable {
                 n.loose = a.loose;
                 n.temps = a.temps;
                 n.temps.extend(b.temps);
-                n.mentions.merge(a.mentions);
-                n.mentions.merge(b.mentions);
                 Ok(n)
             }
             Expr::Call(name, args) => self.eval_call(name, args, slot, stack),
@@ -640,6 +486,42 @@ impl PlaceholderTable {
             }
         };
         match name {
+            "symbol" | "runtime" => {
+                arity(1)?;
+                let Expr::String(symbol) = &args[0] else {
+                    return Err(format!("`{name}` 需要一个字符串字面量"));
+                };
+                if symbol.is_empty() || symbol.contains('\0') {
+                    return Err(format!("`{name}` 的名字不能为空或包含 NUL"));
+                }
+                // 符号名称和身份由目标作者选择；公共层不识别 TLS 解析器或系统名字。
+                let symbol = if name == "runtime" {
+                    quote! { crate::SymbolRef::Runtime(#symbol.into()) }
+                } else {
+                    quote! { crate::SymbolRef::named(#symbol) }
+                };
+                Ok(Node::imm(quote! { ctx.symbol_token(#symbol)? }))
+            }
+            "scalar_bits" => {
+                arity(1)?;
+                let value = self.eval(&args[0], slot, stack)?;
+                if value.kind != PhKind::Reg {
+                    return Err("scalar_bits 需要寄存器值（out 或 arg(N)）".into());
+                }
+                let reg = value.xreg.as_ref().ok_or("scalar_bits 缺少值引用")?;
+                // 读取 SSA 类型的目标布局，不能用寄存器容量或宿主 usize 代替。
+                // 无标量类型是输入/接线错误，绝不回退为某个默认机器字宽。
+                Ok(Node {
+                    temps: value.temps.clone(),
+                    ..Node::imm(quote! {
+                    i64::from(ctx.desc_of(&(#reg))
+                        .and_then(|d| ctx.type_store.as_ref().and_then(|s| s.scalar_bits(d.ty)))
+                        .ok_or_else(|| crate::prelude::IrError::Internal(
+                            "scalar_bits 占位符需要带类型的标量值".into()
+                        ))?)
+                    })
+                })
+            }
             "arg" => {
                 arity(1)?;
                 let n = konst(&args[0])?;
@@ -734,63 +616,23 @@ impl PlaceholderTable {
                     ..Node::imm(quote! { 0i64 })
                 })
             }
-            "shufps" => {
-                arity(1)?;
-                let off = konst(&args[0])?;
-                if !(0..=63).contains(&off) {
-                    return Err(format!("shufps 的 offset 越界：{off}"));
-                }
-                let off = off as usize;
-                Ok(Node {
-                    tokens: quote! { __shufps_imm8(ctx.current_immediates.as_slice(), #off) },
-                    ..Node::imm(quote! { 0i64 })
-                })
-            }
-            "vconst_raw64" => {
-                arity(0)?;
-                Ok(Node {
-                    tokens: quote! {
-                        __vconst_raw64(ctx.constant_pool.as_ref(), ctx.current_const_index)
-                    },
-                    ..Node::imm(quote! { 0i64 })
-                })
-            }
-            "vconst_raw_half" => {
-                arity(1)?;
-                let hi = konst(&args[0])?;
-                let hi = hi != 0;
-                Ok(Node {
-                    tokens: quote! {
-                        __vconst_raw_half(ctx.constant_pool.as_ref(), ctx.current_const_index, #hi)
-                    },
-                    ..Node::imm(quote! { 0i64 })
-                })
-            }
-            "vconst_half" => {
+            "vconst_bytes" => {
                 arity(2)?;
-                let half = konst(&args[0])?;
-                let hi = konst(&args[1])?;
-                if !(0..=3).contains(&half) || (hi != 0 && hi != 1) {
-                    return Err(format!("vconst_half 参数越界：half={half}, hi={hi}"));
+                let offset = konst(&args[0])?;
+                let bytes = konst(&args[1])?;
+                // 表达式立即数容器为 i64；这是单片编码范围，不限制向量总宽度。
+                if offset < 0 || !(1..=8).contains(&bytes) {
+                    return Err(format!(
+                        "vconst_bytes 参数越界：offset={offset}, bytes={bytes}"
+                    ));
                 }
-                let hi = hi != 0;
+                let offset =
+                    usize::try_from(offset).map_err(|_| "vconst_bytes 偏移超出本机范围")?;
+                let bytes = bytes as usize;
                 Ok(Node {
                     tokens: quote! {
-                        __vconst_half(
-                            ctx.constant_pool.as_ref(),
-                            ctx.current_const_index,
-                            #half as usize,
-                            #hi,
-                            __vconst_elem_bits(ctx, results) == 64,
-                        )
+                        ctx.vector_constant_fragment(#offset, #bytes)? as i64
                     },
-                    ..Node::imm(quote! { 0i64 })
-                })
-            }
-            "vconst_elem_bits" => {
-                arity(0)?;
-                Ok(Node {
-                    tokens: quote! { __vconst_elem_bits(ctx, results) as i64 },
                     ..Node::imm(quote! { 0i64 })
                 })
             }
@@ -845,7 +687,6 @@ struct Node {
     token_kind: &'static str,
     xreg: Option<TokenStream>,
     temps: Vec<(String, PhTemp)>,
-    mentions: Mentions,
 }
 
 impl Node {
@@ -857,7 +698,6 @@ impl Node {
             token_kind: "imm",
             xreg: None,
             temps: Vec::new(),
-            mentions: NONE,
         }
     }
     fn reg() -> Self {
@@ -868,7 +708,6 @@ impl Node {
             token_kind: "reg",
             xreg: None,
             temps: Vec::new(),
-            mentions: NONE,
         }
     }
     fn from_resolved(r: Resolved) -> Self {
@@ -883,7 +722,6 @@ impl Node {
                 Some(r.xreg)
             },
             temps: r.temps,
-            mentions: r.mentions,
         }
     }
     fn into_resolved(self) -> Resolved {
@@ -894,7 +732,6 @@ impl Node {
             token_kind: self.token_kind,
             xreg: self.xreg.unwrap_or_else(|| quote! { 0u32 }),
             temps: self.temps,
-            mentions: self.mentions,
         }
     }
     fn require_imm(&self, what: &str) -> Result<(), String> {
@@ -914,6 +751,7 @@ impl Node {
 #[derive(Clone, Debug)]
 enum Expr {
     Int(i64),
+    String(String),
     Ident(String),
     Call(String, Vec<Expr>),
     Unary(char, Box<Expr>),
@@ -1015,6 +853,9 @@ impl<'a> Parser<'a> {
             return Ok(e);
         }
         let c = self.peek().ok_or("表达式意外结束")?;
+        if c == b'"' {
+            return self.parse_string();
+        }
         if c.is_ascii_digit() {
             return self.parse_int();
         }
@@ -1038,6 +879,24 @@ impl<'a> Parser<'a> {
             return Ok(Expr::Ident(name));
         }
         Err(format!("无法解析的字符 `{}`", c as char))
+    }
+    /// 只负责找字面量边界，转义和 Unicode 交给共享 Rust 字面量解析器校验。
+    fn parse_string(&mut self) -> Result<Expr, String> {
+        let start = self.pos;
+        self.pos += 1;
+        while let Some(&byte) = self.src.get(self.pos) {
+            self.pos += 1;
+            if byte == b'\\' {
+                self.pos = (self.pos + 1).min(self.src.len());
+            } else if byte == b'"' {
+                let text = std::str::from_utf8(&self.src[start..self.pos])
+                    .map_err(|e| format!("字符串不是 UTF-8：{e}"))?;
+                let value: syn::LitStr =
+                    syn::parse_str(text).map_err(|e| format!("字符串字面量无效：{e}"))?;
+                return Ok(Expr::String(value.value()));
+            }
+        }
+        Err("字符串缺少结束引号".into())
     }
     fn parse_int(&mut self) -> Result<Expr, String> {
         self.ws();
@@ -1270,6 +1129,7 @@ pub(crate) fn kind_matches(table: &PlaceholderTable, name: &str, slot_kind: Oper
         PhKind::Reg => slot_kind == OperandKind::Reg,
         PhKind::Mem => slot_kind == OperandKind::Mem,
         PhKind::Imm => slot_kind == OperandKind::Imm,
+        PhKind::Symbol => matches!(slot_kind, OperandKind::Imm | OperandKind::Label),
         PhKind::Cond => slot_kind == OperandKind::Cond,
     }
 }
@@ -1277,19 +1137,6 @@ pub(crate) fn kind_matches(table: &PlaceholderTable, name: &str, slot_kind: Oper
 /// 该 `{…}` token 是否是已知占位符（校验期用）。
 pub(crate) fn is_known(table: &PlaceholderTable, name: &str) -> bool {
     table.resolve(name, None).is_ok()
-}
-
-/// 模板里是否用到 sret / ret / retf / retN / cond（供 lowering 预声明局部）。
-pub(crate) fn mentions(table: &PlaceholderTable, templates: &[String]) -> Mentions {
-    let mut m = NONE;
-    for t in templates {
-        for tok in brace_tokens(t) {
-            if let Ok(r) = table.resolve(tok, None) {
-                m.merge(r.mentions);
-            }
-        }
-    }
-    m
 }
 
 /// 唯一性断言（测试用）：谱定义不能重名/成环；原语名不可被覆盖。

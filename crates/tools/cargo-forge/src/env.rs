@@ -1,4 +1,4 @@
-//! 环境定位与子进程/flag 组装：repo / backend dll / wrapper / rustup 重定向 /
+//! 环境定位与子进程/flag 组装：repo / backend dll / wrapper / 显式工具链 /
 //! RUSTFLAGS 配方——cargo-forge 的"位置与配方"层。
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,11 +63,8 @@ pub struct Env {
     /// 已解析的 backend dll（可能不存在——存在性由各子命令自检/报错）
     pub backend_dll: Option<PathBuf>,
     pub wrapper_exe: Option<PathBuf>,
-    /// rustup 工具链参数（默认 "+nightly"；原样作为 rustc/cargo 首参）
+    /// 根配置或调用者选择的 rustup 工具链参数，带 '+' 前缀。
     pub toolchain: String,
-    /// 当前进程未设 RUSTUP_HOME 且 `<repo>/target/rustup_home` 存在时，注入该值
-    /// （本仓库后端 dll 用该重定向 rustup 的浮点 nightly 构建，见 README 验证路径）
-    pub rustup_home_redirect: Option<PathBuf>,
 }
 
 impl Env {
@@ -90,27 +87,11 @@ impl Env {
                 .join("debug")
                 .join("forge-rustc-wrapper.exe")
         });
-        let rustup_home_redirect = if std::env::var_os("RUSTUP_HOME").is_none() {
-            repo_root
-                .as_ref()
-                .map(|r| r.join("target").join("rustup_home"))
-                .filter(|p| p.is_dir())
-        } else {
-            None
-        };
         Env {
             repo_root,
             backend_dll,
             wrapper_exe,
             toolchain,
-            rustup_home_redirect,
-        }
-    }
-
-    /// 把 RUSTUP_HOME 重定向（如需）应用到子进程。
-    pub fn apply_rustup(&self, cmd: &mut Command) {
-        if let Some(h) = &self.rustup_home_redirect {
-            cmd.env("RUSTUP_HOME", h);
         }
     }
 
@@ -258,7 +239,6 @@ pub fn ensure_wrapper(env: &Env, verbose: bool) -> anyhow::Result<()> {
         .arg("--manifest-path")
         .arg(&manifest)
         .current_dir(repo);
-    env.apply_rustup(&mut cmd);
     let out = run_child(&mut cmd, verbose)?;
     if !out.ok {
         print_fail_output("cargo(wrapper 构建)", &out);
@@ -271,8 +251,8 @@ pub fn ensure_wrapper(env: &Env, verbose: bool) -> anyhow::Result<()> {
 pub fn spawn_err_hint(program: &str, e: &std::io::Error) -> anyhow::Error {
     anyhow::anyhow!(
         "无法启动 {program}: {e}\n\
-         修复: 安装 rustup + nightly（rustup toolchain install nightly \
-         --profile minimal --component rustc-dev,rust-src），并把 rustup 的 \
+         修复: 安装 rustup，运行仓库的 python verification/toolchain.py install，\
+         并把 rustup 的 \
          bin 目录加入 PATH。"
     )
 }

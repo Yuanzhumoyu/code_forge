@@ -11,6 +11,10 @@ use forge_ir::ir::types::{FunctionSignature, TypeContext};
 use forge_ir::*;
 use forge_isa_runtime::machine::call_layout::{VaArgRule, VaArgRules, VaInfo, VaSave};
 
+use forge_isa_runtime::machine::stack::StackBase;
+
+mod memory;
+
 /// **游标字段宽度 fail-closed**（v23 M6）：1/2/4/8 四档照旧，其余**明确报错**。
 ///
 /// 以前 `_ => TypeId::I64` 把 3/5/6 字节静默当 8 字节读写——游标字段会与相邻对象字段
@@ -57,11 +61,16 @@ fn va(save: bool) -> VaInfo {
         save: save.then(|| VaSave {
             size: 176,
             align: 16,
+            frame_offset: None,
             slots: vec![],
         }),
         init: None,
         arg_rules: VaArgRules {
             int: VaArgRule {
+                slot_placement: Default::default(),
+                overflow_placement: Default::default(),
+                passing: Default::default(),
+                align: Default::default(),
                 cursor: 0,
                 base: None,
                 overflow: None,
@@ -73,6 +82,10 @@ fn va(save: bool) -> VaInfo {
                 cursor_counts_down: false,
             },
             float: VaArgRule {
+                slot_placement: Default::default(),
+                overflow_placement: Default::default(),
+                passing: Default::default(),
+                align: Default::default(),
                 cursor: 1,
                 base: None,
                 overflow: None,
@@ -95,13 +108,13 @@ fn va(save: bool) -> VaInfo {
 #[test]
 fn abi_slots_sit_below_frontend_locals() {
     let f = probe_with_local();
-    let front = frontend_locals_depth(&f, 8);
+    let front = frontend_locals_depth(&f, 8).unwrap();
     assert!(
         front > 0,
         "带 stack_addr 的函数必须扫出正的局部槽深度（实测 {front}）"
     );
     // 有保存区：保存区接在前端局部槽**之下**、对象再在保存区之后
-    let s = plan_abi_slots(&f, &va(true), 8, 64);
+    let s = plan_abi_slots(&f, &va(true), 8, 64, StackBase::aligned(16).unwrap(), 0).unwrap();
     assert!(
         s.save_depth >= front + 176,
         "保存区必须在前端局部槽之下（front={front}, save_depth={}）",
@@ -115,8 +128,164 @@ fn abi_slots_sit_below_frontend_locals() {
         "序言用的偏移 = -depth - shift"
     );
     // 没有保存区（win64 栈式）：对象直接排在前端局部槽之下
-    let s2 = plan_abi_slots(&f, &va(false), 8, 64);
+    let s2 = plan_abi_slots(&f, &va(false), 8, 64, StackBase::aligned(16).unwrap(), 0).unwrap();
     assert!(s2.obj_depth >= front + 24, "对象槽在局部槽之下");
+}
+
+#[test]
+fn abi_slot_low_addresses_include_frame_shift_in_alignment() {
+    let f = probe_with_local();
+    for shift in [0, 4, 8, 24, 64, 160] {
+        let plan =
+            plan_abi_slots(&f, &va(true), 4, shift, StackBase::aligned(16).unwrap(), 0).unwrap();
+        assert_eq!(plan.save_off.rem_euclid(16), 0);
+        assert_eq!((-i64::from(plan.obj_depth) - shift).rem_euclid(8), 0);
+        assert!(plan.obj_depth >= plan.save_depth + 24);
+        let mut contiguous = va(true);
+        contiguous.save_contiguous = true;
+        let plan = plan_abi_slots(
+            &f,
+            &contiguous,
+            4,
+            shift,
+            StackBase::aligned(16).unwrap(),
+            0,
+        )
+        .unwrap();
+        assert_eq!((-i64::from(plan.obj_depth) - shift).rem_euclid(8), 0);
+        assert_eq!(
+            plan.max_depth, plan.obj_depth,
+            "frame prefix is accounted once in stack_slot_shift"
+        );
+    }
+    let mut too_large = va(true);
+    too_large.save.as_mut().unwrap().size = i32::MAX as u32;
+    assert!(plan_abi_slots(&f, &too_large, 4, 64, StackBase::aligned(16).unwrap(), 0).is_err());
+}
+
+#[test]
+fn variadic_objects_align_actual_fp_addresses_across_pointer_widths() {
+    for bytes in [1, 2, 4, 8] {
+        let f = probe_with_local();
+        f.types
+            .borrow_mut()
+            .data_layout
+            .pointer_layout
+            .insert(0, (bytes, bytes));
+        for consumed in [0, 1, 5, 12, 19] {
+            let base = StackBase::aligned(16).unwrap().subtract(consumed);
+            let fp = 128i64 - i64::from(consumed);
+            for shift in [0, 3, 16] {
+                let mut info = va(true);
+                info.save.as_mut().unwrap().size = 19;
+                info.save.as_mut().unwrap().align = 4;
+                info.size = 7;
+                let slots = plan_abi_slots(&f, &info, 1, shift, base, 0).unwrap();
+                assert_eq!((fp + slots.save_off).rem_euclid(4), 0);
+                assert_eq!((fp - shift - i64::from(slots.obj_depth)).rem_euclid(8), 0);
+                assert!(slots.obj_depth >= slots.save_depth + info.size);
+                assert_eq!(slots.save_base_v - slots.shift, slots.save_off);
+            }
+        }
+    }
+}
+
+#[test]
+fn fixed_variadic_regions_keep_entry_coordinates_and_reject_false_alignment() {
+    let f = probe_with_local();
+    let mut info = va(true);
+    info.save_contiguous = true;
+    info.save.as_mut().unwrap().size = 27;
+    // entry = caller SP - 5，余数 11；27 字节区域的最低地址恰好 16 对齐。
+    for fixed_depth in [0, 36, 52] {
+        let base = StackBase::aligned(16)
+            .unwrap()
+            .subtract(5)
+            .subtract(fixed_depth);
+        let slots = plan_abi_slots(&f, &info, 4, 17, base, fixed_depth).unwrap();
+        assert_eq!(slots.save_off, i64::from(fixed_depth) - 27);
+        assert_eq!(slots.shift, 17);
+        assert_eq!(slots.save_base_v - slots.shift, slots.save_off);
+    }
+    info.save.as_mut().unwrap().size = 28;
+    assert!(
+        plan_abi_slots(
+            &f,
+            &info,
+            4,
+            17,
+            StackBase::aligned(16).unwrap().subtract(5),
+            0
+        )
+        .is_err()
+    );
+    info.save_contiguous = false;
+    info.save.as_mut().unwrap().frame_offset = Some(5);
+    assert!(
+        plan_abi_slots(
+            &f,
+            &info,
+            4,
+            17,
+            StackBase::aligned(16).unwrap().subtract(5),
+            0
+        )
+        .is_ok()
+    );
+    info.save.as_mut().unwrap().frame_offset = Some(8);
+    assert!(
+        plan_abi_slots(
+            &f,
+            &info,
+            4,
+            17,
+            StackBase::aligned(16).unwrap().subtract(5),
+            0
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn frame_relative_va_start_addresses_use_the_final_local_shift() {
+    for bits in [8, 16, 32, 64] {
+        let f = probe_with_local();
+        f.types
+            .borrow_mut()
+            .data_layout
+            .pointer_layout
+            .insert(0, (bits / 8, bits / 8));
+        for original_shift in [0, 4, 8] {
+            for (contiguous, home) in [(false, None), (true, None), (false, Some(8))] {
+                let mut info = va(true);
+                info.save_contiguous = contiguous;
+                // 小保存区使八位地址空间也容得下真实目标布局。
+                info.save.as_mut().unwrap().size = 16;
+                info.save.as_mut().unwrap().frame_offset = home;
+                if home.is_some() {
+                    info.save.as_mut().unwrap().align = 8;
+                }
+                let slots = plan_abi_slots(
+                    &f,
+                    &info,
+                    1,
+                    original_shift,
+                    StackBase::aligned(16).unwrap(),
+                    0,
+                )
+                .unwrap();
+                let final_shift = original_shift;
+                // lowering 将最终平移从 StackAddr 立即数扣除；两个坐标须互逆。
+                assert_eq!(slots.shift, final_shift);
+                assert_eq!(slots.save_base_v - final_shift, slots.save_off);
+                if let Some(offset) = home {
+                    // home 在调用方帧中；本地对象不能导致它再次分配或向下平移。
+                    assert_eq!(slots.save_depth, 0);
+                    assert_eq!(slots.save_off, i64::from(offset));
+                }
+            }
+        }
+    }
 }
 
 /// **`va_arg` 聚合**（v23 收尾）：两条路都要钉。
@@ -191,11 +360,11 @@ fn aggregate_va_arg_needs_a_declared_rule() {
             offset: 0,
             size: 8,
         }];
-        va.arg_rules.aggregate = Some(VaAggregateArgRule {
-            rule: va.arg_rules.int,
-            indirect: true,
-            // 夹具的聚合是 16 字节 ⇒ 阈值 8 表示"大于 8 才间接" ✔（与 win64 同形）。
-            indirect_size_gt: 8,
+        va.arg_rules.aggregate = Some(VaAggregateArgRule::Linear {
+            rule: VaArgRule {
+                passing: forge_abi::plan::VaArgPassing::IndirectAbove { bytes: 8 },
+                ..va.arg_rules.int
+            },
         });
         let mut agg_slots = Places::default();
         expand_arg(&mut f, e, ii, &va, &mut agg_slots).expect("声明了 aggregate 规则就必须能展开");
@@ -222,12 +391,8 @@ fn aggregate_va_arg_needs_a_declared_rule() {
             );
         }
         // 跑物化相（驱动里由收尾批调用）——之后才谈"字段从槽里 load"。
-        crate::pipeline::legalize::materialize::materialize_memory_uses(
-            &mut f,
-            &mut agg_slots,
-            &Default::default(),
-        )
-        .expect("物化相");
+        crate::pipeline::legalize::materialize::materialize_memory_uses(&mut f, &mut agg_slots)
+            .expect("物化相");
         let ops: Vec<Opcode> = f.dfg.insts().map(|(_, d)| d.opcode).collect();
         // 间接档的**结构**判据（不再钉精确计数）：游标 + **取指针** + 段拷贝 + 字段读
         // 至少 5 次 load；"字段读晚于最后一次段 store"另由下面的次序断言守。
@@ -272,7 +437,7 @@ fn aggregate_va_arg_needs_a_declared_rule() {
     }
 
     // ③ **不大于阈值**（8B ≤ 8）⇒ 走**内联**档：区域里直接是聚合字节，
-    //    一次段读就够（**不**多读指针——多读就是把内联字节当指针用）。
+    //    只读对象有效字节（不多读指针，也不依赖机器字宽）。
     {
         let (mut f, ii, e) = build_sized(8);
         let mut va = va(true);
@@ -281,21 +446,18 @@ fn aggregate_va_arg_needs_a_declared_rule() {
             offset: 0,
             size: 8,
         }];
-        va.arg_rules.aggregate = Some(VaAggregateArgRule {
-            rule: va.arg_rules.int,
-            indirect: true,
-            indirect_size_gt: 8,
+        va.arg_rules.aggregate = Some(VaAggregateArgRule::Linear {
+            rule: VaArgRule {
+                passing: forge_abi::plan::VaArgPassing::IndirectAbove { bytes: 8 },
+                ..va.arg_rules.int
+            },
         });
         let mut agg_slots = Places::default();
         expand_arg(&mut f, e, ii, &va, &mut agg_slots)
             .expect("阈值内的聚合必须走内联档（不再拒绝）");
         // 同样先交接、再由物化相改写使用处（见 ② 的说明）。
-        crate::pipeline::legalize::materialize::materialize_memory_uses(
-            &mut f,
-            &mut agg_slots,
-            &Default::default(),
-        )
-        .expect("物化相");
+        crate::pipeline::legalize::materialize::materialize_memory_uses(&mut f, &mut agg_slots)
+            .expect("物化相");
         let ops: Vec<Opcode> = f.dfg.insts().map(|(_, d)| d.opcode).collect();
         // 内联档：游标 + 段拷贝 + 字段读（**不读指针**——多读就是把内联字节当指针用）。
         let loads = ops.iter().filter(|o| **o == Opcode::Load).count();

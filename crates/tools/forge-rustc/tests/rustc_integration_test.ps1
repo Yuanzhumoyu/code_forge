@@ -17,7 +17,8 @@ $backend_dir = Split-Path -Parent $PSScriptRoot
 $workspace_root = (Resolve-Path "$backend_dir\..\..\..").Path
 $profile = if ($Release) { "release" } else { "debug" }
 $backend_dll = "$workspace_root\target\$profile\forge_rustc.dll"
-$nightly = "nightly"
+$nightly = & python (Join-Path $workspace_root 'verification\toolchain.py') channel
+if ($LASTEXITCODE -ne 0) { throw '无法读取根工具链配置' }
 
 Write-Host "=== forge-rustc rustc backend — 端到端真值测试 ===" -ForegroundColor Cyan
 Write-Host ""

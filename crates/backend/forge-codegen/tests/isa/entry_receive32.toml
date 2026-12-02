@@ -1,0 +1,137 @@
+# 整数文件只提供地址，没有整数搬运；浮点、向量和掩码文件相互独立。
+[meta]
+name = "entry_receive32"
+mode = 32
+endian = "little"
+[encoding]
+kind = "prefix_scan"
+default_opsize = 32
+[reg.gpr32]
+names = ["A0", "A1", "SP", "FP"]
+[reg.fpr48]
+names = ["F0", "F1", "F2", "F3"]
+storage = { file = "float" }
+[reg.fpr24]
+base_index = 40
+names = ["H0", "H1", "H2", "H3"]
+storage = { file = "float", index = 0, write = [0, 48] }
+[reg.vec48]
+names = ["V0", "V1"]
+storage = { file = "vector" }
+[reg.vec24]
+base_index = 80
+names = ["L0", "L1"]
+storage = { file = "vector", index = 0, write = [0, 48] }
+[reg.kreg16]
+names = ["K0", "K1"]
+[operand.r]
+kind = "reg"
+class = "gpr32"
+[operand.f]
+kind = "reg"
+class = "fpr48"
+[operand.storable]
+kind = "reg"
+class = "fpr48"
+registers = { F1 = 1, F3 = 3 }
+[operand.fast]
+kind = "reg"
+class = "fpr48"
+registers = { F2 = 2 }
+[operand.v]
+kind = "reg"
+class = "vec48"
+[operand.k]
+kind = "reg"
+class = "kreg16"
+[operand.mem]
+kind = "mem"
+class = "gpr32"
+text = ["[{base}+{disp}]"]
+[inst.FLOAT]
+data_width = 48
+opcode = 0x10
+opsize = 32
+modrm = { reg = "dst", rm = "src" }
+asm = "float {dst:f:out}, {src:f}"
+[inst.VECTOR]
+data_width = 48
+opcode = 0x11
+opsize = 32
+modrm = { reg = "dst", rm = "src" }
+asm = "vector {dst:v:out}, {src:v}"
+[inst.MASK]
+data_width = 16
+opcode = 0x12
+opsize = 32
+modrm = { reg = "dst", rm = "src" }
+asm = "mask {dst:k:out}, {src:k}"
+[inst.CROSS]
+data_width = 24
+requires = ["cross"]
+opcode = 0x13
+opsize = 32
+modrm = { reg = "dst", rm = "src" }
+asm = "cross {dst:f:out}, {src:r}"
+[inst.LOAD]
+opcode = 0x20
+opsize = 32
+modrm = { reg = "dst", rm = "[address]" }
+asm = "load {dst:storable:out}, {address:mem}"
+[inst.STORE]
+opcode = 0x21
+opsize = 32
+modrm = { reg = "src", rm = "[address]" }
+asm = "store {address:mem:out}, {src:storable}"
+[inst.FAST_LOAD]
+requires = ["fast.spill"]
+opcode = 0x22
+opsize = 32
+modrm = { reg = "dst", rm = "[address]" }
+asm = "fastload {dst:fast:out}, {address:mem}"
+[inst.FAST_STORE]
+requires = ["fast.spill"]
+opcode = 0x23
+opsize = 32
+modrm = { reg = "src", rm = "[address]" }
+asm = "faststore {address:mem:out}, {src:fast}"
+[inst.RET]
+roles = ["ret"]
+effect = ["Ret"]
+opcode = 0xc3
+asm = "ret"
+[inst.VECTOR_LOAD24]
+data_width = 24
+opcode = 0x30
+opsize = 32
+modrm = { reg = "dst", rm = "[address]" }
+asm = "vload24 {dst:v:out}, {address:mem}"
+[machine]
+int_widths = [32]
+addr = "gpr32"
+value_gpr = "gpr32"
+scratch = ["F2", "F3"]
+fixed = ["SP", "FP", "F0"]
+[machine.stack]
+slot = 32
+align = 32
+[machine.frame]
+sp = "SP"
+fp = "FP"
+saved = []
+[machine.text]
+epilogue_label = false
+[machine.spill.float]
+class = "fpr48"
+bytes = 6
+align = 1
+load = "LOAD {0}, {1}"
+store = "STORE {1}, {0}"
+base = "FP"
+[machine.spill.fast]
+class = "fpr48"
+bytes = 6
+align = 1
+load = "FAST_LOAD {0}, {1}"
+store = "FAST_STORE {1}, {0}"
+base = "FP"

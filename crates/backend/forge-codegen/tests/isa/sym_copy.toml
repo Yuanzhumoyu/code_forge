@@ -1,9 +1,7 @@
 # sym_copy.toml — "Symphony 形状"夹具：块参数两阶段并行拷贝的回归谱
 #
-# 为什么需要它：仓库里其它夹具都**没有** `[machine] reg_move`，于是它们全部走
-# "块参数别名"路径。只有本谱走 `param_copies.rs` 的"独立参数 + 两阶段显式拷贝"
-# 路径，且寄存器极窄（16 个里 7 个固定/scratch，只剩 r1..r8,r11 = 9 个可分配），
-# 是该路径在压力下的唯一覆盖。
+# 32 位寄存器文件较小（16 个里 7 个固定/scratch，只剩 9 个可分配），
+# 用于覆盖块参数显式拷贝在寄存器压力下的行为。搬移与发行 ISA 共用 data_width 表。
 #
 # 依据：`[BUG-block-param-copy]` 报告里的 Turing Complete "Symphony" 架构（32 位定宽、
 # 跳转目标 = 相对字节位移、flags = r15）。验证：`tests/sym_copy_repro.rs`。
@@ -17,6 +15,7 @@ kind = "fixed"
 bits = 32
 
 [reg.gpr32]
+views = ["gpr8", "gpr16"]
 names = ["zr", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "sp", "flags"]
 
 [operand.r]
@@ -38,33 +37,33 @@ signed = true
 [operand.addr]
 kind = "label"
 bits = 16
-signed = false
+signed = true
 unit = 1
 
 # ── 编码形式（未声明的位一律 0）─────────────────────────────────────
 [form.OP8]
-fields = ["u8[31:24]:opcode"]
+fields = ["opcode[31:24]"]
 
 [form.A8F]
-fields = ["u8[31:24]:opcode", "u4[23:20]:f", "u4[11:8]:a"]
+fields = ["opcode[31:24]", "f[23:20]", "a[11:8]"]
 
 [form.I16F]
-fields = ["u8[31:24]:opcode", "u4[23:20]:f", "u16[15:0]:imm"]
+fields = ["opcode[31:24]", "f[23:20]", "imm[15:0]"]
 
 [form.A20B8]
-fields = ["u8[31:24]:opcode", "u4[23:20]:a", "u4[11:8]:b"]
+fields = ["opcode[31:24]", "a[23:20]", "b[11:8]"]
 
 [form.A20I16]
-fields = ["u8[31:24]:opcode", "u4[23:20]:a", "u16[15:0]:imm"]
+fields = ["opcode[31:24]", "a[23:20]", "imm[15:0]"]
 
 [form.RRR]
-fields = ["u8[31:24]:opcode", "u4[23:20]:a", "u4[19:16]:b", "u4[11:8]:c"]
+fields = ["opcode[31:24]", "a[23:20]", "b[19:16]", "c[11:8]"]
 
 [form.RRI]
-fields = ["u8[31:24]:opcode", "u4[23:20]:a", "u4[19:16]:b", "u16[15:0]:imm"]
+fields = ["opcode[31:24]", "a[23:20]", "b[19:16]", "imm[15:0]"]
 
 [form.CMPR]
-fields = ["u8[31:24]:opcode", "u4[23:20]:f", "u4[19:16]:a", "u4[11:8]:b"]
+fields = ["opcode[31:24]", "f[23:20]", "a[19:16]", "b[11:8]"]
 
 # ── 指令 ───────────────────────────────────────────────────────────
 [inst.NOP]
@@ -184,6 +183,7 @@ asm = "ret"
 # TargetMachine 接入
 # ════════════════════════════════════════════════════════════
 [machine]
+int_widths = [32]
 gpr = "gpr32"
 addr = "gpr32"
 value_gpr = "gpr32"
@@ -192,7 +192,6 @@ link = "r12"
 # 共用 scratch——指令先读后写；见 `regalloc_bt/spill.rs` 的 scratch 规划）。
 scratch = ["r9", "r10"]
 fixed = ["zr", "sp", "flags", "r12"]
-reg_move = "MOV"
 
 [machine.classes]
 bool = "gpr32"
@@ -200,12 +199,11 @@ bool = "gpr32"
 [machine.stack]
 slot = 32
 align = 32
-fp_save = 32
 
 [machine.frame]
 sp = "sp"
 fp = "r13"
-fp_push_bytes = 0
+saved = []
 
 [machine.text]
 align_pad = 0

@@ -44,7 +44,11 @@ fn build(cc: CallConvId) -> Function {
 fn builtin_conventions_resolve_to_registry_names() {
     for n in ConvName::ALL {
         assert_eq!(
-            conv_registry::resolve(&CallConvId::builtin(n)).expect("内置约定必须在注册表里"),
+            conv_registry::resolve(
+                &forge_abi::builtin::registry().unwrap(),
+                &CallConvId::builtin(n)
+            )
+            .expect("内置约定必须在注册表里"),
             n.as_str()
         );
     }
@@ -54,7 +58,11 @@ fn builtin_conventions_resolve_to_registry_names() {
 
 #[test]
 fn unregistered_convention_fails_closed_and_names_what_is_known() {
-    let err = conv_registry::resolve(&CallConvId::named("nope")).unwrap_err();
+    let err = conv_registry::resolve(
+        &forge_abi::builtin::registry().unwrap(),
+        &CallConvId::named("nope"),
+    )
+    .unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("nope"), "{msg}");
     assert!(msg.contains("未在宿主注册表里注册"), "{msg}");
@@ -63,7 +71,11 @@ fn unregistered_convention_fails_closed_and_names_what_is_known() {
     assert!(msg.contains("register_rules_toml"), "{msg}");
 
     // 数值约定走 `cc<N>` 这个键：没注册也报错（不猜编号含义）。
-    let err = conv_registry::resolve(&CallConvId::index(9999)).unwrap_err();
+    let err = conv_registry::resolve(
+        &forge_abi::builtin::registry().unwrap(),
+        &CallConvId::index(9999),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("cc9999"), "{err}");
 }
 
@@ -109,7 +121,17 @@ ret_int = ["A0"]
             .any(|n| n == "probe_conv")
     );
 
-    compiler.compile(&func).expect("注册后应能编译");
+    // 目录变更只供新请求捕获；旧请求继续使用创建时的快照。
+    assert!(
+        compiler
+            .compile(&func)
+            .unwrap_err()
+            .to_string()
+            .contains("probe_conv")
+    );
+    CompileSession::new(TargetMachine::new())
+        .compile(&func)
+        .expect("新请求应能编译");
 }
 
 /// **只有规则、没有绑定 ⇒ 规划不出来 ⇒ 编译入口 fail-closed**（v20 A5-3 / A6）：
@@ -119,7 +141,6 @@ ret_int = ["A0"]
 #[test]
 fn rules_without_binding_fail_closed_at_the_compile_entry() {
     let tm = TargetMachine::new();
-    let compiler = CompileSession::new(tm);
     let cc = CallConvId::named("rules_only_conv");
     let func = build(cc);
     conv_registry::register_rules_toml(
@@ -129,25 +150,21 @@ parent = "c"
 "#,
     )
     .expect("注册规则");
+    let compiler = CompileSession::new(tm);
     let err = compiler
         .compile(&func)
         .expect_err("没有绑定 ⇒ 池解析不出来 ⇒ 编译入口必须 fail-closed");
     let msg = err.to_string();
     assert!(
-        msg.contains("没有为约定 `rules_only_conv` 注册寄存器绑定") && msg.contains("fail-closed"),
-        "必须点名缺绑定 + fail-closed：{msg}"
+        msg.contains("没有为约定 `rules_only_conv` 注册寄存器绑定"),
+        "必须点名缺失的约定绑定：{msg}"
     );
-    // **报错必须带得动修法**（用户体验收口，v20 A6）：新人第一脚就是这条错，
-    // 消息里要有"注册 API + 自查命令 + 文档路径"，否则只能靠翻源码。
-    for want in [
-        "register_rules_toml",
-        "forge-isa abi check",
-        "docs/reference/calling-conventions.md",
-        "FORGE_TRACE_ABI=1",
-    ] {
+    // 缺绑定由请求使用的规划器诊断；点名实际 ISA、约定及可用绑定，不能要求
+    // 再拼接旧全局注册 API 或环境变量提示，让实例能力重新依赖另一套目录。
+    for want in ["demo8/rules_only_conv", "AbiBinding", "已注册"] {
         assert!(
             msg.contains(want),
-            "编译入口的 fail-closed 报错必须给出可执行的下一条（缺 `{want}`）：{msg}"
+            "编译入口必须保留实际规划器的缺绑定信息（缺 `{want}`）：{msg}"
         );
     }
 }
@@ -155,7 +172,7 @@ parent = "c"
 /// **IR 属性 → 引擎视图**（v20 A2b）：`Function::param_attrs`/`ret_attrs` 与签名一起投影成
 /// `forge_abi::Signature`——这些属性以前只有文本层认识、没有任何代码读。
 ///
-/// 断言两件事：① 声明属性逐条映射（`byval` 的字节数由那个类型算）；② 类型摊开用
+/// 断言两件事：① byval 按对象类型投影，不强制传指针；② 类型摊开用
 /// **TypeStore 的权威大小**（带填充的结构体不能按成员求和）。
 #[test]
 fn ir_attributes_project_into_the_engine_view() {
@@ -178,7 +195,7 @@ fn ir_attributes_project_into_the_engine_view() {
         assert_eq!((v.size, v.align), (16, 8));
         assert!(v.is_aggregate());
 
-        // 声明属性映射：byval 取类型大小；align = 0 视为未声明。
+        // byval 的类型进入参数形状，声明层保留对象取值标记，不另外覆盖大小。
         let a = ParamAttributes {
             byval: Some(st),
             inreg: true,
@@ -187,16 +204,16 @@ fn ir_attributes_project_into_the_engine_view() {
             ..ParamAttributes::default()
         };
         let d = decl_attrs(&a, &store);
-        assert_eq!(d.byval, Some(16), "byval(结构体) → 字节数");
+        assert!(d.byval, "保留对象取值标记，物理落点仍由对象分类决定");
         assert!(d.inreg && d.zeroext);
         assert_eq!(d.declared_align(), Some(32));
         assert!(!d.sret && !d.signext);
     }
 
     // 端到端：Function 的签名 + param_attrs → 引擎视图。
-    let sig = FunctionSignature::new(&[(i32t, "n"), (i64t, "s")], &[i32t]);
+    let sig = FunctionSignature::new(&[(i32t, "n"), (TypeId::PTR, "s")], &[i32t]);
     let mut b = FunctionBuilder::new("attr_probe", ctx.clone(), sig);
-    let (entry, params) = b.create_block_with_params(&[(i32t, "n"), (i64t, "s")]);
+    let (entry, params) = b.create_block_with_params(&[(i32t, "n"), (TypeId::PTR, "s")]);
     b.switch_to_block(entry);
     b.ret(&[params[0]]);
     let mut func = b.finish().expect("build");
@@ -219,8 +236,10 @@ fn ir_attributes_project_into_the_engine_view() {
     let view = signature_view(&func).expect("投影");
     assert_eq!(view.params.len(), 2);
     assert_eq!(view.params[0].0, "n");
-    assert!(view.attr(0).zeroext && view.attr(0).byval.is_none());
-    assert_eq!(view.attr(1).byval, Some(16), "第二个形参的 byval 字节数");
+    assert!(view.attr(0).zeroext && !view.attr(0).byval);
+    assert!(view.attr(1).byval);
+    assert!(view.params[1].1.is_aggregate());
+    assert_eq!((view.params[1].1.size, view.params[1].1.align), (16, 8));
     assert_eq!(view.attr(1).declared_align(), Some(16));
     assert!(view.ret_attrs.signext, "返回值属性也要投影");
     assert_eq!(view.ret().map(|t| t.size), Some(4));

@@ -167,7 +167,7 @@ pub fn inline_calls(
                 if ci.is_tombstone() {
                     continue;
                 }
-                if ci.results.is_empty() && ci.opcode != Opcode::Store {
+                if ci.results.is_empty() && !ci.opcode.has_side_effect() {
                     continue;
                 }
 
@@ -210,6 +210,16 @@ pub fn inline_calls(
                     ci.metadata().iter().cloned().collect(),
                     ci.loc.clone(),
                 );
+                let cloned = func.dfg.inst_mut(new_inst);
+                cloned.param_attrs = ci.param_attrs.clone();
+                cloned.fn_attrs = ci.fn_attrs;
+                cloned.call = ci.call.clone();
+                if let Some(call) = &mut cloned.call {
+                    // 继承约定相对于原函数，移入另一个 caller 后必须固定其原含义。
+                    if call.convention.is_none() {
+                        call.convention = Some(callee.calling_convention.clone());
+                    }
+                }
                 // Map old callee results → new caller values
                 let new_results = func.dfg.inst_results(new_inst).to_vec();
                 for (old_val, &new_val) in ci.results.iter().zip(new_results.iter()) {

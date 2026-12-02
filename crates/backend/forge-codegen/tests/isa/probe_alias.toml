@@ -1,0 +1,8 @@
+# 窄写会清零同一物理资源的高位；高位别名使用完全不同的类别与编码号。
+include = ["probe16.toml"]
+[reg.gpr16]
+storage = { file = "probe", write = [0, 32] }
+[reg.vec16]
+names = ["High"]
+base_index = 41
+storage = { file = "probe", index = 0, offset = 16 }

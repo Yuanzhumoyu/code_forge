@@ -50,15 +50,7 @@ pub fn run(args: &Args, env: &env::Env, verbose: bool) -> anyhow::Result<i32> {
         cmd.arg("--release");
     }
     cmd.current_dir(&repo);
-    // rustup 重定向：当前进程未设 RUSTUP_HOME 且仓库 target/rustup_home 存在时注入
-    //（backend 与本仓库工具链一致性关键，见 env::Env::resolve 注释）
-    env.apply_rustup(&mut cmd);
-    if std::env::var_os("RUSTUP_HOME").is_none() {
-        let redirect = repo.join("target").join("rustup_home");
-        if redirect.is_dir() {
-            cmd.env("RUSTUP_HOME", &redirect);
-        }
-    }
+    // 子进程继承调用方的工具链存储配置，不根据工作目录里的缓存猜测 RUSTUP_HOME。
 
     if verbose {
         eprintln!(

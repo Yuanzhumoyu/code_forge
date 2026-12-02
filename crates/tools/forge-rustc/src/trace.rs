@@ -6,12 +6,18 @@
 //! rustc 自己的 panic hook（ICE 报告/abort）会被链式保留。
 //!
 //! # 诊断 env 收拢
-//! 所有 `FORGE_TRACE_*` 读取统一走 [`trace_enabled`]（内部转发到运行时的唯一台账
-//! `forge_isa_runtime::diagnostics::KNOBS`）。**名字清单不在这里重复一份**——它住在
+//! 所有 `FORGE_TRACE_*` 在入口捕获为 [`TraceSnapshot`]，查询不读取环境。
+//! 名字来自唯一台账 `forge_isa_runtime::diagnostics::KNOBS`，不复制名单——它住在
 //! `docs/reference/backend-pipeline.md` 的「观测开关」表，与台账、源码调用点由守卫
 //! `trace_knobs_are_bijective` 三方钉住；这里再抄一遍必然漂移（v26 M1 之前就是这样）。
 
 use std::cell::RefCell;
+
+/// 普通名称查询不能使用诊断专用的路径裁剪；否则无任何诊断的成功编译
+/// 会在 rustc 退出时触发 must_produce_diag 断言。日志、IR 名称及名称判断共用此入口。
+pub(crate) fn def_path(tcx: rustc_middle::ty::TyCtxt<'_>, id: rustc_span::def_id::DefId) -> String {
+    rustc_middle::ty::print::with_no_trimmed_paths!(tcx.def_path_str(id))
+}
 
 thread_local! {
     /// 当前正在编译的实例上下文（set_panic_context 维护）。
@@ -36,7 +42,7 @@ pub(crate) fn install_panic_hook() {
                 eprintln!("[forge] panic during codegen, context: {ctx}");
             }
             eprintln!(
-                "[forge] re-run with FORGE_TRACE_FN=1 (and/or FORGE_TRACE_STMT/SLOT/PAIR/ENUM/FIELD/GLOBAL/SYM=1) for a lowering trace"
+                "[forge] re-run with FORGE_TRACE_FN=1 for a lowering trace; see docs/reference/backend-pipeline.md for available trace options"
             );
             prev(info);
         }));
@@ -45,10 +51,34 @@ pub(crate) fn install_panic_hook() {
 
 /// 查询 `FORGE_TRACE_<name>` 是否开启（诊断输出开关）。
 ///
-/// v26 M1：转发到 `forge_isa_runtime::diagnostics::trace`——**开关台账只有一张**
-/// （后端 11 项 + 直读项 + 本 crate 27 项），本 crate 不再自带名字集合。未登记的名字
-/// debug 下当场 panic、release 下警告一次，绝不静默（旧的白名单曾让 `FORGE_TRACE_AGG`
-/// 静默失效数月）。
-pub(crate) fn trace_enabled(name: &str) -> bool {
-    code_forge::forge_isa_runtime::diagnostics::trace(name)
+/// 名字由共享台账验证，值来自本次入口快照；未知名字在所有构建模式下拒绝。
+pub(crate) fn trace_enabled(name: &str, snapshot: &TraceSnapshot) -> bool {
+    let knob = code_forge::forge_isa_runtime::diagnostics::KNOBS
+        .iter()
+        .find(|knob| knob.name.strip_prefix("FORGE_TRACE_") == Some(name))
+        .unwrap_or_else(|| panic!("未登记的追踪开关 FORGE_TRACE_{name}"));
+    snapshot.enabled.contains(knob.name)
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct TraceSnapshot {
+    enabled: std::collections::BTreeSet<&'static str>,
+}
+
+impl TraceSnapshot {
+    pub(crate) fn parse(
+        mut value: impl FnMut(&str) -> Result<Option<String>, String>,
+    ) -> Result<Self, String> {
+        let mut snapshot = Self::default();
+        for knob in &code_forge::forge_isa_runtime::diagnostics::KNOBS {
+            match value(knob.name)?.as_deref() {
+                None | Some("0") => {}
+                Some("1") => {
+                    snapshot.enabled.insert(knob.name);
+                }
+                _ => return Err(format!("{} 只接受 0/1", knob.name)),
+            }
+        }
+        Ok(snapshot)
+    }
 }

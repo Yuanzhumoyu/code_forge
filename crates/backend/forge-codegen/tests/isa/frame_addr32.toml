@@ -1,0 +1,81 @@
+# 帧地址生成夹具：地址寄存器与指令字宽独立，访存位移故意缩到四位。
+reg = { gpr32 = { names = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7"] } }
+
+[meta]
+name = "frame_addr32"
+endian = "little"
+mode = 32
+
+[encoding]
+kind = "fixed"
+bits = 32
+
+[operand.r]
+kind = "reg"
+class = "gpr32"
+
+[operand.imm]
+kind = "imm"
+bits = 4
+signed = true
+
+[operand.disp]
+kind = "imm"
+bits = 4
+unit = 2
+
+[form.RRI]
+fields = ["opcode[7:0]", "rd[10:8]", "rs[13:11]", "imm[19:16]"]
+
+[form.W]
+fields = ["opcode[31:0]"]
+
+[inst.RET]
+form = "W"
+opcode = 4
+roles = ["ret"]
+effect = ["Ret"]
+asm = "ret"
+
+[inst.ADDI]
+form = "RRI"
+opcode = 1
+asm = "addi {dst:r:out}, {src:r}, {imm:imm}"
+
+[inst.LD]
+form = "RRI"
+opcode = 2
+effect = ["Read"]
+asm = "ld {dst:r:out}, {src:r}, {imm:disp}"
+
+[inst.ST]
+form = "RRI"
+opcode = 3
+effect = ["Write"]
+asm = "st {src:r}, {base:r}, {imm:disp}"
+
+[[lower.StackAddr]]
+insts = ["ADDI {out}, A6, {off}"]
+
+[[lower.Alloca]]
+insts = ["ADDI {out}, A6, {alloca}"]
+
+[machine]
+int_widths = [32]
+gpr = "gpr32"
+addr = "gpr32"
+value_gpr = "gpr32"
+scratch = ["A4", "A5"]
+fixed = ["A3"]
+
+[machine.frame]
+sp = "A7"
+fp = "A6"
+address_scratch = "A3"
+address_add = "ADDI"
+
+[machine.spill.gpr]
+class = "gpr32"
+base = "A6"
+load = "LD {0}, A6, {1}"
+store = "ST {0}, A6, {1}"

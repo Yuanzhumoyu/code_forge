@@ -5,11 +5,27 @@
 use crate::IrError;
 use forge_ir::*;
 
+/// 隐式结果物化增加的寄存器参数数目；栈地址通过普通 Store 交付。
+fn sret_parameter_count(edges: &super::plan::AbiEdges, id: Inst) -> Result<usize, IrError> {
+    if !matches!(
+        edges.call_result_of(id),
+        Some(forge_abi::RetLoc::Indirect { .. })
+    ) {
+        return Ok(0);
+    }
+    let location = edges
+        .call_plans
+        .get(id)
+        .and_then(|plan| plan.hidden.sret.as_ref())
+        .ok_or_else(|| IrError::Internal("间接调用结果缺少地址计划".into()))?;
+    Ok(usize::from(location.as_reg().is_some()))
+}
+
 /// （`plan.ret = Indirect`，即 sret）时，给函数**前插**一个 `ptr` 形参，
 /// 并把签名的返回清空——值写进缓冲由 [`expand_large_agg_ret`] 完成。
 ///
-/// **必须先于其它聚合展开**：那些展开（形参/实参/call 结果）会把返回值重写或登记进
-/// `agg_slots`，早一步把 sret 形参立起来，后续它们才知道"返回值往哪儿写"。
+/// 在调用侧物化与返回写缓冲之前建立地址。形参展开可先登记聚合位置，
+/// 本函数再插入隐藏参数；后续返回物化通过该地址写回，不依赖旧参数下标。
 pub(crate) fn expand_sret_return(
     func: &mut Function,
     edges: &crate::pipeline::legalize::plan::AbiEdges,
@@ -19,13 +35,42 @@ pub(crate) fn expand_sret_return(
     if !matches!(edges.ret, Some(forge_abi::RetLoc::Indirect { .. })) {
         return Ok(None);
     }
-    // **不写 `sret` 属性**（与 A1′ 的 by-ref 形参同一条规律）：引擎对带 sret/byval 的落点
-    // 给 `Indirect`，而生成物 `move_args` 的 `Indirect` 收参是"从指针 **load** 出值"
-    // （值为寄存器语义）——那样形参拿到的是**缓冲里的内容**而不是缓冲地址。
-    // 按约定，sret 缓冲指针本来就落在**首个整数槽**（win64 = RCX、sysv64 = RDI），
-    // 与"一个普通的第 0 个指针实参"完全同形 ⇒ 直接用普通 `ptr` 形参，调用方把它当实参 0 传。
-    let p = func.prepend_param(TypeId::PTR, "<sret>", Default::default());
-    // 签名返回清空：缓冲由 sret 形参承载（引擎把它收进约定的隐藏返回槽）
+    let result_ty = func
+        .return_types()
+        .first()
+        .copied()
+        .ok_or_else(|| IrError::Internal("sret 计划缺少原始返回类型".into()))?;
+    // IR 中排在第 0 个参数只是索引约定；物理位置由 sret 属性交给 ABI 引擎决定。
+    // 引擎用 Reg(StructReturn) 传递缓冲地址，因此 AArch64 x8 不再占用用户参数 x0。
+    let location = edges
+        .entry_plan
+        .as_ref()
+        .and_then(|plan| plan.hidden.sret.as_ref())
+        .ok_or_else(|| IrError::Internal("间接返回缺少原始地址计划".into()))?;
+    let p = match location {
+        forge_abi::PointerLoc::Reg(_) => func.prepend_param(
+            TypeId::PTR,
+            "<sret>",
+            ParamAttributes {
+                sret: Some(result_ty),
+                ..Default::default()
+            },
+        ),
+        forge_abi::PointerLoc::Stack { .. } => {
+            let entry = func.entry();
+            let tail = func.dfg.block(entry).inst_order.len();
+            let address =
+                super::agg_param::incoming_operand(func, entry, edges, &location.as_placement())?;
+            let value =
+                super::agg_param::load_value(func, entry, address, TypeId::PTR, Opcode::Load);
+            let order = &mut func.dfg.block_mut(entry).inst_order;
+            let generated = order.split_off(tail);
+            order.splice(0..0, generated);
+            value
+        }
+    };
+    // 清空的是语言层结果；物理 ABI 若要求回送缓冲地址，原始计划中的
+    // hidden.sret_echo 保留义务，返回 lowering 读取保存的 sret 值完成回送。
     let old_sig = func.types.borrow().get_signature(func.signature).clone();
     let new_sig = FunctionSignature {
         params: old_sig.params.clone(),
@@ -38,7 +83,10 @@ pub(crate) fn expand_sret_return(
 }
 
 mod args;
+mod extensions;
+pub(crate) mod metadata;
 mod results;
 
 pub(crate) use args::expand_agg_call_args;
+pub(crate) use extensions::expand as expand_integer_extensions;
 pub(crate) use results::{expand_large_agg_call_results, expand_large_agg_ret};

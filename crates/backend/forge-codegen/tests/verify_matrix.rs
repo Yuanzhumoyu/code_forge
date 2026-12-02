@@ -73,7 +73,10 @@ fn check<M: TargetMachine + Clone>(tm: &M, opts: CompileOptions, isa: &str, tag:
             .with_options(opts.clone())
             .compile(&func)
             .unwrap_or_else(|e| panic!("[{isa}/{tag}/{name}] 编译/校验失败：{e}"));
-        assert!(!cf.code.is_empty(), "[{isa}/{tag}/{name}] 产物为空");
+        assert!(
+            !cf.function.code.is_empty(),
+            "[{isa}/{tag}/{name}] 产物为空"
+        );
     }
 }
 

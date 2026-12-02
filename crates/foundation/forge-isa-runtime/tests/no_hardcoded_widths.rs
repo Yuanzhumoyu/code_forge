@@ -20,9 +20,8 @@
 ///
 /// **已知覆盖边界**：只匹配**类字面量**；裸数字宽度（栈槽步长 `8`、帧开销
 /// `16`、sret 槽 `72` 等）不在范围内——见
-/// `docs/reference/isa-dsl.md` 的「宽度元数据」节（那些由 `[stack].slot` /
-/// `[stack].fp_save` 派生，其中**栈参数**（`roles = ["stack_arg_load"]`）与
-/// `wide_vec_*` / `frame_rbp_addr` 路径的角色目前只有 x86 声明）。
+/// `docs/reference/isa-dsl.md` 的「宽度元数据」节（槽单位与保存布局从目标声明派生）；
+/// 本守卫不能证明所有地址和访存宽度正确。
 const FORBIDDEN: &[&str] = &[
     "RegClass::GPR(8)",
     "RegClass::GPR(16)",
@@ -66,11 +65,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     ("ctx.rs", "addr_class: RegClass::GPR64,", "同上"),
     (
-        "machine/lowering.rs",
-        "self.xregs.alloc_default(forge_ir::RegClass::GPR64);",
-        "InstPacket::append 的占位分配：仅推进 XReg 编号计数器，类被立即丢弃",
-    ),
-    (
         "machine/reg_info.rs",
         "RegClass::GPR64",
         "TargetRegInfo::default_gpr_class 的 trait 缺省（无 ISA 元数据时的历史值；\
@@ -89,17 +83,17 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
 ];
 fn scan_dir(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, usize, String)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             scan_dir(root, &p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
-            let Ok(text) = std::fs::read_to_string(&p) else {
+            let text = forge_test_model::filesystem::read_text(&p);
+            // 拆出的单测文件以文件级 cfg 标明边界；不能把测试用的目标类算作宿主常量。
+            if text.lines().any(|line| line.trim() == "#![cfg(test)]") {
                 continue;
-            };
+            }
             let rel = p
                 .strip_prefix(root)
                 .unwrap_or(&p)

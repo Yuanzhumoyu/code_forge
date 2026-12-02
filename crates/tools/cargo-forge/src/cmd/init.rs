@@ -1,6 +1,6 @@
 //! `init`：为**当前目录的现有 cargo 工程**写集成配置，之后可裸 `cargo build`
 //! （不经本工具）：`.cargo/config.toml`（rustflags 组 + rustc-wrapper +
-//! [unstable] build-std）+ `rust-toolchain.toml`（channel = "nightly"）。
+//! [unstable] build-std）+ `rust-toolchain.toml`（选择的渠道与根配置组件）。
 //!
 //! 幂等覆盖：重跑生成相同文件；已有非本工具生成的 config 先备份为
 //! `.cargo/config.toml.forge.bak`。dll/wrapper 缺失只警告/自动构建，仍照写
@@ -82,9 +82,7 @@ pub fn run(args: &Args, env: &Env, verbose: bool) -> anyhow::Result<()> {
 
     // 写 rust-toolchain.toml（幂等覆盖）
     let toolchain_path = cwd.join("rust-toolchain.toml");
-    let tc_body = "# 由 cargo-forge init 生成：forge backend 需 nightly rustc（见\n\
-                   # crates/tools/forge-rustc README；版本与 backend 构建所用 nightly 对齐）。\n\
-                   [toolchain]\nchannel = \"nightly\"\n";
+    let tc_body = crate::toolchain::project_configuration(&env.toolchain)?;
     std::fs::write(&toolchain_path, tc_body)
         .map_err(|e| anyhow::anyhow!("写入 {} 失败: {e}", toolchain_path.display()))?;
     println!("写入 {}", toolchain_path.display());

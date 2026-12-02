@@ -2,8 +2,7 @@
 //!
 //! 归属：重装是**分配器自己的记账**——它决定"这个 spilled vreg 这次用哪个物理
 //! 寄存器承载"，与发射侧的 `Reload` 编辑配合。拆出来不改行为（逐字搬移），只把
-//! "溢出 → 归还 → 重装"这套三段式放在一处，别再让 `assignments` / `reg_owner` /
-//! `free_regs` 三张表在多个文件里各写一份。
+//! "溢出 → 归还 → 重装"这套三段式放在一处；空闲候选由资源占用实时决定。
 
 use crate::IrError;
 use crate::machine::inst::OperandConstraint;
@@ -19,8 +18,7 @@ impl<'a> BtState<'a> {
     /// `reg_owner` 又仍记着本 vreg ⇒ 那个寄存器此后谁也拿不到（池被吃干净）。
     pub(super) fn release_assignment(&mut self, vreg: XReg) -> Option<PReg> {
         let preg = self.assignments.remove(&vreg)?;
-        self.clear_reg_owner(preg);
-        self.free_regs.entry(preg.class).or_default().push(preg);
+        self.clear_reg_owner(preg, vreg);
         Some(preg)
     }
 
@@ -32,8 +30,8 @@ impl<'a> BtState<'a> {
         // 为 spilled XReg 分配一个寄存器（实际 load 在 emit 阶段完成）。
         // 尊重约束：Fixed 约束必须使用指定寄存器。
         let class = self.vreg_class(vreg);
-        let trace = crate::pipeline::trace::knob("FORGE_TRACE_ALLOC")
-            || crate::pipeline::trace::knob("FORGE_TRACE_SPILL");
+        let trace = self.config.diagnostics.enabled(crate::Trace::Allocate)
+            || self.config.diagnostics.enabled(crate::Trace::Spill);
         // **先归还旧分配**（2026-11-01 修）：带槽的 vreg 可能既在槽里又在
         // `assignments` 里（`evict_and_assign` 的 is_def 分支 spill 之后又从空闲池
         // 拿到了寄存器）。下面会覆盖 `assignments`，不先归还就等于把这个物理寄存器
@@ -44,10 +42,10 @@ impl<'a> BtState<'a> {
             OperandConstraint::Fixed(required_preg) => {
                 // 如果目标寄存器被占用（含跨宽度类重叠，如 GPR(4) 与 GPR(8) 同编号），
                 // 驱逐占用者
-                if let Some(occupant) = self.phys_owner(required_preg)
-                    && occupant != vreg
-                {
-                    self.spill_vreg(occupant)?;
+                for occupant in self.phys_owners(required_preg) {
+                    if occupant != vreg {
+                        self.spill_vreg(occupant)?;
+                    }
                 }
                 if trace {
                     eprintln!(

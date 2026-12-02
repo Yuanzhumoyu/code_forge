@@ -21,6 +21,8 @@ use crate::util::imm_str::ImmStr;
 use std::collections::HashSet;
 use std::fmt;
 
+pub(crate) mod global_init;
+
 // ============================================================
 // 值/块名称消歧
 // ============================================================
@@ -125,10 +127,11 @@ impl fmt::Display for Module {
         for asm in &self.module_asm {
             writeln!(f, "module asm \"{}\"", fmt_quoted(asm))?;
         }
-        // comdat 声明：`$c = comdat any`（kind 统一 Any——声明语法 kind 丢弃）
+        // 原样交付源选择规则，文本与二进制回放不能把 largest 等变成 any。
         for i in 0..self.comdat_count() {
             let cd = self.get_comdat(crate::ir::symbol::ComdatId(i as u32));
-            writeln!(f, "{} = comdat any", cd.name)?;
+            let name = cd.name.strip_prefix('$').unwrap_or(&cd.name);
+            writeln!(f, "${name} = comdat {}", cd.kind)?;
         }
         writeln!(f)?;
         // 全局变量：@g = global/constant <ty> <init> [, align N]
@@ -139,11 +142,18 @@ impl fmt::Display for Module {
             } else {
                 ""
             };
-            let tls = if gv.symbol.tls_model.is_some() {
-                "thread_local "
-            } else {
-                ""
-            };
+            // TLS 模型影响加载与链接契约，不能只打印“是 TLS”这一位信息。
+            let tls = gv
+                .symbol
+                .tls_model
+                .map(|model| {
+                    if model == crate::TlsModel::GeneralDynamic {
+                        "thread_local ".to_string()
+                    } else {
+                        format!("thread_local({}) ", model.llvm_name())
+                    }
+                })
+                .unwrap_or_default();
             let unnamed = if gv.symbol.unnamed_addr {
                 "unnamed_addr "
             } else {
@@ -216,12 +226,12 @@ impl fmt::Display for Module {
                 }
             }
             if let Some(init) = &gv.init {
-                // 常量表达式 init：原样输出解析层渲染好的文本（字节是占位，
-                // 不能还原表达式）；v3 S7：核心只存文本载荷，不再持有解析层 AST。
-                if let Some(expr) = &gv.init_expr_text {
-                    write!(f, " {expr}")?;
+                // 两种求值状态都保留源表达式；只有 LinkTime 的字节是占位，
+                // 打印不承担链接求值，也不依赖解析层 AST。
+                if let Some(expr) = &gv.init_expression {
+                    write!(f, " {}", expr.text())?;
                 } else {
-                    write!(f, " {}", fmt_global_init(&store, gv.ty, init))?;
+                    write!(f, " {}", global_init::format(&store, gv.ty, init))?;
                 }
             }
             if gv.alignment != 0 {
@@ -232,7 +242,8 @@ impl fmt::Display for Module {
             }
             if let Some(cid) = gv.symbol.comdat {
                 let cd = self.get_comdat(cid);
-                write!(f, ", comdat({})", cd.name)?;
+                let name = cd.name.strip_prefix('$').unwrap_or(&cd.name);
+                write!(f, ", comdat(${name})")?;
             }
             // 全局尾 metadata（`!absolute_symbol !0` 等）
             for am in &gv.metadata {
@@ -418,6 +429,24 @@ impl<'a> fmt::Display for FunctionDisplay<'a> {
         // define <retty> @name(<argty> %argname, ...) {
         let is_decl = func.layout.block_order.is_empty();
         write!(f, "{}", if is_decl { "declare" } else { "define" })?;
+        // Linkage 决定模块隔离；文本往返不能把局部定义提升为导出。
+        use crate::ir::symbol::Linkage;
+        let linkage = match func.symbol.linkage {
+            Linkage::External => "",
+            Linkage::Private => "private",
+            Linkage::Internal => "internal",
+            Linkage::WeakAny => "weak",
+            Linkage::WeakODR => "weak_odr",
+            Linkage::LinkOnceAny => "linkonce",
+            Linkage::LinkOnceODR => "linkonce_odr",
+            Linkage::Appending => "appending",
+            Linkage::AvailableExternally => "available_externally",
+            Linkage::Common => "common",
+            Linkage::ExternalWeak => "extern_weak",
+        };
+        if !linkage.is_empty() {
+            write!(f, " {linkage}")?;
+        }
         // dso_local 前缀（LLVM：`define dso_local i32 @f`）
         if func.symbol.dso_local {
             write!(f, " dso_local")?;
@@ -440,6 +469,7 @@ impl<'a> fmt::Display for FunctionDisplay<'a> {
                 (pa.writeonly, "writeonly"),
                 (pa.nonnull, "nonnull"),
                 (pa.inreg, "inreg"),
+                (pa.consecutive, "consecutive"),
             ] {
                 if on {
                     write!(f, "{name} ")?;
@@ -485,6 +515,7 @@ impl<'a> fmt::Display for FunctionDisplay<'a> {
                     (pa.nocapture, "nocapture"),
                     (pa.nonnull, "nonnull"),
                     (pa.inreg, "inreg"),
+                    (pa.consecutive, "consecutive"),
                 ] {
                     if on {
                         write!(f, " {name}")?;
@@ -553,6 +584,13 @@ impl<'a> fmt::Display for FunctionDisplay<'a> {
                     .unwrap_or("")
             )?;
         }
+        if let Some(cid) = func.symbol.comdat
+            && let Some(module) = self.module
+        {
+            let cd = module.get_comdat(cid);
+            let name = cd.name.strip_prefix('$').unwrap_or(&cd.name);
+            write!(f, " comdat ${name}")?;
+        }
         // 函数尾 metadata 附加（LLVM：`define ... nounwind !dbg !N`——attrs 在前、metas 在后）
         for am in &func.metadata {
             write!(
@@ -616,18 +654,28 @@ impl<'a> fmt::Display for BlockDisplay<'a> {
                     .cloned()
                     .unwrap_or_default();
                 preds.sort_by_key(|b| b.0);
+                preds.dedup();
+                // 所有同目标出口按载荷顺序逐边输出，重复前驱名表示不同出口。
+                let incoming: Vec<_> = preds
+                    .iter()
+                    .flat_map(|&pred| {
+                        dfg.edge_args_to(pred, self.block)
+                            .into_iter()
+                            .map(move |args| (pred, args))
+                    })
+                    .collect();
                 for (i, &p) in params.iter().enumerate() {
                     let ty = dfg.value_type(p);
                     write!(f, "    %{} = phi ", self.names.value(p))?;
                     if let Some(t) = ty {
                         write!(f, "{}", fmt_llvm_type(self.store, t))?;
                     }
-                    for (j, &pred) in preds.iter().enumerate() {
-                        let val = dfg.term_args_to(pred, self.block).get(i).copied();
+                    for (j, &(pred, args)) in incoming.iter().enumerate() {
+                        let val = args.get(i).copied();
                         write!(f, " [ ")?;
                         fmt_phi_value(f, self.func, self.store, self.names, val)?;
                         write!(f, ", %{}", self.names.block(pred))?;
-                        if j + 1 < preds.len() {
+                        if j + 1 < incoming.len() {
                             write!(f, " ],")?;
                         } else {
                             write!(f, " ]")?;
@@ -689,18 +737,9 @@ impl<'a> fmt::Display for InstDisplay<'a> {
             return Ok(());
         }
         let vconst_inline = if instruction.opcode == Opcode::Vconst {
-            instruction
-                .immediates
-                .first()
-                .map(|im| match im {
-                    crate::Immediate::Const(cid) => self
-                        .func
-                        .constants
-                        .vector_endian(*cid)
-                        .is_some_and(|e| matches!(e, crate::Endianness::Little)),
-                    _ => false,
-                })
-                .unwrap_or(false)
+            instruction.results.first().is_some_and(|value| {
+                value_as_literal(self.func, self.store, self.module, *value).is_some()
+            })
         } else {
             false
         };
@@ -727,9 +766,18 @@ impl<'a> fmt::Display for InstDisplay<'a> {
 
         // call 属性：`tail` 前置、`fastcc` 后置（LLVM：`tail call fastcc i32 @f(...)`）
         if matches!(instruction.opcode, Opcode::Call | Opcode::CallIndirect)
-            && instruction.flags.contains(crate::InstFlags::TAIL_CALL)
+            && (instruction.flags.contains(crate::InstFlags::TAIL_CALL)
+                || instruction.call.as_ref().is_some_and(|c| c.must_tail))
         {
-            write!(f, "tail ")?;
+            write!(
+                f,
+                "{} ",
+                if instruction.call.as_ref().is_some_and(|c| c.must_tail) {
+                    "musttail"
+                } else {
+                    "tail"
+                }
+            )?;
         }
         // LLVM 指令名（含 icmp/fcmp 条件）
         write!(
@@ -737,25 +785,14 @@ impl<'a> fmt::Display for InstDisplay<'a> {
             "{}",
             llvm_mnemonic(&instruction.opcode, &instruction.immediates)
         )?;
-        if matches!(instruction.opcode, Opcode::Call | Opcode::CallIndirect)
-            && instruction
-                .immediates
-                .iter()
-                .any(|im| matches!(im, Immediate::Int(1)))
+        if let Some(conv) = instruction
+            .call
+            .as_ref()
+            .and_then(|call| call.convention.as_ref())
         {
-            write!(f, " fastcc")?;
-        }
-        // cc N：Int(2) 标记后的下一个 Int 是约定号（LLVM：`call cc 10 i32 @f(...)`）
-        if matches!(instruction.opcode, Opcode::Call | Opcode::CallIndirect) {
-            let mut it = instruction.immediates.iter();
-            while let Some(im) = it.next() {
-                if matches!(im, Immediate::Int(2))
-                    && let Some(Immediate::Int(n)) = it.next()
-                {
-                    write!(f, " cc {n}")?;
-                    break;
-                }
-            }
+            let name = conv.to_text();
+            // 此处空串代表显式 C，不能省略后变成“继承 caller”。
+            write!(f, " {}", if name.is_empty() { "c" } else { &name })?;
         }
         // fast-math 标志（LLVM：`fmul fast float %a, %b`；全位 → "fast" 别名）
         let fmf = instruction.flags.intersection(crate::InstFlags::FMF_FAST);
@@ -797,12 +834,44 @@ impl<'a> fmt::Display for InstDisplay<'a> {
 
         // call / call_indirect：call <retty> @callee(<ty> <arg>, ...)
         if matches!(instruction.opcode, Opcode::Call | Opcode::CallIndirect) {
+            if let Some(attrs) = instruction
+                .call
+                .as_ref()
+                .and_then(|call| call.ret_attrs.first())
+            {
+                let attrs = fmt_param_attrs(attrs, self.store);
+                if !attrs.is_empty() {
+                    write!(f, " {attrs}")?;
+                }
+            }
             if let Some(rty) = instruction
                 .results
                 .first()
                 .and_then(|r| self.func.dfg.value_type(*r))
             {
                 write!(f, " {}", fmt_llvm_type(self.store, rty))?;
+            } else {
+                write!(f, " void")?;
+            }
+            if let Some(sig) = instruction
+                .call
+                .as_ref()
+                .and_then(|call| call.signature.as_ref())
+            {
+                write!(f, " (")?;
+                for (i, ty) in sig.params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", fmt_llvm_type(self.store, *ty))?;
+                }
+                if sig.variadic {
+                    if !sig.params.is_empty() {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "...")?;
+                }
+                write!(f, ")")?;
             }
             // inline asm（第二十九轮:asm 串/约束经 Immediate::String 还原——
             // `call void asm sideeffect "mov", "~{...}"()`——位于 ret 类型之后）
@@ -843,9 +912,9 @@ impl<'a> fmt::Display for InstDisplay<'a> {
             write!(f, "(")?;
             // 可变参数 `...`（第二十九轮:Int(3) 标记——call 尾参 ellipsis）
             let ellipsis = instruction
-                .immediates
-                .iter()
-                .any(|im| matches!(im, Immediate::Int(3)));
+                .call
+                .as_ref()
+                .is_some_and(|call| call.forward_varargs);
             let start = if matches!(instruction.opcode, Opcode::CallIndirect) || !strings.is_empty()
             {
                 1
@@ -856,18 +925,35 @@ impl<'a> fmt::Display for InstDisplay<'a> {
                 if i > start {
                     write!(f, ", ")?;
                 }
+                let attrs = instruction
+                    .param_attrs
+                    .get(i - start)
+                    .map(|a| fmt_param_attrs(a, self.store))
+                    .unwrap_or_default();
                 match value_as_literal(self.func, self.store, self.module, op) {
-                    Some(lit) => write!(f, "{}", lit)?,
+                    Some(lit) => {
+                        // 常量打印器带类型前缀；属性必须插在完整类型后，不能按
+                        // 第一个空格拆分（聚合和 addrspace 类型自身也含空格）。
+                        if let Some(ty) = self.func.dfg.value_type(op) {
+                            let prefix = format!("{} ", fmt_llvm_type(self.store, ty));
+                            if !attrs.is_empty()
+                                && let Some(value) = lit.strip_prefix(&prefix)
+                            {
+                                write!(f, "{prefix}{attrs} {value}")?;
+                            } else {
+                                write!(f, "{lit}")?;
+                            }
+                        } else {
+                            write!(f, "{lit}")?;
+                        }
+                    }
                     None => {
                         if let Some(ty) = self.func.dfg.value_type(op) {
                             write!(f, "{} ", fmt_llvm_type(self.store, ty))?;
                         }
                         // call 实参属性：`i32 signext %a`（LLVM：属性在类型后、值前）
-                        if let Some(attrs) = instruction.param_attrs.get(i.saturating_sub(start)) {
-                            let a = fmt_param_attrs(attrs);
-                            if !a.is_empty() {
-                                write!(f, "{a} ")?;
-                            }
+                        if !attrs.is_empty() {
+                            write!(f, "{attrs} ")?;
                         }
                         write!(f, "%{}", self.names.value(op))?;
                     }
@@ -936,9 +1022,53 @@ impl<'a> fmt::Display for InstDisplay<'a> {
         //          cmpxchg [weak] <ptrty> <ptr>, <ty> <cmp>, <ty> <new> <succ> <fail>
         //          fence <ord>
         match instruction.opcode {
+            Opcode::AtomicLoad | Opcode::AtomicStore => {
+                write!(f, " atomic")?;
+                if instruction
+                    .mem_flags
+                    .contains(crate::ir::mem_flags::MemFlags::VOLATILE)
+                {
+                    write!(f, " volatile")?;
+                }
+                if instruction.opcode == Opcode::AtomicLoad {
+                    let ty = self
+                        .func
+                        .dfg
+                        .value_type(instruction.results[0])
+                        .ok_or(fmt::Error)?;
+                    write!(f, " {},", fmt_llvm_type(self.store, ty))?;
+                }
+                for (i, &v) in instruction.operands.iter().enumerate() {
+                    if i != 0 {
+                        write!(f, ",")?;
+                    }
+                    if let Some(lit) = value_as_literal(self.func, self.store, self.module, v) {
+                        write!(f, " {lit}")?;
+                    } else {
+                        let ty = self.func.dfg.value_type(v).ok_or(fmt::Error)?;
+                        write!(
+                            f,
+                            " {} %{}",
+                            fmt_llvm_type(self.store, ty),
+                            self.names.value(v)
+                        )?;
+                    }
+                }
+                fmt_atomic_scope(f, instruction)?;
+                write!(f, " {}", ordering_name(instruction.immediates.first()))?;
+                fmt_atomic_align(f, instruction)?;
+                fmt_inst_metadata(f, instruction, self.module)?;
+                return Ok(());
+            }
             Opcode::AtomicRmw => {
                 let op = rmw_op_name(instruction.immediates.first());
                 let ord = ordering_name(instruction.immediates.get(1));
+                if instruction
+                    .mem_flags
+                    .contains(crate::ir::mem_flags::MemFlags::VOLATILE)
+                {
+                    write!(f, " volatile")?;
+                }
                 write!(f, " {op}")?;
                 if let (Some(&pv), Some(&vv)) =
                     (instruction.operands.first(), instruction.operands.get(1))
@@ -994,7 +1124,10 @@ impl<'a> fmt::Display for InstDisplay<'a> {
                         }
                     }
                 }
+                fmt_atomic_scope(f, instruction)?;
                 write!(f, " {ord}")?;
+                fmt_atomic_align(f, instruction)?;
+                fmt_inst_metadata(f, instruction, self.module)?;
                 return Ok(());
             }
             Opcode::Cmpxchg => {
@@ -1010,6 +1143,12 @@ impl<'a> fmt::Display for InstDisplay<'a> {
                 if weak {
                     write!(f, " weak")?;
                 }
+                if instruction
+                    .mem_flags
+                    .contains(crate::ir::mem_flags::MemFlags::VOLATILE)
+                {
+                    write!(f, " volatile")?;
+                }
                 // 字面量自带类型前缀;%name 值需显式类型
                 //（第二十九轮:原双输出致 `i32 i32 1` 类型重复）
                 let store = self.store;
@@ -1023,12 +1162,17 @@ impl<'a> fmt::Display for InstDisplay<'a> {
                         write!(f, ",")?;
                     }
                 }
+                fmt_atomic_scope(f, instruction)?;
                 write!(f, " {succ} {fail}")?;
+                fmt_atomic_align(f, instruction)?;
+                fmt_inst_metadata(f, instruction, self.module)?;
                 return Ok(());
             }
             Opcode::Fence => {
                 let ord = ordering_name(instruction.immediates.first());
+                fmt_atomic_scope(f, instruction)?;
                 write!(f, " {ord}")?;
+                fmt_inst_metadata(f, instruction, self.module)?;
                 return Ok(());
             }
             Opcode::Vextract | Opcode::Vinsert | Opcode::ShuffleVector => {
@@ -1048,14 +1192,17 @@ impl<'a> fmt::Display for InstDisplay<'a> {
                     write!(f, " {}", fmt_operand_llvm(self, e))?;
                 }
                 if instruction.opcode == Opcode::ShuffleVector {
-                    // mask 立即数序列 → `<i32 m0, i32 m1, ...>`
+                    // 保存结果长度和每个掩码位置；poison 不能被 filter_map 丢掉。
                     let lanes: Vec<String> = instruction
                         .immediates
                         .iter()
-                        .filter_map(|im| im.as_u64())
-                        .map(|m| format!("i32 {m}"))
+                        .map(|im| match im {
+                            Immediate::Uint(index) => format!("i32 {index}"),
+                            Immediate::Int(-1) => "i32 poison".into(),
+                            _ => "i32 invalid".into(),
+                        })
                         .collect();
-                    write!(f, ", <4 x i32> <{}>", lanes.join(", "))?;
+                    write!(f, ", <{} x i32> <{}>", lanes.len(), lanes.join(", "))?;
                 } else {
                     // extractelement/insertelement：idx 是 i32 操作数（常量或变量）
                     let idx_pos = if instruction.opcode == Opcode::Vinsert {
@@ -1198,7 +1345,7 @@ impl<'a> fmt::Display for InstDisplay<'a> {
                 fmt_inst_metadata(f, instruction, self.module)?;
                 return Ok(());
             }
-            // alloca <ty> [, i32 <count>] [, align N]
+            // alloca <ty> [, i64 <count>] [, align N]；数量按完整 u64 输出。
             Opcode::Alloca => {
                 let store = self.store;
                 if instruction.flags.contains(crate::InstFlags::INALLOCA) {
@@ -1209,7 +1356,7 @@ impl<'a> fmt::Display for InstDisplay<'a> {
                     if let Some(Immediate::Uint(count)) = instruction.immediates.get(1)
                         && *count != 1
                     {
-                        write!(f, ", i32 {}", count)?;
+                        write!(f, ", i64 {}", count)?;
                     }
                 }
                 if let Some(Immediate::Uint(align)) = instruction.immediates.get(2)
@@ -1247,6 +1394,20 @@ impl<'a> fmt::Display for InstDisplay<'a> {
                 }
                 return Ok(());
             }
+            // asm_result <源类型> <输出序号>，序号属于汇编槽，与目标字宽无关。
+            Opcode::AsmResult => {
+                let ty = self
+                    .func
+                    .dfg
+                    .value_type(instruction.results[0])
+                    .ok_or(fmt::Error)?;
+                let [Immediate::Uint(index)] = instruction.immediates.as_slice() else {
+                    return Err(fmt::Error);
+                };
+                write!(f, " {} {}", fmt_llvm_type(self.store, ty), index)?;
+                fmt_inst_metadata(f, instruction, self.module)?;
+                return Ok(());
+            }
             // stack_addr i32 <offset>（forge 扩展）
             Opcode::StackAddr => {
                 let offset = match instruction.immediates.first() {
@@ -1254,6 +1415,18 @@ impl<'a> fmt::Display for InstDisplay<'a> {
                     _ => 0,
                 };
                 write!(f, " i32 {}", offset)?;
+                return Ok(());
+            }
+            Opcode::TlsAddr => {
+                let address = crate::TlsAddress::decode_inst(instruction, &self.func.dfg)
+                    .map_err(|_| fmt::Error)?;
+                let global = self
+                    .module
+                    .and_then(|m| m.get_global(address.global))
+                    .ok_or(fmt::Error)?;
+                // 保留独立指令行；内联成 ptr @name 会丢失当前线程与访问模型语义。
+                write!(f, " ptr @{}, {}", global.name, address.model.name())?;
+                fmt_inst_metadata(f, instruction, self.module)?;
                 return Ok(());
             }
             // global_addr @name（forge 扩展；GlobalId → 模块内全局名）
@@ -1295,18 +1468,8 @@ impl<'a> fmt::Display for InstDisplay<'a> {
                     && let Some(ty) = self.func.dfg.value_type(r)
                 {
                     write!(f, " {}", fmt_llvm_type(store, ty))?;
-                    // vector of ptr:数字 lane 无法表达(ptr lane 仅 null/@g/
-                    // zeroinitializer 合法)——全零输出 zeroinitializer
-                    //（第二十九轮:原输出 <0, 0> 数字 lane,reparse 拒绝）
-                    let is_ptr_elem = matches!(
-                        store.entry_opt(ty),
-                        Some(TypeEntry::Vector { elem, .. })
-                            if matches!(store.entry_opt(*elem), Some(TypeEntry::Pointer { .. }))
-                    );
-                    if is_ptr_elem {
-                        write!(f, " zeroinitializer")?;
-                        return Ok(());
-                    }
+                    // 扩展 vconst 的方括号表示原始 lane 数值，指针也必须保留位模式；
+                    // LLVM 风格的 null/zeroinitializer 只用于可内联的全零指针向量。
                     if let Some(Immediate::Const(cid)) = instruction.immediates.first()
                         && let Some(data) = self.func.constants.vector(*cid)
                         && let Some(endian) = self.func.constants.vector_endian(*cid)
@@ -1381,25 +1544,11 @@ impl<'a> fmt::Display for InstDisplay<'a> {
         }
 
         // 转换指令：... to <dstty>（LLVM 全 12 个转换；Ftrunc 是舍入无 to）
-        if matches!(
-            instruction.opcode,
-            Opcode::Sextend
-                | Opcode::Uextend
-                | Opcode::Ireduce
-                | Opcode::Fptrunc
-                | Opcode::Fpext
-                | Opcode::Fptosi
-                | Opcode::Sitofp
-                | Opcode::Fptoui
-                | Opcode::Uitofp
-                | Opcode::Ptrtoint
-                | Opcode::Inttoptr
-                | Opcode::Bitcast
-                | Opcode::AddrSpaceCast
-        ) && let Some(rty) = instruction
-            .results
-            .first()
-            .and_then(|r| self.func.dfg.value_type(*r))
+        if instruction.opcode.info().convert.is_some()
+            && let Some(rty) = instruction
+                .results
+                .first()
+                .and_then(|r| self.func.dfg.value_type(*r))
         {
             write!(f, " to {}", fmt_llvm_type(self.store, rty))?;
         }
@@ -1450,7 +1599,30 @@ fn fmt_quoted(s: &str) -> String {
     out
 }
 
-/// 内存属性行尾：`, align N`（load/store；volatile 在指令名后输出）。
+/// 同步范围必须往返保留；未知范围在解析阶段拒绝。
+fn fmt_atomic_scope(f: &mut fmt::Formatter<'_>, instruction: &Instruction) -> fmt::Result {
+    let info = instruction
+        .atomic_info()
+        .map_err(|_| fmt::Error)?
+        .ok_or(fmt::Error)?;
+    if info.scope == crate::SynchronizationScope::SingleThread {
+        write!(f, " syncscope(\"singlethread\")")?;
+    }
+    Ok(())
+}
+
+fn fmt_atomic_align(f: &mut fmt::Formatter<'_>, instruction: &Instruction) -> fmt::Result {
+    let info = instruction
+        .atomic_info()
+        .map_err(|_| fmt::Error)?
+        .ok_or(fmt::Error)?;
+    if let Some(align) = info.align {
+        write!(f, ", align {align}")?;
+    }
+    Ok(())
+}
+
+/// 普通内存属性行尾：`, align N`。
 fn fmt_mem_attrs(f: &mut fmt::Formatter<'_>, instruction: &Instruction) -> fmt::Result {
     if let Some(Immediate::Uint(align)) = instruction
         .immediates
@@ -1486,6 +1658,50 @@ impl fmt::Display for TerminatorDisplay<'_> {
         };
         let metadata = dfg.term_metadata(block);
         match kind {
+            TermKind::AsmBr => {
+                let v = dfg.term_asm_br(block).ok_or(fmt::Error)?;
+                write!(
+                    f,
+                    "    asm_br \"{}\", \"{}\"(",
+                    fmt_quoted(self.store.lookup_str(v.constraints)),
+                    fmt_quoted(self.store.lookup_str(v.text))
+                )?;
+                for (i, &arg) in v.inputs.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    if let Some(lit) = value_as_literal(self.func, self.store, self.module, arg) {
+                        write!(f, "{lit}")?;
+                    } else {
+                        write!(
+                            f,
+                            "{} %{}",
+                            fmt_llvm_type(self.store, dfg.value_type(arg).ok_or(fmt::Error)?),
+                            self.names.value(arg)
+                        )?;
+                    }
+                }
+                write!(f, ") to ")?;
+                if v.fallthrough {
+                    write!(f, "label %{}", self.names.block(v.edges[0].target))?;
+                } else {
+                    write!(f, "unreachable")?;
+                }
+                write!(f, " [")?;
+                for (i, e) in v.edges.iter().skip(usize::from(v.fallthrough)).enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(
+                        f,
+                        "\"{}\", label %{}",
+                        fmt_quoted(self.store.lookup_str(e.name)),
+                        self.names.block(e.target)
+                    )?;
+                }
+                write!(f, "]")?;
+                fmt_term_meta(f, metadata, self.module)
+            }
             TermKind::Return => {
                 let values = dfg.term_return_values(block).unwrap_or(&[]);
                 write!(f, "    ret ")?;
@@ -1692,7 +1908,7 @@ fn fmt_call_attrs(
     Ok(())
 }
 
-fn fmt_param_attrs(pa: &crate::ir::function::ParamAttributes) -> String {
+fn fmt_param_attrs(pa: &crate::ir::function::ParamAttributes, store: &TypeStore) -> String {
     let mut out = String::new();
     for (on, name) in [
         (pa.signext, "signext"),
@@ -1703,6 +1919,8 @@ fn fmt_param_attrs(pa: &crate::ir::function::ParamAttributes) -> String {
         (pa.writeonly, "writeonly"),
         (pa.nonnull, "nonnull"),
         (pa.nocapture, "nocapture"),
+        (pa.inreg, "inreg"),
+        (pa.consecutive, "consecutive"),
     ] {
         if on {
             if !out.is_empty() {
@@ -1710,6 +1928,21 @@ fn fmt_param_attrs(pa: &crate::ir::function::ParamAttributes) -> String {
             }
             out.push_str(name);
         }
+    }
+    for attr in [
+        pa.byval
+            .map(|ty| format!("byval({})", fmt_llvm_type(store, ty))),
+        pa.sret
+            .map(|ty| format!("sret({})", fmt_llvm_type(store, ty))),
+        (pa.align != 0).then(|| format!("align {}", pa.align)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&attr);
     }
     for extra in &pa.extra {
         if !out.is_empty() {
@@ -1975,193 +2208,6 @@ fn fmt_agg_const(
     }
 }
 
-fn fmt_global_init(store: &TypeStore, ty: TypeId, init: &[u8]) -> String {
-    // 全零字节 → zeroinitializer（LLVM 标准；非标量聚合/数组/向量——
-    // 第二十九轮:去掉原 `init.len() > 8` 限制,8 字节内聚合(如 [8 x i8])
-    // 也被正确折叠;标量零走数字分支）
-    // 越界 `TypeId`（坏 IR）：按字节 dump 兜底，不 panic（诊断路径）
-    let Some(entry) = store.entry_opt(ty) else {
-        return format!("<bad-type:{}> {}", ty.index(), {
-            let hex: Vec<String> = init.iter().map(|b| format!("{b:02x}")).collect();
-            hex.join(" ")
-        });
-    };
-    if init.iter().all(|&b| b == 0)
-        && !matches!(entry, TypeEntry::Int { .. } | TypeEntry::Float { .. })
-    {
-        return "zeroinitializer".to_string();
-    }
-    match entry {
-        TypeEntry::Int { bits: 32 } if init.len() >= 4 => {
-            format!(
-                "{}",
-                i32::from_le_bytes([init[0], init[1], init[2], init[3]])
-            )
-        }
-        TypeEntry::Int { bits: 64 } if init.len() >= 8 => format!(
-            "{}",
-            i64::from_le_bytes(init[..8].try_into().unwrap_or([0; 8]))
-        ),
-        TypeEntry::Int { bits: 16 } if init.len() >= 2 => {
-            format!("{}", i16::from_le_bytes([init[0], init[1]]))
-        }
-        TypeEntry::Int { bits: 8 } => format!("{}", init[0] as i8),
-        TypeEntry::Float { fmt: FloatFmt::F32 } if init.len() >= 4 => {
-            let bits = u32::from_le_bytes([init[0], init[1], init[2], init[3]]);
-            let f = f32::from_bits(bits);
-            // NaN/Inf 输出 hex 位模式（LLVM 关键字 qnan/snan/inf 无法还原
-            // payload——第二十九轮:原 `format!("{f}")` 输出 "NaN"/"inf"
-            // 无对应 token,reparse 拒绝）
-            if f.is_nan() || f.is_infinite() {
-                format!("0x{bits:08x}")
-            } else if f.fract() == 0.0 && f.abs() < 1e15 {
-                format!("{f:.1}")
-            } else if f.fract() == 0.0 {
-                // 大整数浮点：十进制展开在解析端按整数字面量读会溢出（实测 f32/f64::MAX
-                // 往返变成位模式全 1）⇒ 直接给 hex 位模式，解析端按位模式还原（精确）
-                format!("0x{bits:08x}")
-            } else {
-                format!("{f}")
-            }
-        }
-        TypeEntry::Float { fmt: FloatFmt::F64 } if init.len() >= 8 => {
-            let bits = u64::from_le_bytes(init[..8].try_into().unwrap_or([0; 8]));
-            let f = f64::from_bits(bits);
-            if f.is_nan() || f.is_infinite() {
-                format!("0x{bits:016x}")
-            } else if f.fract() == 0.0 && f.abs() < 1e15 {
-                format!("{f:.1}")
-            } else if f.fract() == 0.0 {
-                // 同 f32：大整数浮点走 hex 位模式（十进制展开无法被精确回读）
-                format!("0x{bits:016x}")
-            } else {
-                format!("{f}")
-            }
-        }
-        // half/bfloat：LLVM 的位模式写法 `0xH....` / `0xR....`（此前落下面那条通用
-        // hex 臂，打 4 字节且无前缀 ⇒ 回读按整数截断，值静默丢失：实测 float-literals.ll）
-        TypeEntry::Float { fmt: FloatFmt::F16 } if init.len() >= 2 => {
-            format!("0xH{:04x}", u16::from_le_bytes([init[0], init[1]]))
-        }
-        TypeEntry::Float {
-            fmt: FloatFmt::BF16,
-        } if init.len() >= 2 => format!("0xR{:04x}", u16::from_le_bytes([init[0], init[1]])),
-        // 其他位宽浮点（fp128/x86_fp80/ppc_fp128/自定义三段）：hex 位模式（第二十九轮:
-        // 原落兜底 `0x{bytes}` 无类型标注,reparse 歧义）
-        TypeEntry::Float { .. } if init.len() >= 2 => {
-            format!(
-                "0x{}",
-                init[..init.len().min(8)]
-                    .iter()
-                    .rev()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            )
-        }
-        // 向量：逐 lane 解码（`<2 x i32> <i32 9, i32 9>`）——此前没有 Vector 臂，
-        // 落末尾 hex 兜底（可读性差，且 splat 常量看不出结构）
-        TypeEntry::Vector { elem, len }
-            if init.len() as u64
-                >= (*len as u64) * (size_bytes_or_zero(store, *elem).max(1) as u64) =>
-        {
-            let lane = size_bytes_or_zero(store, *elem).max(1) as usize;
-            let lanes: Vec<String> = (0..*len as usize)
-                .map(|i| {
-                    let chunk = &init[i * lane..(i + 1) * lane];
-                    fmt_global_init(store, *elem, chunk)
-                })
-                .collect();
-            format!("<{}>", lanes.join(", "))
-        }
-        // [N x i8] → LLVM 字符串常量 c"..."（可打印字符 + 转义；其余 hex）
-        TypeEntry::Array { elem, len }
-            if matches!(store.entry_opt(*elem), Some(TypeEntry::Int { bits: 8 }))
-                && init.len() as u64 >= *len =>
-        {
-            let bytes = &init[..*len as usize];
-            let mut out = String::from("c\"");
-            for &b in bytes {
-                match b {
-                    b'\\' => out.push_str("\\\\"),
-                    b'"' => out.push_str("\\\""),
-                    b'\n' => out.push_str("\\0A"),
-                    b'\r' => out.push_str("\\0D"),
-                    0x20..=0x7e => out.push(b as char),
-                    _ => out.push_str(&format!("\\{b:02X}")),
-                }
-            }
-            out.push('"');
-            out
-        }
-        // 数组/结构体聚合：逐元素反解（struct 跳过 padding 字节）
-        TypeEntry::Array { elem, len } if init.len() as u64 >= *len => {
-            let elem_size = size_bytes_or_zero(store, *elem) as usize;
-            if elem_size == 0 {
-                return format!(
-                    "0x{}",
-                    init.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                );
-            }
-            let mut out = String::from("[");
-            for i in 0..*len as usize {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                let chunk = &init[i * elem_size..(i + 1) * elem_size];
-                out.push_str(&format!(
-                    "{} {}",
-                    fmt_llvm_type(store, *elem),
-                    fmt_global_init(store, *elem, chunk)
-                ));
-            }
-            out.push(']');
-            out
-        }
-        TypeEntry::Struct {
-            fields, is_packed, ..
-        } => {
-            let mut out = String::from("{");
-            let mut offset = 0usize;
-            for (i, f) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                if !*is_packed && i > 0 {
-                    let align = alignment_or_one(store, f.ty) as usize;
-                    offset = offset.div_ceil(align) * align;
-                }
-                let size = size_bytes_or_zero(store, f.ty) as usize;
-                let chunk = init
-                    .get(offset..(offset + size).min(init.len()))
-                    .unwrap_or(&[]);
-                out.push_str(&format!(
-                    "{} {}",
-                    fmt_llvm_type(store, f.ty),
-                    fmt_global_init(store, f.ty, chunk)
-                ));
-                offset += size;
-            }
-            out.push('}');
-            out
-        }
-        // 非 8/16/32/64 位宽整数（i1/i5/i24…）：按低 ceil(bits/8) 字节 LE 解码后十进制输出
-        // （LLVM 风格 i5 7）。此前落末尾兜底把 LE 字节当十六进制原样打印 ⇒ i5 7
-        // 打成 0x07000000，reparse 后又变 0x00000007，往返不幂等（实测漂移）。
-        TypeEntry::Int { bits } => {
-            let nbytes = (*bits as usize).div_ceil(8).clamp(1, init.len().max(1));
-            let mut v: u128 = 0;
-            for (k, &b) in init.iter().take(nbytes).enumerate() {
-                v |= (b as u128) << (k * 8);
-            }
-            format!("{v}")
-        }
-        _ => format!(
-            "0x{}",
-            init.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        ),
-    }
-}
-
 /// 收集所有**被引用**的 metadata 节点 id：节点内部引用（含 `Field` 嵌套）、
 /// 命名节点内容、以及函数/全局/别名/指令上的挂载（`AttachedMetadata.node`）。
 ///
@@ -2238,20 +2284,14 @@ fn fmt_vconst_lane(
     let i32v = |b: &[u8]| i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     let i64v = |b: &[u8]| i64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
     match store.entry_opt(elem) {
+        Some(TypeEntry::Pointer { .. }) => dashu::Natural::from_le_bytes(&le).to_string(),
         Some(TypeEntry::Int { bits: 8 }) => format!("{}", i8::from_le_bytes([le[0]])),
         Some(TypeEntry::Int { bits: 16 }) if le.len() >= 2 => format!("{}", i16v(&le)),
         Some(TypeEntry::Int { bits: 32 }) if le.len() >= 4 => format!("{}", i32v(&le)),
         Some(TypeEntry::Int { bits: 64 }) if le.len() >= 8 => format!("{}", i64v(&le)),
         // 任意位宽整数 lane（i1/i7/i13...——mask 常量 `<4 x i1>` 等;
         // 第二十九轮:原兜底 "0" 丢失 true lane 位模式,roundtrip 不等）
-        Some(TypeEntry::Int { bits }) => {
-            let nbytes = (*bits as usize).div_ceil(8);
-            let mut v: u128 = 0;
-            for (k, &byte) in le.iter().enumerate().take(nbytes.min(le.len())) {
-                v |= (byte as u128) << (k * 8);
-            }
-            format!("{v}")
-        }
+        Some(TypeEntry::Int { .. }) => dashu::Natural::from_le_bytes(&le).to_string(),
         Some(TypeEntry::Float { fmt: FloatFmt::F32 }) if le.len() >= 4 => {
             let f = f32::from_le_bytes([le[0], le[1], le[2], le[3]]);
             if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
@@ -2348,16 +2388,7 @@ fn size_bytes_or_zero(store: &TypeStore, ty: TypeId) -> u32 {
     }
 }
 
-/// 类型的对齐；越界 `TypeId` ⇒ 1（语义见 [`size_bytes_or_zero`]）。
-fn alignment_or_one(store: &TypeStore, ty: TypeId) -> u32 {
-    if store.contains_type(ty) {
-        store.alignment(ty)
-    } else {
-        1
-    }
-}
-
-fn fmt_llvm_type(store: &TypeStore, ty: TypeId) -> String {
+pub(crate) fn fmt_llvm_type(store: &TypeStore, ty: TypeId) -> String {
     // 越界 `TypeId` 打印占位符（display 是诊断路径：打印坏 IR 时不许 panic）
     let Some(entry) = store.entry_opt(ty) else {
         return format!("<bad-type:{}>", ty.index());

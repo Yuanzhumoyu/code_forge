@@ -20,9 +20,8 @@ docs/
 │   ├── jit-memory.md          # JIT 可执行内存：W^X / dual mapping / guard / 64KiB 块+64B 子页 / query/shrink/reset
 │   ├── constants.md           # 常量层（v28：BitValue 比特值 / ConstId 四元枚举 / ConstantPool 四通道 / AsConst）
 │   └── imm_str.md             # ImmStr 类型设计（forge-ir 代码注释引用）
-├── plans/                 # 进行中专项方案（当前为空）
-│   └── —（无）              # v28/v29 已收口，见 archive/forge-v28-generality-plan.md、
-│                            # archive/forge-v29-plugin-hardening.md
+├── plans/                 # 进行中专项方案，完整清单见 docs/README.md
+│   └── project-audit-redesign-2026-11.md # 原 A01–A14／M1–M5 条件、当前证据与剩余验收
 ├── forge-ir/              # forge-ir 工作流 [active]
 │   ├── README.md              # 组说明（历轮计划已归档、如何继续）
 │   └── backlog.md             # 未关闭待办速览（出处指向 archive/forge-ir/）
@@ -40,6 +39,7 @@ docs/
 │                              #   JIT 矩阵/汇编三档/生成物落盘/谱内向量/工具链 lint 档/…）
 └── archive/               # 历史归档（⚠️ 内容以其记录时点为准）
     ├── README.md              # 归档图例与清单
+    ├── project-audit-redesign-2026-11-history.md # 审计逐轮历史；原目标仍在 plans/ 进行
     ├── roadmap-status.md / isa-dsl-v12-roadmap.md / asm-dec-generic-design-v2.md
     ├── isa-dsl-v12-v17.md     # ISA-DSL v12–v17 语法史 + v18 删除/改名总表
     ├── ymm-abi-plan.md        # YMM ABI 方案（2026-09-10 核查完成 → 归档）

@@ -81,7 +81,7 @@ fn core_sources_do_not_reference_the_text_layer() {
     assert!(
         hits.is_empty(),
         "核心文件引用了文本层——关闭 `features=[\"text\"]` 就编不过（核心只许经不透明文本载荷\
-         与文本层交互，例如 `GlobalVariable::init_expr_text`）:\n{}",
+         与文本层交互，例如 `GlobalVariable::init_expression`）:\n{}",
         hits.join("\n")
     );
 }

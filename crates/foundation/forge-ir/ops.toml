@@ -23,7 +23,7 @@
 #   llvm_alias  额外的可解析名（字符串数组；旧名/宽松名，如 callbr/ptrtoaddr）
 #   type_rule   **verifier 的逐指令类型规则族**（必填）：
 #               none / binop_same / binop_ptr_off / same3 / cmp_int / cmp_float / select /
-#               convert / cmpxchg_pair / load / store / call / call_indirect
+#               int_unary / byte_reverse / int_shift / convert / cmpxchg_pair / load / store / call / call_indirect
 #               规则本体在 `verify.rs`（形状类规则在 `type_rules.rs`，verifier 与
 #               builder 共用一份实现）；族名写错 → 构建期报错，新增族名 →
 #               `verify.rs` 的穷举 match 编译失败（双向 fail-closed）。
@@ -83,9 +83,8 @@ mnemonic = "udiv"
 type_rule = "binop_same"
 llvm = "udiv"
 category = "int-arith"
-doc = "无符号除法：a 除以 b 向下取整，结果同宽，除数为 0 是 UB。"
+doc = "无符号除法：a 除以 b 向下取整，结果同宽；除数为 0 时返回全 1 位图。"
 operands = 2
-may_ub = true
 
 [[op]]
 name = "Sdiv"
@@ -93,9 +92,8 @@ mnemonic = "sdiv"
 type_rule = "binop_same"
 llvm = "sdiv"
 category = "int-arith"
-doc = "有符号除法：a 除以 b 向零取整，除数为 0 或 INT_MIN 除以 -1 是 UB。"
+doc = "有符号除法：a 除以 b 向零取整；除数为 0 返回 -1，INT_MIN 除以 -1 环绕为 INT_MIN。"
 operands = 2
-may_ub = true
 
 [[op]]
 name = "Urem"
@@ -103,9 +101,8 @@ mnemonic = "urem"
 type_rule = "binop_same"
 llvm = "urem"
 category = "int-arith"
-doc = "无符号取余：a 对 b 取余，结果同宽，除数为 0 是 UB。"
+doc = "无符号取余：a 对 b 取余，结果同宽；除数为 0 时返回被除数。"
 operands = 2
-may_ub = true
 
 [[op]]
 name = "Srem"
@@ -113,9 +110,8 @@ mnemonic = "srem"
 type_rule = "binop_same"
 llvm = "srem"
 category = "int-arith"
-doc = "有符号取余：结果符号跟随被除数（LLVM srem 语义），除数为 0 是 UB。"
+doc = "有符号取余：结果符号跟随被除数；除数为 0 返回被除数，INT_MIN 对 -1 取余为 0。"
 operands = 2
-may_ub = true
 
 [[op]]
 name = "Fadd"
@@ -228,34 +224,34 @@ operands = 1
 [[op]]
 name = "Ishl"
 mnemonic = "shl"
-type_rule = "binop_same"
+type_rule = "int_shift"
 llvm = "shl"
 category = "bitwise"
-doc = "逻辑左移：低位补 0，结果同宽；移位数大于等于位宽时结果未定义，纯运算无副作用。"
+doc = "逻辑左移：整数值低位补 0，结果与值同型；移位量是独立位宽的无符号整数，量大于等于值位宽时结果为 0。"
 operands = 2
 
 [[op]]
 name = "Ushr"
 mnemonic = "ushr"
-type_rule = "binop_same"
+type_rule = "int_shift"
 llvm = "lshr"
 category = "bitwise"
-doc = "逻辑右移：高位补 0 的无符号移位，结果同宽；移位数越界时结果未定义。"
+doc = "逻辑右移：整数值高位补 0，结果与值同型；移位量是独立位宽的无符号整数，量大于等于值位宽时结果为 0。"
 operands = 2
 
 [[op]]
 name = "Sshr"
 mnemonic = "sshr"
-type_rule = "binop_same"
+type_rule = "int_shift"
 llvm = "ashr"
 category = "bitwise"
-doc = "算术右移：高位补符号位，结果同宽；移位数越界时结果未定义。"
+doc = "算术右移：整数值按有效最高位补符号，结果与值同型；移位量是独立位宽的无符号整数，量大于等于值位宽时全填符号位。"
 operands = 2
 
 [[op]]
 name = "Clz"
 mnemonic = "clz"
-type_rule = "none"
+type_rule = "int_unary"
 llvm = "clz"
 category = "bit-ops"
 doc = "前导零计数：返回最高有效位之前 0 的个数，输入 0 得到位宽，结果同宽。"
@@ -264,7 +260,7 @@ operands = 1
 [[op]]
 name = "Ctz"
 mnemonic = "ctz"
-type_rule = "none"
+type_rule = "int_unary"
 llvm = "ctz"
 category = "bit-ops"
 doc = "尾随零计数：返回最低有效位之后 0 的个数，输入 0 得到位宽，结果同宽。"
@@ -273,7 +269,7 @@ operands = 1
 [[op]]
 name = "Popcnt"
 mnemonic = "popcnt"
-type_rule = "none"
+type_rule = "int_unary"
 llvm = "ctpop"
 category = "bit-ops"
 doc = "置位计数：返回位模式里 1 的个数，结果与操作数同宽，纯运算无副作用。"
@@ -282,7 +278,7 @@ operands = 1
 [[op]]
 name = "Bitreverse"
 mnemonic = "bitreverse"
-type_rule = "none"
+type_rule = "int_unary"
 llvm = "bitreverse"
 category = "bit-ops"
 doc = "位反转：整个位模式按位序颠倒，结果与操作数同宽，纯运算无副作用。"
@@ -291,7 +287,7 @@ operands = 1
 [[op]]
 name = "Rotl"
 mnemonic = "rotl"
-type_rule = "binop_same"
+type_rule = "int_shift"
 llvm = "rotl"
 category = "bit-ops"
 doc = "循环左移：移出的高位绕回低位，位数按位宽取模，纯运算无副作用。"
@@ -300,7 +296,7 @@ operands = 2
 [[op]]
 name = "Rotr"
 mnemonic = "rotr"
-type_rule = "binop_same"
+type_rule = "int_shift"
 llvm = "rotr"
 category = "bit-ops"
 doc = "循环右移：移出的低位绕回高位，位数按位宽取模，纯运算无副作用。"
@@ -394,10 +390,10 @@ may_ub = true
 [[op]]
 name = "Bswap"
 mnemonic = "bswap"
-type_rule = "none"
+type_rule = "byte_reverse"
 llvm = "bswap"
 category = "int-ext"
-doc = "字节序反转：按操作数位宽逐字节颠倒，例如 0xAABBCCDD 变成 0xDDCCBBAA。"
+doc = "字节序反转：输入/结果为同类型整数，位宽必须为 8 的倍数；逐字节颠倒，i8 为恒等。"
 operands = 1
 
 [[op]]
@@ -442,7 +438,7 @@ mnemonic = "ffloor"
 type_rule = "none"
 llvm = "floor"
 category = "float-ext"
-doc = "向下取整：得到不大于输入的最大整数值，保持浮点类型不变。"
+doc = "向下取整：得到不大于输入的最大整数值，保持浮点类型及零的符号，无穷不变，NaN 仍为 NaN。"
 operands = 1
 
 [[op]]
@@ -451,7 +447,7 @@ mnemonic = "fceil"
 type_rule = "none"
 llvm = "ceil"
 category = "float-ext"
-doc = "向上取整：得到不小于输入的最小整数值，保持浮点类型不变。"
+doc = "向上取整：得到不小于输入的最小整数值，保持浮点类型；零结果保留输入符号，无穷不变，NaN 仍为 NaN。"
 operands = 1
 
 [[op]]
@@ -461,16 +457,16 @@ type_rule = "none"
 llvm = "ftrunc"
 llvm_parse = false
 category = "float-ext"
-doc = "向零取整：丢弃小数部分并保持浮点类型不变，不改变数值类型。"
+doc = "向零取整：丢弃小数部分并保持浮点类型；零结果保留输入符号，无穷不变，NaN 仍为 NaN。"
 operands = 1
 
 [[op]]
 name = "Fround"
 mnemonic = "fround"
 type_rule = "none"
-llvm = "round"
+llvm = "roundeven"
 category = "float-ext"
-doc = "就近取整：平局按当前舍入模式处理，缺省为 round-to-nearest-even。"
+doc = "就近取整：固定 round-to-nearest-even，中点取偶数，不读取环境舍入模式；保持输入符号的零，无穷不变，NaN 仍为 NaN。"
 operands = 1
 
 [[op]]
@@ -749,7 +745,7 @@ convert = { src = "ptr", dst = "int", width = "any" }
 llvm = "ptrtoint"
 llvm_alias = ["ptrtoaddr"]
 category = "convert"
-doc = "指针到整数：取地址的位模式，数值不变，结果宽度由目标整数类型决定。"
+doc = "指针到整数：取地址位模式，按目标整数位宽保留低位；目标较宽时零扩展。指针宽度来自其地址空间布局。"
 operands = 1
 
 [[op]]
@@ -759,7 +755,7 @@ type_rule = "convert"
 convert = { src = "int", dst = "ptr", width = "any" }
 llvm = "inttoptr"
 category = "convert"
-doc = "整数到指针：与 Ptrtoint 互为逆，位模式不变，指针宽度由目标决定。"
+doc = "整数到指针：按目标地址空间指针位宽保留低位，源较窄时零扩展；不按整数符号扩展，也不解引用地址。"
 operands = 1
 
 [[op]]
@@ -777,7 +773,6 @@ name = "Call"
 mnemonic = "call"
 type_rule = "call"
 llvm = "call"
-llvm_alias = ["callbr"]
 category = "call"
 doc = "直接调用：立即数通道给被调函数，操作数是实参；有副作用、不可被 DCE 删除；约定与返回落在被调签名上。"
 operands = "variadic"
@@ -813,6 +808,16 @@ doc = "取全局符号地址：立即数给全局项，结果是该符号的地�
 operands = 0
 
 [[op]]
+name = "TlsAddr"
+mnemonic = "tls_addr"
+type_rule = "none"
+llvm = "tls_addr"
+category = "address"
+doc = "取当前线程的全局 TLS 地址：立即数显式保留全局符号与访问模型，结果为目标指针。动态解析可能调用运行时，在目标展开前保留副作用边界。"
+operands = 0
+side_effect = true
+
+[[op]]
 name = "InlineAsm"
 mnemonic = "inline_asm"
 type_rule = "none"
@@ -829,7 +834,7 @@ mnemonic = "alloca"
 type_rule = "none"
 llvm = "alloca"
 category = "alloca"
-doc = "栈上分配：立即数给元素类型与个数，结果是对象地址（帧槽），函数入口生效。"
+doc = "静态栈分配：立即数依次为元素类型、数量、对齐（0 为自然对齐）、地址空间。结果是满足对齐要求的对象地址，函数入口生效。"
 operands = 0
 
 [[op]]
@@ -907,8 +912,8 @@ type_rule = "none"
 llvm = "extractelement"
 llvm_alias = ["vextractelement"]
 category = "vector"
-doc = "抽取单个 lane：立即数给 lane 下标，结果是元素类型的标量，无副作用。"
-operands = 1
+doc = "抽取单个 lane：第二个操作数给整数下标，结果是元素类型的标量，无副作用。"
+operands = 2
 
 [[op]]
 name = "Vinsert"
@@ -916,8 +921,8 @@ mnemonic = "vinsert"
 type_rule = "none"
 llvm = "insertelement"
 category = "vector"
-doc = "插入单个 lane：立即数给 lane 下标，结果由原向量与该标量合成，无副作用。"
-operands = 2
+doc = "插入单个 lane：第三个操作数给整数下标，结果由原向量与该标量合成，无副作用。"
+operands = 3
 
 [[op]]
 name = "Vbitcast"
@@ -945,8 +950,8 @@ mnemonic = "shufflevector"
 type_rule = "none"
 llvm = "shufflevector"
 category = "vector"
-doc = "lane 重排：立即数给 lane 下标掩码，结果长度等于掩码长度，无副作用。"
-operands = "variadic"
+doc = "固定向量两源重排：输入同型，索引选择两源拼接空间，Int(-1) 表示 poison lane；结果元素类型不变，长度等于非空掩码长度。"
+operands = 2
 
 [[op]]
 name = "Vsplit"
@@ -1001,7 +1006,8 @@ operands = 1
 [[op]]
 name = "AddrSpaceCast"
 mnemonic = "addrspacecast"
-type_rule = "none"
+type_rule = "convert"
+convert = { src = "ptr", dst = "ptr", width = "any" }
 llvm = "addrspacecast"
 category = "pointer"
 doc = "地址空间转换：源与目标位宽可以不同（例如 64 位用户地址到 32 位设备地址），具体由目标定义。"
@@ -1032,7 +1038,7 @@ mnemonic = "atomicrmw"
 type_rule = "none"
 llvm = "atomicrmw"
 category = "atomic"
-doc = "原子读改写：立即数给操作码（交换、加减、位运算等），内存序走 MemFlags；有副作用。"
+doc = "原子读改写：立即数依次为操作码、内存序、同步范围和字节对齐；返回旧值。具有写内存及同步副作用，结果未使用也不能 DCE。"
 operands = 2
 side_effect = true
 
@@ -1042,7 +1048,7 @@ mnemonic = "cmpxchg"
 type_rule = "cmpxchg_pair"
 llvm = "cmpxchg"
 category = "atomic"
-doc = "原子比较交换：返回旧值与 i1 成功标志两个结果，有副作用，内存序走 MemFlags。"
+doc = "原子比较交换：返回旧值；立即数为成功序、失败序、weak、同步范围和字节对齐。机器实现使用强 CAS，成功可由旧值与期望值相等推导。具有条件写入及同步副作用，不能因结果未使用而 DCE。"
 operands = 3
 side_effect = true
 
@@ -1052,7 +1058,7 @@ mnemonic = "fence"
 type_rule = "none"
 llvm = "fence"
 category = "atomic"
-doc = "内存屏障：立即数给内存序，有副作用，编译期访存不可跨过它重排。"
+doc = "内存屏障：立即数给内存序与同步范围；有副作用，访存不可跨过它重排。"
 operands = 0
 results = 0
 side_effect = true
@@ -1219,3 +1225,80 @@ category = "other"
 doc = "初始化 va_list：把可变参数区地址与偏移写进给定槽，并建立变参元信息。"
 operands = 0
 results = 1
+
+# 原子访问不能借普通 Load/Store 加提示表示：即使 relaxed 也不能撕裂或被 CSE。
+[[op]]
+name = "AtomicLoad"
+mnemonic = "atomic_load"
+type_rule = "load"
+llvm = "load"
+llvm_parse = false
+category = "atomic"
+doc = "原子读取：地址操作数；立即数为内存序、同步范围和字节对齐，结果宽度独立于目标指针宽度。本 IR 将原子观察及同步建模为副作用，禁止普通 DCE/CSE 消除或合并。"
+operands = 1
+side_effect = true
+
+[[op]]
+name = "AtomicStore"
+mnemonic = "atomic_store"
+type_rule = "store"
+llvm = "store"
+llvm_parse = false
+category = "atomic"
+doc = "原子写入：值与地址操作数；立即数为内存序、同步范围和字节对齐，不允许拆成普通访存。具有写内存及同步副作用，禁止普通 DCE/DSE 删除。"
+operands = 2
+results = 0
+side_effect = true
+
+[[op]]
+name = "OutgoingArgAddr"
+mnemonic = "outgoing_arg_addr"
+type_rule = "none"
+llvm = "outgoing_arg_addr"
+llvm_parse = false
+category = "address"
+doc = "取调用点传出参数区的起始地址：唯一 Uint 立即数为需要预留的字节数，结果是目标 PTR。区域在后续调用时可被覆盖，不是跨调用存活的私有对象；偏移由普通指针运算表达。"
+operands = 0
+
+[[op]]
+name = "AsmBr"
+mnemonic = "asm_br"
+type_rule = "none"
+llvm = "asm_br"
+category = "terminator"
+doc = "带显式出口的内联汇编：有副作用，不可删除。输入与各出边参数存 operands；约束、文本、输入数、fallthrough 标记及命名 Block 出边存 immediates。输出由各专用出口开头的 AsmResult 定义，不在分支前定义 SSA 值。"
+operands = "variadic"
+results = 0
+side_effect = true
+
+[[op]]
+name = "AsmResult"
+mnemonic = "asm_result"
+type_rule = "none"
+llvm = "asm_result"
+llvm_parse = false
+category = "other"
+doc = "捕获 AsmBr 的输出寄存器：唯一 Uint immediate 为输出序号，单个 SSA 结果。必须按序位于专用出口块的开头；该块只能有一条 AsmBr 入边且没有块参数。捕获属于该汇编不可分割的副作用阶段，不允许移动、合并或消除。"
+operands = 0
+results = 1
+side_effect = true
+
+[[op]]
+name = "FptosiSat"
+mnemonic = "fptosi_sat"
+type_rule = "convert"
+convert = { src = "float", dst = "int", width = "any" }
+llvm = "fptosi_sat"
+category = "convert"
+doc = "浮点到有符号整数：向零截断，越界饱和到目标最小／最大值，NaN 返回零；不产生 poison 或副作用。"
+operands = 1
+
+[[op]]
+name = "FptouiSat"
+mnemonic = "fptoui_sat"
+type_rule = "convert"
+convert = { src = "float", dst = "int", width = "any" }
+llvm = "fptoui_sat"
+category = "convert"
+doc = "浮点到无符号整数：向零截断，负数返回零，正向越界饱和到目标最大值，NaN 返回零；不产生 poison 或副作用。"
+operands = 1

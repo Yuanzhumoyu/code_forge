@@ -32,9 +32,7 @@ fn repo_root() -> PathBuf {
 /// 实测：`checked_in_schema_file_is_up_to_date` 与 `docs_key_table_matches_schema`
 /// 只在 Test (Windows) 失败，Linux/macOS 通过）。
 fn read_lf(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.replace("\r\n", "\n"))
+    Some(forge_test_model::filesystem::read_text(path).replace("\r\n", "\n"))
 }
 
 /// 模型的内部字段（`#[serde(skip)]`，**故意**不入 schema）。
@@ -48,7 +46,7 @@ const INTERNAL_FIELDS: &[(&str, &str, &str)] = &[
     (
         "Instruction",
         "bind",
-        "v22：同上；由 asm 里的 `{@字段:槽}` 回填（变长 ISA 方向相反）",
+        "v22：同上；由 asm 里的 `{名字:槽@字段}` 回填（变长 ISA 方向相反）",
     ),
     (
         "IsaModel",
@@ -187,6 +185,7 @@ const FLATTEN_FIELDS: &[(&str, &str, &str)] = &[
     ("Form", "keys", "EncKeys"),
     ("Instruction", "enc", "EncKeys"),
     ("TemplateRow", "fields", ""),
+    ("FamilyDecl", "shared", "Instruction"),
 ];
 
 /// 文档里键速查表的起止标记。
@@ -296,19 +295,38 @@ fn schema_matches_model_structs() {
             }
             model_keys.insert(name.as_str());
         }
+        // 递归展开共享属性：族复用 Instruction，Instruction 再复用 EncKeys。
+        fn collect_flatten<'a>(
+            name: &str,
+            model: &'a [(String, Vec<(String, bool)>)],
+            keys: &mut BTreeSet<&'a str>,
+        ) {
+            let (_, fields) = model
+                .iter()
+                .find(|(n, _)| n == name)
+                .expect("被展开的模型存在");
+            for (field, skip) in fields {
+                if *skip {
+                    continue;
+                }
+                if let Some((_, _, target)) = FLATTEN_FIELDS
+                    .iter()
+                    .find(|(st, f, _)| *st == name && *f == field)
+                {
+                    if !target.is_empty() {
+                        collect_flatten(target, model, keys);
+                    }
+                } else {
+                    keys.insert(field);
+                }
+            }
+        }
         // flatten 到具体结构体的：把该结构体的键并入模型键集（TOML 里同级）。
         for (st, _, target) in FLATTEN_FIELDS {
             if *st != s.model || target.is_empty() {
                 continue;
             }
-            let Some((_, tf)) = model.iter().find(|(n, _)| n == target) else {
-                panic!("FLATTEN_FIELDS 指向不存在的结构体 {target}");
-            };
-            for (n, skip) in tf {
-                if !*skip {
-                    model_keys.insert(n.as_str());
-                }
-            }
+            collect_flatten(target, &model, &mut model_keys);
         }
         assert_eq!(
             schema_keys,
@@ -557,9 +575,7 @@ fn shipped_specs_only_use_schema_keys() {
         let text = read_lf(spec).expect("读谱");
         for inc in include_targets(&text) {
             let p = spec.parent().expect("父目录").join(inc);
-            let Ok(t) = std::fs::read_to_string(&p) else {
-                continue;
-            };
+            let t = forge_test_model::filesystem::read_text(&p);
             let table: toml::Table = toml::from_str(&t.replace("\r\n", "\n")).expect("片段 TOML");
             check_keys(&table, &[], &mut bad);
         }
@@ -576,9 +592,7 @@ fn shipped_specs_only_use_schema_keys() {
 
 /// 谱里的 `include = [...]` 目标（相对该文件）。
 fn include_targets(text: &str) -> Vec<String> {
-    let Ok(t) = toml::from_str::<toml::Table>(text) else {
-        return Vec::new();
-    };
+    let t = toml::from_str::<toml::Table>(text).expect("include 的源码必须是合法 TOML");
     t.get("include")
         .and_then(|v| v.as_array())
         .map(|a| {
@@ -658,6 +672,7 @@ fn inline_table_keys(key: &str) -> Option<&'static [&'static str]> {
     match key {
         "modrm" | "modrm_fixed" => Some(&["reg", "rm"]),
         "vex" | "evex" => Some(&["map", "pp", "w", "l", "b", "z", "disp_scale"]),
+        "label_sequence" => Some(&["insts", "labels"]),
         _ => None,
     }
 }

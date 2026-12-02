@@ -126,8 +126,13 @@ pub(crate) fn pins_path() -> std::path::PathBuf {
 }
 
 fn read_pins() -> std::collections::BTreeMap<String, String> {
-    let Ok(s) = std::fs::read_to_string(pins_path()) else {
-        return Default::default();
+    // 普通验收读取随测试程序构建的权威快照；显式刷新才访问本地文件。
+    let local;
+    let s = if std::env::var_os("FORGE_PIN_WRITE").is_some() {
+        local = std::fs::read_to_string(pins_path()).expect("读取待刷新快照");
+        local.as_str()
+    } else {
+        include_str!("../../../tools/forge-tests/asm/ratchet/pins.txt")
     };
     s.lines()
         .filter(|l| !l.trim_start().starts_with('#') && l.contains('='))

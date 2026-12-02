@@ -235,6 +235,87 @@ int = ["RAX"]
     assert!(msg.contains("sret"), "{msg}");
 }
 
+#[test]
+fn invalid_explicit_sret_declarations_are_rejected() {
+    use forge_abi::DeclAttrs;
+    let registry = forge_abi::builtin::registry().unwrap();
+    let sret = DeclAttrs {
+        sret: true,
+        ..Default::default()
+    };
+    let cases = [
+        (
+            Signature::new(vec![("out".into(), ptr_())], Some(i64_())).with_attrs(vec![sret]),
+            "必须为 void",
+        ),
+        (
+            Signature::new(vec![("out".into(), i64_())], None).with_attrs(vec![sret]),
+            "指针参数",
+        ),
+        (
+            Signature::new(vec![("a".into(), ptr_()), ("b".into(), ptr_())], None)
+                .with_attrs(vec![sret, sret]),
+            "只能声明一个",
+        ),
+        (
+            Signature::new(vec![], None).with_attrs(vec![sret]),
+            "指针参数",
+        ),
+        (
+            Signature::new(vec![("out".into(), ptr_())], None).with_attrs(vec![DeclAttrs {
+                byval: true,
+                ..sret
+            }]),
+            "不能同时声明",
+        ),
+        (
+            Signature::new(
+                vec![("out".into(), ptr_())],
+                Some(forge_abi::TyView::agg(8, vec![i64_(); 3])),
+            )
+            .with_attrs(vec![sret]),
+            "不能同时声明",
+        ),
+    ];
+    for (signature, message) in cases {
+        let error = registry.plan(&x86_64(), "win64", &signature).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}
+
+/// 回送目标由规则选择；缺槽、固定寄存器和尾声保存槽会破坏指针契约。
+#[test]
+fn invalid_sret_echo_slots_are_rejected() {
+    for (pool, slot, message) in [
+        ("ret_int", 99, "没有第"),
+        ("cs_gpr", 0, "callee-saved"),
+        ("echo_pinned", 0, "可写"),
+    ] {
+        let mut registry = forge_abi::builtin::registry().unwrap();
+        let mut rules = registry.rules("win64").unwrap().clone();
+        rules.name = "bad_echo".into();
+        rules.aliases.clear();
+        rules.hidden.sret[0].echo = Some(forge_abi::PoolSlot {
+            pool: pool.into(),
+            slot,
+        });
+        registry.insert_rules(rules).unwrap();
+        let mut binding = registry.binding("x86_64", "win64").unwrap().clone();
+        binding.conv = "bad_echo".into();
+        binding.pools.insert(
+            "echo_pinned".into(),
+            vec![forge_abi::binding::RegSelector::Name("RSP".into())],
+        );
+        registry.insert_binding(binding).unwrap();
+        let signature = Signature::new(vec![], Some(forge_abi::TyView::agg(8, vec![i64_(); 3])));
+        let error = registry
+            .plan(&x86_64(), "bad_echo", &signature)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(message), "{pool}: {error}");
+    }
+}
+
 /// 变参签名但约定没声明 `va_list` 形态 → 明确不支持（不是静默按普通调用处理）。
 #[test]
 fn variadic_without_a_va_list_shape_is_unsupported() {
@@ -261,42 +342,76 @@ int = ["RAX", "RCX"]
     assert!(err.to_string().contains("va_list"), "{err}");
 }
 
-/// 约定要求 push 保存（需要 `gpr_mov`），ISA 却没有这个能力 → 规划期就报，不是生成期炸。
+/// 规划记录保存义务，不能因缺少无关的整数搬运标签拒绝其他物理文件。
 #[test]
-fn capability_gap_is_reported_before_codegen() {
+fn save_obligations_do_not_require_an_integer_move_summary() {
     let mut reg = AbiRegistry::new();
     reg.insert_rules_toml(
         r#"
-name = "pushy"
+name = "saved"
 stack = { slot_bytes = 8, first_offset_slots = 1 }
 classify = [ { when = { kind = "scalar" }, do = { direct = { pool = "int" } } } ]
-callee_saved = { mechanism = "push", pools = ["cs_gpr"] }
+callee_saved = { pools = ["cs_gpr"] }
 "#,
     )
     .unwrap();
     reg.insert_binding_toml(
         r#"
 isa = "poc_isa"
-conv = "pushy"
+conv = "saved"
 [pools]
 int = ["R1"]
 cs_gpr = ["R10"]
 "#,
     )
     .unwrap();
-    let err = reg
-        .plan(&NoCaps, "pushy", &Signature::new(vec![], None))
-        .unwrap_err();
-    assert!(matches!(err, AbiError::CapabilityGap { .. }), "{err:?}");
-    let msg = err.to_string();
-    assert!(msg.contains("gpr_mov"), "{msg}");
-    assert!(msg.contains("pushy"), "{msg}");
+    for bits in [8, 16, 24, 32, 64, 128] {
+        let plan = reg
+            .plan(
+                &ResourceTarget(bits),
+                "saved",
+                &Signature::new(vec![], None),
+            )
+            .unwrap();
+        assert_eq!(plan.callee_saved.regs.len(), 1);
+        assert_eq!(
+            plan.callee_saved.regs[0].class,
+            forge_ir::RegClass::KReg(bits)
+        );
+    }
 }
 
-/// 目标能力全无（连 mov 都没有）。
-struct NoCaps;
+/// 旧机制标签不再被接受，避免配置看似有效却无法约束真实帧实现。
+#[test]
+fn obsolete_callee_save_mechanisms_are_rejected() {
+    for mechanism in ["none", "push", "store_to_frame"] {
+        let error = AbiRegistry::new()
+            .insert_rules_toml(&format!(
+                "name='obsolete'\ncallee_saved={{mechanism='{mechanism}'}}\n"
+            ))
+            .unwrap_err();
+        assert!(matches!(error, AbiError::Parse(_)), "{error:?}");
+        assert!(error.to_string().contains("mechanism"), "{error}");
+    }
+}
 
-impl forge_abi::AbiTarget for NoCaps {
+/// 无指令摘要的资源目录；实际保存实现属于帧能力的独立检查。
+struct ResourceTarget(u16);
+
+impl forge_abi::AbiTarget for ResourceTarget {
+    fn register_topology(&self) -> forge_ir::RegTopology {
+        forge_ir::RegTopology::new((0..11).map(|i| {
+            let region = forge_ir::RegRegion::new(i, 0, u32::from(self.0));
+            (
+                forge_ir::PReg::new(i, forge_ir::RegClass::KReg(self.0)),
+                forge_ir::RegStorage::new(region, region),
+            )
+        }))
+        .unwrap()
+    }
+    fn pointer_layout(&self) -> forge_abi::TyView {
+        forge_abi::TyView::ptr(8)
+    }
     fn isa_name(&self) -> &str {
         "poc_isa"
     }
@@ -306,9 +421,8 @@ impl forge_abi::AbiTarget for NoCaps {
     fn reg_name(&self, i: u32) -> Option<String> {
         Some(format!("R{i}"))
     }
-    /// 测试替身：单一整数类（8 字节），类内号 = 物理号。
     fn reg_class(&self, _i: u32) -> forge_ir::RegClass {
-        forge_ir::RegClass::GPR(8)
+        forge_ir::RegClass::KReg(self.0)
     }
     fn reg_slot(&self, i: u32) -> u32 {
         i
@@ -316,17 +430,11 @@ impl forge_abi::AbiTarget for NoCaps {
     fn reg_index(&self, n: &str) -> Option<u32> {
         n.strip_prefix('R')?.parse().ok()
     }
-    fn reg_width(&self, _i: u32) -> u8 {
-        8
-    }
     fn pinned(&self, _i: u32) -> bool {
         false
     }
     fn allocatable(&self) -> Vec<u32> {
         vec![1]
-    }
-    fn cap(&self, _cap: forge_abi::Capability) -> Option<u16> {
-        None
     }
 }
 
@@ -359,9 +467,9 @@ ret_int = ["RAX"]
     assert!(err.to_string().contains("2 个寄存器槽"), "{err}");
 }
 
-/// ≥3 槽的**返回**在本片明确拒绝（args 侧走 `RegGroup`，返回侧的搬运是 A6）。
+/// HFA 槽数不能套到更宽的整数寄存器上，使对象产生多余载体。
 #[test]
-fn three_slot_return_is_explicitly_unsupported() {
+fn excess_integer_carriers_are_explicitly_rejected() {
     let mut reg = AbiRegistry::new();
     reg.insert_rules_toml(
         r#"
@@ -385,12 +493,7 @@ ret_int = ["RAX", "RCX", "RDX", "RBX"]
         .plan(&x86_64(), "wide", &Signature::new(vec![], Some(hfa4())))
         .unwrap_err();
     assert!(matches!(err, AbiError::Unsupported { .. }), "{err:?}");
-    // 报错要给出**下一步**：单个聚合要 ≥3 槽得按成员拆（暂无按值聚合的产出者），
-    // 而"多个独立返回值"有现成路子（多值签名）。
-    assert!(
-        err.to_string().contains("按成员拆") && err.to_string().contains("多值"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("多余"), "{err}");
 }
 
 /// 内置数据自身的守卫：四份内置约定都注册得上、每份都有绑定、池名都能在合成目标上解析。
@@ -407,6 +510,7 @@ fn builtin_catalog_is_self_consistent() {
         ("x86_64".to_string(), "sysv64".to_string()),
         ("arm64".to_string(), "aapcs64".to_string()),
         ("riscv64".to_string(), "lp64d".to_string()),
+        ("riscv32".to_string(), "ilp32d".to_string()),
     ] {
         assert!(pairs.contains(&want), "缺内置绑定 {want:?}：{pairs:?}");
     }
@@ -419,7 +523,7 @@ fn builtin_catalog_is_self_consistent() {
                 .unwrap_or_else(|e| panic!("{isa}/{conv} 的池 `{pool}` 解析失败：{e}"));
         }
     }
-    // **C 别名**：内置里恰好三份**约定**声称"我是这台机器的 C"，且归属明确。
+    // C 别名属于完整约定，ILP32D 与 LP64D 各自绑定真实寄存器宽度。
     // 别名是"整套代答"（规则 + 绑定同源），所以断言落在约定名上。
     let aliased: Vec<&str> = reg
         .conv_names()
@@ -429,11 +533,16 @@ fn builtin_catalog_is_self_consistent() {
                 .is_some_and(|r| r.aliases.iter().any(|a| a == "c"))
         })
         .collect();
-    assert_eq!(aliased, ["aapcs64", "lp64d", "win64"], "声称 C 别名的约定");
+    assert_eq!(
+        aliased,
+        ["aapcs64", "ilp32d", "lp64d", "win64"],
+        "声称 C 别名的约定"
+    );
     for (isa, want) in [
         ("x86_64", "win64"),
         ("arm64", "aapcs64"),
         ("riscv64", "lp64d"),
+        ("riscv32", "ilp32d"),
     ] {
         assert_eq!(
             reg.resolve_conv(isa, "c").unwrap(),

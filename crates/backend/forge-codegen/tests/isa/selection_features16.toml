@@ -1,0 +1,79 @@
+# 16 位地址/寄存器，32 位指令字；扩展名没有核心注册表。
+include = ["demo16.toml"]
+
+[machine]
+gpr = "gpr16"
+
+[inst.FAST_ADD]
+form = "R"
+opcode = 0x60
+requires = ["tiny.add"]
+asm = "fastadd {dst:a16:out}, {lhs:a16}, {rhs:a16}"
+
+[inst.FAST_NEG]
+group = "negate"
+form = "RR"
+opcode = 0x61
+requires = ["tiny.neg", "tiny.state"]
+asm = "fastneg {dst:a16:out}, {src:a16}"
+
+[inst.BASE_NEG]
+group = "negate"
+form = "RR"
+opcode = 0x62
+asm = "baseneg {dst:a16:out}, {src:a16}"
+
+[form.R4]
+fields = ["opcode[7:0]", "rd[10:8]", "rs1[13:11]", "rs2[16:14]", "rs3[19:17]"]
+
+[inst.FUSED_ADD]
+form = "R4"
+opcode = 0x63
+requires = ["tiny.fuse"]
+asm = "fusedadd {dst:a16:out}, {a:a16}, {b:a16}, {c:a16}"
+
+[[lower.Iadd]]
+priority = 10
+# 若第二条缺扩展，第一条也不能开始分配临时值或设置物理破坏集。
+insts = ["MOV16 {g}, A4", "FAST_ADD {out}, {0}, {1}"]
+
+[[lower.Bnot]]
+insts = ["negate {out}, {0}"]
+
+[[lower.Fused]]
+match = "Iadd(Iadd(a, b), c)"
+insts = ["FUSED_ADD {out}, {a}, {b}, {c}"]
+
+[[lower.FusedNeg]]
+match = "Bnot(Bnot(a))"
+insts = ["FAST_NEG {g}, {a}", "FAST_NEG {out}, {g}"]
+
+[[lower.BaseNeg]]
+match = "Bnot(Bnot(a))"
+insts = ["BASE_NEG {g}, {a}", "BASE_NEG {out}, {g}"]
+
+[reg.gpr24]
+base_index = 8
+names = ["B0", "B1", "B2", "B3"]
+
+[operand.a24]
+kind = "reg"
+class = "gpr24"
+roles = "inout"
+bits = 24
+
+[inst.COUNT16]
+group = "count"
+form = "RR"
+opcode = 0x64
+requires = ["tiny.count"]
+asm = "count16 {dst:a16:out}, {src:a16}"
+
+[inst.COUNT24]
+group = "count"
+form = "RR"
+opcode = 0x65
+asm = "count24 {dst:a24:out}, {src:a24}"
+
+[[lower.Popcnt]]
+insts = ["count {out}, {0}"]

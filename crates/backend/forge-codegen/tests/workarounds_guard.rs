@@ -52,12 +52,10 @@ fn wa_ids(text: &str) -> Vec<String> {
 
 /// 递归收集 `*.rs`。
 fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             if p.file_name().is_some_and(|n| n == "target") {
                 continue;
             }
@@ -117,9 +115,7 @@ fn workarounds_guard() {
     rs_files(&root.join("crates"), &mut files);
     let mut dangling: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for f in &files {
-        let Ok(src) = std::fs::read_to_string(f) else {
-            continue;
-        };
+        let src = forge_test_model::filesystem::read_text(f);
         for id in wa_ids(&src) {
             if !table.contains_key(&id) {
                 let rel = f
@@ -140,9 +136,8 @@ fn workarounds_guard() {
     let referenced: BTreeSet<String> = {
         let mut s = BTreeSet::new();
         for f in &files {
-            if let Ok(src) = std::fs::read_to_string(f) {
-                s.extend(wa_ids(&src));
-            }
+            let src = forge_test_model::filesystem::read_text(f);
+            s.extend(wa_ids(&src));
         }
         s
     };

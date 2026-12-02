@@ -1,18 +1,21 @@
 //! forge-opt: IR optimization framework.
 //!
 //! # Pipeline (PassManager::for_level)
-//! - O1 (5 passes): const_fold, copy_prop, cse, dead_code, jump_thread
-//! - O2 (12 passes + opt-in licm): O1 + gvn, gvn_pre, sccp, block_param_coalesce, tail_call, 代数重写, dce
-//!   （licm 默认关闭：v27 M6-123 实测 -O2 sort 错值，需 FORGE_ENABLE_LICM=1 打开）
-//! - O3 (18 passes): O2 + inline, mem2reg, ind_var_simplify, loop_unroll + 尾部 DCE
+//! - O1: 常量折叠、复制传播、CSE、DSE、DCE、跳转线程化。
+//! - O2: O1 + GVN/PRE、SCCP、块参数合并、preheader、LICM、尾调用、代数重写。
+//! - O3: O2 + 内联、mem2reg、归纳变量简化、循环展开。各档末尾运行 DCE。
+//!
+//! 配置来自显式 OptimizerOptions；本 crate 不读取进程环境来选择或跳过变换。
 //!
 //! # Pass modules
-//! - scalar/ (10): block_param_coalesce, const_fold, copy_prop, cse, dead_code, gvn, gvn_pre, jump_thread, mem2reg, sccp
-//! - loops/ (3): ind_var_simplify, licm, loop_unroll
-//! - ipa/ (4): func_specialize, inline, lto, tail_call
-//! - advanced/ (2): 代数重写, pgo
+//! - scalar/: 常量/复制传播、CSE/GVN、死代码/死写、跳转线程化、mem2reg、SCCP。
+//! - loops/: preheader、LICM、归纳变量简化、循环展开。
+//! - ipa/: 函数特化、内联、LTO、尾调用。
+//! - advanced/: 代数重写、PGO。
 
 use forge_ir::*;
+mod runner;
+mod verification;
 
 // ============================================================
 // PassResult
@@ -30,11 +33,10 @@ pub struct PassResult {
 /// 不动点迭代轮数上限（防线：pass 的 `changed` 若恒真会让流水线挂死）。
 pub const MAX_FIXED_POINT_ROUNDS: usize = 256;
 
-/// pass 之后的 IR 校验策略（仅 debug 构建生效）。
+/// pass 之后的 IR 校验策略来自共享请求模型；显式 Error 在 release 中同样生效。
 ///
 /// 历史行为等价于 `Warn`：校验失败只 `log::warn`，坏 IR 继续流向下一个 pass。
-/// **现在默认 `Error`**：pass 破坏不变量当场返回 `IrError::Internal`
-/// （S6 门禁形态，2026-09-14 起生效）。
+/// Auto 在本地执行时解析：debug 为 Error，release 为 Off；插件使用宿主解析值。
 ///
 /// S6 修复记录（打开严格校验后逐条暴露并修掉，见
 /// `docs/archive/forge-ir-v3-plan.md` §6）：
@@ -49,16 +51,7 @@ pub const MAX_FIXED_POINT_ROUNDS: usize = 256;
 /// - `inline` 只用 `replace_all_uses` 替换 call 结果（漏终结符用值），随后
 ///   `kill_inst` 把该值 VOID 化 → 调用方 `ret` 返回 VOID（真实错码）
 ///   → 改用 `apply_replacements`（指令操作数 + 终结符全覆盖）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PassVerify {
-    /// 不校验（release 构建下的等价行为）。
-    Off,
-    /// 校验失败只记录 warn（排查用；历史上曾是默认值）。
-    Warn,
-    /// 校验失败即返回 `IrError::Internal`（**当前默认**，S6 门禁）。
-    #[default]
-    Error,
-}
+pub use forge_compile_model::{OptimizerOptions, PassVerify};
 
 /// 累加单轮 `PassResult` 到总计。
 ///
@@ -76,18 +69,7 @@ fn accumulate(total: &mut PassResult, r: &PassResult) {
 // OptimizationLevel
 // ============================================================
 
-/// Optimization level controlling which passes run in the default pipeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum OptimizationLevel {
-    /// No optimization.
-    O0,
-    /// Basic scalar optimizations: const-fold, copy-prop, dead-code, CSE, jump-threading.
-    O1,
-    /// O1 + GVN, GVN-PRE, SCCP, LICM, tail-call, 代数重写, block-param coalescing.
-    O2,
-    /// O2 + inlining, mem2reg, ind-var simplify, loop unrolling.
-    O3,
-}
+pub use forge_compile_model::OptimizationLevel;
 
 // ============================================================
 // OptimizationPass trait
@@ -117,8 +99,11 @@ pub trait OptimizationPass: Send {
 
 #[derive(Clone, Debug)]
 pub enum PassRunMode {
+    /// 执行一次，即使未修改 IR 也按请求策略校验。
     Once,
+    /// 直到一轮返回 changed=false；达到 MAX_FIXED_POINT_ROUNDS 仍变化则报错。
     UntilFixedPoint,
+    /// 精确执行 n 轮（0 不执行），不会因 changed=false 提前停止。
     Iterate(usize),
 }
 
@@ -128,26 +113,26 @@ pub enum PassRunMode {
 
 pub struct PassManager {
     passes: Vec<(Box<dyn OptimizationPass>, PassRunMode)>,
-    verify_after_pass: PassVerify,
+    options: OptimizerOptions,
 }
 
 impl PassManager {
     pub fn new() -> Self {
         Self {
             passes: Vec::new(),
-            verify_after_pass: PassVerify::default(),
+            options: OptimizerOptions::new(),
         }
     }
 
-    /// 设置 pass 之后的 IR 校验策略（debug 构建生效；见 [`PassVerify`]）。
+    /// 设置 pass 后校验策略；Error/Warn/Off 在所有构建模式下生效。
     pub fn set_verify_after_pass(&mut self, policy: PassVerify) -> &mut Self {
-        self.verify_after_pass = policy;
+        self.options = self.options.clone().with_verify(policy);
         self
     }
 
     /// 当前策略。
     pub fn verify_after_pass(&self) -> PassVerify {
-        self.verify_after_pass
+        self.options.verify().resolved()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -155,143 +140,71 @@ impl PassManager {
     }
 
     pub fn add_pass(&mut self, pass: Box<dyn OptimizationPass>, mode: PassRunMode) {
-        // 诊断开关 `FORGE_OPT_SKIP=pass1,pass2`：**跳过指定 pass**——用来二分定位
-        // "哪个 pass 把正确 IR 改成错语义"（校验能过但结果错的那类）。只影响调试，
-        // 不进生产默认路径。
-        if let Ok(skip) = std::env::var("FORGE_OPT_SKIP") {
-            let name = pass.name();
-            if skip.split(',').map(str::trim).any(|s| s == name) {
-                eprintln!("[forge-opt] skip pass '{name}'（FORGE_OPT_SKIP）");
-                return;
-            }
-        }
         self.passes.push((pass, mode));
     }
 
+    /// 配置已组装的管线。先校验所有禁用名称，再替换选项；失败会消费并丢弃此管理器。
+    /// 不删除 pass 对象：再次配置可重新启用，不需要重建或复制 pass 的内部状态。
+    pub fn with_options(mut self, options: OptimizerOptions) -> Result<Self, IrError> {
+        for name in options.disabled_passes() {
+            if !self.passes.iter().any(|(pass, _)| pass.name() == name) {
+                return Err(IrError::Semantic(format!(
+                    "当前优化管线不存在 pass `{name}`"
+                )));
+            }
+        }
+        self.options = options;
+        Ok(self)
+    }
+
+    fn disabled(&self, name: &str) -> bool {
+        self.options
+            .disabled_passes()
+            .binary_search_by(|entry| entry.as_str().cmp(name))
+            .is_ok()
+    }
+
+    /// 只运行函数 pass；每轮迭代单独失效缓存并按请求策略校验。
+    /// pass 报错时仍清除缓存，但不回滚 IR；调用方必须丢弃失败的编译产物。
     pub fn run_on_function(&self, func: &mut Function) -> Result<PassResult, IrError> {
+        func.types.borrow().validate_layouts()?;
         let mut total = PassResult::default();
         for (pass, mode) in &self.passes {
-            if pass.is_function_pass() {
-                match mode {
-                    PassRunMode::Once => {
-                        let r = pass.run_on_function(func)?;
-                        accumulate(&mut total, &r);
-                    }
-                    PassRunMode::UntilFixedPoint => {
-                        // 不动点迭代必须有上限：历史实现是 `loop { ... }`，
-                        // 任何"每轮都报 changed"的 pass 会让整条流水线挂死。
-                        let mut rounds = 0usize;
-                        loop {
-                            let r = pass.run_on_function(func)?;
-                            let changed = r.changed;
-                            accumulate(&mut total, &r);
-                            rounds += 1;
-                            if !changed {
-                                break;
-                            }
-                            if rounds >= MAX_FIXED_POINT_ROUNDS {
-                                return Err(IrError::Internal(format!(
-                                    "pass '{}' 在 '{}' 上 {rounds} 轮未达不动点（上限 {MAX_FIXED_POINT_ROUNDS}）\
-                                     ——pass 的 changed 判定可能有误（每轮都报变化）",
-                                    pass.name(),
-                                    func.name
-                                )));
-                            }
-                        }
-                    }
-                    PassRunMode::Iterate(n) => {
-                        for _ in 0..*n {
-                            let r = pass.run_on_function(func)?;
-                            accumulate(&mut total, &r);
-                        }
-                    }
-                }
-
-                // 诊断开关 `FORGE_OPT_DUMP_EACH=1`：**每个 pass 之后**都 dump
-                // （不只在失败时），用来定位"校验通过但语义被改错"的那种 pass。
-                if std::env::var("FORGE_OPT_DUMP_EACH").is_ok() {
-                    eprintln!(
-                        "[forge-opt] === IR after pass '{}' ===\n{}",
-                        pass.name(),
-                        forge_ir::text::function_to_string(func)
-                    );
-                }
-
-                // Debug 构建下逐 pass 校验 IR 一致性。策略见 `PassVerify`。
-                #[cfg(debug_assertions)]
-                {
-                    if self.verify_after_pass != PassVerify::Off {
-                        let mut v = forge_ir::verify::Verifier::with_ctx(func.types.clone());
-                        if let Err(errors) = v.verify(func) {
-                            let msg = errors
-                                .iter()
-                                .map(|e| format!("{e:?}"))
-                                .collect::<Vec<_>>()
-                                .join("; ");
-                            match self.verify_after_pass {
-                                PassVerify::Error => {
-                                    // 严重级分级（S6）：只有**违规级**才让门禁失败；
-                                    // 建议级（如不可达死块——合法 IR）只记 warn。
-                                    let hard: Vec<_> =
-                                        errors.iter().filter(|e| e.is_error()).collect();
-                                    if hard.is_empty() {
-                                        log::warn!(
-                                            "IR 校验建议 after '{}' on '{}': {msg}",
-                                            pass.name(),
-                                            func.name
-                                        );
-                                    } else {
-                                        let hard_msg = hard
-                                            .iter()
-                                            .map(|e| format!("{e:?}"))
-                                            .collect::<Vec<_>>()
-                                            .join("; ");
-                                        // 诊断开关（v27 M5）：校验失败时把**整份 IR**打出来，
-                                        // 否则只有 `Inst(22)` 这种下标，查不动是哪个指令。
-                                        if std::env::var("FORGE_OPT_DUMP_IR").is_ok() {
-                                            eprintln!(
-                                                "[forge-opt] === IR after pass '{}'（校验失败）===\n{}",
-                                                pass.name(),
-                                                forge_ir::text::function_to_string(func)
-                                            );
-                                        }
-                                        return Err(IrError::Internal(format!(
-                                            "pass '{}' 之后 '{}' 未通过 IR 校验：{hard_msg}",
-                                            pass.name(),
-                                            func.name
-                                        )));
-                                    }
-                                }
-                                _ => log::warn!(
-                                    "IR 校验欠账 after '{}' on '{}': {}",
-                                    pass.name(),
-                                    func.name,
-                                    msg
-                                ),
-                            }
-                        }
-                    }
-                }
-
-                // 分析缓存失效：pass 可能修改 IR（删除块/指令/终结符），
-                // 统一在 pass 后失效，避免后续 pass 复用陈旧的前驱/支配树/循环分析。
-                func.analysis_mut().invalidate();
+            if pass.is_function_pass() && !self.disabled(pass.name()) {
+                let result = runner::run_iterations(pass.name(), mode, || {
+                    let result = pass.run_on_function(func);
+                    // 不以 changed 或成功为条件：失败前也可能已修改 CFG。
+                    func.analysis_mut().invalidate();
+                    let result = result?;
+                    verification::after_pass(func, pass.name(), &self.options)?;
+                    Ok(result)
+                })?;
+                accumulate(&mut total, &result);
             }
         }
         Ok(total)
     }
 
+    /// 只运行模块 pass，迭代模式与函数入口一致。每轮校验所有函数体，
+    /// 不替代跨函数签名/符号的模块级校验；错误不回滚已发生的变换。
     pub fn run_on_module(&self, module: &mut Module) -> Result<PassResult, IrError> {
+        module.types.borrow().validate_layouts()?;
         let mut total = PassResult::default();
-        for (pass, _mode) in &self.passes {
-            if !pass.is_function_pass() {
-                let r = pass.run_on_module(module)?;
-                accumulate(&mut total, &r);
-                // 模块级 pass（IPA：inline/lto/func_specialize）可能改写函数体，
-                // 对所有函数统一失效分析缓存
-                for func in module.iter_functions_mut() {
-                    func.analysis_mut().invalidate();
-                }
+        for (pass, mode) in &self.passes {
+            if !pass.is_function_pass() && !self.disabled(pass.name()) {
+                let result = runner::run_iterations(pass.name(), mode, || {
+                    let result = pass.run_on_module(module);
+                    // 模块 pass 可改写任意函数；失败路径也不能留下陈旧分析。
+                    for func in module.iter_functions_mut() {
+                        func.analysis_mut().invalidate();
+                    }
+                    let result = result?;
+                    for func in module.iter_functions() {
+                        verification::after_pass(func, pass.name(), &self.options)?;
+                    }
+                    Ok(result)
+                })?;
+                accumulate(&mut total, &result);
             }
         }
         Ok(total)
@@ -355,8 +268,7 @@ impl PassManager {
             Box::new(crate::scalar::cse::CsePass::new()),
             PassRunMode::Once,
         );
-        // 别名驱动的冗余 store 消除（P1-5 别名分析的消费方）：
-        // 同位置连续 store 且中间无读 → 删除前者
+        // 仅在后写完整覆盖前写的字节范围，且中间无观察/排序屏障时消除。
         pm.add_pass(
             Box::new(crate::scalar::dead_store::DeadStoreElimPass::new()),
             PassRunMode::Once,
@@ -404,17 +316,12 @@ impl PassManager {
                 Box::new(crate::loops::insert_preheader::InsertPreheaderPass::new()),
                 PassRunMode::Once,
             );
-            // **LICM 默认开启（O2+）**：v27 KD-03 的两个根因都已修掉（发射侧帧记账
-            // M6-95、块参数实参外提），不再有"无内存写/无调用"的安全子集——对所有
-            // 循环外提。这两条历史错值形态（`slice::sort`/`binary_search` 循环内
-            // 含比较器调用）现在都有真执行守卫（arm64 sort 探针 O0/O1/O2）。
-            // 需要对照时用 `FORGE_DISABLE_LICM=1` 关掉（或 `FORGE_OPT_SKIP=licm`）。
-            if std::env::var_os("FORGE_DISABLE_LICM").is_none() {
-                pm.add_pass(
-                    Box::new(crate::loops::licm::LicmPass::new()),
-                    PassRunMode::Once,
-                );
-            }
+            // LICM 默认属于 O2+；是否执行由请求中的禁用集合决定。
+            // 外提仍须满足 LICM 的别名、屏障及可推测执行证明。
+            pm.add_pass(
+                Box::new(crate::loops::licm::LicmPass::new()),
+                PassRunMode::Once,
+            );
             pm.add_pass(
                 Box::new(crate::ipa::tail_call::TailCallPass::new(tc_table)),
                 PassRunMode::Once,

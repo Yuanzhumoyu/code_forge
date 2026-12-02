@@ -1,0 +1,15 @@
+include = ["entry_receive32.toml"]
+
+[operand.rel]
+kind = "label"
+signed = true
+bits = 32
+[inst.CALL]
+segments = [{ kind = "imm", value = 32 }]
+opcode = 0xe8
+asm = "call {target:rel}"
+effect = ["Call"]
+
+# 调用序列由目标声明，参数与结果仍消费实际调用点 ABI。
+[[lower.Call]]
+insts = ["CALL {callee}"]

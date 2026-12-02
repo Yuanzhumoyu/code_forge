@@ -50,22 +50,22 @@ roles = "inout"
 
 [form.R3]
 fields = [
-  "u3[11:9]:opcode",
-  "u3[8:6]:rd",
-  "u3[5:3]:rs1",
-  "u3[2:0]:rs2",
+  "opcode[11:9]",
+  "rd[8:6]",
+  "rs1[5:3]",
+  "rs2[2:0]",
 ]
 
 [form.R2]
 fields = [
-  "u3[11:9]:opcode",
-  "u3[8:6]:rd",
-  "u3[5:3]:rs1",
+  "opcode[11:9]",
+  "rd[8:6]",
+  "rs1[5:3]",
 ]
 
 [form.W]
 fields = [
-  "u12[11:0]:opcode",
+  "opcode[11:0]",
 ]
 
 # ─────────────────────────── 指令 ───────────────────────────
@@ -101,10 +101,10 @@ fields = ["olo", "ohi"]
 
 [form.RI]
 fields = [
-  "u3[11:9]:opcode",
-  "u3[8:6]:rd",
-  "u2[1:0]:olo",
-  "u4[5:2]:ohi",
+  "opcode[11:9]",
+  "rd[8:6]",
+  "olo[1:0]",
+  "ohi[5:2]",
 ]
 
 [inst.LDW12]
@@ -125,5 +125,6 @@ asm = "ldw A0, -4"
 bytes = [0x3F, 0x06]
 
 [machine]
+int_widths = [8]
 addr = "gpr8"
 value_gpr = "gpr8"

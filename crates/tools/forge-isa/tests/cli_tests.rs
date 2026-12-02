@@ -62,6 +62,55 @@ fn validate_shipped_isas_ok() {
 }
 
 #[test]
+fn migrate_shared_asm_macros_and_validate_idempotently() {
+    let old = temp_spec(
+        "old_family.toml",
+        r#"
+[meta]
+name = "macro"
+[encoding]
+kind = "fixed"
+bits = 32
+[reg.gpr32]
+count = 8
+[operand.g]
+kind = "reg"
+class = "gpr32"
+[family.ALU]
+body = { opcode = 1 }
+rows = [
+  { inst = "ADD", asm = "add {dst:g:inout}", opcode = 1 }, # 保留变体说明
+  { inst = "CMP", asm = "cmp {dst:g}", opcode = 2 },
+]
+"#,
+    );
+    let target = temp_spec("new_family.toml", "");
+    let migrated = run(&[
+        "migrate",
+        old.to_str().unwrap(),
+        "--out",
+        target.to_str().unwrap(),
+    ]);
+    let text = std::fs::read_to_string(&target).unwrap();
+    let valid = run(&["validate", target.to_str().unwrap()]);
+    let again = run(&["migrate", target.to_str().unwrap()]);
+    let _ = std::fs::remove_file(old);
+    let _ = std::fs::remove_file(target);
+    assert_eq!(migrated.code, 0, "{}", migrated.stderr);
+    assert!(
+        text.contains("${mn}") && text.contains("${role=inout}"),
+        "{text}"
+    );
+    assert!(
+        text.contains("# 保留变体说明") && !text.contains("body ="),
+        "{text}"
+    );
+    assert_eq!(valid.code, 0, "{} {}", valid.stdout, valid.stderr);
+    assert_eq!(again.code, 0, "{}", again.stderr);
+    assert_eq!(again.stdout, text, "再次迁移必须逐字不变");
+}
+
+#[test]
 fn validate_reports_diagnostics_with_position() {
     // 未声明的 `form` → DSL-INST 诊断，带 行:列。
     let bad = temp_spec(
@@ -219,7 +268,7 @@ fn validate_accepts_schema_comment() {
     // `#:schema` 只是 TOML 注释：不得影响解析（编辑器补全用）。
     let spec = temp_spec(
         "with_schema_comment.toml",
-        "#:schema ../../../isa-dsl.schema.json\n[meta]\nname = \"cmt\"\n[encoding]\nkind = \"fixed\"\nbits = 16\n[reg.gpr32]\ncount = 8\n[operand.g]\nkind = \"reg\"\nclass = \"gpr32\"\n[inst.N]\nform = \"R\"\nopcode = 1\nasm = \"n {d:g:out}\"\n[form.R]\nfields = [\n  \"u8[7:0]:op\",\n  \"u3[10:8]:rd\",\n]\n",
+        "#:schema ../../../isa-dsl.schema.json\n[meta]\nname = \"cmt\"\n[encoding]\nkind = \"fixed\"\nbits = 16\n[reg.gpr32]\ncount = 8\n[operand.g]\nkind = \"reg\"\nclass = \"gpr32\"\n[inst.N]\nform = \"R\"\nopcode = 1\nasm = \"n {d:g:out}\"\n[form.R]\nfields = [\n  \"op[7:0]\",\n  \"rd[10:8]\",\n]\n",
     );
     let out = run(&["validate", spec.to_str().unwrap()]);
     let _ = std::fs::remove_file(&spec);
@@ -391,13 +440,10 @@ fn test_subcommand_usage_errors_exit_2() {
 
 /// `abi` 子命令（v20 A1）：约定/绑定数据 + 谱的能力视图，全部**不需要后端**。
 ///
-/// 三份发行谱的实测结论（2026-09-24 本机）：x86 的 `win64`/`sysv64` 各 15 条代表签名
-/// 全部可规划、riscv64 的 `lp64d` 同样全绿；arm64 的 `aapcs64` 有 **6 条缺口**
-/// （谱里没有 FPR 寄存器组 → `float`/`ret_float` 池缺 → 浮点/HFA 无寄存器可落）。
-/// 这些缺口是**如实上报**的 fail-closed 边界，不是失败——所以默认退出码是 0，
-/// `--strict` 才让它们决定退出码。
+/// 三份发行谱的代表签名均应可规划，包括 AAPCS64 HFA4 返回。
+/// 能力缺口另用明确缩窄 FP 槽的夹具检查，避免把旧的实现限制永久写成期望。
 #[test]
-fn abi_check_reports_gaps_without_failing() {
+fn abi_check_accepts_shipped_representative_signatures() {
     let out = run(&[
         "abi",
         "check",
@@ -410,21 +456,46 @@ fn abi_check_reports_gaps_without_failing() {
     assert!(out.stdout.contains("✓ win64"), "{}", out.stdout);
     assert!(out.stdout.contains("✓ sysv64"), "{}", out.stdout);
     assert!(out.stdout.contains("✓ lp64d"), "{}", out.stdout);
-    assert!(out.stdout.contains("⚠ aapcs64"), "{}", out.stdout);
-    assert!(out.stdout.contains("硬错 0"), "{}", out.stdout);
-    // 缺口必须点名根因（v20 A5 起 arm64 只剩 HFA4 返回那条"≥3 槽见 A6"的限制），
-    // 而不是含糊地说"失败"。
+    assert!(out.stdout.contains("✓ aapcs64"), "{}", out.stdout);
     assert!(
-        out.stdout.contains("hfa4") && out.stdout.contains("连续寄存器槽"),
-        "应给出 arm64 的根因提示：{}",
+        out.stdout.contains("合计：硬错 0，规划缺口 0"),
+        "{}",
         out.stdout
     );
     // 固定用途/链接寄存器也读得对（谱里的事实）。
     assert!(out.stdout.contains("链接寄存器 X30"), "{}", out.stdout);
 }
 
+#[test]
+fn abi_check_reports_instruction_contracts_without_synthetic_widths() {
+    let out = run(&["abi", "check", &fixture("move_features16.toml")]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        out.stdout
+            .contains("FLOAT24 roles=[] data_bits=24 requires=[move.float24]"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("FPR(48)") && out.stdout.contains("registers="),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("RET roles=[ret] data_bits=—"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("实际编译仍须验证指令与帧能力"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("ret@16") && !out.stdout.contains("gpr_mov@"));
+}
+
 /// **变参状态如实上报**（v20 V5/V6）：`abi check` 除了代表签名，还要把"这份约定的变参在这台
-/// 机器上处于什么状态"写成一行 `ℹ 变参 …`——按**形状数据**说（`win64` 是寄存器保存区、
+/// 机器上处于什么状态"写成一行 `ℹ 变参 …`——按形状数据说（`win64` 是调用方 home 区、
 /// `sysv64` 是寄存器保存区 + 溢出区），不是按约定名分支。
 ///
 /// 关键：这一行是 `ℹ`（已知状态）而**不是** `⚠ GAP`——它不该改变退出码（缺口语义 =
@@ -434,9 +505,9 @@ fn abi_check_reports_the_variadic_state() {
     let out = run(&["abi", "check", &isa("x86.toml")]);
     assert_eq!(out.code, 0, "stderr={}", out.stderr);
     assert!(
-        out.stdout.contains("ℹ 变参 win64：形状 `win64_reg_save`")
-            && out.stdout.contains("寄存器保存区"),
-        "win64 的变参走寄存器保存区：{}",
+        out.stdout.contains("ℹ 变参 win64：形状 `win64_home`")
+            && out.stdout.contains("调用方 home 保存区 + 线性游标"),
+        "win64 的变参必须报告单游标 home 布局：{}",
         out.stdout
     );
     assert!(
@@ -449,7 +520,7 @@ fn abi_check_reports_the_variadic_state() {
     // 只是 ℹ：两份约定仍然各自"全部可规划 / 硬错 0 / 缺口 0"。
     assert!(out.stdout.contains("硬错 0"), "{}", out.stdout);
     assert!(
-        out.stdout.contains("合计：硬错 0，缺口 0"),
+        out.stdout.contains("合计：硬错 0，规划缺口 0"),
         "变参状态不该被算成缺口：{}",
         out.stdout
     );
@@ -463,7 +534,7 @@ fn abi_check_reports_the_variadic_state() {
     );
     // **可疑组合的告警不该再出现**（2026-10-01 照定本改完之后）：那条告警抓的是"声明了保存区
     // 却让未命名实参只走栈"，lp64d 现在 `variadic_stack_only = false` 且保存区要求连续 ⇒ 自洽
-    // 且符合定本。告警本身保留（aapcs64 那条组合另算）。
+    // 且符合定本。告警本身仍检查自定义规则。
     assert!(
         !out.stdout.contains("可能不符合 psABI 定本"),
         "lp64d 已按定本改完，不该再有可疑组合告警：{}",
@@ -473,9 +544,26 @@ fn abi_check_reports_the_variadic_state() {
 
 #[test]
 fn abi_check_strict_fails_on_gaps() {
-    let out = run(&["abi", "check", &isa("arm64.toml"), "--strict"]);
-    assert_eq!(out.code, 1, "stdout={} stderr={}", out.stdout, out.stderr);
-    let out = run(&["abi", "check", &isa("x86.toml"), "--strict"]);
+    let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/abi_narrow_fp.toml");
+    let out = run(&["abi", "check", spec.to_str().unwrap()]);
+    assert_eq!(out.code, 0, "stdout={} stderr={}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("GAP aapcs64/hfa4"), "{}", out.stdout);
+    assert!(out.stdout.contains("硬错 0"), "{}", out.stdout);
+    let strict = run(&["abi", "check", spec.to_str().unwrap(), "--strict"]);
+    assert_eq!(
+        strict.code, 1,
+        "stdout={} stderr={}",
+        strict.stdout, strict.stderr
+    );
+    assert_eq!(out.stdout, strict.stdout, "strict 只改变缺口的退出码");
+    let out = run(&[
+        "abi",
+        "check",
+        &isa("x86.toml"),
+        &isa("arm64.toml"),
+        &isa("riscv64.toml"),
+        "--strict",
+    ]);
     assert_eq!(out.code, 0, "stdout={}", out.stdout);
 }
 
@@ -486,12 +574,31 @@ fn abi_list_shows_builtin_data() {
     for want in ["win64", "sysv64", "aapcs64", "lp64d", "x86_64", "riscv64"] {
         assert!(out.stdout.contains(want), "缺 {want}：{}", out.stdout);
     }
-    // win64 的关键事实：32 字节 shadow、按位置计数、变参走栈。
+    // win64 的关键事实：32 字节 shadow、按位置计数，变参先寄存器再栈。
     assert!(out.stdout.contains("shadow=32"), "{}", out.stdout);
     assert!(out.stdout.contains("位置=ByPosition"), "{}", out.stdout);
+    assert!(out.stdout.contains("保存池="), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("inreg=false fixed int[0] → ret_int[0]"),
+        "{}",
+        out.stdout
+    );
 
     let json = run(&["abi", "list", "--json"]);
     assert_eq!(json.code, 0);
+    let data: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+    let win64 = data["conventions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["name"] == "win64")
+        .unwrap();
+    assert_eq!(win64["sret"][0]["input"]["kind"], "fixed");
+    assert_eq!(win64["sret"][0]["input"]["pool"], "int");
+    assert_eq!(win64["sret"][0]["input"]["slot"], 0);
+    assert_eq!(win64["sret"][0]["echo"]["pool"], "ret_int");
+    assert_eq!(win64["sret"][0]["inreg"], false);
+    assert_eq!(win64["va_list"], "win64_home");
     assert!(
         json.stdout.contains("\"position\": \"ByPosition\""),
         "{}",
@@ -499,6 +606,11 @@ fn abi_list_shows_builtin_data() {
     );
     assert!(
         json.stdout.contains("\"conv\": \"win64\""),
+        "{}",
+        json.stdout
+    );
+    assert!(
+        json.stdout.contains("\"callee_saved\": {\"pools\": [\"cs_gpr\", \"cs_fpr\"], \"includes_fp\": true, \"includes_link\": false}"),
         "{}",
         json.stdout
     );
@@ -530,6 +642,16 @@ fn abi_plan_prints_a_deterministic_plan() {
     );
     // 标量返回在 RAX（返回池），不是参数池的 RCX。
     assert!(out.stdout.contains("ret reg RAX"), "{}", out.stdout);
+    // 主 ABI 视图 XMM 只保留低 128 位，CLI 也必须看到可分配宽视图的破坏高位。
+    assert!(
+        out.stdout.contains("VEC(512):6[128..512]"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("GPR(64):16["),
+        "仅可编码的寄存器不得进入破坏集"
+    );
     // 同一输入两次必须逐字节一致。
     let again = run(&[
         "abi",
@@ -545,8 +667,7 @@ fn abi_plan_prints_a_deterministic_plan() {
 
 #[test]
 fn abi_plan_fails_closed_on_gaps() {
-    // arm64 的 HFA4 **返回**（≥3 槽）仍是缺口：规划必须明确报缺，而不是静默换寄存器。
-    //（v20 A5 起 arm64 的 f64 参数已有 v0-v7，不再是缺口——这正是本测试改用 HFA4 返回的原因。）
+    // 真 AArch64 的 HFA4 可规划；同名但窄 FP 槽的合成目标必须明确拒绝。
     let out = run(&[
         "abi",
         "plan",
@@ -556,12 +677,19 @@ fn abi_plan_fails_closed_on_gaps() {
         "--sig",
         "hfa4 -> hfa4",
     ]);
-    assert_eq!(out.code, 1, "stdout={}", out.stdout);
-    assert!(
-        out.stdout.contains("寄存器槽") || out.stdout.contains("hfa4"),
-        "{}",
-        out.stdout
-    );
+    assert_eq!(out.code, 0, "stdout={} stderr={}", out.stdout, out.stderr);
+    let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/abi_narrow_fp.toml");
+    let out = run(&[
+        "abi",
+        "plan",
+        spec.to_str().unwrap(),
+        "--conv",
+        "aapcs64",
+        "--sig",
+        "hfa4 -> hfa4",
+    ]);
+    assert_eq!(out.code, 1, "stdout={} stderr={}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("载体不一致"), "{}", out.stdout);
 
     // 用法错误：缺 --conv / 看不懂的类型。
     let out = run(&["abi", "plan", &isa("x86.toml"), "--sig", "i64"]);

@@ -5,15 +5,30 @@
 //! 为什么值得单独一条：它同时钉住三处会让"换目标"静默坏掉的地方——
 //!
 //! 1. 对象文件必须按 `--target` 建（曾 `TargetConfig::host()` ⇒ 写出 x86_64 COFF）；
-//! 2. 裸机三元组 `*-none` 的 binary format 是 `Unknown`，必须按 ELF 处理；
+//! 2. 裸机目标的 ELF 格式由 rustc 的已解析目标提供，不在 Forge 猜测默认格式；
 //! 3. arm64 的 `BL` 调用重定位由**目标约定数据**给出（`R_AARCH64_CALL26` 位段），
 //!    不是 4 字节字节位移；以及 arm64 谱面的 StackAddr/Load/Store 降级规则
 //!    （`main` 里就有栈槽与调用）。
+//! 4. global_asm 子 rustc 必须使用同一目标；交付对象包含 Rust → asm → Rust 的引用。
 //!
 //! 缺 `clang`/`ld.lld`/QEMU/后端 dylib 时**明确 SKIP**（不假绿、也不误红）。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+#[path = "arm64_exec/atomic_access.rs"]
+mod atomic_access;
+#[path = "arm64_exec/drop_boundary.rs"]
+mod drop_boundary;
+#[path = "arm64_exec/integer_values.rs"]
+mod integer_values;
+#[path = "arm64_exec/panic_boundary.rs"]
+mod panic_boundary;
+#[path = "arm64_exec/volatile_access.rs"]
+mod volatile_access;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,54 +44,63 @@ fn backend_dll() -> PathBuf {
         .join("forge_rustc.dll")
 }
 
-/// PATH 里找工具（Windows 补 `.exe`）。
+/// LLVM配置和PATH共用测试工具解析，不猜测安装器目录。
 fn tool(name: &str) -> Option<PathBuf> {
-    let exe = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    };
-    if let Ok(paths) = std::env::var("PATH") {
-        for d in std::env::split_paths(&paths) {
-            let p = d.join(&exe);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    // clang/lld 的常见安装位置（LLVM 官方安装器）。
-    for base in [r"D:\Program Files\LLVM\bin", r"C:\Program Files\LLVM\bin"] {
-        let p = Path::new(base).join(&exe);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    forge_test_model::tools::find_llvm(name)
 }
 
-/// QEMU system-mode aarch64：`QEMU_AARCH64` 覆盖 → 默认安装路径 → PATH。
+/// QEMU system-mode aarch64：`QEMU_AARCH64`显式覆盖 → PATH。
 fn qemu_aarch64() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("QEMU_AARCH64") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    for c in [
-        r"D:\Program Files\qemu\qemu-system-aarch64.exe",
-        r"C:\Program Files\qemu\qemu-system-aarch64.exe",
-    ] {
-        let p = PathBuf::from(c);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    tool("qemu-system-aarch64")
+    forge_test_model::tools::find_program("QEMU_AARCH64", "qemu-system-aarch64")
 }
 
 fn run(cmd: &mut Command) -> std::process::Output {
-    cmd.output()
-        .unwrap_or_else(|e| panic!("启动 {:?} 失败：{e}", cmd))
+    // 裸机异常可能陷入无限循环；超时必须终止并回收子进程。
+    // 同时排空两个管道，避免编译器诊断填满管道后与 wait 相互等待。
+    let timeout = if cmd.get_program().to_string_lossy().contains("qemu") {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(300)
+    };
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("启动 {cmd:?} 失败：{e}"));
+    let drain = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes).unwrap();
+            bytes
+        })
+    };
+    let stdout = drain(Box::new(child.stdout.take().unwrap()));
+    let stderr = drain(Box::new(child.stderr.take().unwrap()));
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() >= timeout {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let output = std::process::Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    };
+    assert!(
+        !timed_out,
+        "{cmd:?} 超时（{timeout:?}）：\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
 }
 
 fn assert_ok(out: &std::process::Output, what: &str) {
@@ -87,10 +111,10 @@ fn assert_ok(out: &std::process::Output, what: &str) {
     );
 }
 
-/// no_core crate：`pick(42,7)` 走 **真实的 Call 约定**（aapcs64：x0/x1 → x0），
-/// `main` 里还有一个栈槽（常量 42 先落栈再读回）——覆盖 StackAddr/Load/Store。
+/// no_core crate：main → asm_bridge → pick 走真实 AAPCS64 调用及 CALL26 重定位，
+/// 过对齐零静态对象经过 BSS，先由独立 crt0 验证初始零值，再由 Rust 写入并读回。
 const PROBE_RS: &str = r#"
-#![feature(no_core, lang_items)]
+#![feature(no_core, lang_items, decl_macro, rustc_attrs, auto_traits)]
 #![no_core]
 #![no_main]
 #![allow(internal_features)]
@@ -103,23 +127,58 @@ trait MetaSized: PointeeSized {}
 trait PointeeSized {}
 #[lang = "copy"]
 trait Copy {}
+impl Copy for u64 {}
+#[lang = "freeze"]
+unsafe auto trait Freeze {}
+#[lang = "drop_glue"]
+// no_core 夹具只使用无析构的整数存储；静态对象查询仍要求注册 drop_glue 语言项。
+unsafe fn drop_in_place<T: PointeeSized>(_: *mut T) {}
+
+#[rustc_builtin_macro]
+macro global_asm() { /* compiler built-in */ }
+global_asm!(
+    ".text", ".globl asm_bridge", "asm_bridge:",
+    "stp x29, x30, [sp, #-16]!", "bl pick", "ldp x29, x30, [sp], #16", "ret",
+);
+unsafe extern "C" { fn asm_bridge(a: u64, b: u64) -> u64; }
 
 #[inline(never)]
+#[unsafe(no_mangle)]
 pub extern "C" fn pick(a: u64, _b: u64) -> u64 { a }
 
+#[repr(C, align(64))]
+pub struct State(u64);
 #[unsafe(no_mangle)]
-pub extern "C" fn main() -> u64 { pick(42, 7) }
+pub static mut ZERO_STATE: State = State(0);
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> u64 { unsafe {
+    ZERO_STATE.0 = asm_bridge(42, ZERO_STATE.0);
+    ZERO_STATE.0
+} }
 "#;
 
 /// crt0：设栈 → `bl main` → semihosting `SYS_EXIT`（reason 0x20026，status=x0）。
 /// 与 `forge-tests` 的 qemu 夹具同构，但这里刻意用 clang 汇编而不是手写字节。
+/// AAPCS64 入口允许 FP/SIMD 保存与搬运，即使源程序只计算整数也须先启用它们。
 const CRT0_S: &str = r#"
 .text
 .global _start
 _start:
+    mrs x9, cpacr_el1
+    orr x9, x9, #0x300000
+    msr cpacr_el1, x9
+    isb
     ldr x0, =0x40080000
     mov sp, x0
+    adrp x3, ZERO_STATE
+    add x3, x3, :lo12:ZERO_STATE
+    ldr x4, [x3]
+    cbnz x4, bad_zero
     bl main
+    b finish
+bad_zero:
+    mov x0, #1
+finish:
     sub sp, sp, #16
     movz x2, #0x2, lsl #16
     movk x2, #0x26
@@ -180,6 +239,41 @@ fn rustc_aarch64_object_links_and_runs_under_qemu() {
     assert_ok(&out, "rustc --target aarch64-unknown-none");
     // ② 对象必须是 **ELF64 / AArch64**（不是 host 的 COFF/x86-64）。
     let bytes = std::fs::read(&obj).expect("读对象");
+    // 合成保留各输入的段；核对 Rust 函数所属段，不能只看汇编段或 ELF 起始地址。
+    {
+        use object_file::{Object, ObjectSection, ObjectSymbol};
+        let file = object_file::File::parse(bytes.as_slice()).unwrap();
+        let zero = file
+            .symbols()
+            .find(|s| s.name() == Ok("ZERO_STATE"))
+            .unwrap();
+        let section = file
+            .section_by_index(zero.section_index().unwrap())
+            .unwrap();
+        assert_eq!(section.kind(), object_file::SectionKind::UninitializedData);
+        assert!(section.data().unwrap().is_empty());
+        assert_eq!(zero.size(), 64);
+        assert!(section.align() >= 64);
+        for name in ["pick", "main"] {
+            let symbol = file
+                .symbols()
+                .find(|s| s.is_definition() && s.name() == Ok(name))
+                .unwrap();
+            let section = file
+                .section_by_index(symbol.section_index().unwrap())
+                .unwrap();
+            assert!(section.align() >= 4, "{name} 丢失编码入口对齐");
+            assert_eq!(symbol.address() % 4, 0);
+            let object_file::SymbolFlags::Elf { st_other, .. } = symbol.flags() else {
+                panic!("ELF symbol flags required");
+            };
+            assert_eq!(
+                st_other.visibility(),
+                object_file::elf::STV_DEFAULT,
+                "{name} 默认可见性不能在对象出口变成 hidden"
+            );
+        }
+    }
     assert_eq!(
         &bytes[0..4],
         b"\x7fELF",
@@ -191,7 +285,8 @@ fn rustc_aarch64_object_links_and_runs_under_qemu() {
         "e_machine 必须是 EM_AARCH64(183)，实际 {machine}"
     );
 
-    // ③ crt0 + 链接。
+    // ③ 独立 LLVM crt0 仅链接用户对象，不单独传 forge_global_asm.o。
+    // 子 rustc 用错宿主目标会编译失败；合成遗漏汇编会在这里报 asm_bridge 未解析。
     let out = run(Command::new(clang).args([
         "--target=aarch64-unknown-none",
         "-c",
@@ -213,7 +308,7 @@ fn rustc_aarch64_object_links_and_runs_under_qemu() {
     assert_ok(&out, "ld.lld 链接");
     assert!(elf.is_file(), "链接产物缺失");
 
-    // ④ QEMU 真执行：`pick(42,7)` → x0=42 → semihosting 退出码 42。
+    // ④ QEMU 真执行：先验证 BSS 零值，pick(42,0) 写入并读回 → 退出码 42。
     let out = run(Command::new(&qemu).args([
         "-M",
         "virt",
@@ -237,7 +332,7 @@ fn rustc_aarch64_object_links_and_runs_under_qemu() {
     assert_eq!(
         code & 0xFF,
         42,
-        "aarch64 执行结果应为 42（pick(42,7)），got {code}（产物：{}）",
+        "aarch64 执行结果应为 42（BSS 读写及 pick 调用），got {code}（产物：{}）",
         dir.display()
     );
 }
@@ -247,8 +342,8 @@ fn rustc_aarch64_object_links_and_runs_under_qemu() {
 ///
 /// 为什么值得一条独立测试：
 /// 1. **标准库来源**：离线装不上 `rust-std-aarch64-unknown-none`，但 `rust-src` 在本地
-///    ⇒ 用 rustc 直接为目标编 `core`/`compiler_builtins`（本测试把它们缓存到
-///    `target/tmp/arm64-core-sysroot`，缺了才编）。
+///    ⇒ 用 Cargo build-std 为目标编 `core`/`compiler_builtins`，所有探针共享缓存；
+///    Cargo 检查工具链、源码和配置身份，升级后不能复用旧 rlib。
 /// 2. **debug 溢出检查**：`opt-level=0` 默认开 `debug-assertions` ⇒ `a + b` 会发
 ///    `SaddOverflow`（走谱里的 `ADDS`+`CSEL` 标志规则）；结果正确即证明标志位序列对。
 /// 3. 跨编译器边界（forge 编的 crate ↔ LLVM 编的 core）的 aapcs64 调用与返回。
@@ -273,31 +368,9 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
 "#;
 
 /// crt0（带实参与 `core` 调用）：`forge_entry(1,2)` = max(1,2)+min(2,4)+8 = 12。
+/// 启用目标 ABI 可用的 FP/SIMD 文件，不能按探针源类型区分启动环境；
+/// 完整保存义务也会产生浮点 load/store。未启用时会在序言陷入异常向量。
 const CORE_CRT0_S: &str = r#"
-.text
-.global _start
-_start:
-    ldr x9, =0x40080000
-    mov sp, x9
-    mov x0, #1
-    mov x1, #2
-    bl forge_entry
-    sub sp, sp, #16
-    movz x2, #0x2, lsl #16
-    movk x2, #0x26
-    str x2, [sp]
-    str x0, [sp, #8]
-    mov x1, sp
-    mov x0, #0x18
-    hlt #0xf000
-"#;
-
-/// crt0（**浮点版**）：与 [`CORE_CRT0_S`] 相同，但先打开 `CPACR_EL1.FPEN`。
-///
-/// QEMU `cortex-a57` 复位时 FP/SIMD 是**关**的：第一条 f32/f64/NEON 指令会 trap 到
-/// 异常向量（裸机没有向量表 ⇒ 死循环，症状是"qemu 不退出"而不是错值）。只有真正
-/// 执行浮点/向量指令的探针需要这一版；整数探针继续用 `CORE_CRT0_S`（不改它们）。
-const CORE_CRT0_FP_S: &str = r#"
 .text
 .global _start
 _start:
@@ -372,45 +445,6 @@ __udivti3:
     mov x1, #0
     ret
 "#;
-/// 为目标编一个标准库 rlib（core / compiler_builtins）：已存在就复用。
-fn build_target_rlib(
-    rustc: &Path,
-    out_dir: &Path,
-    name: &str,
-    src: &Path,
-    extra: &[&str],
-) -> PathBuf {
-    let lib = out_dir.join(format!("lib{name}.rlib"));
-    if lib.is_file() {
-        return lib;
-    }
-    let mut cmd = Command::new(rustc);
-    cmd.args([
-        "--target",
-        "aarch64-unknown-none",
-        "--crate-name",
-        name,
-        "--crate-type",
-        "rlib",
-        "-C",
-        "panic=abort",
-        "-C",
-        "opt-level=2",
-        "-C",
-        "debuginfo=0",
-        "--edition",
-        "2024",
-        "-Z",
-        "force-unstable-if-unmarked",
-    ]);
-    cmd.args(extra);
-    cmd.arg("--out-dir").arg(out_dir).arg(src);
-    let out = run(&mut cmd);
-    assert_ok(&out, &format!("rustc 编 {name}（aarch64-unknown-none）"));
-    assert!(lib.is_file(), "{name} rlib 未产出");
-    lib
-}
-
 #[test]
 fn rustc_aarch64_core_probe_runs_under_qemu() {
     let dll = backend_dll();
@@ -427,40 +461,18 @@ fn rustc_aarch64_core_probe_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    // rust-src 定位：`rustc --print sysroot` + `/lib/rustlib/src/rust/library`。
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
         .join("tmp")
         .join("arm64-core-probe");
     let dir = dir.join("core_probe");
-    let sys = dir.join("sysroot");
-    std::fs::create_dir_all(&sys).expect("创建产物目录");
-    let core = build_target_rlib(&rustc, &sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     let src = dir.join("probe_core.rs");
     let obj = dir.join("probe_core.o");
@@ -470,7 +482,7 @@ fn rustc_aarch64_core_probe_runs_under_qemu() {
     std::fs::write(&src, CORE_PROBE_RS).expect("写 probe_core.rs");
     std::fs::write(&crt0_s, CORE_CRT0_S).expect("写 crt0_core.s");
 
-    let out = run(Command::new(&rustc).current_dir(&dir).args([
+    let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
         format!("-Zcodegen-backend={}", dll.display()).as_str(),
         "--target",
         "aarch64-unknown-none",
@@ -483,10 +495,6 @@ fn rustc_aarch64_core_probe_runs_under_qemu() {
         "-C",
         "opt-level=0",
         "--emit=obj",
-        "--extern",
-        &format!("core={}", core.display()),
-        "--extern",
-        &format!("compiler_builtins={}", cb.display()),
         src.to_str().unwrap(),
         "-o",
         obj.to_str().unwrap(),
@@ -501,11 +509,14 @@ fn rustc_aarch64_core_probe_runs_under_qemu() {
         crt0_o.to_str().unwrap(),
     ]));
     assert_ok(&out, "clang 汇编 core crt0");
+    // panic lang item 会拉入 core 的整个 CGU；裸机按入口保留可达段，
+    // 不要求未调用的字符串／浮点解析函数也具备 libc。可达 panic 路径仍须完整链接。
     let out = run(Command::new(&ldlld).args([
         "-m",
         "aarch64elf",
         "-Ttext=0x40000000",
         "--entry=_start",
+        "--gc-sections",
         crt0_o.to_str().unwrap(),
         obj.to_str().unwrap(),
         core.to_str().unwrap(),
@@ -566,39 +577,18 @@ fn rustc_aarch64_scaled_spill_probe_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
         .join("tmp")
         .join("arm64-core-probe");
     let dir = dir.join("scaled_spill");
-    let sys = dir.join("sysroot");
-    std::fs::create_dir_all(&sys).expect("创建产物目录");
-    let core = build_target_rlib(&rustc, &sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     // 40 个标量跨 `bump` 调用活跃 ⇒ 必然溢出（寄存器池装不下）。
     let mut src_text = String::from(
@@ -636,7 +626,7 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
     std::fs::write(&src, &src_text).expect("写 probe_scaled_spill.rs");
     std::fs::write(&crt0_s, CORE_CRT0_S).expect("写 crt0_scaled_spill.s");
 
-    let out = run(Command::new(&rustc).current_dir(&dir).args([
+    let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
         format!("-Zcodegen-backend={}", dll.display()).as_str(),
         "--target",
         "aarch64-unknown-none",
@@ -653,10 +643,6 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
         "-C",
         "overflow-checks=off",
         "--emit=obj",
-        "--extern",
-        &format!("core={}", core.display()),
-        "--extern",
-        &format!("compiler_builtins={}", cb.display()),
         src.to_str().unwrap(),
         "-o",
         obj.to_str().unwrap(),
@@ -702,6 +688,7 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
         "aarch64elf",
         "-Ttext=0x40000000",
         "--entry=_start",
+        "--gc-sections",
         crt0_o.to_str().unwrap(),
         obj.to_str().unwrap(),
         core.to_str().unwrap(),
@@ -760,39 +747,18 @@ fn rustc_aarch64_zst_aggregate_probe_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
         .join("tmp")
         .join("arm64-core-probe")
         .join("zst_agg");
-    let sys = dir.join("sysroot");
-    std::fs::create_dir_all(&sys).expect("创建产物目录");
-    let core = build_target_rlib(&rustc, &sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     let src_text = r#"#![no_std]
 #![no_main]
@@ -820,7 +786,7 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
     std::fs::write(&src, src_text).expect("写 probe_zst_agg.rs");
     std::fs::write(&crt0_s, CORE_CRT0_S).expect("写 crt0_zst_agg.s");
 
-    let out = run(Command::new(&rustc).current_dir(&dir).args([
+    let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
         format!("-Zcodegen-backend={}", dll.display()).as_str(),
         "--target",
         "aarch64-unknown-none",
@@ -837,10 +803,6 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
         "-C",
         "overflow-checks=off",
         "--emit=obj",
-        "--extern",
-        &format!("core={}", core.display()),
-        "--extern",
-        &format!("compiler_builtins={}", cb.display()),
         src.to_str().unwrap(),
         "-o",
         obj.to_str().unwrap(),
@@ -919,39 +881,18 @@ fn rustc_aarch64_big_frame_probe_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
         .join("tmp")
         .join("arm64-core-probe")
         .join("big_frame");
-    let sys = dir.join("sysroot");
-    std::fs::create_dir_all(&sys).expect("创建产物目录");
-    let core = build_target_rlib(&rustc, &sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     let src_text = r#"#![no_std]
 #![no_main]
@@ -983,7 +924,7 @@ pub extern "C" fn forge_entry(a: i32) -> i32 {
     for opt in ["0", "2"] {
         let obj = dir.join(format!("probe_big_frame_o{opt}.o"));
         let elf = dir.join(format!("probe_big_frame_o{opt}.elf"));
-        let out = run(Command::new(&rustc).current_dir(&dir).args([
+        let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
             format!("-Zcodegen-backend={}", dll.display()).as_str(),
             "--target",
             "aarch64-unknown-none",
@@ -1000,10 +941,6 @@ pub extern "C" fn forge_entry(a: i32) -> i32 {
             "-C",
             "overflow-checks=off",
             "--emit=obj",
-            "--extern",
-            &format!("core={}", core.display()),
-            "--extern",
-            &format!("compiler_builtins={}", cb.display()),
             src.to_str().unwrap(),
             "-o",
             obj.to_str().unwrap(),
@@ -1023,6 +960,7 @@ pub extern "C" fn forge_entry(a: i32) -> i32 {
             "aarch64elf",
             "-Ttext=0x40000000",
             "--entry=_start",
+            "--gc-sections",
             crt0_o.to_str().unwrap(),
             obj.to_str().unwrap(),
             core.to_str().unwrap(),
@@ -1087,39 +1025,18 @@ fn rustc_aarch64_fmt_probe_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
         .join("tmp")
         .join("arm64-core-probe")
         .join("fmt");
-    let sys = dir.join("sysroot");
-    std::fs::create_dir_all(&sys).expect("创建产物目录");
-    let core = build_target_rlib(&rustc, &sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     let src_text = r#"#![no_std]
 #![no_main]
@@ -1208,7 +1125,7 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
     for level in ["0", "1", "2"] {
         let obj = dir.join(format!("probe_fmt_o{level}.o"));
         let elf = dir.join(format!("probe_fmt_o{level}.elf"));
-        let out = run(Command::new(&rustc).current_dir(&dir).args([
+        let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
             format!("-Zcodegen-backend={}", dll.display()).as_str(),
             "--target",
             "aarch64-unknown-none",
@@ -1225,10 +1142,6 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
             "-C",
             "overflow-checks=off",
             "--emit=obj",
-            "--extern",
-            &format!("core={}", core.display()),
-            "--extern",
-            &format!("compiler_builtins={}", cb.display()),
             src.to_str().unwrap(),
             "-o",
             obj.to_str().unwrap(),
@@ -1317,39 +1230,18 @@ fn rustc_aarch64_sort_probe_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
         .join("tmp")
         .join("arm64-core-probe")
         .join("sort");
-    let sys = dir.join("sysroot");
-    std::fs::create_dir_all(&sys).expect("创建产物目录");
-    let core = build_target_rlib(&rustc, &sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     let src_text = r#"#![no_std]
 #![no_main]
@@ -1455,7 +1347,7 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
     for level in ["0", "1", "2"] {
         let obj = dir.join(format!("probe_sort_o{level}.o"));
         let elf = dir.join(format!("probe_sort_o{level}.elf"));
-        let out = run(Command::new(&rustc).current_dir(&dir).args([
+        let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
             format!("-Zcodegen-backend={}", dll.display()).as_str(),
             "--target",
             "aarch64-unknown-none",
@@ -1472,10 +1364,6 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
             "-C",
             "overflow-checks=off",
             "--emit=obj",
-            "--extern",
-            &format!("core={}", core.display()),
-            "--extern",
-            &format!("compiler_builtins={}", cb.display()),
             src.to_str().unwrap(),
             "-o",
             obj.to_str().unwrap(),
@@ -1551,16 +1439,6 @@ fn rustc_aarch64_licm_sort_probe_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
@@ -1568,30 +1446,12 @@ fn rustc_aarch64_licm_sort_probe_runs_under_qemu() {
         .join("arm64-core-probe")
         .join("licm_sort");
     std::fs::create_dir_all(&dir).expect("创建产物目录");
-    // 复用 sort 探针的 sysroot 缓存（core/compiler_builtins 各 66MB，按目录各自重建太慢；
-    // build_target_rlib 本身按"存在即复用"设计，串行（--test-threads=1）下无竞争）。
-    let sort_sys = workspace_root()
-        .join("target")
-        .join("tmp")
-        .join("arm64-core-probe")
-        .join("sort")
-        .join("sysroot");
-    std::fs::create_dir_all(&sort_sys).expect("创建 sysroot 缓存目录");
-    let core = build_target_rlib(&rustc, &sort_sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sort_sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     let src_text = r#"#![no_std]
 #![no_main]
@@ -1638,7 +1498,7 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
     for level in ["0", "1", "2"] {
         let obj = dir.join(format!("probe_licm_sort_o{level}.o"));
         let elf = dir.join(format!("probe_licm_sort_o{level}.elf"));
-        let out = run(Command::new(&rustc).current_dir(&dir).args([
+        let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
             format!("-Zcodegen-backend={}", dll.display()).as_str(),
             "--target",
             "aarch64-unknown-none",
@@ -1655,10 +1515,6 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
             "-C",
             "overflow-checks=off",
             "--emit=obj",
-            "--extern",
-            &format!("core={}", core.display()),
-            "--extern",
-            &format!("compiler_builtins={}", cb.display()),
             src.to_str().unwrap(),
             "-o",
             obj.to_str().unwrap(),
@@ -1730,16 +1586,6 @@ fn rustc_aarch64_float_param_live_across_call_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
@@ -1748,28 +1594,12 @@ fn rustc_aarch64_float_param_live_across_call_runs_under_qemu() {
         .join("param_f32");
     std::fs::create_dir_all(&dir).expect("创建产物目录");
     // 复用 sort 探针的 core/compiler_builtins 缓存（66MB，避免按目录重建）。
-    let sort_sys = workspace_root()
-        .join("target")
-        .join("tmp")
-        .join("arm64-core-probe")
-        .join("sort")
-        .join("sysroot");
-    std::fs::create_dir_all(&sort_sys).expect("创建 sysroot 缓存目录");
-    let core = build_target_rlib(&rustc, &sort_sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sort_sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     let src_text = r#"#![no_std]
 #![no_main]
@@ -1802,7 +1632,7 @@ pub extern "C" fn forge_entry(_a: i32, _b: i32) -> i32 {
     let stubs_s = dir.join("stubs_float_param.s");
     let stubs_o = dir.join("stubs_float_param.o");
     std::fs::write(&src, src_text).expect("写 probe_float_param.rs");
-    std::fs::write(&crt0_s, CORE_CRT0_FP_S).expect("写 crt0_float_param.s");
+    std::fs::write(&crt0_s, CORE_CRT0_S).expect("写 crt0_float_param.s");
     std::fs::write(&stubs_s, CORE_STUBS_S).expect("写 stubs_float_param.s");
     for (src_s, out_o, what) in [(&crt0_s, &crt0_o, "crt0"), (&stubs_s, &stubs_o, "stubs")] {
         let out = run(Command::new(&clang).args([
@@ -1818,7 +1648,7 @@ pub extern "C" fn forge_entry(_a: i32, _b: i32) -> i32 {
     for level in ["0", "1", "2"] {
         let obj = dir.join(format!("probe_float_param_o{level}.o"));
         let elf = dir.join(format!("probe_float_param_o{level}.elf"));
-        let out = run(Command::new(&rustc).current_dir(&dir).args([
+        let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
             format!("-Zcodegen-backend={}", dll.display()).as_str(),
             "--target",
             "aarch64-unknown-none",
@@ -1835,10 +1665,6 @@ pub extern "C" fn forge_entry(_a: i32, _b: i32) -> i32 {
             "-C",
             "overflow-checks=off",
             "--emit=obj",
-            "--extern",
-            &format!("core={}", core.display()),
-            "--extern",
-            &format!("compiler_builtins={}", cb.display()),
             src.to_str().unwrap(),
             "-o",
             obj.to_str().unwrap(),
@@ -1912,16 +1738,6 @@ fn rustc_aarch64_simd_live_vector_probe_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
@@ -1929,28 +1745,12 @@ fn rustc_aarch64_simd_live_vector_probe_runs_under_qemu() {
         .join("arm64-core-probe")
         .join("simd_live");
     std::fs::create_dir_all(&dir).expect("创建产物目录");
-    let sort_sys = workspace_root()
-        .join("target")
-        .join("tmp")
-        .join("arm64-core-probe")
-        .join("sort")
-        .join("sysroot");
-    std::fs::create_dir_all(&sort_sys).expect("创建 sysroot 缓存目录");
-    let core = build_target_rlib(&rustc, &sort_sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sort_sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     let src_text = r#"#![no_std]
 #![no_main]
@@ -1977,7 +1777,7 @@ pub extern "C" fn forge_entry(_a: i32, _b: i32) -> i32 {
     let stubs_s = dir.join("stubs_simd_live.s");
     let stubs_o = dir.join("stubs_simd_live.o");
     std::fs::write(&src, src_text).expect("写 probe_simd_live.rs");
-    std::fs::write(&crt0_s, CORE_CRT0_FP_S).expect("写 crt0_simd_live.s");
+    std::fs::write(&crt0_s, CORE_CRT0_S).expect("写 crt0_simd_live.s");
     std::fs::write(&stubs_s, CORE_STUBS_S).expect("写 stubs_simd_live.s");
     for (src_s, out_o, what) in [(&crt0_s, &crt0_o, "crt0"), (&stubs_s, &stubs_o, "stubs")] {
         let out = run(Command::new(&clang).args([
@@ -1993,7 +1793,7 @@ pub extern "C" fn forge_entry(_a: i32, _b: i32) -> i32 {
     for level in ["0", "1", "2"] {
         let obj = dir.join(format!("probe_simd_live_o{level}.o"));
         let elf = dir.join(format!("probe_simd_live_o{level}.elf"));
-        let out = run(Command::new(&rustc).current_dir(&dir).args([
+        let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
             format!("-Zcodegen-backend={}", dll.display()).as_str(),
             "--target",
             "aarch64-unknown-none",
@@ -2010,10 +1810,6 @@ pub extern "C" fn forge_entry(_a: i32, _b: i32) -> i32 {
             "-C",
             "overflow-checks=off",
             "--emit=obj",
-            "--extern",
-            &format!("core={}", core.display()),
-            "--extern",
-            &format!("compiler_builtins={}", cb.display()),
             src.to_str().unwrap(),
             "-o",
             obj.to_str().unwrap(),
@@ -2089,39 +1885,18 @@ fn rustc_aarch64_iterator_probe_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
         .join("tmp")
         .join("arm64-core-probe")
         .join("iterator");
-    let sys = dir.join("sysroot");
-    std::fs::create_dir_all(&sys).expect("创建产物目录");
-    let core = build_target_rlib(&rustc, &sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     let src_text = r#"#![no_std]
 #![no_main]
@@ -2184,7 +1959,7 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
     for level in ["0", "1", "2"] {
         let obj = dir.join(format!("probe_iter_o{level}.o"));
         let elf = dir.join(format!("probe_iter_o{level}.elf"));
-        let out = run(Command::new(&rustc).current_dir(&dir).args([
+        let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
             format!("-Zcodegen-backend={}", dll.display()).as_str(),
             "--target",
             "aarch64-unknown-none",
@@ -2201,10 +1976,6 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
             "-C",
             "overflow-checks=off",
             "--emit=obj",
-            "--extern",
-            &format!("core={}", core.display()),
-            "--extern",
-            &format!("compiler_builtins={}", cb.display()),
             src.to_str().unwrap(),
             "-o",
             obj.to_str().unwrap(),
@@ -2283,39 +2054,18 @@ fn rustc_aarch64_core_swap_probe_runs_under_qemu() {
         return;
     };
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
 
     let dir = workspace_root()
         .join("target")
         .join("tmp")
         .join("arm64-core-probe");
     let dir = dir.join("core_swap");
-    let sys = dir.join("sysroot");
-    std::fs::create_dir_all(&sys).expect("创建产物目录");
-    let core = build_target_rlib(&rustc, &sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
+    let core = &libraries.core.rlib;
+    let cb = &libraries.compiler_builtins.rlib;
 
     let src_text = r#"#![no_std]
 #![no_main]
@@ -2328,6 +2078,14 @@ fn panic(_: &PanicInfo) -> ! { loop {} }
 // `GlobalAddr` 的真实使用：静态数据的地址由 MOVW 四片重定位给出，必须能读回 5
 //（只编不跑不算数——链接器给错片/漏片时这里会读成垃圾）。
 static MAGIC: i32 = 5;
+
+// 运行时输入保留高 32 位，检查位运算选择 X 指令；elem 不是标量宽度。
+#[inline(never)]
+fn wide_logic(x: u64, y: u64) -> bool {
+    (x & y) == 0x0100000000000000 &&
+    (x | y) == 0xf100000000001234 &&
+    (x ^ y) == 0xf000000000001234
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
@@ -2342,6 +2100,7 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
         i += 1;
     }
     let m = unsafe { core::ptr::read_volatile(&MAGIC as *const i32) };
+    if !wide_logic(core::hint::black_box(0xf100000000000000), core::hint::black_box(0x0100000000001234)) { return 99; }
     (y - x) + (x + y) + s + m
 }
 "#;
@@ -2395,10 +2154,6 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
             "-C".into(),
             "overflow-checks=off".into(),
             "--emit=obj".into(),
-            "--extern".into(),
-            format!("core={}", core.display()),
-            "--extern".into(),
-            format!("compiler_builtins={}", cb.display()),
             src.to_str().unwrap().into(),
             "-o".into(),
             obj.to_str().unwrap().into(),
@@ -2407,7 +2162,10 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
             compile_flags.push("-C".into());
             compile_flags.push("debug-assertions=off".into());
         }
-        let out = run(Command::new(&rustc).current_dir(&dir).args(&compile_flags));
+        let out = run(libraries
+            .rustc_command(&rustc)
+            .current_dir(&dir)
+            .args(&compile_flags));
         assert_ok(&out, &format!("forge 编 core swap 探针（{label}）"));
         let out = run(Command::new(&ldlld).args([
             "-m",
@@ -2501,10 +2259,8 @@ fn elf64_sections(bytes: &[u8]) -> Vec<(String, usize, usize)> {
     out
 }
 
-/// **aarch64 `.debug_frame` 接线守卫**（v27 M6-133）：带 `-C debuginfo=2` 编出的对象里
-/// 必须有非空 `.debug_frame`，且其中出现 `DW_CFA_def_cfa_register(29)`——CFA 以 x29
-/// （AArch64 帧指针）为基准。只靠 x86 的 CFI 单测覆盖不到"arm64 ISA 名 → 扫描器 →
-/// emission → dwarf.rs"这条线；缺任一段该断言就红。
+/// AArch64 对象的独立 CFI 解码：检查后端帧发射事件经 rustc 到 ELF 的整条路径，
+/// 包括建立 FP 与尾声恢复；不依赖架构扫描器或固定的某一种 DW_CFA 编码。
 #[test]
 fn rustc_aarch64_debug_frame_cfi_present() {
     let dll = backend_dll();
@@ -2513,43 +2269,15 @@ fn rustc_aarch64_debug_frame_cfi_present() {
         return;
     }
     let rustc = std::env::var_os("RUSTC").map_or_else(|| "rustc".into(), PathBuf::from);
-    let sysroot = run(Command::new(&rustc).arg("--print").arg("sysroot"));
-    assert_ok(&sysroot, "rustc --print sysroot");
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
-    let lib_dir = sysroot.join("lib/rustlib/src/rust/library");
-    let core_src = lib_dir.join("core/src/lib.rs");
-    let cb_src = lib_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-    if !core_src.is_file() || !cb_src.is_file() {
-        eprintln!("SKIP: 缺 rust-src（{}）", lib_dir.display());
-        return;
-    }
     let dir = workspace_root()
         .join("target")
         .join("tmp")
         .join("arm64-core-probe")
         .join("debug_frame");
-    let sys = workspace_root()
-        .join("target")
-        .join("tmp")
-        .join("arm64-core-probe")
-        .join("sysroot");
-    std::fs::create_dir_all(&dir).expect("创建产物目录");
-    std::fs::create_dir_all(&sys).expect("创建 sysroot 目录");
-    let core = build_target_rlib(&rustc, &sys, "core", &core_src, &[]);
-    let cb = build_target_rlib(
-        &rustc,
-        &sys,
-        "compiler_builtins",
-        &cb_src,
-        &[
-            "--cfg",
-            r#"feature="mem""#,
-            "--cfg",
-            r#"feature="compiler-builtins""#,
-            "--extern",
-            &format!("core={}", core.display()),
-        ],
-    );
+    let libraries =
+        forge_test_model::sysroot::build(&workspace_root(), &rustc, "aarch64-unknown-none", run)
+            .expect("Cargo 构建客体标准库");
+    std::fs::create_dir_all(&dir).expect("创建测试产物目录");
     let src_text = r#"#![no_std]
 #![no_main]
 
@@ -2569,7 +2297,7 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
     let src = dir.join("probe_debug_frame.rs");
     let obj = dir.join("probe_debug_frame.o");
     std::fs::write(&src, src_text).expect("写 probe_debug_frame.rs");
-    let out = run(Command::new(&rustc).current_dir(&dir).args([
+    let out = run(libraries.rustc_command(&rustc).current_dir(&dir).args([
         format!("-Zcodegen-backend={}", dll.display()).as_str(),
         "--target",
         "aarch64-unknown-none",
@@ -2584,10 +2312,6 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
         "-C",
         "debuginfo=2",
         "--emit=obj",
-        "--extern",
-        &format!("core={}", core.display()),
-        "--extern",
-        &format!("compiler_builtins={}", cb.display()),
         src.to_str().unwrap(),
         "-o",
         obj.to_str().unwrap(),
@@ -2611,16 +2335,92 @@ pub extern "C" fn forge_entry(a: i32, b: i32) -> i32 {
         });
     assert!(df.2 > 0, ".debug_frame 不应为空（产物：{}）", dir.display());
     let body = &bytes[df.1..df.1 + df.2];
-    // DW_CFA_def_cfa_register = 0x0D，操作数 = uleb128(29) = 0x1D。
-    let mut cfa_on_fp = 0usize;
-    for w in body.windows(2) {
-        if w == [0x0D, 29] {
-            cfa_on_fp += 1;
+    validate_frame_rows(body);
+}
+
+/// 独立消费 CIE/FDE 指令边界，不在原始字节里查某个编码子串；同一 CFA 语义
+/// 可以由 def_cfa 或 def_cfa_register 表达，后者不是后端必须遵守的合同。
+fn validate_frame_rows(bytes: &[u8]) {
+    fn leb(bytes: &[u8], at: &mut usize) -> u64 {
+        let mut value = 0;
+        for shift in (0..70).step_by(7) {
+            let byte = bytes[*at];
+            *at += 1;
+            value |= u64::from(byte & 127) << shift;
+            if byte & 128 == 0 {
+                return value;
+            }
         }
+        panic!("invalid LEB128")
     }
-    assert!(
-        cfa_on_fp > 0,
-        ".debug_frame 里应出现 DW_CFA_def_cfa_register(29)（CFA=x29）：{cfa_on_fp} 处（产物：{}）",
-        dir.display()
-    );
+    let mut start = 0;
+    let mut fdes = 0;
+    while start < bytes.len() {
+        let length = u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap()) as usize;
+        let end = start + 4 + length;
+        assert!(end <= bytes.len());
+        let id = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().unwrap());
+        let mut at = start + 8;
+        if id == u32::MAX {
+            assert_eq!(&bytes[at..at + 6], &[4, 0, 8, 0, 1, 1]);
+            at += 6;
+            assert_eq!(leb(bytes, &mut at), 30);
+        } else {
+            fdes += 1;
+            at += 16; // target address and range
+        }
+        let mut pc = 0;
+        let mut fp_row = None;
+        let mut sp_after_fp = None;
+        let mut restores = Vec::new();
+        while at < end {
+            let op = bytes[at];
+            at += 1;
+            match op {
+                0 => {}
+                0x40..=0x7f => pc += u32::from(op & 63),
+                2 => {
+                    pc += u32::from(bytes[at]);
+                    at += 1;
+                }
+                3 => {
+                    pc += u32::from(u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()));
+                    at += 2;
+                }
+                4 => {
+                    pc += u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                    at += 4;
+                }
+                0x0c | 0x12 => {
+                    let reg = leb(bytes, &mut at);
+                    let _offset = leb(bytes, &mut at);
+                    if reg == 29 {
+                        fp_row = Some(pc);
+                    }
+                    if reg == 31 && fp_row.is_some() {
+                        sp_after_fp = Some(pc);
+                    }
+                }
+                0x11 => {
+                    leb(bytes, &mut at);
+                    leb(bytes, &mut at);
+                }
+                0x07 | 0x08 => {
+                    let reg = leb(bytes, &mut at);
+                    if op == 0x08 {
+                        restores.push(reg);
+                    }
+                }
+                0x0a | 0x0b => {}
+                _ => panic!("unexpected CFI opcode {op:#x}"),
+            }
+        }
+        assert_eq!(at, end);
+        if id != u32::MAX {
+            assert!(fp_row.is_some_and(|fp| sp_after_fp.is_some_and(|sp| sp > fp)));
+            assert!(restores.contains(&29) && restores.contains(&30));
+        }
+        start = end;
+    }
+    assert!(fdes > 0);
 }

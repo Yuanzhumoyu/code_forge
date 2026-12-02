@@ -31,7 +31,9 @@ use std::collections::BTreeMap;
 use proc_macro2::{Literal, TokenStream};
 use quote::{format_ident, quote};
 
-use super::super::model::{EncodingKind, IsaModel, OperandKind, OperandSlot};
+use super::super::model::{
+    EncodingKind, IsaModel, OperandKind, OperandSlot, Opsize, RegClass, SlotEncode,
+};
 use super::asm::{self, Seg};
 use super::{InstInfo, reg_class_expr};
 use syn::Ident;
@@ -48,6 +50,10 @@ pub(crate) fn imm_encode_checked(
 ) -> Option<(i64, i64)> {
     if slot.kind != OperandKind::Imm {
         return None;
+    }
+    // 反向字段的减法只有在源值域内才有意义；其它槽的重定位不豁免这个立即数。
+    if slot.encode == Some(SlotEncode::ReverseUnsigned) {
+        return slot.imm_range();
     }
     if info.inst.reloc.is_some() || m.encoding.kind == EncodingKind::PrefixScan {
         return None;
@@ -722,8 +728,8 @@ struct SampleOperands {
     /// (操作数下标, 字段名, lo, hi, 是否做越界检查)。
     imm_slots: Vec<(usize, String, i64, i64, bool)>,
     has_cond: bool,
-    /// (操作数下标, 类表达式)：内存槽的寄存器类，供枚举器派生 disp/index 风味。
-    mem_cls: Vec<(usize, TokenStream)>,
+    /// 内存样本携带真实身份，不能用组内 0/1 代替已声明的稀疏映射。
+    mem_cls: Vec<(usize, TokenStream, u32, Option<u32>)>,
 }
 
 /// 槽的寄存器类里有没有 GPR（EGPR 只可能出现在 GPR 组）。
@@ -772,7 +778,7 @@ fn sample_operands(
     let mut exprs: Vec<TokenStream> = Vec::new();
     let mut checks: Vec<TokenStream> = Vec::new();
     let mut imm_slots: Vec<(usize, String, i64, i64, bool)> = Vec::new();
-    let mut mem_cls: Vec<(usize, TokenStream)> = Vec::new();
+    let mut mem_cls = Vec::new();
     let mut has_cond = false;
     // GPR 高编号视图的上限（见 `gpr_index_cap`）。
     let gpr_cap = gpr_index_cap(info);
@@ -780,13 +786,84 @@ fn sample_operands(
     for (i, (fname, fid, slot, _)) in info.operands.iter().enumerate() {
         match slot.kind {
             OperandKind::Reg => {
+                let address = super::vlen::address_operand(info, m, i)?;
+                // 固定数据宽度不能再取多类槽的所有宽度风味；地址仍按地址类采样。
+                let fixed = if m.is_prefix_scan() && !address {
+                    match info.form.opsize {
+                        Some(Opsize::Reg(bytes))
+                            if slot.classes().is_some_and(|cs| {
+                                cs.len() > 1 && cs.iter().all(|c| matches!(c, RegClass::GPR(_)))
+                            }) =>
+                        {
+                            view_class(slot, bytes)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if slot.registers.is_some() {
+                    let mut entries = super::register_encoding::entries(m, slot)?;
+                    if m.is_prefix_scan() {
+                        let class = if address {
+                            m.addr_class()?
+                        } else {
+                            fixed
+                                .or_else(|| {
+                                    view.forced
+                                        .get(i)
+                                        .copied()
+                                        .flatten()
+                                        .and_then(|w| view_class(slot, w))
+                                })
+                                .or(slot.class)
+                                .unwrap_or(m.main_gpr_class()?)
+                        };
+                        entries.retain(|(c, _, _)| *c == class);
+                        if entries.is_empty() {
+                            return Err(format!("{name}: no register sample for {class:?}"));
+                        }
+                    }
+                    // 按编码顺序取高端相邻值，与默认编号采样同义；不能再用
+                    // 组下标构造身份，否则稀疏编号／ZR 这样的独立身份会取错。
+                    let sample = if view.high {
+                        let registers = info
+                            .operands
+                            .iter()
+                            .filter(|(_, _, s, _)| s.kind == OperandKind::Reg)
+                            .count();
+                        let before = info.operands[..i]
+                            .iter()
+                            .filter(|(_, _, s, _)| s.kind == OperandKind::Reg)
+                            .count();
+                        entries
+                            .len()
+                            .saturating_sub(registers)
+                            .saturating_add(before)
+                            .min(entries.len() - 1)
+                    } else {
+                        i.min(entries.len() - 1)
+                    };
+                    let (class, index, _) = entries[sample];
+                    exprs.push(quote! { <Reg as forge_ir::PhysReg>::from_index(#index, #class) });
+                    checks.push(quote! {
+                        assert_eq!(<Reg as forge_ir::PhysReg>::to_index(*#fid), #index);
+                        assert_eq!(<Reg as forge_ir::PhysReg>::class(*#fid), #class);
+                    });
+                    continue;
+                }
                 // 宽度视图：多类槽按本视图的宽度取槽自己的类；否则用槽声明/缺省类。
-                let forced = view
-                    .forced
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .and_then(|w| view_class(slot, w));
+                let forced = if address {
+                    Some(m.addr_class()?)
+                } else {
+                    fixed.or_else(|| {
+                        view.forced
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .and_then(|w| view_class(slot, w))
+                    })
+                };
                 let (cls, count) = match forced {
                     Some(c) => (quote! { #c }, m.names_of(c)?.len() as u32),
                     None => (reg_class_expr(slot), slot_reg_count(m, slot)?),
@@ -912,6 +989,28 @@ fn sample_operands(
                 // 条件码断言在 cond 循环里逐值做（见 `gen_one`），基线这里跳过。
             }
             OperandKind::Mem => {
+                if slot.registers.is_some() {
+                    let class = m.addr_class()?;
+                    let entries: Vec<_> = super::register_encoding::entries(m, slot)?
+                        .into_iter()
+                        .filter(|(c, _, _)| *c == class)
+                        .collect();
+                    let &(_, base, _) = entries
+                        .first()
+                        .ok_or_else(|| format!("{name}: no memory sample for {class:?}"))?;
+                    let index = entries
+                        .iter()
+                        .find(|(_, _, code)| *code != 4)
+                        .map(|(_, reg, _)| *reg);
+                    let cls = quote! { #class };
+                    exprs.push(mem_ref_at(&cls, base, 0, None, 1));
+                    mem_cls.push((i, cls, base, index));
+                    checks.push(quote! {
+                        assert_eq!(#fid.base.map(<Reg as forge_ir::PhysReg>::to_index), Some(#base));
+                        assert_eq!(#fid.disp, 0);
+                    });
+                    continue;
+                }
                 let cls = match (&slot.class, &slot.classes) {
                     (Some(c), _) => quote! { #c },
                     (None, Some(cs)) if !cs.is_empty() => {
@@ -921,7 +1020,7 @@ fn sample_operands(
                     _ => quote! { __DEFAULT_GPR_CLASS },
                 };
                 exprs.push(mem_ref_expr(&cls, 0, None, 1));
-                mem_cls.push((i, cls));
+                mem_cls.push((i, cls, 0, Some(1)));
                 let msg_b = syn::LitStr::new(
                     &format!("{name}: 内存操作数 {fname} 的 base 未原样解码"),
                     proc_macro2::Span::call_site(),
@@ -956,6 +1055,16 @@ fn sample_operands(
 /// `base` 恒构造为 `Some(...)`（生成期自测与派生枚举器只造"有基址"的样本）；
 /// **无基址**形态由各自的模板派生，不由这里覆盖。
 fn mem_ref_expr(cls: &TokenStream, disp: i64, index: Option<u32>, scale: u8) -> TokenStream {
+    mem_ref_at(cls, 0, disp, index, scale)
+}
+
+fn mem_ref_at(
+    cls: &TokenStream,
+    base: u32,
+    disp: i64,
+    index: Option<u32>,
+    scale: u8,
+) -> TokenStream {
     let idx = match index {
         Some(i) => {
             let i = Literal::u32_unsuffixed(i);
@@ -966,7 +1075,7 @@ fn mem_ref_expr(cls: &TokenStream, disp: i64, index: Option<u32>, scale: u8) -> 
     let disp = Literal::i64_suffixed(disp);
     quote! {
         MemRef {
-            base: Some(<Reg as forge_ir::PhysReg>::from_index(0u32, #cls)),
+            base: Some(<Reg as forge_ir::PhysReg>::from_index(#base, #cls)),
             disp: #disp,
             index: #idx,
             scale: #scale,
@@ -1040,11 +1149,11 @@ pub(crate) fn gen_all_insts(infos: &[InstInfo], m: &IsaModel) -> Result<TokenStr
                 }
             }
             // 内存风味：disp≠0 与 index+scale。
-            for (slot_i, cls) in &sample.mem_cls {
+            for (slot_i, cls, base, index) in &sample.mem_cls {
                 for (tag, e) in [
-                    ("disp=8", mem_ref_expr(cls, 8, None, 1)),
-                    ("disp=-8", mem_ref_expr(cls, -8, None, 1)),
-                    ("idx*4", mem_ref_expr(cls, 0, Some(1), 4)),
+                    ("disp=8", mem_ref_at(cls, *base, 8, None, 1)),
+                    ("disp=-8", mem_ref_at(cls, *base, -8, None, 1)),
+                    ("idx*4", mem_ref_at(cls, *base, 0, *index, 4)),
                 ] {
                     entries.push((format!("{label}[{tag}]"), ctor(&[(*slot_i, e)])));
                 }

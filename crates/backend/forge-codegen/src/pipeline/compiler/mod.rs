@@ -19,135 +19,28 @@
 use std::sync::Arc;
 
 use crate::machine::target::TargetMachine;
+use crate::pipeline::context::CompileContext;
 use crate::pipeline::error::CompileError;
-use crate::pipeline::options::CompileOptions;
 use crate::pipeline::stage::Stage;
 
-/// Map an `AtomicRmwOp` discriminant (as encoded by `builder.atomic_rmw` into
-/// `Immediate::Uint`) back to the enum. Defaults to `Add` on unknown values.
-pub(crate) fn atomic_op_from_u64(v: u64) -> AtomicRmwOp {
-    use AtomicRmwOp::*;
-    match v {
-        0 => Xchg,
-        1 => Add,
-        2 => Sub,
-        3 => And,
-        4 => Nand,
-        5 => Or,
-        6 => Xor,
-        7 => Max,
-        8 => Min,
-        9 => Umax,
-        10 => Umin,
-        11 => Fadd,
-        _ => Fsub,
-    }
-}
 use crate::pipeline::events;
 use crate::pipeline::regalloc_bt::BacktrackingAllocator;
 use crate::pipeline::signature::JitSig;
 use crate::{CompiledFunction, IrError};
 use forge_ir::*;
 
+mod output;
+
 /// **编译会话**——IR → 机器码的唯一编译实现（单函数与整模块两条入口都走它）。
 ///
 /// 单函数：`new`/`for_module` → `compile`（或 `compile_with_alloc`）。
 /// 整模块：`for_module` → `compile_module`（见 `pipeline/session.rs` 的 `CompiledModule`）。
 pub struct CompileSession<M: TargetMachine> {
-    /// 目标机器（`Arc` 持有：整模块编排按函数克隆一份引用，不再要求 `M: Clone`）。
-    machine: Arc<M>,
-    reg_alloc: BacktrackingAllocator,
-    /// 编译选项（v30 M1）：优化级别 + 并行策略。构造后不可变。
-    options: CompileOptions,
-    /// **模块级签名表**（变参 D6）：`FuncRef::index()` → 签名事实。
-    ///
-    /// 编译**整个模块**的入口（或装过表的单函数入口）填它（[`Self::with_module_sigs`]）；
-    /// 没装 ⇒ 调用点按非变参处理。
-    module_sigs: Option<Arc<forge_ir::ModuleSigs>>,
+    pub(crate) context: Arc<CompileContext<M>>,
+    pub(crate) reg_alloc: BacktrackingAllocator,
 }
 
 impl<M: TargetMachine> CompileSession<M> {
-    /// Create a new compiler with the default register allocator (backtracking).
-    pub fn new(machine: M) -> Self {
-        Self::from_arc(Arc::new(machine))
-    }
-
-    /// 从已共享的机器构造（JIT 装载器持 `Arc<M>`，避免每个函数冷克隆整台机器）。
-    pub fn from_arc(machine: Arc<M>) -> Self {
-        // 宿主级**一次**注册（幂等）：管线工厂 + **调用点布局钩子**（v20 A5-3）。
-        // 生成物的 lowering 在调用点按 `(ISA, 约定, 实参形状)` 查后者拿被调方落点；
-        // 没注册就 fail-closed——所以放在每个编译入口（OnceLock，热路径只是一次原子读）。
-        crate::pipeline_hooks::ensure_registered();
-        Self {
-            machine,
-            reg_alloc: BacktrackingAllocator,
-            options: CompileOptions::new(),
-            module_sigs: None,
-        }
-    }
-
-    /// 宿主机器（整模块编排要用它的克隆；会话自己持有它，不再外借）。
-    pub(crate) fn machine(&self) -> &M {
-        self.machine.as_ref()
-    }
-
-    /// 共享机器句柄（整模块编排按函数分发 worker 用）。
-    pub(crate) fn machine_arc(&self) -> &Arc<M> {
-        &self.machine
-    }
-
-    /// 装上**模块级签名表**（变参 D6）。
-    ///
-    /// 表由 IR 模块自己给出（[`forge_ir::Module::signature_table`]）——别在宿主侧另抄一份。
-    pub fn with_module_sigs(mut self, sigs: forge_ir::ModuleSigs) -> Self {
-        self.module_sigs = Some(Arc::new(sigs));
-        self
-    }
-
-    /// **装上编译选项**（v30 M1：取代 `with_opt_level` 的散装 setter）。
-    pub fn with_options(mut self, options: CompileOptions) -> Self {
-        self.options = options;
-        self
-    }
-
-    /// 当前编译选项。
-    pub fn options(&self) -> &CompileOptions {
-        &self.options
-    }
-
-    /// **编译"住在某个模块里的函数"**——从模块自己取签名表装上（变参 D6）。
-    ///
-    /// 宿主侧的默认写法：只要函数住在某个模块里，就把模块一起传进来，
-    /// 别让调用点去猜被调方是不是变参（[`Self::compile_module`] 就是这么做的）。
-    pub fn for_module(machine: M, module: &forge_ir::Module) -> Self {
-        Self::new(machine).with_module_sigs(module.signature_table())
-    }
-
-    /// Compile an IR function (full pipeline，含 IR 级优化若 `options` 指定了级别)。
-    pub fn compile(&self, func: &Function) -> Result<CompiledFunction, CompileError> {
-        self.compile_with_alloc(func).map(|(cf, _)| cf)
-    }
-
-    /// Compile an IR function，额外返回寄存器分配明细（AllocResult：
-    /// XReg → PReg assignments、spill_slots 等），供集成测试/工具断言
-    /// 分配器行为（ABI 参数分配、clobber 写死保护等）。
-    pub fn compile_with_alloc(
-        &self,
-        func: &Function,
-    ) -> Result<(CompiledFunction, crate::AllocResult), CompileError> {
-        self.compile_checked(func)
-            .map(|(cf, alloc, _sig)| (cf, alloc))
-    }
-
-    /// Compile an IR function，额外返回 **v32 自包含签名**（source + ABI + target）。
-    pub fn compile_with_jit_sig(
-        &self,
-        func: &Function,
-    ) -> Result<(CompiledFunction, JitSig), CompileError> {
-        self.compile_checked(func)
-            .map(|(cf, _alloc, sig)| (cf, sig))
-    }
-
     /// 公共失败出口：发 `CAPABILITY-GAP`，成功/失败都由这里收口。
     fn compile_checked(
         &self,
@@ -160,9 +53,11 @@ impl<M: TargetMachine> CompileSession<M> {
             let gap = e.gap_id();
             events::emit(
                 "CAPABILITY-GAP",
+                self.options().diagnostics(),
                 &[
                     ("fn", events::Field::Str(func.name.as_ref())),
                     ("gap", events::Field::Str(gap.as_deref().unwrap_or(""))),
+                    ("stage", events::Field::Str(e.stage().id())),
                 ],
             );
         }
@@ -178,7 +73,17 @@ impl<M: TargetMachine> CompileSession<M> {
     ) -> Result<(CompiledFunction, crate::AllocResult, JitSig), CompileError> {
         let mut stage = Stage::Legalize;
         let name = func.name.clone();
-        self.compile_stages(func, &mut stage)
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // 唯一准入点：单函数、模块任务、擦除入口都经过这里。模块编排不占额度，
+            // 防止父任务占满预算后等待子函数；RAII 在错误、取消和展开时归还额度。
+            let _permit = self
+                .context
+                .executor()
+                .acquire(self.context.cancellation())?;
+            self.compile_stages(func, &mut stage)
+        }));
+        result
+            .unwrap_or_else(|payload| Err(crate::pipeline::executor::panic_error(payload)))
             .map_err(|e| CompileError::at(stage, &name, e))
     }
 
@@ -187,48 +92,110 @@ impl<M: TargetMachine> CompileSession<M> {
         func: &Function,
         stage: &mut Stage,
     ) -> Result<(CompiledFunction, crate::AllocResult, JitSig), IrError> {
+        // 机器声明与函数是否使用整数无关；在优化前拒绝，不能由常量折叠掩盖缺失能力。
+        crate::pipeline::integer_caps::IntegerCaps::for_machine(self.machine())?;
+        if let Some(signatures) = self.context.module_sigs() {
+            signatures.validate_function_layout(func)?;
+        }
+        // 即便关闭 Verifier / 优化，也不能让损坏的布局进入不变量查询路径。
+        func.types.validate_layouts()?;
+        // 在优化删除或合并指令前验证 TLS 契约，错误输入不能靠无用结果逃过校验。
+        for (_, instruction) in func.dfg.insts() {
+            if instruction.opcode == forge_ir::Opcode::TlsAddr {
+                forge_ir::TlsAddress::decode_inst(instruction, &func.dfg)
+                    .map_err(|detail| IrError::Semantic(detail.into()))?;
+            }
+        }
+        // 混洗的结果长度、源类型和掩码范围必须在 DCE 之前成立。
+        func.validate_vector_shuffles()?;
         // P0-1：IR 级优化管线接入——若启用，克隆函数跑对应 O 级别管线，
         // 用优化后的克隆体继续编译（原 func 不被修改；PassManager 需要
         // &mut Function）。未启用时不克隆（零开销）。
         // 注：**没有**"绕过优化"的旁路入口——要优化就 `with_options(CompileOptions::speed(..))`，
-        // 不要就用 `CompileOptions::off()`（或进程级默认）。
+        // 不要就用 `CompileOptions::off()`；请求不读取进程级默认。
+        crate::pipeline::call_contract::local(func)?;
+        if let Some(signatures) = self.context.module_sigs() {
+            crate::pipeline::call_contract::declarations(
+                func,
+                signatures,
+                self.machine().isa_info().name(),
+                self.context.abi_registry(),
+            )?;
+        }
         let mut owned: Function;
-        let func: &Function = if let Some(level) = self.options.opt_level() {
+        let func: &Function = if let Some(level) = self.options().opt_level() {
             owned = func.clone();
-            let pm = forge_opt::PassManager::for_level(level);
+            let pm = forge_opt::PassManager::for_level(level)
+                .with_options(self.options().optimizer().clone())?;
             pm.run_on_function(&mut owned)?;
             &owned
         } else {
+            if !self.options().optimizer().disabled_passes().is_empty() {
+                return Err(IrError::Semantic(
+                    "未启用优化管线，不能指定禁用 pass".into(),
+                ));
+            }
             func
         };
 
+        let diagnostics = crate::pipeline::trace::FunctionDiagnostics::new(
+            self.options().diagnostics().clone(),
+            func.name.to_string(),
+        );
         let mut profile = crate::pipeline::profile::Profile::start();
+        self.context.cancellation().check()?;
         let fname = func.name.to_string();
-        events::emit("COMPILE-START", &[("fn", events::Field::Str(&fname))]);
+        events::emit(
+            "COMPILE-START",
+            diagnostics.options(),
+            &[("fn", events::Field::Str(&fname))],
+        );
         // 前置能力门（v30 M2：值池 / 宽向量 / 异常——只读，fail-closed）。
-        crate::pipeline::precheck::run(self.machine.as_ref(), func)?;
+        crate::pipeline::precheck::run(self.machine(), func)?;
         // 合法化批次编排（v30 M2：外提到 `legalize::schedule`；次序与理由见那里）。
         let crate::pipeline::legalize::schedule::Output {
             func: func_owned,
             abi_slots,
+            abi,
+            stack_objects,
         } = crate::pipeline::legalize::schedule::run(
-            self.machine.as_ref(),
+            &self.context,
             func,
-            self.module_sigs.clone(),
+            self.context.module_sigs().cloned(),
             self.options().verify().enabled(),
+            &diagnostics,
         )?;
         // Stage 4+ 读取的 Function：有改写（pattern/聚合展开）时用副本。
         let func_ref: &Function = func_owned.as_ref().unwrap_or(func);
-        // v32：源签名取原始函数，ABI 签名取合法化后的 `func_ref`；目标事实同时捕获。
-        // 变参标志与类型快照都在 `JitSig::from_functions` 内部一次取好（读路径预算 0）。
-        let jit_sig = JitSig::from_functions(func, func_ref, self.machine.as_ref());
-
+        crate::pipeline::precheck::lowered(self.machine(), func_ref)?;
         *stage = Stage::ISel;
+        self.context.cancellation().check()?;
+        let original_entry = abi.original_entry.clone();
         let mut state = CompileState::new(
-            self.machine.as_ref(),
+            &self.context,
             func_ref,
-            self.module_sigs.clone(),
+            self.context.module_sigs().cloned(),
             abi_slots,
+            abi,
+            diagnostics.clone(),
+        )?;
+        // 已知局部区与显式传出区先经过同一整帧检查。分配器尚未添加 spill，
+        // 这里是下限检查；最终 Stage 7 仍检查包含 spill 和调用区的完整结果。
+        *stage = Stage::Frame;
+        state.prepare_local_frame(func_ref)?;
+        state.calculate_frame_size(&mut crate::AllocResult::new(), self.machine())?;
+        *stage = Stage::ISel;
+        // 捕获入口实际计划，保留声明属性的分类结果；不能仅凭类型投影重建 ABI。
+        let jit_sig = JitSig::from_store(
+            func,
+            state
+                .ctx
+                .type_store
+                .as_deref()
+                .expect("lowering type snapshot"),
+            &self.context,
+            original_entry.unwrap_or_else(|| state.abi_plan.clone()),
+            state.abi_plan.clone(),
         )?;
         // Stage 1: Block mapping
         state.create_blocks(func_ref);
@@ -236,24 +203,23 @@ impl<M: TargetMachine> CompileSession<M> {
 
         // Stage 2: VReg pre-allocation
         state.alloc_params(func_ref);
-        state.pre_allocate_phi_vregs(func_ref);
         state.pre_allocate_block_param_xregs(func_ref);
+        state.pre_allocate_phi_vregs(func_ref);
         profile.mark("vreg");
 
         // Stage 4: Instruction selection
-        state.lower_all_blocks(func_ref, self.machine.lowering().as_ref())?;
+        state.lower_all_blocks(func_ref, self.machine().lowering().as_ref())?;
         profile.mark("lower");
 
-        // v20 A3b 预备：`FORGE_TRACE_ABI=1` 打印该函数的调用计划（引擎产物）——发射尚未切换，
-        // 但"计划长什么样"现在可诊断（与既有 ABI 路径对照时这是唯一证据面）。
-        if crate::pipeline::trace::knob("FORGE_TRACE_ABI") {
+        // 打印本次发射实际消费的调用计划，配置来自请求诊断快照。
+        if diagnostics.enabled(crate::Trace::Abi) {
             eprintln!("[abi] === fn: {}", func_ref.name);
             for line in state.abi_plan.to_text().lines() {
                 eprintln!("[abi] {line}");
             }
         }
 
-        if crate::pipeline::trace::knob("FORGE_TRACE_VCODE") {
+        if diagnostics.enabled(crate::Trace::VCode) {
             eprintln!("[vcode] === fn: {}", func_ref.name);
             for (bi, block) in state.vcode.blocks().enumerate() {
                 eprintln!("[vcode] block {bi}: {:?}", block.ir_block);
@@ -267,7 +233,8 @@ impl<M: TargetMachine> CompileSession<M> {
 
         // Stage 6: Register allocation
         *stage = Stage::RegAlloc;
-        let alloc_result = state.run_regalloc(&self.reg_alloc, self.machine.as_ref())?;
+        self.context.cancellation().check()?;
+        let mut alloc_result = state.run_regalloc(&self.reg_alloc, self.machine())?;
         profile.mark("regalloc");
         // **溢出决策事件化**（v27 M6-87，P4）：逐值报出"谁被溢出、落在哪个槽"。
         // 只是可见性：`emit` 未设置出口环境变量时零开销（见 `pipeline::events` 契约）。
@@ -275,11 +242,12 @@ impl<M: TargetMachine> CompileSession<M> {
             if let Some(slot) = slot {
                 events::emit(
                     "SPILL-VALUE",
+                    diagnostics.options(),
                     &[
                         ("fn", events::Field::Str(&fname)),
                         ("vreg", events::Field::Usize(vreg_idx)),
                         ("offset", events::Field::I64(i64::from(slot.offset))),
-                        ("size", events::Field::Usize(usize::from(slot.size))),
+                        ("size", events::Field::U64(u64::from(slot.size))),
                     ],
                 );
             }
@@ -308,6 +276,7 @@ impl<M: TargetMachine> CompileSession<M> {
                 };
                 events::emit(
                     "SPILL-EDIT",
+                    diagnostics.options(),
                     &[
                         ("fn", events::Field::Str(&fname)),
                         ("inst", events::Field::Usize(inst_idx)),
@@ -321,6 +290,7 @@ impl<M: TargetMachine> CompileSession<M> {
         }
         events::emit(
             "ALLOC-SUMMARY",
+            diagnostics.options(),
             &[
                 ("fn", events::Field::Str(&fname)),
                 (
@@ -351,19 +321,47 @@ impl<M: TargetMachine> CompileSession<M> {
             ],
         );
         // Stage 7: Frame layout
-        let frame_size = state.calculate_frame_size(&alloc_result, self.machine.as_ref());
+        *stage = Stage::Frame;
+        let frame_size = state.calculate_frame_size(&mut alloc_result, self.machine())?;
         profile.mark("frame");
 
         // Stage 8-11: Emission
         *stage = Stage::Emit;
-        let result = state.emit_code(func_ref, &alloc_result, frame_size, self.machine.as_ref());
+        self.context.cancellation().check()?;
+        let mut result = state.emit_code(
+            func_ref,
+            &alloc_result,
+            frame_size,
+            self.machine(),
+            self.context.reloc_patcher(),
+            jit_sig.target.clone(),
+        )?;
+        // 所有槽分配和平移已经完成，输出与机器取址使用同一张表。
+        // 原始 Alloca 在合法化中变成 Copy，不能把新建 raw 的编号当作源对象身份。
+        for slot in stack_objects {
+            let offset = *state
+                .alloca_offsets
+                .get(slot.raw)
+                .ok_or_else(|| IrError::Internal("missing allocated stack object".into()))?;
+            let offset = i32::try_from(offset - i64::from(state.ctx.stack_slot_shift))
+                .map_err(|_| IrError::Internal("stack object offset overflow".into()))?;
+            result
+                .stack_objects
+                .push(forge_isa_runtime::StackObjectLocation {
+                    id: slot.object.index(),
+                    offset,
+                    align: slot.align,
+                });
+        }
         profile.mark("emit");
-        // **无条件**发（不受诊断开关影响）：CI 靠它判断"这一轮编了什么、快慢如何"。
+        self.context.cancellation().check()?;
+        // 仅发射成功且未取消才发布成功事件，失败统一由 compile_checked 报告。
         // 时间单位统一微秒（`as_micros()`），避免不同平台的 Debug 格式混进 JSON。
-        let code_bytes = result.as_ref().map(|r| r.code.len()).unwrap_or(0);
-        let relocs = result.as_ref().map(|r| r.relocations.len()).unwrap_or(0);
+        let code_bytes = result.code.len();
+        let relocs = result.relocations.len();
         events::emit(
             "COMPILE-DONE",
+            diagnostics.options(),
             &[
                 ("fn", events::Field::Str(&fname)),
                 (
@@ -403,6 +401,7 @@ impl<M: TargetMachine> CompileSession<M> {
         );
         events::emit(
             "EMIT-SUMMARY",
+            diagnostics.options(),
             &[
                 ("fn", events::Field::Str(&fname)),
                 ("code_bytes", events::Field::Usize(code_bytes)),
@@ -411,7 +410,7 @@ impl<M: TargetMachine> CompileSession<M> {
         );
         // v26 M4：原名 `CF_CODEGEN_TIMING`——它属于**第三个命名族**、绕过了观测开关台账
         // （M1 的守卫只认 `FORGE_TRACE_*`，所以它一直没被发现）。改名并登记进 `KNOBS`。
-        if crate::pipeline::trace::knob("FORGE_TRACE_TIMING") {
+        if diagnostics.enabled(crate::Trace::Timing) {
             eprintln!(
                 "[codegen {}] total={:?} blocks={:?} vreg={:?} lower={:?} peep={:?} regalloc={:?} frame={:?} emit={:?}",
                 func_ref.name,
@@ -425,22 +424,19 @@ impl<M: TargetMachine> CompileSession<M> {
                 profile.get("emit")
             );
         }
-        if crate::pipeline::trace::knob("FORGE_TRACE_FN_SIZE") {
-            let sz = result.as_ref().map(|r| r.code.len()).unwrap_or(0);
-            eprintln!("[codegen] fn={} code_bytes={sz}", func_ref.name);
-            if crate::pipeline::trace::knob("FORGE_TRACE_CODE_HEX")
-                && let Ok(cf) = result.as_ref()
-            {
-                let hex: String = cf
-                    .code
-                    .iter()
-                    .take(64)
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                eprintln!("[codegen] fn={} head={hex}", func_ref.name);
-            }
+        if diagnostics.enabled(crate::Trace::FunctionSize) {
+            eprintln!("[codegen] fn={} code_bytes={code_bytes}", func_ref.name);
         }
-        Ok((result?, alloc_result, jit_sig))
+        if diagnostics.enabled(crate::Trace::CodeHex) {
+            let hex: String = result
+                .code
+                .iter()
+                .take(64)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            eprintln!("[codegen] fn={} head={hex}", func_ref.name);
+        }
+        Ok((result, alloc_result, jit_sig))
     }
 }
 

@@ -31,10 +31,12 @@ fn win64_probe() -> Function {
 #[test]
 fn adapter_exposes_the_real_register_file() {
     let tm = TargetMachine::new();
-    let t = MachineAbiTarget::new(&tm);
+    let t = MachineAbiTarget::new(&tm, forge_abi::TyView::ptr(8));
     assert_eq!(t.isa_name(), "x86_64");
-    // **可编码**的寄存器文件 = 32 GPR（APX 的 r16..r31 也能编——REX2）+ 16 XMM。
-    assert_eq!(t.reg_count(), 48, "32 可编码 GPR（含 APX EGPR）+ 16 XMM");
+    // 所有声明视图均可按名绑定，不能只保留主 GPR 与 XMM 两组。
+    for name in ["EAX", "RAX", "XMM0", "ZMM31", "K7"] {
+        assert!(t.reg_index(name).is_some(), "缺少声明视图 {name}");
+    }
     // 但**分配池**只到 r15：`[reg.gpr64].alloc_count = 16`——EGPR 能编码不该分配
     // （分配器一用，JIT 产物在没有 APX 的机器上就是非法指令）。
     let (r15, r16, r31) = (
@@ -51,18 +53,80 @@ fn adapter_exposes_the_real_register_file() {
         "EGPR（r16..r31）不该进分配池：allocatable = {:?}",
         t.allocatable()
     );
-    // 名字解析与 A1 的绑定文件口径一致（RCX=1；浮点区跟在**全部** GPR 之后 ⇒ XMM0 = 32）。
-    assert_eq!(t.reg_index("RCX"), Some(1));
-    assert_eq!(t.reg_index("XMM0"), Some(32));
-    assert_eq!(t.reg_name(1).as_deref(), Some("RCX"));
+    // ABI 目录下标不再编码文件分区；实际机器号由条目给出。
+    let rcx = t.reg_index("RCX").unwrap();
+    let xmm = t.reg_index("XMM0").unwrap();
+    assert_eq!(t.reg_slot(rcx), 1);
+    assert_eq!(t.reg_slot(xmm), 0);
+    assert_eq!(t.reg_name(rcx).as_deref(), Some("RCX"));
+    assert_eq!(t.reg_class(t.reg_index("EAX").unwrap()).bits(), 32);
+    assert_eq!(t.reg_class(t.reg_index("RAX").unwrap()).bits(), 64);
     // sp/fp 固定用途（生成器已把它们从可分配表里排除）。
     let rsp = t.reg_index("RSP").expect("RSP");
     assert!(t.pinned(rsp), "RSP 必须 pinned");
     assert!(!t.allocatable().contains(&rsp));
     assert!(t.allocatable().contains(&t.reg_index("RAX").unwrap()));
-    // 能力来自 ISA 自己的申报（DSL 从 roles 生成）。
-    assert_eq!(t.cap(forge_abi::Capability::GprMov), Some(64));
-    assert_eq!(t.cap(forge_abi::Capability::Call), Some(64));
+}
+
+/// 同一寄存器文件可服务不同指针布局；函数和调用请求都必须保留大小与对齐。
+#[test]
+fn indirect_pointer_layout_comes_from_target_types_and_call_request() {
+    use forge_abi::{PointerLoc, TyView};
+    use forge_isa_runtime::machine::call_plan::CallRequest;
+    let machine = TargetMachine::new();
+    let registry = forge_abi::builtin::registry().unwrap();
+    for bytes in [1, 2, 4, 8] {
+        for align in [1, 2, 4, 8, 16] {
+            for endian in [forge_ir::Endianness::Little, forge_ir::Endianness::Big] {
+                let types = TypeContext::new();
+                let agg = types.borrow_mut().array_ty(TypeId::I8, 17);
+                let mut params = vec![(TypeId::I64, "prefix"); 5];
+                params.push((agg, "object"));
+                params.push((TypeId::I64, "tail"));
+                let mut b = FunctionBuilder::new(
+                    "pointer_layout",
+                    types,
+                    FunctionSignature::new(&params, &[]),
+                );
+                let mut layout = forge_ir::DataLayout {
+                    endianness: endian,
+                    ..Default::default()
+                };
+                layout.pointer_layout.insert(0, (bytes, align));
+                b.set_data_layout(layout);
+                b.create_entry_block();
+                b.ret(&[]);
+                let f = b.finish().unwrap();
+                let function = forge_codegen::pipeline::abi_target::plan_for_function(
+                    &machine, &registry, "win64", &f,
+                )
+                .unwrap();
+                let mut args = vec![TyView::int(8, 8); 5];
+                args.push(TyView::aggregate(17, 1, vec![]));
+                args.push(TyView::int(8, 8));
+                let call = forge_codegen::pipeline::abi_target::plan_for_shapes(
+                    &machine,
+                    &registry,
+                    &CallRequest::new("win64", TyView::new(bytes, align, forge_abi::TyKind::Ptr))
+                        .args(args),
+                )
+                .unwrap();
+                let off = if align == 16 { 64 } else { 56 };
+                let expected = forge_abi::Placement::Indirect {
+                    pointer: PointerLoc::Stack {
+                        offset: off,
+                        size: bytes,
+                        align,
+                    },
+                    copy_offset: Some(0),
+                };
+                assert_eq!(function.args[5].place, expected);
+                assert_eq!(call.args[5].place, expected);
+                assert_eq!(call.args[6].place.stack_offset(), Some(off + 8));
+                assert_eq!(function.stack, call.stack);
+            }
+        }
+    }
 }
 
 /// 真机 plan 与 A1 的合成目标快照一致（同一份数据、两条路）。
@@ -96,7 +160,28 @@ fn real_machine_plan_matches_the_synthetic_goldens() {
         .map(|r| r.name.as_str())
         .collect();
     assert!(cs.contains(&"RBX") && cs.contains(&"RDI"), "{cs:?}");
-    assert!(plan.clobbers.iter().any(|r| r.name == "RAX"));
+    // Win64 保留低 128 位，不因被测函数只处理标量而缩为 64 位保存。
+    let preserved_fp: Vec<_> = plan
+        .callee_saved
+        .regs
+        .iter()
+        .filter(|reg| reg.class.is_fp())
+        .collect();
+    assert_eq!(preserved_fp.len(), 10);
+    for reg in preserved_fp {
+        assert_eq!(reg.class.bytes(), 16);
+        assert!(!plan.clobbers.iter().any(|other| {
+            tm.reg_info()
+                .register_topology()
+                .affects(other.physical(), reg.preg())
+        }));
+    }
+    assert!(plan.clobbers.iter().any(|r| {
+        tm.reg_info().register_topology().affects(
+            r.physical(),
+            forge_ir::PReg::new(0, forge_ir::RegClass::GPR(64)),
+        )
+    }));
     assert_eq!(plan.stack.shadow_bytes, 32, "Win64 的 shadow space");
 }
 
@@ -126,8 +211,8 @@ fn plan_agrees_with_the_existing_lowering_result() {
     let plan = plan_for_function(&tm, &reg, "win64", &func).unwrap_or_else(|e| panic!("plan: {e}"));
 
     assert_eq!(
-        matches!(plan.ret, forge_abi::RetLoc::Indirect { .. }),
-        alloc.sret,
+        plan.hidden,
+        alloc.call_layout.as_ref().expect("发射消费计划").hidden,
         "sret：plan 与现有发射路径必须一致"
     );
     let by_ref: Vec<bool> = plan
@@ -212,7 +297,7 @@ fn stack_arg_offsets_match_the_x86_convention_numbers() {
         }
     }
     // 首个栈参数的**调用方**视角偏移 = shadow（`caller_offset(0)`）。
-    assert_eq!(layout.caller_offset(0), layout.shadow_bytes() as i32);
+    assert_eq!(layout.caller_offset(0), Some(layout.shadow_bytes() as i32));
 }
 
 /// `fn f(i64, i64, i64) -> i64`，用 `lp64d` 约定（riscv64 后端）。
@@ -253,8 +338,8 @@ fn plan_agrees_with_the_existing_lowering_result_on_riscv64() {
         .unwrap_or_else(|e| panic!("plan: {e}"));
 
     assert_eq!(
-        matches!(plan.ret, forge_abi::RetLoc::Indirect { .. }),
-        alloc.sret,
+        plan.hidden,
+        alloc.call_layout.as_ref().expect("发射消费计划").hidden,
         "lp64d：sret 判定"
     );
     let by_ref: Vec<bool> = plan
@@ -383,8 +468,8 @@ fn plan_converts_into_the_runtime_call_layout() {
         layout.callee_saved
     );
     // 调用方视角的栈槽偏移 = shadow + k*slot。
-    assert_eq!(layout.caller_offset(0), 32);
-    assert_eq!(layout.caller_offset(2), 48);
+    assert_eq!(layout.caller_offset(0), Some(32));
+    assert_eq!(layout.caller_offset(2), Some(48));
 }
 
 /// **缺省约定也要能规划**（v20 A3b-2b-2 的入场券）：IR 的缺省约定是抽象的 `c`，
@@ -474,8 +559,7 @@ fn alloc_result_carries_the_call_layout_for_the_frame_lowering() {
 ///    逐项同值；x86 的 sysv64 少 `RDI/RSI`②（win64 里它们是 callee-saved，sysv64 里是
 ///    **参数寄存器**）。plan 侧可能多出 FPR（AAPCS64 的 `cs_fpr`），但发射侧还没按类分派
 ///    保存（A6）⇒ 消费者只取 GPR 类，这里也按 GPR 类比。
-/// 2. `frame_padding`：plan（规则字段）与机器事实 `[machine].padding` 必须相等
-///    （同一台机器的帧机制给出同一个值；规则侧那份随约定而变，是 plan 的来源）。
+/// 2. 栈对齐来自 plan；序言依据调用压栈量与实际保存区计算填充，不保留第二份常量。
 /// 3. `clobbers`：plan = 可用池 − callee-saved。它与谱曾经声明的 `[abi].call_clobbers`
 ///    允许差在**固定用途寄存器**上（riscv 的 X1/X3/X4、arm64 的 X18/X30）——那些寄存器
 ///    regalloc 根本分不到，差它们不影响正确性。两条硬不变量必须成立：① `clobbers` 与
@@ -521,14 +605,6 @@ macro_rules! convention_facts_probe {
                 );
             }
 
-            // ② 帧填充：plan（规则） == 谱。
-            assert_eq!(
-                layout.stack.frame_padding,
-                tm.abi().frame_padding(),
-                "{}：plan 的 frame_padding 与机器事实 [machine].padding 必须同值",
-                $conv
-            );
-
             // ②b 位置计数规则：plan（约定规则 `position`） == 机器事实
             //     `[machine].arg_place`（生成物 `TargetABI::arg_placement`）。
             //     只对"ISA 的主约定"成立——同一台机器的另一份约定（x86 的 sysv64）
@@ -551,8 +627,11 @@ macro_rules! convention_facts_probe {
             }
 
             // ③ clobbers 的两条硬不变量。
-            let clobber_pairs: Vec<(forge_ir::RegClass, u32)> =
-                layout.clobbers.iter().map(|r| (r.class, r.slot)).collect();
+            let clobber_pairs: Vec<(forge_ir::RegClass, u32)> = layout
+                .clobbers
+                .iter()
+                .map(|r| (r.reg.class, r.reg.num))
+                .collect();
             let clobber_idx = idx(&clobber_pairs);
             assert!(!clobber_idx.is_empty(), "{}：破坏集不该为空", $conv);
             for cs in &plan_cs {
@@ -579,17 +658,16 @@ macro_rules! convention_facts_probe {
                 first.1
             );
             // 返回寄存器也在破坏集里（按名核对，不假设它的号）。
-            let ret_name = match &plan.ret {
-                forge_abi::RetLoc::Reg { reg } => reg.name.clone(),
+            let ret_reg = match &plan.ret {
+                forge_abi::RetLoc::Reg { reg } => reg.preg(),
                 other => panic!("{other:?}"),
             };
             assert!(
-                layout
-                    .clobbers
-                    .iter()
-                    .zip(plan.clobbers.iter())
-                    .any(|(r1, r2)| r1.class == gpr && r1.name == ret_name && r2.index == r1.index),
-                "{}：返回寄存器 {ret_name} 必须在破坏集里",
+                layout.clobbers.iter().any(|r| tm
+                    .reg_info()
+                    .register_topology()
+                    .affects(r.physical(), ret_reg)),
+                "{}：返回寄存器 {ret_reg:?} 必须在破坏集里",
                 $conv
             );
 
@@ -598,7 +676,11 @@ macro_rules! convention_facts_probe {
             //     已删除，`LowerCtx::conv_clobbers` 走的就是这条路）。
             let empty_sig = forge_abi::Signature::new(Vec::new(), None);
             let empty_plan = forge_codegen::pipeline::abi_target::plan_for_signature(
-                &tm, &reg, $conv, &empty_sig,
+                &tm,
+                &reg,
+                $conv,
+                &empty_sig,
+                forge_abi::TyView::ptr(8),
             )
             .expect("空签名的 plan 必须算得出来（约定级事实）");
             assert_eq!(
@@ -651,21 +733,12 @@ convention_facts_probe!(
     true
 );
 
-/// **plan 的破坏集覆盖整个 FP 文件**（v20 A5-3 ④ 实测，2026-09-26）：x86 的 plan 破坏集
-/// 在 FP 侧列**全部 16 个 XMM**，比谱里曾经声明的（`[abi].call_clobbers` 缺省兜底给的
-/// 4 个参数 XMM + XMM0）宽——物理上 plan 那份才对（Win64 的 XMM0-15 全 volatile）。该键
-/// 已在 2026-09-27 删除（发射只认 plan / 宿主的约定级破坏集）。
-///
-/// 这份更宽的破坏集曾经**打错值**：`test_jit_v128_byval_return_lane3`（lane3 的 7.5
-/// 读成 0）与 `test_jit_v128_byval_mixed_int_pos` 变红——根因是单结果 IR 值一律按
-/// **池宽**成类（V128 也拿 FPR(8)），而 spill/reload 的宽度取自类宽 ⇒ 只搬 8 字节。
-/// 已修在 `pipeline/lowering.rs`（向量按真实字节数成类 VEC(16/32/64)），所以现在
-/// 发射侧消费 **plan 的全类破坏集**（不再按类过滤）。本测试钉住两条事实：
-/// ① plan 的 FP 破坏集比谱里声明的宽（若某天变窄，说明引擎的"可用池"口径改了，
-/// 要同步 A6 记录与 `lowering.rs` 的注释）；② GPR 侧随约定变（win64 5 个 vs sysv64 7 个）。
+/// 调用破坏集服从约定：Win64 保留 XMM6–15 的低 128 位，SysV64 不保留。
+/// XMM4/5 已预留作 scratch，不承载跨调用活跃值，因此不进入分配池的破坏集。
+/// 旧测试把所有 XMM 都认作 Win64 volatile，反而固化了遗漏保存义务的错误。
 #[test]
-fn x86_plan_clobbers_cover_the_whole_fp_file() {
-    let cases: [(&str, fn() -> Function); 2] = [
+fn x86_plan_clobbers_respect_each_conventions_saved_fp_registers() {
+    let cases = [
         ("win64", win64_stack_args_probe as fn() -> Function),
         ("sysv64", sysv64_probe as fn() -> Function),
     ];
@@ -676,16 +749,25 @@ fn x86_plan_clobbers_cover_the_whole_fp_file() {
         let layout = plan.clone();
         let gpr = tm.reg_info().addr_class();
 
-        let plan_fp = layout.clobbers.iter().filter(|r| r.class != gpr).count();
-        assert!(
-            plan_fp > 4,
-            "{conv}：plan 的 FP 破坏集应覆盖全部 XMM（比谱里声明的 4 个宽），实测 {plan_fp}"
+        let plan_fp: std::collections::BTreeSet<_> = layout
+            .clobbers
+            .iter()
+            .filter(|r| r.reg.class.is_fp() && r.start < 128)
+            .map(|r| r.reg.num)
+            .collect();
+        let volatile_end = if conv == "win64" { 6 } else { 16 };
+        let expected_fp = (0..volatile_end)
+            .filter(|index| !matches!(index, 4 | 5))
+            .collect();
+        assert_eq!(
+            plan_fp, expected_fp,
+            "{conv}：可分配浮点寄存器的破坏集必须匹配平台约定"
         );
         let plan_gpr: Vec<u32> = layout
             .clobbers
             .iter()
-            .filter(|r| r.class == gpr)
-            .map(|r| r.slot)
+            .filter(|r| r.reg.class == gpr)
+            .map(|r| r.reg.num)
             .collect();
         let expected = if conv == "win64" { 5 } else { 7 };
         assert_eq!(plan_gpr.len(), expected, "{conv}：GPR 破坏集个数");
@@ -747,7 +829,7 @@ fn shape_plan_matches_the_function_plan() {
         stack: forge_abi::StackLayout,
         callee_saved: forge_abi::CalleeSavedPlan,
         hidden: forge_abi::HiddenSlots,
-        clobbers: Vec<forge_abi::plan::RegRef>,
+        clobbers: Vec<forge_abi::Clobber>,
     }
     fn cmp(p: &forge_abi::AbiPlan) -> Cmp {
         Cmp {
@@ -777,11 +859,11 @@ fn shape_plan_matches_the_function_plan() {
                 mixed_probe(CallConvId::builtin(ConvName::Win64)),
                 vec![
                     TyView::int(8, 8),
-                    TyView::float(8),
+                    TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8),
                     TyView::int(8, 8),
-                    TyView::float(8),
+                    TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8),
                 ],
-                Some(TyView::float(8)),
+                Some(TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8)),
             ),
         ];
         for (what, func, args, ret) in cases {
@@ -789,7 +871,9 @@ fn shape_plan_matches_the_function_plan() {
             let by_shape = plan_for_shapes(
                 &tm,
                 &reg,
-                &CallRequest::new("win64").args(args).rets(ret_list(&ret)),
+                &CallRequest::new("win64", forge_abi::TyView::ptr(8))
+                    .args(args)
+                    .rets(ret_list(&ret)),
             )
             .expect("形状 plan");
             assert_eq!(
@@ -806,17 +890,17 @@ fn shape_plan_matches_the_function_plan() {
         let func = mixed_probe(CallConvId::builtin(ConvName::Lp64d));
         let args = vec![
             TyView::int(8, 8),
-            TyView::float(8),
+            TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8),
             TyView::int(8, 8),
-            TyView::float(8),
+            TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8),
         ];
         let by_func = plan_for_function(&tm, &reg, "lp64d", &func).expect("函数 plan");
         let by_shape = plan_for_shapes(
             &tm,
             &reg,
-            &CallRequest::new("lp64d")
+            &CallRequest::new("lp64d", forge_abi::TyView::ptr(8))
                 .args(args)
-                .rets([TyView::float(8)]),
+                .rets([TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8)]),
         )
         .expect("形状 plan");
         assert_eq!(
@@ -835,7 +919,7 @@ fn shape_plan_matches_the_function_plan() {
         let by_shape = plan_for_shapes(
             &tm,
             &reg,
-            &CallRequest::new("aapcs64")
+            &CallRequest::new("aapcs64", forge_abi::TyView::ptr(8))
                 .args(args)
                 .rets([TyView::int(8, 8)]),
         )
@@ -848,44 +932,38 @@ fn shape_plan_matches_the_function_plan() {
     }
 }
 
-/// **注册表路径可用**（v20 A5-3）：宿主注册后，生成物在调用点按 `(ISA, 约定, 形状)`
-/// 就能拿到与"直接算"逐项相同的布局；未注册的 ISA ⇒ `None`（fail-closed，不猜落点）。
-///
-/// 这条是"调用方改按被调方落点搬实参"的唯一查表入口的守卫。
+/// 请求 planner 与直接规划一致；缺少请求 planner 的 LowerCtx 必须明确失败。
 #[test]
-fn call_planner_registry_serves_the_shape_plan() {
+fn request_call_planner_serves_the_shape_plan() {
     use forge_codegen::pipeline::abi_target::plan_for_shapes;
     use forge_isa_runtime::machine::abi_model::TyView;
     use forge_isa_runtime::machine::call_plan::CallRequest;
-    use forge_isa_runtime::machine::call_plan::{has_call_planner, plan_call};
-
-    forge_codegen::pipeline_hooks::ensure_registered();
-    assert!(
-        has_call_planner("x86_64"),
-        "宿主注册后应能查到调用点布局钩子"
-    );
 
     let reg = builtin::registry().expect("内置注册表");
     let tm = TargetMachine::new();
+    let planner = forge_codegen::pipeline::abi_target::call_planner(
+        std::sync::Arc::new(tm.clone()),
+        std::sync::Arc::new(reg.clone()),
+    );
     let args = vec![
         TyView::int(8, 8),
-        TyView::float(8),
+        TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8),
         TyView::int(8, 8),
-        TyView::float(8),
+        TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8),
     ];
-    let ret = Some(TyView::float(8));
+    let ret = Some(TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8));
 
-    let by_hook = plan_call(
-        "x86_64",
-        &CallRequest::new("win64")
-            .args(args.iter())
-            .rets(ret_list(&ret)),
-    )
-    .expect("钩子应给出布局");
+    let by_hook = planner
+        .plan_call(
+            &CallRequest::new("win64", forge_abi::TyView::ptr(8))
+                .args(args.iter())
+                .rets(ret_list(&ret)),
+        )
+        .expect("钩子应给出布局");
     let plan = plan_for_shapes(
         &tm,
         &reg,
-        &CallRequest::new("win64")
+        &CallRequest::new("win64", forge_abi::TyView::ptr(8))
             .args(args.iter())
             .rets(ret_list(&ret)),
     )
@@ -896,24 +974,19 @@ fn call_planner_registry_serves_the_shape_plan() {
         "钩子给出的布局必须与「形状 → plan」逐项相同"
     );
 
-    // 未注册的 ISA ⇒ **点名原因**（`NoPlanner`），不再是笼统的 `None`：调用点据此能直接
-    // 知道"宿主没接 planner"，而不是"某个签名算不出来"。
+    // 空上下文不能借用同名 ISA 的其他请求，必须报告接线缺失。
     assert_eq!(
-        plan_call(
-            "nope_isa",
-            &CallRequest::new("win64").args(args).rets(ret_list(&ret))
+        forge_isa_runtime::ctx::CallConvCtx::default().plan_call(
+            &CallRequest::new("win64", forge_abi::TyView::ptr(8))
+                .args(args)
+                .rets(ret_list(&ret))
         ),
-        Err(
-            forge_isa_runtime::machine::call_plan::CallPlanError::NoPlanner {
-                isa: "nope_isa".into()
-            }
-        )
+        Err(forge_isa_runtime::machine::call_plan::CallPlanError::NoPlanner)
     );
 }
 
-/// **约定级整数返回槽**（v20 A5-3）：`plan_for_shapes(空参, 整数返回)` 给出的返回寄存器就是
-/// `LowerCtx::conv_ret_gpr` 的来源，也正是 `[abi].ret_regs` 删除前谱里声明的那些值
-/// （x86 `RAX`、riscv `X10` = a0、arm64 `X0`）——`Call` 读**被调方**返回值靠它。
+/// 标量返回的具体落点来自签名计划：x86 RAX、riscv X10、arm64 X0。
+/// 这只验证给定整数签名，不能把它缓存为其他返回类型的默认槽。
 #[test]
 fn convention_level_int_return_slot() {
     use forge_codegen::pipeline::abi_target::plan_for_shapes;
@@ -926,8 +999,12 @@ fn convention_level_int_return_slot() {
     // x86 win64：RAX。
     {
         let tm = TargetMachine::new();
-        let p = plan_for_shapes(&tm, &reg, &CallRequest::new("win64").rets(ret_shape.iter()))
-            .expect("win64 plan");
+        let p = plan_for_shapes(
+            &tm,
+            &reg,
+            &CallRequest::new("win64", forge_abi::TyView::ptr(8)).rets(ret_shape.iter()),
+        )
+        .expect("win64 plan");
         match p.ret {
             forge_abi::RetLoc::Reg { reg } => assert_eq!(reg.name, "RAX"),
             other => panic!("{other:?}"),
@@ -936,8 +1013,12 @@ fn convention_level_int_return_slot() {
     // riscv lp64d：a0 = X10（**不是 index 0**——这正是谱里那份 `ret_regs` 存在的理由）。
     {
         let tm = forge_codegen::arch::riscv64::TargetMachine::new();
-        let p = plan_for_shapes(&tm, &reg, &CallRequest::new("lp64d").rets(ret_shape.iter()))
-            .expect("lp64d plan");
+        let p = plan_for_shapes(
+            &tm,
+            &reg,
+            &CallRequest::new("lp64d", forge_abi::TyView::ptr(8)).rets(ret_shape.iter()),
+        )
+        .expect("lp64d plan");
         match p.ret {
             forge_abi::RetLoc::Reg { reg } => assert_eq!(reg.name, "X10"),
             other => panic!("{other:?}"),
@@ -949,7 +1030,7 @@ fn convention_level_int_return_slot() {
         let p = plan_for_shapes(
             &tm,
             &reg,
-            &CallRequest::new("aapcs64").rets(ret_shape.iter()),
+            &CallRequest::new("aapcs64", forge_abi::TyView::ptr(8)).rets(ret_shape.iter()),
         )
         .expect("aapcs64 plan");
         match p.ret {
@@ -971,18 +1052,12 @@ fn aapcs64_probe() -> Function {
     b.finish().expect("build")
 }
 
-/// **A6 ① 缺口清点**（2026-09-29 实测）：三台真机 × 各自的主约定，用一组**代表性形状**
-/// 跑一遍引擎——**只剩一条算不出 plan**：AAPCS64 的 4×f32 HFA 返回（≥3 槽返回的搬运，
-/// 引擎按 `RetLoc` 只有单寄存器/双寄存器两种形态，A6 未实现）。
-///
-/// 其余曾经被列为"规划缺口"的形状（`Pair`（2 槽聚合）、**无指针的 `Indirect`**（by-ref
-/// 指针本身溢出到栈）、按引用向量、参数溢出到栈、浮点溢出到栈、混合两套寄存器文件）
-/// **都已有 plan**——所以 A6 ① 的"补齐每条发射路径"实际只剩 HFA 返回这一条。
+/// 三台目标 × 各自主约定的代表性规划矩阵，包含 HFA4 单聚合返回。
+/// 这是计划层验证；已有计划不代表该目标的每条机器码搬运路径均已实现。
 ///
 /// 形状覆盖：标量混合、按值/按引用向量、HFA（2/4 成员）、2 槽聚合（RegPair）、≥3 槽返回、
-/// 24 字节聚合（必然间接）、参数溢出到栈、by-ref 指针本身也在栈上（`Indirect { ptr: None }`）、
-/// 浮点溢出到栈。断言是**精确**的：缺口集必须恰好等于下面这条，多一条少一条都要来改这里
-/// （少了 = 缺口已关，顺带更新方案文档的 A6）。
+/// 24 字节聚合（必然间接）、参数溢出到栈、by-ref 指针本身也在栈上（`PointerLoc::Stack`）、
+/// 浮点溢出到栈。矩阵中的形状应全部取得计划。
 #[test]
 fn a6_gap_inventory() {
     use forge_codegen::arch::arm64::TargetMachine as Arm64;
@@ -992,7 +1067,9 @@ fn a6_gap_inventory() {
     use forge_isa_runtime::machine::call_plan::CallRequest;
 
     fn agg(size: u32, align: u32, members: Vec<TyView>) -> TyView {
-        TyView::new(size, align, TyKind::Aggregate { members })
+        let mut result = TyView::agg(align, members);
+        result.size = size;
+        result
     }
     fn vec(size: u32, align: u32, lanes: u32, elem_is_float: bool) -> TyView {
         TyView::new(
@@ -1000,9 +1077,13 @@ fn a6_gap_inventory() {
             align,
             TyKind::Vector {
                 elem: if elem_is_float {
-                    forge_isa_runtime::machine::abi_model::Elem::Float
+                    forge_isa_runtime::machine::abi_model::Elem::Float {
+                        format: forge_ir::ir::types::FloatFmt::F32,
+                    }
                 } else {
-                    forge_isa_runtime::machine::abi_model::Elem::Int
+                    forge_isa_runtime::machine::abi_model::Elem::Int {
+                        bits: size * 8 / lanes,
+                    }
                 },
                 lanes,
             },
@@ -1010,8 +1091,8 @@ fn a6_gap_inventory() {
     }
 
     let i64s = TyView::int(8, 8);
-    let f64s = TyView::float(8);
-    let f32s = TyView::float(4);
+    let f64s = TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8);
+    let f32s = TyView::float(forge_ir::ir::types::FloatFmt::F32, 4, 4);
     let v128 = vec(16, 16, 4, true);
     let v256 = vec(32, 32, 8, true);
     let hfa2 = agg(16, 8, vec![f64s.clone(), f64s.clone()]);
@@ -1073,7 +1154,9 @@ fn a6_gap_inventory() {
                 match plan_for_shapes(
                     $tm,
                     &reg,
-                    &CallRequest::new($conv).args(args).rets(ret_list(ret)),
+                    &CallRequest::new($conv, forge_abi::TyView::ptr(8))
+                        .args(args)
+                        .rets(ret_list(ret)),
                 ) {
                     Ok(_) => {}
                     Err(e) => gaps.push(format!("{} / {} / {}: {}", $isa, $conv, name, e)),
@@ -1089,10 +1172,9 @@ fn a6_gap_inventory() {
     let a64 = Arm64::new();
     probe!("arm64", "aapcs64", &a64);
 
-    // 精确断言：缺口恰好是"arm64 的 4×f32 HFA 返回"这一条。
-    let hfa4_only = gaps.len() == 1 && gaps[0].starts_with("arm64 / aapcs64 / hfa4_ret:");
+    // 本矩阵的 HFA3/4 返回现通过显式对象片段规划；这里只证明规划，不替代执行测试。
     assert!(
-        hfa4_only,
+        gaps.is_empty(),
         "A6 ① 的缺口面变了（{} 条）：\n{}\n——少了 = 缺口已关（顺带更新方案文档 A6），\
          多了 = 有新的规划缺口，先补引擎再谈 fail-closed",
         gaps.len(),
@@ -1136,13 +1218,16 @@ fn two_value_return_is_plan_driven() {
         .compile_with_alloc(&func)
         .expect("两个返回值的函数必须能编");
     let layout = alloc.call_layout.as_ref().expect("编译入口必须给布局");
+    let RetLoc::RegPair { lo, hi } = &layout.ret else {
+        panic!("两个返回值应使用寄存器对：{:?}", layout.ret);
+    };
     assert_eq!(
-        layout.ret,
-        RetLoc::RegPair {
-            lo: forge_abi::plan::RegRef::new(0, 0, forge_ir::RegClass::GPR(64), "RAX"),
-            hi: forge_abi::plan::RegRef::new(2, 2, forge_ir::RegClass::GPR(64), "RDX"),
-        },
-        "两个 i64 返回值 → RAX:RDX（由绑定的 ret_int 池给，不写死类内号）"
+        (lo.name.as_str(), lo.slot, lo.class),
+        ("RAX", 0, forge_ir::RegClass::GPR(64))
+    );
+    assert_eq!(
+        (hi.name.as_str(), hi.slot, hi.class),
+        ("RDX", 2, forge_ir::RegClass::GPR(64))
     );
 }
 
@@ -1189,13 +1274,17 @@ fn hfa_aggregate_shape_matches_the_callee_plan() {
     assert!(
         matches!(
             shape.kind,
-            forge_isa_runtime::machine::abi_model::TyKind::Aggregate { ref members }
-                if members.len() == 2
+            forge_isa_runtime::machine::abi_model::TyKind::Aggregate { ref fields }
+                if fields.len() == 2
         ),
         "聚合形状必须带 2 个成员（HFA 判定靠它）：{shape:?}"
     );
-    let by_shape =
-        plan_for_shapes(&tm, &reg, &CallRequest::new("aapcs64").args([shape])).expect("形状 plan");
+    let by_shape = plan_for_shapes(
+        &tm,
+        &reg,
+        &CallRequest::new("aapcs64", forge_abi::TyView::ptr(8)).args([shape]),
+    )
+    .expect("形状 plan");
     assert_eq!(
         by_shape.args[0].place, by_func.args[0].place,
         "HFA 聚合实参：调用点 plan 必须与被调方 plan 逐项相同"
@@ -1203,7 +1292,7 @@ fn hfa_aggregate_shape_matches_the_callee_plan() {
     match &by_shape.args[0].place {
         Placement::RegPair { lo, hi } => assert_eq!(
             (lo.name.as_str(), hi.name.as_str()),
-            ("V0", "V1"),
+            ("Q0", "Q1"),
             "HFA 走浮点池"
         ),
         other => panic!("{other:?}"),
@@ -1215,16 +1304,47 @@ fn hfa_aggregate_shape_matches_the_callee_plan() {
     let blind = forge_isa_runtime::machine::abi_model::TyView {
         size,
         align,
-        kind: forge_isa_runtime::machine::abi_model::TyKind::Aggregate {
-            members: Vec::new(),
-        },
+        natural_align: align,
+        kind: forge_isa_runtime::machine::abi_model::TyKind::Aggregate { fields: Vec::new() },
     };
-    let by_blind =
-        plan_for_shapes(&tm, &reg, &CallRequest::new("aapcs64").args([blind])).expect("形状 plan");
+    let by_blind = plan_for_shapes(
+        &tm,
+        &reg,
+        &CallRequest::new("aapcs64", forge_abi::TyView::ptr(8)).args([blind]),
+    )
+    .expect("形状 plan");
     assert_ne!(
         by_blind.args[0].place, by_func.args[0].place,
         "成员留空的投影必须与真实 plan 分叉（这正是它错的地方）"
     );
+}
+
+/// 真 AArch64 生成物必须接收并返回 HFA3/4，不能仅在纯数据引擎里接受 RegGroup。
+#[test]
+fn arm64_hfa_group_reaches_codegen_with_float_parts() {
+    for count in [3, 4] {
+        let types = TypeContext::new();
+        let object = types
+            .borrow_mut()
+            .struct_anon(vec![TypeId::F32; count], false);
+        let sig = FunctionSignature::new(&[(object, "obj")], &[object])
+            .with_calling_convention(CallConvId::builtin(ConvName::Aapcs64));
+        let mut b = FunctionBuilder::new("hfa_identity", types, sig);
+        let (_, args) = b.create_entry_block();
+        b.ret(&[args[0]]);
+        let (_, alloc) =
+            forge_codegen::CompileSession::new(forge_codegen::arm64::TargetMachine::new())
+                .compile_with_alloc(&b.finish().unwrap())
+                .unwrap();
+        let plan = alloc.call_layout.unwrap();
+        assert_eq!(plan.args.len(), count);
+        assert!(
+            plan.args
+                .iter()
+                .all(|a| a.size == 4 && a.place.as_reg().unwrap().class.is_fp())
+        );
+        assert_eq!(plan.ret.reg_refs().count(), count);
+    }
 }
 
 /// **调用点的变参提示决定未命名实参的落点**（变参 D6，2026-09-30 落地）。
@@ -1248,8 +1368,12 @@ fn call_site_variadic_hint_decides_unnamed_argument_placement() {
     let shapes = [TyView::int(8, 8), TyView::int(8, 8), TyView::int(8, 8)];
 
     // ① 没有变参提示（单函数编译 / 被调方不是变参）：三个实参都进寄存器。
-    let by_shape = plan_for_shapes(&tm, &reg, &CallRequest::new("win64").args(shapes.iter()))
-        .expect("形状 plan");
+    let by_shape = plan_for_shapes(
+        &tm,
+        &reg,
+        &CallRequest::new("win64", forge_abi::TyView::ptr(8)).args(shapes.iter()),
+    )
+    .expect("形状 plan");
     assert!(
         by_shape.args[1..]
             .iter()
@@ -1268,7 +1392,9 @@ fn call_site_variadic_hint_decides_unnamed_argument_placement() {
     let hinted = plan_for_shapes(
         &tm,
         &reg,
-        &CallRequest::new("win64").args(shapes.iter()).variadic(1),
+        &CallRequest::new("win64", forge_abi::TyView::ptr(8))
+            .args(shapes.iter())
+            .variadic(1),
     )
     .expect("变参形状 plan");
     assert!(
@@ -1295,41 +1421,43 @@ fn call_site_variadic_hint_decides_unnamed_argument_placement() {
         None,
     )
     .variadic(1);
-    let by_sig = plan_for_signature(&tm, &reg, "win64", &sig).expect("变参 plan");
+    let by_sig =
+        plan_for_signature(&tm, &reg, "win64", &sig, forge_abi::TyView::ptr(8)).expect("变参 plan");
     assert_eq!(
         hinted.args[1].place, by_sig.args[1].place,
         "调用点（给了变参提示）与被调方必须给出同一落点"
     );
 }
 
-/// **失败必须带诊断**（人体工学）：`plan_call` 不再返回 `Option` 把原因丢掉，而是
-/// [`CallPlanError`]——未注册的 ISA 是 `NoPlanner`（点名宿主该做什么），算了但失败是
+/// **失败必须带诊断**：未接请求 planner 是 `NoPlanner`，算了但失败是
 /// `Failed`（正文来自宿主/引擎，能一直追到"池不够 / 缺绑定 / 能力缺口"）。
 ///
 /// 这条守卫就是在钉"错误正文不许退化成一句话"：`Failed` 的 `why` 必须带引擎的原文特征。
 #[test]
 fn call_plan_errors_carry_the_reason() {
-    use forge_codegen::pipeline::abi_target::register_isa_call_planner;
+    use forge_codegen::pipeline::abi_target::call_planner;
     use forge_isa_runtime::machine::abi_model::TyView;
-    use forge_isa_runtime::machine::call_plan::{CallPlanError, CallRequest, plan_call};
+    use forge_isa_runtime::machine::call_plan::{CallPlanError, CallRequest};
 
     // ① 没注册 planner 的 ISA：点名"宿主没接"，不是"签名算不出来"。
-    let e = plan_call("no_such_isa", &CallRequest::new("win64")).unwrap_err();
-    assert_eq!(
-        e,
-        CallPlanError::NoPlanner {
-            isa: "no_such_isa".into()
-        }
-    );
+    let e = forge_isa_runtime::ctx::CallConvCtx::default()
+        .plan_call(&CallRequest::new("win64", forge_abi::TyView::ptr(8)))
+        .unwrap_err();
+    assert_eq!(e, CallPlanError::NoPlanner);
     let msg = e.to_string();
     assert!(
-        msg.contains("register_call_planner") && msg.contains("ensure_registered"),
-        "NoPlanner 要给两条出路：{msg}"
+        msg.contains("CompileContext"),
+        "NoPlanner 要说明请求接线责任：{msg}"
     );
 
     // ② 注册了 planner、但约定未注册 ⇒ `Failed`，正文带引擎的解释与自查命令。
-    register_isa_call_planner("doc_probe_isa", TargetMachine::new());
-    let e = plan_call("doc_probe_isa", &CallRequest::new("nope_conv")).unwrap_err();
+    let planner = call_planner(
+        std::sync::Arc::new(TargetMachine::new()),
+        std::sync::Arc::new(builtin::registry().unwrap()),
+    );
+    let e = planner
+        .plan_call(&CallRequest::new("nope_conv", forge_abi::TyView::ptr(8)))
+        .unwrap_err();
     match &e {
         CallPlanError::Failed { conv, why } => {
             assert_eq!(conv, "nope_conv");
@@ -1347,10 +1475,8 @@ fn call_plan_errors_carry_the_reason() {
     );
 
     // ③ 同一份请求走通了：确认上面的失败来自"约定未注册"，不是 ISA 本身不可用。
-    let ok = plan_call(
-        "doc_probe_isa",
-        &CallRequest::new("win64").rets([TyView::int(8, 8)]),
-    );
+    let ok = planner
+        .plan_call(&CallRequest::new("win64", forge_abi::TyView::ptr(8)).rets([TyView::int(8, 8)]));
     assert!(ok.is_ok(), "win64 在 x86 机器上应能规划：{ok:?}");
 }
 
@@ -1368,23 +1494,27 @@ fn call_layout_mirrors_the_variadic_shape() {
     let sig = forge_abi::Signature::new(
         vec![
             ("fmt".into(), forge_abi::TyView::ptr(8)),
-            ("x".into(), forge_abi::TyView::float(8)),
+            (
+                "x".into(),
+                forge_abi::TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8),
+            ),
         ],
         None,
     )
     .variadic(2); // 两个形参都是**命名**的（未命名实参由调用方多传 ⇒ 不在签名里）
-    let plan = plan_for_signature(&tm, &reg, "win64", &sig).expect("win64 变参 plan");
-    let va = forge_codegen::pipeline::abi_target::va_info(&plan, &tm).expect("变参必有 va 信息");
-    assert_eq!(va.shape.as_deref(), Some("win64_reg_save"));
-    assert_eq!((va.size, va.align), (24, 8));
-    assert!(!va.stack_only, "win64 变参现在走寄存器保存区");
+    let plan = plan_for_signature(&tm, &reg, "win64", &sig, forge_abi::TyView::ptr(8))
+        .expect("win64 变参 plan");
+    let va = forge_codegen::pipeline::abi_target::va_info(&plan).expect("变参必有 va 信息");
+    assert_eq!(va.shape.as_deref(), Some("win64_home"));
+    assert_eq!((va.size, va.align), (8, 8));
+    assert!(!va.stack_only, "win64 前四个位置走寄存器，序言写入 home");
     assert_eq!(
         (
             va.arg_rules.int.base.is_some(),
             va.arg_rules.int.overflow.is_some()
         ),
-        (true, true),
-        "win64 的整数游标有保存区基址与溢出区"
+        (false, false),
+        "win64 使用遍历 home 与栈参数的单指针"
     );
     assert_eq!(va.arg_rules.int.step, 8, "推进一个槽");
     assert_eq!(
@@ -1392,19 +1522,20 @@ fn call_layout_mirrors_the_variadic_shape() {
             .iter()
             .map(|f| (f.offset, f.size))
             .collect::<Vec<_>>(),
-        vec![(0, 4), (4, 4), (8, 8), (16, 8)],
-        "win64 的 va_list 对象 = gp/fp 游标 + 溢出指针 + 保存区基址"
+        vec![(0, 8)],
+        "win64 的 va_list 对象是单指针"
     );
     assert_eq!(
         va.save.as_ref().map(|s| s.size),
-        Some(96),
-        "4 GP + 4 XMM 槽"
+        Some(32),
+        "四个 GPR home 槽，浮点实参由调用方复制到对应 GPR"
     );
     assert!(va.init.is_some(), "变参必须有对象字段初值");
 
     // ② sysv64：计数式游标（上界 = 本类保存区字节数）+ 溢出区 + 保存区。
-    let plan = plan_for_signature(&tm, &reg, "sysv64", &sig).expect("sysv64 变参 plan");
-    let va = forge_codegen::pipeline::abi_target::va_info(&plan, &tm).expect("变参必有 va 信息");
+    let plan = plan_for_signature(&tm, &reg, "sysv64", &sig, forge_abi::TyView::ptr(8))
+        .expect("sysv64 变参 plan");
+    let va = forge_codegen::pipeline::abi_target::va_info(&plan).expect("变参必有 va 信息");
     assert_eq!(va.shape.as_deref(), Some("sysv_reg_save"));
     assert_eq!((va.size, va.align), (24, 8));
     assert!(!va.stack_only, "SysV 的未命名实参继续用寄存器");
@@ -1469,9 +1600,10 @@ fn call_layout_mirrors_the_variadic_shape() {
 
     // ③ 非变参签名：没有 va 信息。
     let plain = forge_abi::Signature::new(vec![("a".into(), forge_abi::TyView::int(8, 8))], None);
-    let plan = plan_for_signature(&tm, &reg, "win64", &plain).expect("非变参 plan");
+    let plan = plan_for_signature(&tm, &reg, "win64", &plain, forge_abi::TyView::ptr(8))
+        .expect("非变参 plan");
     assert!(
-        forge_codegen::pipeline::abi_target::va_info(&plan, &tm).is_none(),
+        forge_codegen::pipeline::abi_target::va_info(&plan).is_none(),
         "非变参不该带 va 信息"
     );
 }
@@ -1492,8 +1624,9 @@ fn aapcs64_variadic_shape_is_pure_data() {
     // 一个命名参数走寄存器（x0），后面是未命名实参。
     let sig = forge_abi::Signature::new(vec![("fmt".into(), forge_abi::TyView::int(8, 8))], None)
         .variadic(1);
-    let plan = plan_for_signature(&tm, &reg, "aapcs64", &sig).expect("aapcs64 变参 plan");
-    let va = forge_codegen::pipeline::abi_target::va_info(&plan, &tm).expect("变参必有 va 信息");
+    let plan = plan_for_signature(&tm, &reg, "aapcs64", &sig, forge_abi::TyView::ptr(8))
+        .expect("aapcs64 变参 plan");
+    let va = forge_codegen::pipeline::abi_target::va_info(&plan).expect("变参必有 va 信息");
 
     assert_eq!(va.shape.as_deref(), Some("aapcs64_struct"));
     assert_eq!((va.size, va.align), (32, 8));
@@ -1537,8 +1670,8 @@ fn aapcs64_variadic_shape_is_pure_data() {
     // **逐字段初值**（宿主按 plan + 规则算）：`__stack` = 未命名区地址（arm64 的
     // `first_offset_slots` = 0、`shadow_bytes` = 0 ⇒ 帧相对 0：本实现的被调方
     // 帧基址 = 入口 sp，A64 的 `bl` 不压返回地址）、两个 top = 保存区基址 + 本类区域
-    // 字节数（GR 区 = 8 槽 × 8 = 64；保存区总长 = 192）、两个 offs = −(步长 × 已用槽数)
-    //（只有 1 个走寄存器的命名参数 ⇒ GR 用掉 1 个、VR 一个没用）。
+    // 字节数（GR 区 = 8 槽 × 8 = 64；保存区总长 = 192）、两个 offs = −剩余字节数
+    //（GR 剩余 7 个槽、VR 剩余全部 8 个槽）。
     let save_size = va.save.as_ref().expect("aapcs64 有保存区").size;
     assert_eq!(save_size, 192, "8 个 X 槽（8）+ 8 个 V 槽（16）");
     assert_eq!(
@@ -1547,10 +1680,59 @@ fn aapcs64_variadic_shape_is_pure_data() {
             VaInitVal::FrameOff(0),
             VaInitVal::SaveOff(64),
             VaInitVal::SaveOff(192),
-            VaInitVal::Imm((-8i64) as u64),
-            VaInitVal::Imm(0),
+            VaInitVal::Imm((-56i64) as u64),
+            VaInitVal::Imm((-128i64) as u64),
         ]),
-        "AAPCS64 初值：__stack 地址 / 两个 top / 有符号计数（−8）"
+        "AAPCS64 初值：__stack 地址 / 两个 top / 剩余保存槽的负偏移"
+    );
+}
+
+/// va_start 必须越过命名参数的全部存储；对象副本与传址槽不在同一区域。
+#[test]
+fn variadic_start_includes_indirect_pointers_objects_and_alignment() {
+    use forge_codegen::pipeline::abi_target::{plan_for_signature, va_info};
+    use forge_isa_runtime::machine::call_layout::VaInitVal;
+
+    let registry = builtin::registry().unwrap();
+    let tm = TargetMachine::new();
+    for (conv, prefix_count, object_size, expected_start) in
+        [("win64", 5, 17, 72), ("sysv64", 7, 32, 64)]
+    {
+        let mut args: Vec<_> = (0..prefix_count)
+            .map(|i| (format!("prefix{i}"), forge_abi::TyView::int(8, 8)))
+            .collect();
+        args.push((
+            "object".into(),
+            forge_abi::TyView::aggregate(object_size, 16, vec![]),
+        ));
+        let sig = forge_abi::Signature::new(args, None).variadic(prefix_count + 1);
+        let pointer = forge_abi::TyView::new(8, 16, forge_abi::TyKind::Ptr);
+        let plan = plan_for_signature(&tm, &registry, conv, &sig, pointer).unwrap();
+        let va = va_info(&plan).unwrap();
+        let field = va.arg_rules.int.overflow.unwrap_or(va.arg_rules.int.cursor);
+        // Win64: shadow32 + prefix8 + padding8 + pointer8 + frame16 = 72。
+        // SysV: prefix8 + padding8 + inline object32 + frame16 = 64。
+        // 高对齐指针只探测目标布局，不作为原生平台指针契约执行。
+        assert_eq!(
+            va.init.unwrap().fields[field],
+            VaInitVal::FrameOff(expected_start),
+            "{conv}",
+        );
+    }
+
+    let tm = forge_codegen::arch::arm64::TargetMachine::new();
+    let sig = forge_abi::Signature::new(
+        vec![("object".into(), forge_abi::TyView::aggregate(24, 8, vec![]))],
+        None,
+    )
+    .variadic(1);
+    let plan =
+        plan_for_signature(&tm, &registry, "aapcs64", &sig, forge_abi::TyView::ptr(8)).unwrap();
+    let va = va_info(&plan).unwrap();
+    // x0 放命名对象的指针，也消耗一个 GR 槽；未命名参数从后续槽继续。
+    assert_eq!(
+        va.init.unwrap().fields[va.arg_rules.int.cursor],
+        VaInitVal::Imm((-56i64) as u64),
     );
 }
 

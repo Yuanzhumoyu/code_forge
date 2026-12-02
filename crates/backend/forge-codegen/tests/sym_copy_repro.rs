@@ -16,7 +16,7 @@
 //! 本文件是**端到端守卫**：本夹具**有**真溢出模板（LD/ST），因此同一份 IR 必须
 //! 算对 `fib(15) == 610`——这是报告 §7.5 第 3 条要求的验收值。
 
-forge_dsl::isa_from_file!("tests/isa/sym_copy.toml", spec_tests = false);
+include!("isa/declarations/sym_copy_repro.rs");
 
 use std::collections::HashMap;
 
@@ -159,7 +159,17 @@ impl Machine {
 
     fn run(&mut self, code: &[Inst]) -> u32 {
         loop {
-            assert!(self.steps < 200_000, "执行步数超限（疑似死循环）");
+            assert!(
+                self.steps < 200_000,
+                "执行步数超限：pc={} regs={:?}\n{}",
+                self.pc,
+                self.regs,
+                code.iter()
+                    .enumerate()
+                    .map(|(i, inst)| format!("{}: {}", i * 4, disassemble(inst)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
             self.steps += 1;
             let here = self.pc;
             let idx = (here / 4) as usize;
@@ -226,6 +236,8 @@ impl Machine {
                 }
                 Inst::Ret => next = self.get(12),
                 Inst::Raw(_) => panic!("夹具不该出现伪指令"),
+                // 解释器消费实际字节的decode结果；固定序列应在发射前展开为独立指令。
+                Inst::FixedSequence(_) => panic!("解码结果不能包含固定编码序列"),
             }
             if next == self.ret_pc {
                 break;
@@ -242,7 +254,8 @@ fn run_fib(n: u32) -> (u32, Vec<String>, u64) {
     let func = fib_loop();
     let cf = CompileSession::new(TargetMachine::new())
         .compile(&func)
-        .expect("fib 循环必须可编译");
+        .expect("fib 循环必须可编译")
+        .function;
 
     let lines = disasm(&cf.code);
     let insts = decode_all(&cf.code);
@@ -266,6 +279,43 @@ fn block_param_copy_loop_computes_fib() {
              在拷贝点已被覆盖。\n反汇编：\n{}",
             lines.join("\n")
         );
+    }
+}
+
+/// 不使用共享尾声标签的 32 位目标：两个 Return 都必须恢复帧，且不能落入下一块。
+#[test]
+fn each_return_emits_its_own_epilogue() {
+    ensure_convention();
+    let ty = TypeId::I32;
+    let mut b = FunctionBuilder::new(
+        "two_returns",
+        TypeContext::new(),
+        FunctionSignature::new(&[(ty, "value")], &[ty]),
+    );
+    let (entry, p) = b.create_entry_block();
+    let positive = b.create_block();
+    let negative = b.create_block();
+    b.switch_to_block(entry);
+    let zero = b.const_int(0, ty);
+    let is_negative = b.icmp(IntCC::Slt, p[0], zero);
+    b.branch(is_negative, negative, &[], positive, &[]);
+    b.switch_to_block(positive);
+    b.ret(&p);
+    b.switch_to_block(negative);
+    let abs = b.isub(zero, p[0]);
+    b.ret(&[abs]);
+    let code = CompileSession::new(TargetMachine::new())
+        .compile(&b.finish().unwrap())
+        .unwrap()
+        .function;
+    let insts = decode_all(&code.code);
+    let ret_pc = (insts.len() * 4) as u32;
+    for n in [0i32, 7, -9] {
+        let mut m = Machine::new(ret_pc);
+        m.set(1, n as u32);
+        m.set(12, ret_pc);
+        assert_eq!(m.run(&insts), n.unsigned_abs());
+        assert_eq!(m.get(14), 0x8000, "each return must restore sp");
     }
 }
 
@@ -302,7 +352,8 @@ fn spill_pressure_round_trip_computes_correctly() {
 
     let cf = CompileSession::new(TargetMachine::new())
         .compile(&func)
-        .expect("压力函数必须可编译（本夹具声明了溢出模板）");
+        .expect("压力函数必须可编译（本夹具声明了溢出模板）")
+        .function;
     let lines = disasm(&cf.code);
     let loads = lines.iter().filter(|l| l.starts_with("ld ")).count();
     let stores = lines.iter().filter(|l| l.starts_with("st ")).count();
@@ -373,7 +424,8 @@ fn spilled_incoming_params_are_stored_into_their_slots() {
 
     let cf = CompileSession::new(TargetMachine::new())
         .compile(&func)
-        .expect("形参溢出必须可编译（本夹具声明了溢出模板）");
+        .expect("形参溢出必须可编译（本夹具声明了溢出模板）")
+        .function;
     let lines = disasm(&cf.code);
     let stores = lines.iter().filter(|l| l.starts_with("st ")).count();
     assert!(
@@ -448,7 +500,8 @@ fn six_params_receive_without_clobbering_abi_sources() {
 
     let cf = CompileSession::new(TargetMachine::new())
         .compile(&func)
-        .expect("6 个形参必须可编译");
+        .expect("6 个形参必须可编译")
+        .function;
     let lines = disasm(&cf.code);
     let insts = decode_all(&cf.code);
     let ret_pc = (insts.len() * 4) as u32;
@@ -494,7 +547,8 @@ fn spill_pressure_with_many_live_values_keeps_semantics() {
 
     let cf = CompileSession::new(TargetMachine::new())
         .compile(&func)
-        .expect("三个操作数同时溢出时 2 个 scratch 必须够（def 与 use 共用槽）");
+        .expect("三个操作数同时溢出时 2 个 scratch 必须够（def 与 use 共用槽）")
+        .function;
     let lines = disasm(&cf.code);
     let insts = decode_all(&cf.code);
     let ret_pc = (insts.len() * 4) as u32;
@@ -513,15 +567,13 @@ fn spill_pressure_with_many_live_values_keeps_semantics() {
 
 /// 事件化：形参因"回避入口实参寄存器"而溢出时必须发 `PARAM-SPILLED`（可见性，不报错）。
 ///
-/// 放在这个**独立测试二进制**里：`set_var` 是进程级副作用（Rust 2024 起为 `unsafe`），
-/// 这里没有别的线程依赖该变量，写完立即恢复。
+/// 事件路径来自请求快照，测试之间不读写共享环境变量。
 #[test]
 fn param_spilling_at_entry_emits_an_event() {
     ensure_convention();
-    let log_path = std::env::temp_dir().join("forge_param_spilled_event.log");
+    let log_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../target/tmp/forge_param_spilled_event.log");
     let _ = std::fs::remove_file(&log_path);
-    // SAFETY：本测试二进制里没有别的线程读 `FORGE_CODEGEN_EVENTS`；设完→编译→立刻清。
-    unsafe { std::env::set_var("FORGE_CODEGEN_EVENTS", &log_path) };
 
     let i = TypeId::I32;
     let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
@@ -533,9 +585,15 @@ fn param_spilling_at_entry_emits_an_event() {
     let sum = b.iadd(args[0], args[1]);
     b.ret(&[sum]);
     let func = b.finish().expect("build evt_params");
-    let _ = CompileSession::new(TargetMachine::new()).compile(&func);
-
-    unsafe { std::env::remove_var("FORGE_CODEGEN_EVENTS") };
+    CompileSession::new(TargetMachine::new())
+        .with_options(
+            forge_codegen::CompileOptions::off().with_diagnostics(
+                forge_codegen::DiagnosticOptions::new()
+                    .with_event_path(Some(log_path.to_str().unwrap().into())),
+            ),
+        )
+        .compile(&func)
+        .unwrap();
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     let _ = std::fs::remove_file(&log_path);
     assert!(
@@ -571,7 +629,8 @@ fn eight_all_spilled_params_fit_in_two_scratch_registers() {
     // 8 个形参 = ABI 池的全部 8 个寄存器，而它们又都是入口源寄存器 ⇒ 全溢出。
     let cf = CompileSession::new(TargetMachine::new())
         .compile(&func)
-        .expect("全溢出时 2 个 scratch 必须够（def 与 use 共用槽）");
+        .expect("全溢出时 2 个 scratch 必须够（def 与 use 共用槽）")
+        .function;
     let lines = disasm(&cf.code);
     let insts = decode_all(&cf.code);
     let ret_pc = (insts.len() * 4) as u32;

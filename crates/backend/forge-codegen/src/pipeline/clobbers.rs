@@ -11,11 +11,10 @@
 //!
 //! ## 数据来源
 //!
-//! 用**约定**（`CallConvCtx::clobbers` = 可用池 − callee-saved − pinned），不是谱面：
-//! 同一 ISA 换约定（win64 / sysv64）破坏集不同，写死在谱里就会错。
-//! 空（宿主没给约定数据）时**不猜**——照旧不加，保持既有行为。
+//! 机器辅助调用显式声明的契约优先，其次是 IR 调用点已物化计划，最后才是
+//! 现有辅助调用的约定。不同约定不能混用，否则跨调用活跃值会被覆盖。
 
-use forge_ir::RegClass;
+use forge_ir::RegClobber;
 
 use crate::machine::inst::MachineInst;
 use forge_isa_runtime::ctx::CallConvCtx;
@@ -24,21 +23,35 @@ use forge_isa_runtime::ctx::CallConvCtx;
 pub(crate) fn merge_call_clobbers<I: MachineInst>(
     conv: &CallConvCtx,
     insts: &[I],
-    pack_clobbers: &mut Vec<(u32, RegClass)>,
+    pack_clobbers: &mut Vec<RegClobber>,
+    diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
 ) {
     if !insts.iter().any(MachineInst::is_call) {
         return;
     }
-    if std::env::var_os("FORGE_TRACE_CALLCLOBBER").is_some() {
+    let plan = conv
+        .current_inst
+        .and_then(|id| conv.materialized_calls.get(id));
+    let fallback: Vec<_> = plan
+        // 核心消费计划给出的物理坐标，不按主文件大小重算或复用 ABI 空间号。
+        .map(|p| p.clobbers.iter().map(|r| r.physical()).collect())
+        .unwrap_or_else(|| conv.clobbers.clone());
+    if diagnostics.enabled(crate::Trace::CallClobber) {
         eprintln!(
             "[callclobber] 约定={} 破坏集={} 项",
-            conv.name,
-            conv.clobbers.len()
+            plan.map_or(conv.name.as_str(), |p| p.conv.as_str()),
+            fallback.len()
         );
     }
-    for &(num, class) in &conv.clobbers {
-        if !pack_clobbers.contains(&(num, class)) {
-            pack_clobbers.push((num, class));
+    for inst in insts.iter().filter(|inst| inst.is_call()) {
+        // Some(&[]) 是明确的保存契约；集合内容不能决定是否退回外层 ABI。
+        for &clobber in inst.call_clobbers().unwrap_or(&fallback) {
+            if !pack_clobbers.contains(&clobber) {
+                pack_clobbers.push(clobber);
+            }
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

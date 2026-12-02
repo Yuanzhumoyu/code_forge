@@ -1,0 +1,2605 @@
+#:schema ../isa-dsl.schema.json
+# RV32/RV64 共用编码、浮点寄存器和降级规则；XLEN 事实由根谱提供。
+
+[meta]
+version = "13.0"
+# 参数化变体（v19 V5，只读投影）：`--params xlen=32` 时会丢掉标了
+# `only_variants = { xlen = [64] }` 的条目（LD/SD 与 W 变体族），得到一个 RV32 视角的
+# 指令清单。根谱的 variant_defaults 选择默认 XLEN，显式参数再覆盖该默认值。
+variants = { xlen = [32, 64] }
+endian = "little"
+case_insensitive_regs = true
+# v13 语法键（显式化；缺省值一致）
+comment_char = "#"
+label_suffix = ":"
+mnemonic_case = "insensitive"
+directive_prefix = "."
+
+# ─────────────────────────── 寄存器组 ───────────────────────────
+
+[encoding]
+kind = "fixed"
+bits = 32
+
+
+[reg.fpr64]
+names = [
+  "F0",
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "F6",
+  "F7",
+  "F8",
+  "F9",
+  "F10",
+  "F11",
+  "F12",
+  "F13",
+  "F14",
+  "F15",
+  "F16",
+  "F17",
+  "F18",
+  "F19",
+  "F20",
+  "F21",
+  "F22",
+  "F23",
+  "F24",
+  "F25",
+  "F26",
+  "F27",
+  "F28",
+  "F29",
+  "F30",
+  "F31",
+]
+# 浮点寄存器的 ABI 别名（与上面的 `[reg.gpr64.aliases]` 同款、同口径：**解析认、渲染仍出
+# `F` 名**）。真实语料里浮点操作数**几乎全是**别名（`fadd.s fa0, fa1, fa2`、`fmv.d ft0, fa1`）
+# ——上游 LLVM MC 的 FP 用例整篇如此，缺这张表会让它们**整文件**落在红桶里（实测语料里
+# `ft*`/`fa*`/`fs*` 出现 1840 次，而 `f0` 这类数字名只有 47 次）。
+#
+# 映射就是 psABI 的那套：0–7 = ft0–ft7、8–9 = fs0–fs1、10–17 = fa0–fa7、
+# 18–27 = fs2–fs11、28–31 = ft8–ft11。
+
+[reg.fpr64.aliases]
+ft0 = 0
+ft1 = 1
+ft2 = 2
+ft3 = 3
+ft4 = 4
+ft5 = 5
+ft6 = 6
+ft7 = 7
+fs0 = 8
+fs1 = 9
+fa0 = 10
+fa1 = 11
+fa2 = 12
+fa3 = 13
+fa4 = 14
+fa5 = 15
+fa6 = 16
+fa7 = 17
+fs2 = 18
+fs3 = 19
+fs4 = 20
+fs5 = 21
+fs6 = 22
+fs7 = 23
+fs8 = 24
+fs9 = 25
+fs10 = 26
+fs11 = 27
+ft8 = 28
+ft9 = 29
+ft10 = 30
+ft11 = 31
+
+# ─────────────────────── 命名位域（一次声明）───────────────────────
+
+
+[asm.immfn.pcrel_hi]
+texts = ["%pcrel_hi({0})"]
+expr = "({0} + 0x800) >> 12"
+
+
+[asm.immfn.pcrel_lo]
+texts = ["%pcrel_lo({0})"]
+expr = "(({0} & 0xfff) ^ 0x800) - 0x800"
+
+
+[asm.immfn.hi]
+texts = ["%hi({0})"]
+expr = "({0} + 0x800) >> 12"
+
+
+[asm.immfn.lo]
+# 低 12 位**按有符号读数**（0x800..0xfff → 负）：`%lo(2048)` 与 `-2048` 是同一批位，
+# 也就落在 imm12 的有符号值域里（`jalr a0, %lo(2048)(a1)` == `jalr a0, -2048(a1)`）。
+texts = ["%lo({0})"]
+expr = "(({0} & 0xfff) ^ 0x800) - 0x800"
+
+# 命名位集合表（`kind = "bits"`）：RISC-V fence 的 pred/succ 是 i/o/r/w 的组合，
+# 源文本就写成字母拼接（`iorw`、`io`、`r,w`），编码取位的或。表是**数据**。
+
+[enum.fence]
+kind = "bits"
+i = 8
+o = 4
+r = 2
+w = 1
+
+# 命名立即数表（`kind = "imm"` + `names`）：**一个名字 = 一个值**（区别于上面的位集合表——
+# 那是"若干名字拼接、按位或"）。CSR 名就是这张表：`csrrs t1, mstatus, zero` 与
+# `csrrs t2, 0x300, zero` 同义；浮点舍入模式（`rtz`/`dyn`…）将来也走同一机制。
+#
+# 数据来源：上游 LLVM `llvm/lib/Target/RISCV/RISCVSystemOperands.td`（ref `llvmorg-19.1.0`），
+# 机械展开（含 `foreach` 区间 `hpmcounter3..31`、`pmpaddr0..63` 与 `AltName`/`DeprecatedName`
+# 别名），并用**语料自带的期望字节**逐条对账：语料里出现的 429 个名字全部命中、值零不符。
+# **同值多名**（`stval`/`sbadaddr`、`satp`/`sptbr`、`mtval`/`mbadaddr`、`mucounteren`/`mcountinhibit`、
+# `dscratch`/`dscratch0`）渲染取**字典序最小者**，与 `[conventions.cond]` 的"同码取字母序最小名"同口径。
+#
+# 运行时**双向**：解析认名字也认数字；渲染时值在表里就写名字（`disassemble → assemble` 闭合）。
+# 改这张表＝改数据，不动生成器；名字非法/值超出槽的接受值域在 `validate` 期报错。
+# 命名立即数表（`kind = "imm"` + `names`）：**一个名字 = 一个值**（区别于上面的位集合表——
+# 那是"若干名字拼接、按位或"）。CSR 名就是这张表：`csrrs t1, mstatus, zero` 与
+# `csrrs t2, 0x300, zero` 同义；浮点舍入模式（`rtz`/`dyn`…）将来也走同一机制。
+#
+# 数据来源：上游 LLVM `llvm/lib/Target/RISCV/RISCVSystemOperands.td`（ref `llvmorg-19.1.0`），
+# **机械生成**——生成器 = `crates/tools/forge-tests/asm/gen-riscv-csr-table.mjs`，别手改这张表。
+# 展开含 `foreach` 区间（`hpmcounter3..31`、`pmpaddr0..63`…）与 `AltName`/`DeprecatedName` 别名，
+# 并用**语料自带的期望字节**逐条对账：语料里出现的 400 个名字全部命中、值零不符。
+# **同值多名**（sbadaddr/stval、satp/sptbr、mcountinhibit/mucounteren、mbadaddr/mtval、dscratch/dscratch0）渲染取**字典序最小者**，
+# 与 `[conventions.cond]` 的"同码取字母序最小名"同口径。
+#
+# 运行时**双向**：解析认名字也认数字；渲染时值在表里就写名字（`disassemble → assemble` 闭合）。
+# 改这张表＝改数据，不动生成器；名字非法/值超出槽的接受值域在 `validate` 期报错。
+# 浮点**舍入模式**（`rm`，RISC-V F/D 的 `funct3` 那 3 位）：与 CSR 名同一机制的第二张表。
+# 汇编里既是显式操作数（`fadd.s f1, f2, f3, rtz`），也是"省略 rm"时的**缺省值 `dyn`**
+# （`fadd.s f1, f2, f3` ≡ `fadd.s f1, f2, f3, dyn`——上游把省略写法当 `dyn` 的别名，
+# 见 `asm/parse/riscv64/llvm-mc/fp-default-rounding-mode.s` 的 `CHECK-INST`）。
+
+[enum.rm]
+rne = 0
+rtz = 1
+rdn = 2
+rup = 3
+rmm = 4
+dyn = 7
+
+
+[enum.csr]
+fflags = 0x001
+frm = 0x002
+fcsr = 0x003
+vstart = 0x008
+vxsat = 0x009
+vxrm = 0x00A
+vcsr = 0x00F
+ssp = 0x011
+seed = 0x015
+jvt = 0x017
+sstatus = 0x100
+sie = 0x104
+stvec = 0x105
+scounteren = 0x106
+senvcfg = 0x10A
+sstateen0 = 0x10C
+sstateen1 = 0x10D
+sstateen2 = 0x10E
+sstateen3 = 0x10F
+sieh = 0x114
+scountinhibit = 0x120
+sscratch = 0x140
+sepc = 0x141
+scause = 0x142
+sbadaddr = 0x143
+stval = 0x143
+sip = 0x144
+stimecmp = 0x14D
+siselect = 0x150
+sireg = 0x151
+sireg2 = 0x152
+sireg3 = 0x153
+siph = 0x154
+sireg4 = 0x155
+sireg5 = 0x156
+sireg6 = 0x157
+stopei = 0x15C
+stimecmph = 0x15D
+satp = 0x180
+sptbr = 0x180
+srmcfg = 0x181
+vsstatus = 0x200
+vsie = 0x204
+vstvec = 0x205
+vsieh = 0x214
+vsscratch = 0x240
+vsepc = 0x241
+vscause = 0x242
+vstval = 0x243
+vsip = 0x244
+vstimecmp = 0x24D
+vsiselect = 0x250
+vsireg = 0x251
+vsireg2 = 0x252
+vsireg3 = 0x253
+vsiph = 0x254
+vsireg4 = 0x255
+vsireg5 = 0x256
+vsireg6 = 0x257
+vstopei = 0x25C
+vstimecmph = 0x25D
+vsatp = 0x280
+mstatus = 0x300
+misa = 0x301
+medeleg = 0x302
+mideleg = 0x303
+mie = 0x304
+mtvec = 0x305
+mcounteren = 0x306
+mvien = 0x308
+mvip = 0x309
+menvcfg = 0x30A
+mstateen0 = 0x30C
+mstateen1 = 0x30D
+mstateen2 = 0x30E
+mstateen3 = 0x30F
+mstatush = 0x310
+midelegh = 0x313
+mieh = 0x314
+mvienh = 0x318
+mviph = 0x319
+menvcfgh = 0x31A
+mstateen0h = 0x31C
+mstateen1h = 0x31D
+mstateen2h = 0x31E
+mstateen3h = 0x31F
+mcountinhibit = 0x320
+mucounteren = 0x320
+mhpmevent3 = 0x323
+mhpmevent4 = 0x324
+mhpmevent5 = 0x325
+mhpmevent6 = 0x326
+mhpmevent7 = 0x327
+mhpmevent8 = 0x328
+mhpmevent9 = 0x329
+mhpmevent10 = 0x32A
+mhpmevent11 = 0x32B
+mhpmevent12 = 0x32C
+mhpmevent13 = 0x32D
+mhpmevent14 = 0x32E
+mhpmevent15 = 0x32F
+mhpmevent16 = 0x330
+mhpmevent17 = 0x331
+mhpmevent18 = 0x332
+mhpmevent19 = 0x333
+mhpmevent20 = 0x334
+mhpmevent21 = 0x335
+mhpmevent22 = 0x336
+mhpmevent23 = 0x337
+mhpmevent24 = 0x338
+mhpmevent25 = 0x339
+mhpmevent26 = 0x33A
+mhpmevent27 = 0x33B
+mhpmevent28 = 0x33C
+mhpmevent29 = 0x33D
+mhpmevent30 = 0x33E
+mhpmevent31 = 0x33F
+mscratch = 0x340
+mepc = 0x341
+mcause = 0x342
+mbadaddr = 0x343
+mtval = 0x343
+mip = 0x344
+mtinst = 0x34A
+mtval2 = 0x34B
+miselect = 0x350
+mireg = 0x351
+mireg2 = 0x352
+mireg3 = 0x353
+miph = 0x354
+mireg4 = 0x355
+mireg5 = 0x356
+mireg6 = 0x357
+mtopei = 0x35C
+pmpcfg0 = 0x3A0
+pmpcfg1 = 0x3A1
+pmpcfg2 = 0x3A2
+pmpcfg3 = 0x3A3
+pmpcfg4 = 0x3A4
+pmpcfg5 = 0x3A5
+pmpcfg6 = 0x3A6
+pmpcfg7 = 0x3A7
+pmpcfg8 = 0x3A8
+pmpcfg9 = 0x3A9
+pmpcfg10 = 0x3AA
+pmpcfg11 = 0x3AB
+pmpcfg12 = 0x3AC
+pmpcfg13 = 0x3AD
+pmpcfg14 = 0x3AE
+pmpcfg15 = 0x3AF
+pmpaddr0 = 0x3B0
+pmpaddr1 = 0x3B1
+pmpaddr2 = 0x3B2
+pmpaddr3 = 0x3B3
+pmpaddr4 = 0x3B4
+pmpaddr5 = 0x3B5
+pmpaddr6 = 0x3B6
+pmpaddr7 = 0x3B7
+pmpaddr8 = 0x3B8
+pmpaddr9 = 0x3B9
+pmpaddr10 = 0x3BA
+pmpaddr11 = 0x3BB
+pmpaddr12 = 0x3BC
+pmpaddr13 = 0x3BD
+pmpaddr14 = 0x3BE
+pmpaddr15 = 0x3BF
+pmpaddr16 = 0x3C0
+pmpaddr17 = 0x3C1
+pmpaddr18 = 0x3C2
+pmpaddr19 = 0x3C3
+pmpaddr20 = 0x3C4
+pmpaddr21 = 0x3C5
+pmpaddr22 = 0x3C6
+pmpaddr23 = 0x3C7
+pmpaddr24 = 0x3C8
+pmpaddr25 = 0x3C9
+pmpaddr26 = 0x3CA
+pmpaddr27 = 0x3CB
+pmpaddr28 = 0x3CC
+pmpaddr29 = 0x3CD
+pmpaddr30 = 0x3CE
+pmpaddr31 = 0x3CF
+pmpaddr32 = 0x3D0
+pmpaddr33 = 0x3D1
+pmpaddr34 = 0x3D2
+pmpaddr35 = 0x3D3
+pmpaddr36 = 0x3D4
+pmpaddr37 = 0x3D5
+pmpaddr38 = 0x3D6
+pmpaddr39 = 0x3D7
+pmpaddr40 = 0x3D8
+pmpaddr41 = 0x3D9
+pmpaddr42 = 0x3DA
+pmpaddr43 = 0x3DB
+pmpaddr44 = 0x3DC
+pmpaddr45 = 0x3DD
+pmpaddr46 = 0x3DE
+pmpaddr47 = 0x3DF
+pmpaddr48 = 0x3E0
+pmpaddr49 = 0x3E1
+pmpaddr50 = 0x3E2
+pmpaddr51 = 0x3E3
+pmpaddr52 = 0x3E4
+pmpaddr53 = 0x3E5
+pmpaddr54 = 0x3E6
+pmpaddr55 = 0x3E7
+pmpaddr56 = 0x3E8
+pmpaddr57 = 0x3E9
+pmpaddr58 = 0x3EA
+pmpaddr59 = 0x3EB
+pmpaddr60 = 0x3EC
+pmpaddr61 = 0x3ED
+pmpaddr62 = 0x3EE
+pmpaddr63 = 0x3EF
+scontext = 0x5A8
+hstatus = 0x600
+hedeleg = 0x602
+hideleg = 0x603
+hie = 0x604
+htimedelta = 0x605
+hcounteren = 0x606
+hgeie = 0x607
+hvien = 0x608
+hvictl = 0x609
+henvcfg = 0x60A
+hstateen0 = 0x60C
+hstateen1 = 0x60D
+hstateen2 = 0x60E
+hstateen3 = 0x60F
+hidelegh = 0x613
+htimedeltah = 0x615
+hvienh = 0x618
+henvcfgh = 0x61A
+hstateen0h = 0x61C
+hstateen1h = 0x61D
+hstateen2h = 0x61E
+hstateen3h = 0x61F
+htval = 0x643
+hip = 0x644
+hvip = 0x645
+hviprio1 = 0x646
+hviprio2 = 0x647
+htinst = 0x64A
+hviph = 0x655
+hviprio1h = 0x656
+hviprio2h = 0x657
+hgatp = 0x680
+hcontext = 0x6A8
+mhpmevent3h = 0x723
+mhpmevent4h = 0x724
+mhpmevent5h = 0x725
+mhpmevent6h = 0x726
+mhpmevent7h = 0x727
+mhpmevent8h = 0x728
+mhpmevent9h = 0x729
+mhpmevent10h = 0x72A
+mhpmevent11h = 0x72B
+mhpmevent12h = 0x72C
+mhpmevent13h = 0x72D
+mhpmevent14h = 0x72E
+mhpmevent15h = 0x72F
+mhpmevent16h = 0x730
+mhpmevent17h = 0x731
+mhpmevent18h = 0x732
+mhpmevent19h = 0x733
+mhpmevent20h = 0x734
+mhpmevent21h = 0x735
+mhpmevent22h = 0x736
+mhpmevent23h = 0x737
+mhpmevent24h = 0x738
+mhpmevent25h = 0x739
+mhpmevent26h = 0x73A
+mhpmevent27h = 0x73B
+mhpmevent28h = 0x73C
+mhpmevent29h = 0x73D
+mhpmevent30h = 0x73E
+mhpmevent31h = 0x73F
+mnscratch = 0x740
+mnepc = 0x741
+mncause = 0x742
+mnstatus = 0x744
+mseccfg = 0x747
+mseccfgh = 0x757
+tselect = 0x7A0
+tdata1 = 0x7A1
+tdata2 = 0x7A2
+tdata3 = 0x7A3
+mcontext = 0x7A8
+dcsr = 0x7B0
+dpc = 0x7B1
+dscratch = 0x7B2
+dscratch0 = 0x7B2
+dscratch1 = 0x7B3
+mcycle = 0xB00
+minstret = 0xB02
+mhpmcounter3 = 0xB03
+mhpmcounter4 = 0xB04
+mhpmcounter5 = 0xB05
+mhpmcounter6 = 0xB06
+mhpmcounter7 = 0xB07
+mhpmcounter8 = 0xB08
+mhpmcounter9 = 0xB09
+mhpmcounter10 = 0xB0A
+mhpmcounter11 = 0xB0B
+mhpmcounter12 = 0xB0C
+mhpmcounter13 = 0xB0D
+mhpmcounter14 = 0xB0E
+mhpmcounter15 = 0xB0F
+mhpmcounter16 = 0xB10
+mhpmcounter17 = 0xB11
+mhpmcounter18 = 0xB12
+mhpmcounter19 = 0xB13
+mhpmcounter20 = 0xB14
+mhpmcounter21 = 0xB15
+mhpmcounter22 = 0xB16
+mhpmcounter23 = 0xB17
+mhpmcounter24 = 0xB18
+mhpmcounter25 = 0xB19
+mhpmcounter26 = 0xB1A
+mhpmcounter27 = 0xB1B
+mhpmcounter28 = 0xB1C
+mhpmcounter29 = 0xB1D
+mhpmcounter30 = 0xB1E
+mhpmcounter31 = 0xB1F
+mcycleh = 0xB80
+minstreth = 0xB82
+mhpmcounter3h = 0xB83
+mhpmcounter4h = 0xB84
+mhpmcounter5h = 0xB85
+mhpmcounter6h = 0xB86
+mhpmcounter7h = 0xB87
+mhpmcounter8h = 0xB88
+mhpmcounter9h = 0xB89
+mhpmcounter10h = 0xB8A
+mhpmcounter11h = 0xB8B
+mhpmcounter12h = 0xB8C
+mhpmcounter13h = 0xB8D
+mhpmcounter14h = 0xB8E
+mhpmcounter15h = 0xB8F
+mhpmcounter16h = 0xB90
+mhpmcounter17h = 0xB91
+mhpmcounter18h = 0xB92
+mhpmcounter19h = 0xB93
+mhpmcounter20h = 0xB94
+mhpmcounter21h = 0xB95
+mhpmcounter22h = 0xB96
+mhpmcounter23h = 0xB97
+mhpmcounter24h = 0xB98
+mhpmcounter25h = 0xB99
+mhpmcounter26h = 0xB9A
+mhpmcounter27h = 0xB9B
+mhpmcounter28h = 0xB9C
+mhpmcounter29h = 0xB9D
+mhpmcounter30h = 0xB9E
+mhpmcounter31h = 0xB9F
+cycle = 0xC00
+time = 0xC01
+instret = 0xC02
+hpmcounter3 = 0xC03
+hpmcounter4 = 0xC04
+hpmcounter5 = 0xC05
+hpmcounter6 = 0xC06
+hpmcounter7 = 0xC07
+hpmcounter8 = 0xC08
+hpmcounter9 = 0xC09
+hpmcounter10 = 0xC0A
+hpmcounter11 = 0xC0B
+hpmcounter12 = 0xC0C
+hpmcounter13 = 0xC0D
+hpmcounter14 = 0xC0E
+hpmcounter15 = 0xC0F
+hpmcounter16 = 0xC10
+hpmcounter17 = 0xC11
+hpmcounter18 = 0xC12
+hpmcounter19 = 0xC13
+hpmcounter20 = 0xC14
+hpmcounter21 = 0xC15
+hpmcounter22 = 0xC16
+hpmcounter23 = 0xC17
+hpmcounter24 = 0xC18
+hpmcounter25 = 0xC19
+hpmcounter26 = 0xC1A
+hpmcounter27 = 0xC1B
+hpmcounter28 = 0xC1C
+hpmcounter29 = 0xC1D
+hpmcounter30 = 0xC1E
+hpmcounter31 = 0xC1F
+vl = 0xC20
+vtype = 0xC21
+vlenb = 0xC22
+cycleh = 0xC80
+timeh = 0xC81
+instreth = 0xC82
+hpmcounter3h = 0xC83
+hpmcounter4h = 0xC84
+hpmcounter5h = 0xC85
+hpmcounter6h = 0xC86
+hpmcounter7h = 0xC87
+hpmcounter8h = 0xC88
+hpmcounter9h = 0xC89
+hpmcounter10h = 0xC8A
+hpmcounter11h = 0xC8B
+hpmcounter12h = 0xC8C
+hpmcounter13h = 0xC8D
+hpmcounter14h = 0xC8E
+hpmcounter15h = 0xC8F
+hpmcounter16h = 0xC90
+hpmcounter17h = 0xC91
+hpmcounter18h = 0xC92
+hpmcounter19h = 0xC93
+hpmcounter20h = 0xC94
+hpmcounter21h = 0xC95
+hpmcounter22h = 0xC96
+hpmcounter23h = 0xC97
+hpmcounter24h = 0xC98
+hpmcounter25h = 0xC99
+hpmcounter26h = 0xC9A
+hpmcounter27h = 0xC9B
+hpmcounter28h = 0xC9C
+hpmcounter29h = 0xC9D
+hpmcounter30h = 0xC9E
+hpmcounter31h = 0xC9F
+scountovf = 0xDA0
+stopi = 0xDB0
+hgeip = 0xE12
+vstopi = 0xEB0
+mvendorid = 0xF11
+marchid = 0xF12
+mimpid = 0xF13
+mhartid = 0xF14
+mconfigptr = 0xF15
+mtopi = 0xFB0
+
+
+[operand.fence_set]
+kind = "bits"
+enum = "fence"
+bits = 4
+
+
+[operand.gpr]
+kind = "reg"
+roles = "inout"
+
+
+[operand.fpr]
+kind = "reg"
+class = "fpr64"
+roles = "inout"
+
+
+[operand.imm12]
+kind = "imm"
+signed = true
+bits = 12
+symbol = { allow = true } # `%lo(foo)` / 裸 `foo` 这类**符号引用**（回填成"块下标"再过修饰）
+
+
+[operand.imm20]
+kind = "imm"
+signed = false
+bits = 20
+symbol = { allow = true } # `%hi(foo)` / `%pcrel_hi(foo)` 同样
+
+# PC 相对地址先按低 12 位的符号位进位，再将高位作为有符号值写入 U 型字段。
+# 普通汇编的 imm20 表示原始位模式；地址重定位不能沿用其无符号数值范围。
+
+[operand.pcrel_imm20]
+kind = "imm"
+signed = true
+bits = 20
+encode = "slice"
+fields = ["imm20"]
+symbol = { allow = true }
+
+
+[operand.shamt]
+kind = "imm"
+signed = false
+
+# W 变体（RV64 32 位语义）的移位量：字段只有 5 位（`shamt5`，bit25 归 funct7）。
+# **必须独立于 `shamt`（6 位）**——共用 6 位槽会让 `slliw rd, rs1, 32..63` 静默
+# 掩码成 `shamt - 32` 而不是报错（v18 S6 生成自测抓到的第一处真缺陷；
+# 用它的三条是 opcode 0x1B 的 `slliw`/`srliw`/`sraiw`——0x3B 那三条是寄存器移位，不用本槽）。
+
+# CSR 立即数变体（`csrrwi`/`csrrsi`/`csrrci`）的 zimm：5 位无符号，占 rs1 位。
+# 与上面的 `shamt_w` 同宽但**语义不同**（一个指 CSR 号、一个是移位量），故单列一槽。
+# CSR 号：12 位**无符号**（0..4095）——与 `imm12`（load/store 位移，有符号）
+# 的读数不同：CSR 号不是"符号扩展的位移"，`csrrw t0, 0xfff, t1` 里 0xfff 是 4095。
+#
+# `names = "csr"`：这一格同时收**名字**与数字（真实语料两种都写：`csrrs t1, mvendorid, zero`
+# 与 `csrrs t2, 0xF11, zero` 是同一批测试里的相邻两行）。名字表在
+# `[conventions.imm_names.csr]`，是从上游 LLVM 的 `RISCVSystemOperands.td`（钉死 ref
+# `llvmorg-19.1.0`）机械生成的**数据**——DSL 不认识任何具体 CSR 名。
+
+[operand.csr12]
+kind = "imm"
+signed = false
+bits = 12
+enum = "csr"
+
+# 浮点舍入模式（`funct3` 那 3 位）：**名字表**（`rne`/`rtz`/`rdn`/`rup`/`rmm`/`dyn`）。
+# 与 CSR 槽同一机制：解析认名字也认数字（`..., 1` 也行），渲染时写名字。
+
+[operand.rm3]
+kind = "imm"
+signed = false
+bits = 3
+enum = "rm"
+
+
+[operand.zimm5]
+kind = "imm"
+signed = false
+bits = 5
+
+
+[operand.off_b]
+kind = "label"
+signed = true
+bits = 13
+
+
+[operand.off_j]
+kind = "label"
+signed = true
+bits = 21
+
+# ─────────────────────────── 编码形式 ───────────────────────────
+
+
+[form.R]
+fields = [
+  "opcode[6:0]",
+  "rd[11:7]",
+  "rs1[19:15]",
+  "rs2[24:20]",
+  "funct3[14:12]",
+  "funct7[31:25]",
+  "aq[26]",
+  "funct5[31:27]",
+  "rl[25]",
+]
+
+# R 型的**浮点**变体：`funct3` 是 rm（舍入模式）⇒ 它是**操作数**而不是固定字段。
+# 两条形态：三操作数（`fadd`/`fsub`/`fmul`/`fdiv`）与两操作数（`fsqrt`/`fcvt`，rs2 由指令固定）。
+
+[form.R_RM]
+fields = [
+  "opcode[6:0]",
+  "rd[11:7]",
+  "rs1[19:15]",
+  "rs2[24:20]",
+  "funct3[14:12]",
+  "funct7[31:25]",
+]
+
+
+[form.R_RM2]
+fields = [
+  "opcode[6:0]",
+  "rd[11:7]",
+  "rs1[19:15]",
+  "funct3[14:12]",
+  "funct7[31:25]",
+  "rs2[24:20]",
+]
+
+
+[form.I]
+fields = [
+  "opcode[6:0]",
+  "rd[11:7]",
+  "rs1[19:15]",
+  "imm12[31:20]",
+  "funct3[14:12]",
+]
+
+
+[form.S]
+fields = [
+  "opcode[6:0]",
+  "rs2[24:20]",
+  "rs1[19:15]",
+  "imm_s[11:0->11:7,31:25]",
+  "funct3[14:12]",
+]
+
+
+[form.U]
+fields = ["opcode[6:0]", "rd[11:7]", "imm20[31:12]"]
+
+
+[form.B]
+fields = [
+  "opcode[6:0]",
+  "rs1[19:15]",
+  "rs2[24:20]",
+  "imm_b[12:1->11:8,30:25,7,31]",
+  "funct3[14:12]",
+]
+
+
+[form.J]
+fields = [
+  "opcode[6:0]",
+  "rd[11:7]",
+  "imm_j[20:1->30:21,20,19:12,31]",
+]
+
+
+# 融合乘加的 R4 格式：第三个浮点源占 rs3，fmt 独立于舍入模式。
+# 参考 RISC-V F/D 规范及 LLVM RISCVInstrInfoF.td 的 FPFMA_rrr_frm_m。
+
+[form.R4]
+fields = ["opcode[6:0]", "rd[11:7]", "rs1[19:15]", "rs2[24:20]",
+          "rs3[31:27]", "funct3[14:12]", "fmt[26:25]"]
+
+
+[form.OP]
+fields = ["opcode[6:0]", "imm12[31:20]"]
+
+
+
+[form.FENCEPS]
+# FENCE：pred[27:24] + succ[23:20]（其余位 = 0 → 补集零 guard）
+fields = [
+  "opcode[6:0]",
+  "pred[27:24]",
+  "succ[23:20]",
+  "funct3[14:12]",
+  "fm[31:28]",
+]
+
+
+# ── R 型整数 + Zbb R（opcode 0x33；funct3/funct7 区分）──
+
+
+[family.RR]
+form = "R"
+opcode = 0x33
+asm = "${inst.lower} {dst:gpr:out}, {src:gpr}, {src2:gpr}"
+doc = "{name}（族 {family}）：R 型寄存器-寄存器运算；操作数 {ops}。"
+rows = [
+  { inst = "ADD", match = { funct3 = 0, funct7 = 0x00 } },
+  { inst = "SUB", match = { funct3 = 0, funct7 = 0x20 } },
+  { inst = "SLL", match = { funct3 = 1, funct7 = 0x00 } },
+  { inst = "SLT", match = { funct3 = 2, funct7 = 0x00 } },
+  { inst = "SLTU", match = { funct3 = 3, funct7 = 0x00 } },
+  { inst = "XOR", match = { funct3 = 4, funct7 = 0x00 } },
+  { inst = "SRL", match = { funct3 = 5, funct7 = 0x00 } },
+  { inst = "SRA", match = { funct3 = 5, funct7 = 0x20 } },
+  { inst = "OR", match = { funct3 = 6, funct7 = 0x00 } },
+  { inst = "AND", match = { funct3 = 7, funct7 = 0x00 } },
+  { inst = "MUL", match = { funct3 = 0, funct7 = 0x01 } },
+  { inst = "DIV", match = { funct3 = 4, funct7 = 0x01 } },
+  { inst = "DIVU", match = { funct3 = 5, funct7 = 0x01 } },
+  { inst = "REM", match = { funct3 = 6, funct7 = 0x01 } },
+  { inst = "REMU", match = { funct3 = 7, funct7 = 0x01 } },
+  { inst = "ROL", match = { funct3 = 1, funct7 = 0x30 } },
+  { inst = "ROR", match = { funct3 = 5, funct7 = 0x30 } },
+  { inst = "MIN", match = { funct3 = 0, funct7 = 0x05 } },
+  { inst = "MAX", match = { funct3 = 1, funct7 = 0x05 } },
+  { inst = "MINU", match = { funct3 = 4, funct7 = 0x05 } },
+  { inst = "MAXU", match = { funct3 = 5, funct7 = 0x05 } },
+]
+
+# ── I 型立即数 ALU（opcode 0x13；ADDI 保留顶层：roles + 与 MOV/ADDI_GLOBAL 同键）──
+
+[family.II]
+form = "I"
+opcode = 0x13
+asm = "${inst.lower} {dst:gpr:out}, {src:gpr}, {imm:imm12}"
+doc = "I 型：寄存器与 12 位立即数运算，结果写 {dst.slot}；操作数 {ops}。"
+rows = [
+  { inst = "SLTI", match = { funct3 = 2 } },
+  { inst = "SLTIU", match = { funct3 = 3 } },
+  { inst = "XORI", match = { funct3 = 4 } },
+  { inst = "ORI", match = { funct3 = 6 } },
+  { inst = "ANDI", match = { funct3 = 7 } },
+]
+
+# ── B 型分支（opcode 0x63；funct3 区分）──
+# 短分支超出 ±4 KiB 时，反转条件绕过 JAL；skip 是实际指令边界而非写死字节数。
+# RV32/RV64 共用声明；JAL 自身仍按其位域验证 ±1 MiB 范围，不能静默截断。
+
+[family.BB]
+form = "B"
+opcode = 0x63
+asm = "${inst.lower} {src:gpr}, {src2:gpr}, {target:off_b}"
+effect = ["Branch"]
+doc = "B 型条件分支：比较两个寄存器后相对目标标签跳转，属终结指令；操作数 {ops}。"
+rows = [
+  { inst = "BEQ", match = { funct3 = 0 }, roles = [
+    "branch",
+  ], label_sequence = { insts = ["BNE {src}, {src2}, {skip}", "JAL X0, {target}"], labels = { skip = 2 } } },
+  { inst = "BNE", match = { funct3 = 1 }, label_sequence = { insts = ["BEQ {src}, {src2}, {skip}", "JAL X0, {target}"], labels = { skip = 2 } } },
+  { inst = "BLT", match = { funct3 = 4 }, label_sequence = { insts = ["BGE {src}, {src2}, {skip}", "JAL X0, {target}"], labels = { skip = 2 } } },
+  { inst = "BGE", match = { funct3 = 5 }, label_sequence = { insts = ["BLT {src}, {src2}, {skip}", "JAL X0, {target}"], labels = { skip = 2 } } },
+  { inst = "BLTU", match = { funct3 = 6 }, label_sequence = { insts = ["BGEU {src}, {src2}, {skip}", "JAL X0, {target}"], labels = { skip = 2 } } },
+  { inst = "BGEU", match = { funct3 = 7 }, label_sequence = { insts = ["BLTU {src}, {src2}, {skip}", "JAL X0, {target}"], labels = { skip = 2 } } },
+]
+
+# ── W 变体 R 型（opcode 0x3B）──
+# 移位的 W 变体（`sllw`/`srlw`/`sraw`）也是 **R 型寄存器移位**（rs2 = 移位量），
+# 与 ADDW…REMUW 同形 ⇒ 同一个模板加三行。**立即数**那条是 0x1B 的
+# `slliw`/`srliw`/`sraiw`（见下方 SHIFT5 三条），两者的操作码不同、别混。
+
+[family.WW]
+only_variants = { xlen = [
+  64,
+] }
+form = "R"
+opcode = 0x3b
+asm = "${inst.lower} {dst:gpr:out}, {src:gpr}, {src2:gpr}"
+doc = "仅 RV64 存在的 R 型运算（word 语义，xlen=64 才有）；操作数 {ops}。"
+rows = [
+  { inst = "ADDW", group = "add_xlen", word_size = 32, match = { funct3 = 0, funct7 = 0x00 } },
+  { inst = "SUBW", group = "sub_xlen", word_size = 32, match = { funct3 = 0, funct7 = 0x20 } },
+  { inst = "SLLW", match = { funct3 = 1, funct7 = 0x00 } },
+  { inst = "SRLW", match = { funct3 = 5, funct7 = 0x00 } },
+  { inst = "SRAW", match = { funct3 = 5, funct7 = 0x20 } },
+  { inst = "MULW", group = "mul_xlen", word_size = 32, match = { funct3 = 0, funct7 = 0x01 } },
+  { inst = "DIVW", group = "div_xlen", word_size = 32, match = { funct3 = 4, funct7 = 0x01 } },
+  { inst = "DIVUW", group = "divu_xlen", word_size = 32, match = { funct3 = 5, funct7 = 0x01 } },
+  { inst = "REMW", group = "rem_xlen", word_size = 32, match = { funct3 = 6, funct7 = 0x01 } },
+  { inst = "REMUW", group = "remu_xlen", word_size = 32, match = { funct3 = 7, funct7 = 0x01 } },
+]
+
+# ─────────────────────────── 指令（顺序 = v11 声明序）───────────────────────────
+# ADDI 复制（收参用）；与 ADDI 同编码（imm=0），解码首匹配
+
+[inst.MOV_GPR]
+form = "I"
+opcode = 0x13
+match = { funct3 = 0 }
+effect = ["Move"]
+asm = "mv {dst:gpr:out}, {src:gpr}"
+
+# ── R 型整数（opcode 0x33）──
+
+
+[inst.FSGNJ_S]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x10 }
+asm = "fsgnj.s {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+# 寄存器搬移（32 位）：`fsgnj.s rd, rs, rs`（汇编伪指令 `fmv.s`）——`data_width = 32`
+# 生成器按**位宽表**取这条角色（`FpMovWidths`），三操作数时自动把第三槽也填成源。
+data_width = 32
+
+# 双精度档：`fsgnj.d rd, rs, rs`（伪指令 `fmv.d`）——`data_width = 64`。2026-10-01 补：
+# 此前谱里只有单精度 `FSGNJ_S`，f64 的寄存器搬移无处申报 ⇒ riscv 的浮点参数/返回/变参的
+# 浮点支**全部编不出来**（矩阵里三条浮点用例因此 Skip）。
+
+[inst.FSGNJ_D]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x11 }
+asm = "fsgnj.d {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+data_width = 64
+
+
+[inst.FSGNJN_S]
+form = "R"
+opcode = 0x53
+match = { funct3 = 1, funct7 = 0x10 }
+asm = "fsgnjn.s {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+
+[inst.FSGNJN_D]
+form = "R"
+opcode = 0x53
+match = { funct3 = 1, funct7 = 0x11 }
+asm = "fsgnjn.d {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+
+[inst.FSGNJX_S]
+form = "R"
+opcode = 0x53
+match = { funct3 = 2, funct7 = 0x10 }
+asm = "fsgnjx.s {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+
+[inst.FSGNJX_D]
+form = "R"
+opcode = 0x53
+match = { funct3 = 2, funct7 = 0x11 }
+asm = "fsgnjx.d {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# ── 浮点转换（`fcvt.*`）：rm 是操作数（`funct3`）；**省略 rm = `dyn`** ──
+#
+# 与浮点算术同一格局，每族两条并列声明：
+#   ① `<名>`     —— 显式 rm 操作数（`fcvt.w.s a0, fs5, dyn`、`..., rne`…），form `R_RM2`；
+#   ② `<名>_DYN` —— **省略 rm** 的写法（`fcvt.w.s a0, fs5`）：上游把它当 `dyn` 的别名，
+#      所以 `funct3 = 7` 固定。声明序把 ① 放前 ⇒ 解码走 ①（渲染出 `, dyn`，与上游一致）。
+#
+# 从前这里把"省略写法"写成 `funct3 = 0`（= `rne`）——那是**字节错**（上游的缺省是 `dyn`），
+# 由 `fp-default-rounding-mode.s` 的上游期望字节直接守住。`rs2` 挑转换源类型
+# （`fcvt.w.s`/`fcvt.wu.s`/`fcvt.l.s`/`fcvt.lu.s` = rs2 0/1/2/3）：编译期固定字段，不是操作数。
+# L/LU 那 8 条（`fcvt.l.s`、`fcvt.s.l`…）是 **RV64-only**，标 `only_variants`。
+
+# ── 浮点转换（`fcvt.*`）：rm 是操作数（`funct3`）；**省略 rm = `rne`(0)** ──
+#
+# 与浮点算术同一格局，每族两条并列声明：
+#   ① `<名>`     —— 显式 rm 操作数（`fcvt.w.s a0, fs5, dyn`、`..., rne`…），form `R_RM2`；
+#   ② `<名>_RNE` —— **省略 rm** 的写法（`fcvt.w.s a0, fs5`）：`funct3 = 0` 固定。
+#      声明序把 ① 放前 ⇒ 解码走 ①（渲染出 `..., 0` 的名字）。`rs2` 挑转换源类型
+#      （`fcvt.w.s`/`fcvt.wu.s`/`fcvt.l.s`/`fcvt.lu.s` = rs2 0/1/2/3）：编译期固定字段。
+#
+# **为什么算术族是 `dyn` 而转换族是 `rne`**：这不是猜的，是从语料自带的期望字节里**量**出来的
+# （`rv32d-valid.s:15 fadd.s f26, f27, f28` = funct3 7；`rv32d-valid.s:98/120/126`、
+# `rv32zdinx-valid.s:61/83/89`、`rv32zfhmin-valid.s:53/62`、`rv64zhinxmin-valid.s:9`
+# 的 `fcvt.*` 省略写法全是 funct3 0）。两者都是上游自己的 `CHECK-ASM: encoding`。
+# L/LU 那 8 条（`fcvt.l.s`、`fcvt.s.l`…）是 **RV64-only**，标 `only_variants`。
+
+# ── 浮点转换（`fcvt.*`）：rm 是操作数（`funct3`）；**省略 rm = `rne`(0)** ──
+#
+# 与浮点算术同一格局，每族两条并列声明：
+#   ① `<名>`     —— 显式 rm 操作数（`fcvt.w.s a0, fs5, dyn`、`..., rne`…），form `R_RM2`；
+#   ② `<名>_RNE` —— **省略 rm** 的写法（`fcvt.w.s a0, fs5`）：`funct3 = 0` 固定。
+#      声明序把 ① 放前 ⇒ 解码走 ①（渲染出 `..., 0` 的名字）。`rs2` 挑转换源类型
+#      （`fcvt.w.s`/`fcvt.wu.s`/`fcvt.l.s`/`fcvt.lu.s` = rs2 0/1/2/3）：编译期固定字段。
+#
+# **为什么算术族是 `dyn` 而转换族是 `rne`**：这不是猜的，是从语料自带的期望字节里**量**出来的
+# （`rv32d-valid.s:15 fadd.s f26, f27, f28` = funct3 7；`rv32d-valid.s:98/120/126`、
+# `rv32zdinx-valid.s:61/83/89`、`rv32zfhmin-valid.s:53/62`、`rv64zhinxmin-valid.s:9`
+# 的 `fcvt.*` 省略写法全是 funct3 0）。两者都是上游自己的 `CHECK-ASM: encoding`。
+# L/LU 那 8 条（`fcvt.l.s`、`fcvt.s.l`…）是 **RV64-only**，标 `only_variants`。
+
+# ── 浮点转换（`fcvt.*`）：rm 是操作数（`funct3`）；**省略 rm = `rne`(0)** ──
+#
+# 与浮点算术同一格局，每族两条并列声明：
+#   ① `<名>`     —— 显式 rm 操作数（`fcvt.w.s a0, fs5, dyn`、`..., rne`…），form `R_RM2`；
+#   ② `<名>_RNE` —— **省略 rm** 的写法（`fcvt.w.s a0, fs5`）：`funct3 = 0` 固定。
+#      声明序把 ① 放前 ⇒ 解码走 ①（渲染出 `..., 0` 的名字）。`rs2` 挑转换源类型
+#      （`fcvt.w.s`/`fcvt.wu.s`/`fcvt.l.s`/`fcvt.lu.s` = rs2 0/1/2/3）：编译期固定字段。
+#
+# **为什么算术族是 `dyn` 而转换族是 `rne`**：这不是猜的，是从语料自带的期望字节里**量**出来的
+# （`rv32d-valid.s:15 fadd.s f26, f27, f28` = funct3 7；`rv32d-valid.s:98/120/126`、
+# `rv32zdinx-valid.s:61/83/89`、`rv32zfhmin-valid.s:53/62`、`rv64zhinxmin-valid.s:9`
+# 的 `fcvt.*` 省略写法全是 funct3 0）。两者都是上游自己的 `CHECK-ASM: encoding`。
+# L/LU 那 8 条（`fcvt.l.s`、`fcvt.s.l`…）是 **RV64-only**，标 `only_variants`。
+
+
+[inst.FCVT_W_S]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x60, rs2 = 0 }
+asm = "fcvt.w.s {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+
+
+[inst.FCVT_W_S_RNE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x60, rs2 = 0 }
+asm = "fcvt.w.s {dst:gpr:out}, {src:fpr}"
+
+
+[inst.FCVT_WU_S]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x60, rs2 = 1 }
+asm = "fcvt.wu.s {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+
+
+[inst.FCVT_WU_S_RNE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x60, rs2 = 1 }
+asm = "fcvt.wu.s {dst:gpr:out}, {src:fpr}"
+
+
+[inst.FCVT_L_S]
+only_variants = { xlen = [64] }
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x60, rs2 = 2 }
+asm = "fcvt.l.s {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+
+
+[inst.FCVT_L_S_RNE]
+only_variants = { xlen = [64] }
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x60, rs2 = 2 }
+asm = "fcvt.l.s {dst:gpr:out}, {src:fpr}"
+
+
+[inst.FCVT_LU_S]
+only_variants = { xlen = [64] }
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x60, rs2 = 3 }
+asm = "fcvt.lu.s {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+
+
+[inst.FCVT_LU_S_RNE]
+only_variants = { xlen = [64] }
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x60, rs2 = 3 }
+asm = "fcvt.lu.s {dst:gpr:out}, {src:fpr}"
+
+
+[inst.FCVT_W_D]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x61, rs2 = 0 }
+asm = "fcvt.w.d {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+
+
+[inst.FCVT_W_D_RNE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x61, rs2 = 0 }
+asm = "fcvt.w.d {dst:gpr:out}, {src:fpr}"
+
+
+[inst.FCVT_WU_D]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x61, rs2 = 1 }
+asm = "fcvt.wu.d {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+
+
+[inst.FCVT_WU_D_RNE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x61, rs2 = 1 }
+asm = "fcvt.wu.d {dst:gpr:out}, {src:fpr}"
+
+
+[inst.FCVT_L_D]
+only_variants = { xlen = [64] }
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x61, rs2 = 2 }
+asm = "fcvt.l.d {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+
+
+[inst.FCVT_L_D_RNE]
+only_variants = { xlen = [64] }
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x61, rs2 = 2 }
+asm = "fcvt.l.d {dst:gpr:out}, {src:fpr}"
+
+
+[inst.FCVT_LU_D]
+only_variants = { xlen = [64] }
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x61, rs2 = 3 }
+asm = "fcvt.lu.d {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+
+
+[inst.FCVT_LU_D_RNE]
+only_variants = { xlen = [64] }
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x61, rs2 = 3 }
+asm = "fcvt.lu.d {dst:gpr:out}, {src:fpr}"
+
+
+[inst.FCVT_S_W]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x68, rs2 = 0 }
+asm = "fcvt.s.w {dst:fpr:out}, {src:gpr}, {rm:rm3}"
+
+
+[inst.FCVT_S_W_RNE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x68, rs2 = 0 }
+asm = "fcvt.s.w {dst:fpr:out}, {src:gpr}"
+
+
+[inst.FCVT_S_WU]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x68, rs2 = 1 }
+asm = "fcvt.s.wu {dst:fpr:out}, {src:gpr}, {rm:rm3}"
+
+
+[inst.FCVT_S_WU_RNE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x68, rs2 = 1 }
+asm = "fcvt.s.wu {dst:fpr:out}, {src:gpr}"
+
+
+[inst.FCVT_S_L]
+only_variants = { xlen = [64] }
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x68, rs2 = 2 }
+asm = "fcvt.s.l {dst:fpr:out}, {src:gpr}, {rm:rm3}"
+
+
+[inst.FCVT_S_L_RNE]
+only_variants = { xlen = [64] }
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x68, rs2 = 2 }
+asm = "fcvt.s.l {dst:fpr:out}, {src:gpr}"
+
+
+[inst.FCVT_S_LU]
+only_variants = { xlen = [64] }
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x68, rs2 = 3 }
+asm = "fcvt.s.lu {dst:fpr:out}, {src:gpr}, {rm:rm3}"
+
+
+[inst.FCVT_S_LU_RNE]
+only_variants = { xlen = [64] }
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x68, rs2 = 3 }
+asm = "fcvt.s.lu {dst:fpr:out}, {src:gpr}"
+
+
+[inst.FCVT_D_W]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x69, rs2 = 0 }
+asm = "fcvt.d.w {dst:fpr:out}, {src:gpr}, {rm:rm3}"
+
+
+[inst.FCVT_D_W_RNE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x69, rs2 = 0 }
+asm = "fcvt.d.w {dst:fpr:out}, {src:gpr}"
+
+
+[inst.FCVT_D_WU]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x69, rs2 = 1 }
+asm = "fcvt.d.wu {dst:fpr:out}, {src:gpr}, {rm:rm3}"
+
+
+[inst.FCVT_D_WU_RNE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x69, rs2 = 1 }
+asm = "fcvt.d.wu {dst:fpr:out}, {src:gpr}"
+
+
+[inst.FCVT_D_L]
+only_variants = { xlen = [64] }
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x69, rs2 = 2 }
+asm = "fcvt.d.l {dst:fpr:out}, {src:gpr}, {rm:rm3}"
+
+
+[inst.FCVT_D_L_RNE]
+only_variants = { xlen = [64] }
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x69, rs2 = 2 }
+asm = "fcvt.d.l {dst:fpr:out}, {src:gpr}"
+
+
+[inst.FCVT_D_LU]
+only_variants = { xlen = [64] }
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x69, rs2 = 3 }
+asm = "fcvt.d.lu {dst:fpr:out}, {src:gpr}, {rm:rm3}"
+
+
+[inst.FCVT_D_LU_RNE]
+only_variants = { xlen = [64] }
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x69, rs2 = 3 }
+asm = "fcvt.d.lu {dst:fpr:out}, {src:gpr}"
+
+
+[inst.FCVT_S_D]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x20, rs2 = 1 }
+asm = "fcvt.s.d {dst:fpr:out}, {src:fpr}, {rm:rm3}"
+
+
+[inst.FCVT_S_D_RNE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x20, rs2 = 1 }
+asm = "fcvt.s.d {dst:fpr:out}, {src:fpr}"
+
+
+[inst.FCVT_D_S]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = 0x21, rs2 = 0 }
+asm = "fcvt.d.s {dst:fpr:out}, {src:fpr}, {rm:rm3}"
+
+
+[inst.FCVT_D_S_RNE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x21, rs2 = 0 }
+asm = "fcvt.d.s {dst:fpr:out}, {src:fpr}"
+
+
+[inst.FMV_W_X]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x78 }
+asm = "fmv.w.x {dst:fpr:out}, {src:gpr}"
+# **类间位搬移**（v20 V7）：GPR 的位模式 → FPR。用于"ABI 落点的寄存器类与值的类**不同**"的
+# 场合——psABI 的**整数约定收浮点**：RISC-V 的变参一律按整数约定传（浮点也不例外，见
+# `docs/plans/varargs-plan.md` §5）、Zfinx/软浮点约定。缺这条角色 ⇒ 那条落点在生成物里
+# fail-closed（拿同类搬移顶上会把 FPR 的号当 GPR 号用 = **静默错值**）。
+data_width = 32
+
+
+[inst.FMV_D_X]
+only_variants = { xlen = [64] }
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = 0x79 }
+asm = "fmv.d.x {dst:fpr:out}, {src:gpr}"
+data_width = 64
+
+
+[inst.FLD]
+form = "I"
+opcode = 0x07
+match = { funct3 = 3 }
+asm = "fld {dst:fpr:out#0}, {imm:imm12#2}({src:gpr#1})"
+
+
+[inst.FSD]
+group = "fstore_xlen"
+word_size = 64
+form = "S"
+opcode = 0x27
+match = { funct3 = 3 }
+asm = "fsd {src:fpr#0}, {imm:imm12#2}({src2:gpr#1})"
+# 与整数版同理：S 形式是"值寄存器 + 基址寄存器 + 位移立即数"，生成器按形状填 sp 与偏移。
+
+
+[inst.FLW]
+form = "I"
+opcode = 0x07
+match = { funct3 = 2 }
+asm = "flw {dst:fpr:out#0}, {imm:imm12#2}({src:gpr#1})"
+
+
+[inst.FSW]
+group = "fstore_xlen"
+word_size = 32
+form = "S"
+opcode = 0x27
+match = { funct3 = 2 }
+asm = "fsw {src:fpr#0}, {imm:imm12#2}({src2:gpr#1})"
+
+# ── I 型整数（opcode 0x13）──
+
+
+[inst.ADDI]
+roles = ["frame_alloc", "frame_free", "frame_set"]
+form = "I"
+opcode = 0x13
+match = { funct3 = 0 }
+asm = "addi {dst:gpr:out}, {src:gpr}, {imm:imm12}"
+
+# RV64I 的 `addiw`（32 位加法结果符号扩展到 64）：语料里与 `lwu` 同批缺。
+
+[inst.ADDIW]
+only_variants = { xlen = [64] }
+form = "I"
+opcode = 0x1B
+match = { funct3 = 0 }
+asm = "addiw {dst:gpr:out}, {src:gpr}, {imm:imm12}"
+
+
+[inst.SLLI]
+form = "SHIFT"
+opcode = 0x13
+match = { funct3 = 1, funct6 = 0x00 }
+asm = "slli {dst:gpr:out}, {src:gpr}, {imm:shamt}"
+
+
+[inst.SRLI]
+form = "SHIFT"
+opcode = 0x13
+match = { funct3 = 5, funct6 = 0x00 }
+asm = "srli {dst:gpr:out}, {src:gpr}, {imm:shamt}"
+
+
+[inst.SRAI]
+form = "SHIFT"
+opcode = 0x13
+match = { funct3 = 5, funct6 = 0x10 }
+asm = "srai {dst:gpr:out}, {src:gpr}, {imm:shamt}"
+
+# ── U 型 LUI ──
+
+
+[inst.LUI]
+form = "U"
+opcode = 0x37
+asm = "lui {dst:gpr:out}, {imm:imm20}"
+
+# ── 加载/存储 ──
+
+
+[inst.LD]
+only_variants = { xlen = [64] }
+form = "I"
+opcode = 0x03
+match = { funct3 = 3 }
+asm = "ld {dst:gpr:out#0}, {imm:imm12#2}({src:gpr#1})"
+roles = ["callee_load"]
+
+
+[inst.SD]
+group = "store_xlen"
+word_size = 64
+only_variants = { xlen = [64] }
+form = "S"
+opcode = 0x23
+match = { funct3 = 3 }
+asm = "sd {src:gpr#0}, {imm:imm12#2}({src2:gpr#1})"
+# `callee_save`：序言保存被调方保存寄存器。
+# S 形式是"值寄存器 + 基址寄存器 + 位移立即数"，生成器按**形状**（没有 Mem 槽）把基址填成 sp、
+# 位移填调用方偏移（v20 V1/V6+）。
+roles = ["callee_save"]
+
+# ── 控制流 ──
+
+
+[inst.JAL]
+roles = ["jump"]
+reloc = "jal"
+# 控制流 effect（v27 M6-111，与 arm64 同因）：活区间的 CFG 靠 effect 推导
+# `is_branch`/`branch_targets`；缺了它循环回边/尾声跳转都不进 CFG。
+effect = ["Jump"]
+form = "J"
+opcode = 0x6F
+asm = "jal {dst:gpr:out}, {target:off_j}"
+
+# `jal rd, rs` = `jalr rd, rs, 0` 的别名（LLVM 接受；语料 `rv32i-valid.s:88` 就是这么写的）。
+# 与 `jal {dst}, {target}` 同首段 ⇒ 靠**第二操作数的槽类型**分派：reg 槽比标签/偏移槽更具体 ✓。
+# form "I" 的 imm12 字段不绑定操作数 ⇒ 编码缺省发 0、解码的补集零守卫要求它为 0 ✓（正是别名语义）。
+
+[inst.JAL_R]
+form = "I"
+opcode = 0x67
+match = { funct3 = 0 }
+asm = "jal {dst:gpr:out}, {src:gpr}"
+
+
+[inst.JALR]
+effect = ["Call"]
+form = "I"
+opcode = 0x67
+match = { funct3 = 0 }
+asm = "jalr {dst:gpr:out#0}, {imm:imm12#2}({src:gpr#1})"
+# 数值立即数保持普通编码；负符号键复用高低位 PC 相对调用，无需另一条重复指令。
+reloc = "pcrel_lo"
+
+# 三操作数写法 `jalr rd, rs1, imm`（RISC-V 手册里的规范形）——与两操作数的 `jalr rd, imm(rs1)`
+# **同编码**，只是文本不同；解码同键（叶 arm 按声明序取先者，渲染仍是两操作数形）。
+
+[inst.JALR3]
+form = "I"
+opcode = 0x67
+match = { funct3 = 0 }
+asm = "jalr {dst:gpr:out}, {src:gpr}, {imm:imm12}"
+
+# ── 系统 ──
+
+
+
+[inst.NOP]
+form = "OP"
+opcode = 0x13
+asm = "nop"
+
+
+[inst.ECALL]
+form = "OP"
+opcode = 0x73
+asm = "ecall"
+
+# ── Zicsr（opcode 0x73；csr 是 imm12 字段，既收数字也收 `!0` 这类表达式写法）──
+# 文本里的操作数顺序（rd, csr, 源）与**字段绑定顺序**（rd, rs1, imm12，见 I 型 form）
+# 不必一致——`asm` 用命名引用，绑定由 form 的 `operand_fields` 决定（v15-S3c 的命名操作数）。
+# `*I` 三条的源在 rs1 位（5 位 zimm），用 `zimm5` 槽。
+
+
+[inst.CSRRW]
+form = "I"
+opcode = 0x73
+match = { funct3 = 1 }
+asm = "csrrw {dst:gpr:out#0}, {csr:csr12#2}, {src:gpr#1}"
+
+
+[inst.CSRRS]
+form = "I"
+opcode = 0x73
+match = { funct3 = 2 }
+asm = "csrrs {dst:gpr:out#0}, {csr:csr12#2}, {src:gpr#1}"
+
+
+[inst.CSRRC]
+form = "I"
+opcode = 0x73
+match = { funct3 = 3 }
+asm = "csrrc {dst:gpr:out#0}, {csr:csr12#2}, {src:gpr#1}"
+
+
+[inst.CSRRWI]
+form = "I"
+opcode = 0x73
+match = { funct3 = 5 }
+asm = "csrrwi {dst:gpr:out#0}, {csr:csr12#2}, {zimm:zimm5#1}"
+
+
+[inst.CSRRSI]
+form = "I"
+opcode = 0x73
+match = { funct3 = 6 }
+asm = "csrrsi {dst:gpr:out#0}, {csr:csr12#2}, {zimm:zimm5#1}"
+
+
+[inst.CSRRCI]
+form = "I"
+opcode = 0x73
+match = { funct3 = 7 }
+asm = "csrrci {dst:gpr:out#0}, {csr:csr12#2}, {zimm:zimm5#1}"
+
+# ── Zbb 位操作（RV64；规范编码：R 型 0x33，funct7/funct3/rs2 按指令区分——
+#    v10 迁移的 0x13/0x14-0x17 等值为错（QEMU illegal），本表已修正）──
+
+
+[inst.EBREAK]
+form = "OP"
+opcode = 0x73
+match = { imm12 = 1 }
+effect = ["Trap"]
+asm = "ebreak"
+
+
+[inst.CLZ]
+form = "I"
+opcode = 0x13
+match = { funct3 = 1, imm12 = 0x600 }
+asm = "clz {dst:gpr:out}, {src:gpr}"
+
+
+[inst.CTZ]
+form = "I"
+opcode = 0x13
+match = { funct3 = 1, imm12 = 0x601 }
+asm = "ctz {dst:gpr:out}, {src:gpr}"
+
+
+[inst.CPOP]
+form = "I"
+opcode = 0x13
+match = { funct3 = 1, imm12 = 0x602 }
+asm = "cpop {dst:gpr:out}, {src:gpr}"
+
+
+[inst.REV8]
+form = "I"
+opcode = 0x13
+match = { funct3 = 5 }
+fields_variant = { imm12 = { param = "xlen", by = { 32 = 0x698 }, default = 0x6b8 } }
+asm = "rev8 {dst:gpr:out}, {src:gpr}"
+
+
+[inst.AUIPC]
+form = "U"
+opcode = 0x17
+asm = "auipc {dst:gpr:out}, {imm:imm20}"
+
+# GlobalAddr 通过符号表发射 AUIPC/ADDI PC 相对记录；高位采用有符号地址槽。
+# 补丁器直接按声明的位段写入，不依赖解码别名或代码、数据的映射顺序。
+
+[inst.AUIPC_GLOBAL]
+form = "U"
+opcode = 0x17
+asm = "auipc {dst:gpr:out}, {imm:pcrel_imm20}"
+reloc = "pcrel_hi"
+
+
+[inst.ADDI_GLOBAL]
+form = "I"
+opcode = 0x13
+match = { funct3 = 0 }
+asm = "addi {dst:gpr:out}, {src:gpr}, {imm:imm12}"
+reloc = "pcrel_lo"
+
+
+
+[inst.FENCE]
+# 裸 `fence` = `fence iorw, iorw`（顶层仍是 opcode + 两个 4 位字段常量；
+# 与下面带操作数的 FENCE_PS 共用同一条 trie 边上的不同叶）
+form = "FENCEPS"
+opcode = 0x0F
+match = { pred = 15, succ = 15 }
+asm = "fence"
+
+# `fence pred, succ`：pred/succ 各是 i/o/r/w 的**字母集合**（新版能力 `kind = "bits"`）
+
+[inst.FENCE_PS]
+form = "FENCEPS"
+opcode = 0x0F
+asm = "fence {pred:fence_set}, {succ:fence_set}"
+
+# `fence.i`（= funct3 1）与 `fence.tso`（= `fence rw, rw` + fm=8）**不再用整字常量**：
+# 三者共用 opcode 0x0F 这条 trie 边（整字常量会与 `fence pred, succ` 在 [0,7) 上判成同一条边）。
+
+[inst.FENCE_I]
+form = "FENCEPS"
+opcode = 0x0F
+match = { funct3 = 1 }
+asm = "fence.i"
+
+
+[inst.FENCE_TSO]
+form = "FENCEPS"
+opcode = 0x0F
+match = { fm = 8, pred = 3, succ = 3 }
+asm = "fence.tso"
+
+# ────────────────────── W 变体（RV64 32 位语义）──────────────────────
+# **立即数**移位的 W 变体是 opcode 0x1B（`slliw`/`srliw`/`sraiw`，shamt 5 位）——
+# 与 0x3B 的寄存器移位（上面 WW 模板）是两条不同的指令，别再混。
+# `shamt_w`（5 位）独立于 `shamt`（6 位）：共用 6 位槽会让 `slliw rd, rs1, 32..63`
+# 静默编成别的位型。
+
+
+# ── 字节/半字访存（RV32I/RV64I 基础族；与 lw/sw 同形，只差 funct3）──────────
+# 上游语料里 `lb`/`lh`/`lbu`/`lhu`/`sb`/`sh` 遍地都是，谱里之前只有 32/64 位那几条，
+# 于是整族落进 `no_prefix` 桶（"没有候选的首段能对上"）——字节 oracle 会逐条验编码。
+
+
+[inst.LB]
+form = "I"
+opcode = 0x03
+match = { funct3 = 0 }
+asm = "lb {dst:gpr:out#0}, {imm:imm12#2}({src:gpr#1})"
+
+
+[inst.LH]
+form = "I"
+opcode = 0x03
+match = { funct3 = 1 }
+asm = "lh {dst:gpr:out#0}, {imm:imm12#2}({src:gpr#1})"
+
+
+[inst.LBU]
+form = "I"
+opcode = 0x03
+match = { funct3 = 4 }
+asm = "lbu {dst:gpr:out#0}, {imm:imm12#2}({src:gpr#1})"
+
+
+[inst.LHU]
+form = "I"
+opcode = 0x03
+match = { funct3 = 5 }
+asm = "lhu {dst:gpr:out#0}, {imm:imm12#2}({src:gpr#1})"
+
+
+[inst.SB]
+form = "S"
+opcode = 0x23
+match = { funct3 = 0 }
+asm = "sb {src:gpr#0}, {imm:imm12#2}({src2:gpr#1})"
+
+
+[inst.SH]
+form = "S"
+opcode = 0x23
+match = { funct3 = 1 }
+asm = "sh {src:gpr#0}, {imm:imm12#2}({src2:gpr#1})"
+
+
+[inst.LW]
+form = "I"
+opcode = 0x03
+match = { funct3 = 2 }
+asm = "lw {dst:gpr:out#0}, {imm:imm12#2}({src:gpr#1})"
+
+
+[inst.SW]
+group = "store_xlen"
+word_size = 32
+form = "S"
+opcode = 0x23
+match = { funct3 = 2 }
+asm = "sw {src:gpr#0}, {imm:imm12#2}({src2:gpr#1})"
+
+# RV64I 的 `lwu`（零扩展的 32 位载入）：真实语料里遍地都是，之前谱里没有
+# （那会儿只按"解析不动"记账；字节 oracle 接通后按 ISA 完整性补上）。
+
+[inst.LWU]
+only_variants = { xlen = [64] }
+form = "I"
+opcode = 0x03
+match = { funct3 = 6 }
+asm = "lwu {dst:gpr:out#0}, {imm:imm12#2}({src:gpr#1})"
+
+# RET = jalr x0, 0(x1)（form I 全固定位域）
+
+[inst.RET]
+roles = ["ret"]
+form = "I"
+opcode = 0x67
+match = { funct3 = 0, rd = 0, rs1 = 1, imm12 = 0 }
+asm = "ret"
+
+# ════════════════════════════════════════════════════════════
+# B2：接入 TargetMachine（SysV rv64 子集 + 帧 + lowering）
+# ════════════════════════════════════════════════════════════
+
+
+[machine.stack]
+align = 128  # 位（= 16 字节）
+
+# 返回落点、调用破坏集和被调用方保存范围来自所选约定的 ABI 计划；
+# 本谱仅提供搬运与帧指令能力，不为所有约定固定 a0 或一份寄存器名单。
+
+
+[machine.spill.fpr]
+class = "fpr64"
+bytes = 4
+load = "FLW {0}, X8, {1}"
+store = "FSW {0}, X8, {1}"
+base = "X8"
+
+
+[machine.spill.fpr8]
+class = "fpr64"
+bytes = 8
+load = "FLD {0}, X8, {1}"
+store = "FSD {0}, X8, {1}"
+base = "X8"
+
+
+[machine.text]
+align_pad = 0
+# return block 经 emit_epilogue_jump（jal x0, epilogue_label）跳到统一尾声：
+# 多 return block 函数（fib 双 return）安全；label 槽块号 → 定宽 fixup。
+epilogue_label = true
+
+# ─────────────────────── lowering（低位算术使用完整 GPR 载体）───────────────────────
+
+
+[[lower.Iadd]]
+# ADD/SUB/MUL 的低位结果与窄位宽模运算一致；输入高位不影响有效低位。
+# 不按 W 变体的精确宽度分派，以免拒绝机器已声明支持的 i8/i16。
+when = { le = ["rd", 64] }
+insts = ["ADD {out}, {0}, {1}"]
+
+
+[[lower.Isub]]
+when = { le = ["rd", 64] }
+insts = ["SUB {out}, {0}, {1}"]
+
+
+[[lower.Imul]]
+# RV64 的 MUL 保留低位，覆盖窄整数；不要求前端先构造 i64 中间值。
+when = { le = ["rd", 64] }
+insts = ["MUL {out}, {0}, {1}"]
+
+
+[[lower.Iconst]]
+insts = ["LUI {out}, {iconst_hi20}", "ADDI {out}, {out}, {iconst_lo12}"]
+
+
+[[lower.Load]]
+when = { eq = ["rd", 32] }
+insts = ["LW {out}, {0}, 0"]
+
+
+[[lower.Load]]
+insts = ["LD {out}, {0}, 0"]
+
+
+[[lower.Store]]
+dispatch = "rs1_width"
+insts = ["SD {0}, {1}, 0"]
+
+
+[[lower.Fload]]
+when = { eq = ["rd", 32] }
+insts = ["FLW {out}, {0}, 0"]
+
+
+[[lower.Fload]]
+insts = ["FLD {out}, {0}, 0"]
+
+
+[[lower.Fstore]]
+dispatch = "rs1_width"
+insts = ["FSD {0}, {1}, 0"]
+
+
+[[lower.StackAddr]]
+# 基准 X8（fp = 入口 sp，帧顶固定）：栈槽相对 fp（偏移 = v - 16，
+# stack_slot_shift）→ 递归各帧独立（相对 sp 的 -4 跨帧重叠——fib_slot
+# 结果错）；且避开 ra/fp 保存槽 [fp-16, fp)。
+insts = ["ADDI {out}, X8, {off}"]
+
+# 只形成传出区起点，不把指针大小当作对象复制宽度。
+
+[[lower.OutgoingArgAddr]]
+insts = ["ADDI {out}, X2, 0"]
+
+
+[[lower.Copy]]
+insts = ["MOV_GPR {out}, {0}"]
+# ── 补全 lowering（B2 遗留：位运算/移位/比较/调用）──
+
+
+[[lower.Sextend]]
+insts = ["SLLI {out}, {0}, {extend_shift}", "SRAI {out}, {out}, {extend_shift}"]
+
+# v31：指针 ↔ 整数是 64 位同宽直拷（GEP 展开/显式转换要用；此前只有 x86/arm64 有规则，
+# riscv64 在这条路径上直接 `[cap:SPEC_LOWERING_RULE_MISSING]`）。
+
+[[lower.Ptrtoint]]
+insts = ["MOV_GPR {out}, {0}"]
+
+
+[[lower.Inttoptr]]
+insts = ["MOV_GPR {out}, {0}"]
+
+
+[[lower.Band]]
+insts = ["AND {out}, {0}, {1}"]
+
+
+[[lower.Bor]]
+insts = ["OR {out}, {0}, {1}"]
+
+
+[[lower.Bxor]]
+insts = ["XOR {out}, {0}, {1}"]
+
+
+[[lower.Bnot]]
+insts = ["XORI {out}, {0}, -1"]
+
+
+[[lower.Ishl]]
+insts = ["SLL {out}, {0}, {1}"]
+
+
+[[lower.Ushr]]
+insts = ["SRL {out}, {0}, {1}"]
+
+
+[[lower.Sshr]]
+insts = ["SRA {out}, {0}, {1}"]
+
+# Icmp：按 IntCC（icmp_id 1-10）分派。riscv 无 setcc——用 slt/sltu/xor/
+# sltiu/xori 序列产生 0/1（矩阵 i1 语义）。eq = (a==b) = sltiu(xor(a,b),1)
+#（xor==0 → 1）；ne = 其取反；sle/sge/ule/uge = 反向 slt/sltu 取反。
+
+[[lower.Icmp]]
+when = { eq = ["cond", 1] }                          # Equal
+# SLT/SLTU/XOR 操作整个 XLEN。先清掉有效位宽以上的位，使 load、常量和算术
+# 的不同高位表示不参与比较；有符号条件用 SRAI 恢复源整数的符号位。
+insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "XOR {g}, {g}, {g1}", "SLTIU {out}, {g}, 1"]
+
+
+[[lower.Icmp]]
+when = { eq = ["cond", 2] }                                              # NotEqual
+insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "XOR {g}, {g}, {g1}", "SLTIU {g}, {g}, 1", "XORI {out}, {g}, 1"]
+
+
+[[lower.Icmp]]
+when = { eq = ["cond", 3] }     # SignedLessThan
+insts = ["SLLI {g}, {0}, {extend_shift}", "SRAI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRAI {g1}, {g1}, {extend_shift}", "SLT {out}, {g}, {g1}"]
+
+
+[[lower.Icmp]]
+when = { eq = ["cond", 4] }                         # SignedLessThanOrEqual = !(b < a)
+insts = ["SLLI {g}, {0}, {extend_shift}", "SRAI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRAI {g1}, {g1}, {extend_shift}", "SLT {g}, {g1}, {g}", "XORI {out}, {g}, 1"]
+
+
+[[lower.Icmp]]
+when = { eq = ["cond", 5] }     # SignedGreaterThan = b < a
+insts = ["SLLI {g}, {0}, {extend_shift}", "SRAI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRAI {g1}, {g1}, {extend_shift}", "SLT {out}, {g1}, {g}"]
+
+
+[[lower.Icmp]]
+when = { eq = ["cond", 6] }                         # SignedGreaterThanOrEqual = !(a < b)
+insts = ["SLLI {g}, {0}, {extend_shift}", "SRAI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRAI {g1}, {g1}, {extend_shift}", "SLT {g}, {g}, {g1}", "XORI {out}, {g}, 1"]
+
+
+[[lower.Icmp]]
+when = { eq = ["cond", 7] }      # UnsignedLessThan
+insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "SLTU {out}, {g}, {g1}"]
+
+
+[[lower.Icmp]]
+when = { eq = ["cond", 8] }                          # UnsignedLessThanOrEqual = !(b <u a)
+insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "SLTU {g}, {g1}, {g}", "XORI {out}, {g}, 1"]
+
+
+[[lower.Icmp]]
+when = { eq = ["cond", 9] }      # UnsignedGreaterThan = b <u a
+insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "SLTU {out}, {g1}, {g}"]
+
+
+[[lower.Icmp]]
+when = { eq = ["cond", 10] }                         # UnsignedGreaterThanOrEqual = !(a <u b)
+insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "SLTU {g}, {g}, {g1}", "XORI {out}, {g}, 1"]
+
+# 可重定位函数调用采用 AUIPC/JALR 的高低位配对，不受 JAL 的 ±1 MiB 限制。
+# 返回地址寄存器由本谱指定，两条指令封成连续片段，spill/reload 不得拆开锚点。
+# RV32/RV64 共用 PC 相对字段及目标 ABI；链接出口仍核对显式原生重定位声明。
+[[lower.Call]]
+insts = ["AUIPC_GLOBAL X1, {callee}", "JALR X1, X1, {callee}"]
+fixed_sequence = { range = [0, 2] }
+
+[[lower.CallIndirect]]
+insts = ["JALR X1, {0}, 0"]
+
+# 整数除法由通用合法化实现；DIV/REM 仍是独立的可汇编机器指令。
+
+# min/max、Abs、空指针判断与 Freeze 由通用合法化处理，符号位来自源类型。
+
+# 标量转换按 SSA 实际位宽规范化；不假设所有未列出的源都为 i32。
+# 扩展位移与符号位由根谱的 XLEN 给出，不依赖宿主位宽或上游偶然的符号扩展。
+
+[[lower.Uextend]]
+insts = ["SLLI {out}, {0}, {extend_shift}", "SRLI {out}, {out}, {extend_shift}"]
+
+
+[[lower.Ireduce]]
+insts = ["SLLI {out}, {0}, {reduce_shift}", "SRLI {out}, {out}, {reduce_shift}"]
+
+# ── Select(cond, then, else)：cond 为 0/1 → (cond & then) | (!cond & else) ──
+# 掩码法：c<<63>>63 得全0/全1 掩码（QEMU 11.1.0-rc2 的 TCG 对直接
+# and/xori/and/or 序列有 host 寄存器 bug——实测 s8=0；掩码法规避）。
+
+
+[[lower.Select]]
+insts = [
+  "SLLI {g1}, {0}, {sign_shift}",
+  "SRAI {g1}, {g1}, {sign_shift}",
+  "AND {g2}, {g1}, {1}",
+  "XORI {g3}, {g1}, -1",
+  "AND {g4}, {g3}, {2}",
+  "OR {out}, {g2}, {g4}",
+]
+
+# ── 空指针判断 / Freeze / Trap / Fence ──
+
+
+[[lower.Trap]]
+insts = ["EBREAK"]
+
+
+[[lower.Fence]]
+insts = ["FENCE"]
+
+# RV64 的自然对齐访存不超过 XLEN 时具有原子性；精确访问宽度由 atomic_width
+# 给出，禁止按地址或寄存器载体扩宽。前后完整 FENCE 保守兑现所有合法内存序，
+# 也覆盖 seq_cst 的 Store→Load 排序；singlethread 可以使用同样的更强序列。
+# 普通原子访存不依赖 A 扩展；CAS 则使用下面的 A 扩展预留循环。
+
+[[lower.AtomicLoad]]
+vary = { atomic_width = [8, 16, 32, 64], inst = ["LBU", "LHU", "LW", "LD"] }
+insts = ["FENCE", "{inst} {out}, {0}, 0", "FENCE"]
+
+
+[[lower.AtomicStore]]
+vary = { atomic_width = [8, 16, 32, 64], inst = ["SB", "SH", "SW", "SD"] }
+insts = ["FENCE", "{inst} {0}, {1}, 0", "FENCE"]
+
+# LLVM 的原子 pseudo 在寄存器分配后展开；同样把预留区折成连续固定序列，
+# LR→SC 之间没有 spill、reload 或 FENCE，SC 失败必须回到 LR 再读再比较。
+# LR.W 符号扩展到 XLEN，所以 32 位 expected 先用 ADDIW 规范化；访问宽度
+# 仍由值类型和对齐决定。8／16 位尚无独立原子实现，继续拒绝，不能扩宽访问。
+# IR 只返回旧值，成功由旧值等于 expected 推导，因此 weak 也交付可靠的强 CAS。
+# 五种顺序组合同时消费 success／failure，不能只看成功序或按枚举大小比较。
+
+[[lower.Alloca]]
+insts = ["ADDI {out}, X8, {alloca}"]
+
+# 六种检查算术由 wide_split 按实际位宽展开；不再保留仅处理 i32 的重复语义。
+
+
+# ── 浮点（可验证部分）：Fconst 位模式加载、Fcmp 条件；整数转换由通用合法化负责。
+#    f64 用 D 变体、f32 用 S 变体（rs1_width 分派）；QEMU 默认 RV64GC 含 F/D。──
+
+
+[[lower.Fconst]]
+when = { eq = ["rd", 64] }
+insts = [
+  "LUI {g1}, {fconst_hi32_hi20}",
+  "ADDI {g1}, {g1}, {fconst_hi32_lo12}",
+  "SLLI {g1}, {g1}, 32",
+  "LUI {g2}, {fconst_lo32_hi20}",
+  "ADDI {g2}, {g2}, {fconst_lo32_lo12}",
+  # 低字必须在 LUI 与有符号 ADDI 都完成后才零扩展。例如 0xffffffff
+  # 由 0 + (-1) 构成；若先零扩展再相加，重新出现的高位 1 会污染高字。
+  "SLLI {g2}, {g2}, 32",
+  "SRLI {g2}, {g2}, 32",
+  "OR {g1}, {g1}, {g2}",
+  "FMV_D_X {out}, {g1}",
+]
+
+
+[[lower.Fconst]]
+when = { eq = ["rd", 32] }
+insts = [
+  "LUI {g1}, {fconst_lo32_hi20}",
+  # 同上：低 32 位 LUI bit19=1 符号扩展 → 截断（fmv.w.x 只取低 32 位，
+  # 但高位污染会带进 NaN-box 语义）
+  "ADDI {g1}, {g1}, {fconst_lo32_lo12}",
+  "FMV_W_X {out}, {g1}",
+]
+
+# Fcmp：riscv feq/flt/fle 直接给 GPR 0/1；Ordered/Unordered 用 feq(a,a)&feq(b,b)。
+# dispatch 从浮点操作数宽度选择 S/D，与整数寄存器的 XLEN 分离。
+# 全部十六种 LLVM 谓词保留 NaN 的有序／无序语义；有序不等不能直接反转 FEQ。
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 3] }
+insts = ["FEQ_S {out}, {0}, {1}"]
+
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 4] }
+insts = ["FLT_S {g}, {0}, {1}", "FLT_S {g2}, {1}, {0}", "OR {out}, {g}, {g2}"]
+
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 5] }
+insts = ["FLT_S {out}, {0}, {1}"]
+
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 6] }
+insts = ["FLE_S {out}, {0}, {1}"]
+
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 7] }
+insts = ["FLT_S {out}, {1}, {0}"]
+
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 8] }
+insts = ["FLE_S {out}, {1}, {0}"]
+
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 1] }
+insts = ["FEQ_S {g}, {0}, {0}", "FEQ_S {g2}, {1}, {1}", "AND {out}, {g}, {g2}"]
+
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 2] }
+insts = [
+  "FEQ_S {g}, {0}, {0}",
+  "FEQ_S {g2}, {1}, {1}",
+  "AND {g}, {g}, {g2}",
+  "XORI {out}, {g}, 1",
+]
+
+[[lower.Fcmp]]
+when = { eq = ["cond", 9] }
+insts = ["ADDI {out}, X0, 0"]
+
+[[lower.Fcmp]]
+when = { eq = ["cond", 10] }
+insts = ["ADDI {out}, X0, 1"]
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 11] }
+insts = [
+  "FLT_S {g}, {0}, {1}",
+  "FLT_S {g2}, {1}, {0}",
+  "OR {out}, {g}, {g2}",
+  "XORI {out}, {out}, 1",
+]
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 12] }
+insts = ["FLE_S {out}, {0}, {1}", "XORI {out}, {out}, 1"]
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 13] }
+insts = ["FLT_S {out}, {0}, {1}", "XORI {out}, {out}, 1"]
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 14] }
+insts = ["FLE_S {out}, {1}, {0}", "XORI {out}, {out}, 1"]
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 15] }
+insts = ["FLT_S {out}, {1}, {0}", "XORI {out}, {out}, 1"]
+
+[[lower.Fcmp]]
+dispatch = "rs1_width"
+when = { eq = ["cond", 16] }
+insts = ["FEQ_S {out}, {0}, {1}", "XORI {out}, {out}, 1"]
+
+
+[[lower.Fadd]]
+dispatch = "rs1_width"
+insts = ["FADD_D {out}, {0}, {1}"]
+
+
+[[lower.Fsub]]
+dispatch = "rs1_width"
+insts = ["FSUB_D {out}, {0}, {1}"]
+
+
+[[lower.Fmul]]
+dispatch = "rs1_width"
+insts = ["FMUL_D {out}, {0}, {1}"]
+
+
+[[lower.Fdiv]]
+dispatch = "rs1_width"
+insts = ["FDIV_D {out}, {0}, {1}"]
+
+# Sign injection is a bit operation: preserve NaN payloads (including sNaN)
+# and signed zero. Arithmetic negation by subtraction would violate this.
+
+[[lower.Fneg]]
+vary = { rs1_width = [32, 64], sfx = ["S", "D"] }
+insts = ["FSGNJN_{sfx} {out}, {0}, {0}"]
+
+
+[[lower.Fabs]]
+vary = { rs1_width = [32, 64], sfx = ["S", "D"] }
+insts = ["FSGNJX_{sfx} {out}, {0}, {0}"]
+
+
+[[lower.Fcopysign]]
+vary = { rs1_width = [32, 64], sfx = ["S", "D"] }
+insts = ["FSGNJ_{sfx} {out}, {0}, {1}"]
+
+
+[[lower.Fsqrt]]
+vary = { rs1_width = [32, 64], sfx = ["S", "D"] }
+insts = ["FSQRT_{sfx}_RM {out}, {0}, 0"]
+
+# The IR type verifier checks direction. Keep both widths explicit here: a
+# different floating format must not silently use an S/D conversion.
+
+[[lower.Fpext]]
+when = { and = [{ eq = ["rs1_width", 32] }, { eq = ["rd", 64] }] }
+insts = ["FCVT_D_S {out}, {0}, 0"]
+
+
+[[lower.Fptrunc]]
+when = { and = [{ eq = ["rs1_width", 64] }, { eq = ["rd", 32] }] }
+insts = ["FCVT_S_D {out}, {0}, 0"]
+
+# Fmin/Fmax are expanded once in scalar legalization, including NaNs and zeros.
+
+# 数值转换由通用 float-convert 合法化展开，不把 f32 源强制转换到 W 结果。
+
+# 四种饱和算术复用通用计算肢与源类型边界，不在谱内保留固定 32 位掩码。
+# ── GlobalAddr：auipc+addi PC-relative（v21 W8：表头即重定位名，`operand` 指向槽；
+#    生成的补丁器按声明的 opcode 和操作数字段分写 hi20/lo12）──
+
+# JAL 保留局部跳转与纯汇编重定位；普通函数调用不再依赖其短位移范围。
+
+[asm.reloc.jal]
+semantics = "pc_relative"
+
+
+[asm.reloc.pcrel_hi]
+semantics = "pc_relative"
+operand = "pcrel_imm20"
+# 值变换：hi20 = (d + 0x800) >> 12（复用 [asm.immfn.hi] 的 expr；v21 W8）
+via = "hi"
+
+
+[asm.reloc.pcrel_lo]
+semantics = "pc_relative"
+operand = "imm12"
+# addend = 4：本指令（addi）紧跟 auipc，偏移要相对 **auipc** 地址算；
+# 低 12 位按有符号读数（复用 [asm.immfn.lo]）。
+addend = 4
+via = "lo"
+
+# ── 汇编器伪指令（v18 S3e）：`li rd, imm` → lui + addi（32 位符号扩展形式）──
+# 汇编期文本展开：实参按 `{名字}` 代入 emit 行，算术由既有表达式求值器算
+#（`li a0, 0x1234` 与 `li a0, (1 << 12) + 0x234` 等价）。两条都按 **GAS/LLVM 的
+# 写法**：`lui` 的立即数是**字段值**（`lui a0, 2` → rd = 8192），所以 hi 部分显式
+# `>> 12`；lo12 取 `({imm} + 0x800)` 低 12 位的符号扩展——与 lowering 里 Iconst 的
+# `{iconst_hi20}`/`{iconst_lo12}`（占位符里做同一套算术）一致。
+# v20 V9 之前 `imm20` 是**预移位**位域（编码器负责 `>>12`），于是 `lui a0, 2` 在我们
+# 这里被编成 imm20=0 —— 真实语料的字节对拍抓到了它（上游 `37 25 00 00`）。
+
+[asm.pseudo.li]
+asm = "li {rd}, {imm}"
+emit = [
+  "lui {rd}, (({imm} + 0x800) >> 12)",
+  "addi {rd}, {rd}, ((({imm} + 0x800) & 0xfff) - 0x800)",
+]
+
+# `unimp`：LLVM/GAS 把它定义为 `csrrw x0, cycle, x0`（0xC0001073）——它是**别名**，
+# 不是新编码（真实位型与 CSRRW 撞车，而解码器按"编码不相交"建 trie）⇒ 用伪指令展开一条。
+
+[asm.pseudo.unimp]
+asm = "unimp"
+emit = ["csrrw X0, 0xc00, X0"]
+
+
+[[lower.GlobalAddr]]
+# 地址高低位必须共享连续编码范围。先在目标声明的物理临时寄存器中完成，
+# 再把完整地址移交虚拟结果；分配器同时看到临时寄存器的定义、破坏与读取。
+# X28 不承担 spill 值或大帧地址物化，结果搬运前的溢出编辑不会覆盖它。
+insts = ["AUIPC_GLOBAL X28, {global}", "ADDI_GLOBAL X28, X28, {global}", "MOV_GPR {out}, X28"]
+fixed_sequence = { range = [0, 2] }
+
+# 整数 RMW 由共享合法化使用上面的强 CAS 循环；32／64 位访问要求 A 扩展。
+# 8／16 位及其它未交付类型继续拒绝，不能按地址宽度扩宽或拆分对象访问。
+# LR／SC 的顺序位和失败重试属于原子语义，不能退回忽略 SC 状态的旧序列。
+
+# 位计数与反转由通用合法化展开；RV64GC 不再保存独立的固定 XLEN 软件序列。
+# ── Nop / Undef / Poison ──
+# Undef/Poison 语义自由 → 返回 0（xor 清零，与 x86 一致）。
+
+
+[[lower.Nop]]
+insts = ["NOP"]
+
+
+[[lower.Undef]]
+insts = ["XOR {out}, {out}, {out}"]
+
+
+[[lower.Poison]]
+insts = ["XOR {out}, {out}, {out}"]
+
+# ═══════════════════════ 参数化模板（v18 S2c：单精度/双精度对）═══════════════════════
+# 一处声明 → 两条指令（类型后缀、mnemonic 后缀、funct7 逐行给）。
+# 助记符后缀由 `{p.lower}` 插值得到（`fadd.{p.lower}`），因此 `fadd.s` 这种**带点**的
+# 助记符也能派生——旧 `[[families]]` 的 `{name}` 只能给"变体名小写"，表达不了。
+
+# 浮点算术：**rm 是操作数**（它就是 `funct3` 那 3 位）。每族两条并列声明：
+#   ① **显式 rm**（`fadd.s f1, f2, f3, rtz`）—— form `R_RM`，第 4 个操作数落 `funct3`；
+#   ② **省略 rm**（`fadd.s f1, f2, f3`）—— 上游把省略写法当 **`dyn`（= 7）** 的别名，
+#      所以这里 `funct3 = 7` 固定。**这不是"另一条指令"**，而是同一编码空间里最常用的一格：
+#      声明序把 ① 放在前，于是 `..., dyn` 解出来落在 ①（文本带 `, dyn`，与上游 `CHECK-INST`
+#      的写法一致），② 只承担"省略写法能装配"这一件事。
+# 修这里同时修掉一处**字节错**：从前 ② 把 `funct3` 写成 `0`（= rne），而省略 rm 的语义是
+# `dyn`——语料铺开后由 `fp-default-rounding-mode.s` 的上游期望字节直接守住。
+
+[family.FADD_RM]
+form = "R_RM"
+opcode = 0x53
+match = { funct7 = "${funct7}" }
+asm = "fadd.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}, {rm:rm3}"
+doc = "标量浮点加法：精度由助记符后缀区分，rm 槽指定舍入模式；操作数 {ops}。"
+rows = [
+  { inst = "FADD_S_RM", p = "S", funct7 = 0x00 },
+  { inst = "FADD_D_RM", p = "D", funct7 = 0x01 },
+]
+
+# 显式 rm 与省略 rm 的汇编入口分别保留；IR 的 Fma 显式选 RNE，
+# 中间乘积不舍入，不能由 FMUL/FADD 两条指令替代。
+
+[family.FMADD_RM]
+form = "R4"
+opcode = 0x43
+match = { fmt = "${fmt}" }
+asm = "fmadd.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}, {src3:fpr}, {rm:rm3}"
+rows = [
+  { inst = "FMADD_S_RM", p = "S", fmt = 0 },
+  { inst = "FMADD_D_RM", p = "D", fmt = 1 },
+]
+
+
+[family.FMADD_DYN]
+form = "R4"
+opcode = 0x43
+match = { fmt = "${fmt}", funct3 = 7 }
+asm = "fmadd.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}, {src3:fpr}"
+rows = [
+  { inst = "FMADD_S", p = "S", fmt = 0 },
+  { inst = "FMADD_D", p = "D", fmt = 1 },
+]
+
+
+[[lower.Fma]]
+when = { eq = ["elem", 1] }
+insts = ["FMADD_S_RM {out}, {0}, {1}, {2}, 0"]
+
+
+[[lower.Fma]]
+when = { eq = ["elem", 2] }
+insts = ["FMADD_D_RM {out}, {0}, {1}, {2}, 0"]
+
+[family.FADD_DYN]
+form = "R"
+opcode = 0x53
+match = { funct3 = 7, funct7 = "${funct7}" }
+asm = "fadd.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+rows = [
+  { inst = "FADD_S", group = "fadd_xlen", word_size = 32, p = "S", funct7 = 0x00 },
+  { inst = "FADD_D", group = "fadd_xlen", word_size = 64, p = "D", funct7 = 0x01 },
+]
+
+[family.FSUB_RM]
+form = "R_RM"
+opcode = 0x53
+match = { funct7 = "${funct7}" }
+asm = "fsub.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}, {rm:rm3}"
+rows = [
+  { inst = "FSUB_S_RM", p = "S", funct7 = 0x04 },
+  { inst = "FSUB_D_RM", p = "D", funct7 = 0x05 },
+]
+
+[family.FSUB_DYN]
+form = "R"
+opcode = 0x53
+match = { funct3 = 7, funct7 = "${funct7}" }
+asm = "fsub.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+rows = [
+  { inst = "FSUB_S", group = "fsub_xlen", word_size = 32, p = "S", funct7 = 0x04 },
+  { inst = "FSUB_D", group = "fsub_xlen", word_size = 64, p = "D", funct7 = 0x05 },
+]
+
+[family.FMUL_RM]
+form = "R_RM"
+opcode = 0x53
+match = { funct7 = "${funct7}" }
+asm = "fmul.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}, {rm:rm3}"
+rows = [
+  { inst = "FMUL_S_RM", p = "S", funct7 = 0x08 },
+  { inst = "FMUL_D_RM", p = "D", funct7 = 0x09 },
+]
+
+[family.FMUL_DYN]
+form = "R"
+opcode = 0x53
+match = { funct3 = 7, funct7 = "${funct7}" }
+asm = "fmul.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+rows = [
+  { inst = "FMUL_S", group = "fmul_xlen", word_size = 32, p = "S", funct7 = 0x08 },
+  { inst = "FMUL_D", group = "fmul_xlen", word_size = 64, p = "D", funct7 = 0x09 },
+]
+
+[family.FDIV_RM]
+form = "R_RM"
+opcode = 0x53
+match = { funct7 = "${funct7}" }
+asm = "fdiv.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}, {rm:rm3}"
+rows = [
+  { inst = "FDIV_S_RM", p = "S", funct7 = 0x0C },
+  { inst = "FDIV_D_RM", p = "D", funct7 = 0x0D },
+]
+
+[family.FDIV_DYN]
+form = "R"
+opcode = 0x53
+match = { funct3 = 7, funct7 = "${funct7}" }
+asm = "fdiv.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+rows = [
+  { inst = "FDIV_S", group = "fdiv_xlen", word_size = 32, p = "S", funct7 = 0x0C },
+  { inst = "FDIV_D", group = "fdiv_xlen", word_size = 64, p = "D", funct7 = 0x0D },
+]
+
+[family.FSQRT_RM]
+form = "R_RM2"
+opcode = 0x53
+match = { funct7 = "${funct7}", rs2 = 0 }
+asm = "fsqrt.${p.lower} {dst:fpr:out}, {src:fpr}, {rm:rm3}"
+rows = [
+  { inst = "FSQRT_S_RM", p = "S", funct7 = 0x2C },
+  { inst = "FSQRT_D_RM", p = "D", funct7 = 0x2D },
+]
+
+[family.FSQRT_DYN]
+form = "R"
+opcode = 0x53
+match = { funct3 = 7, funct7 = "${funct7}", rs2 = 0 }
+asm = "fsqrt.${p.lower} {dst:fpr:out}, {src:fpr}"
+rows = [
+  { inst = "FSQRT_S", p = "S", funct7 = 0x2C },
+  { inst = "FSQRT_D", p = "D", funct7 = 0x2D },
+]
+
+[family.FLT]
+form = "R"
+opcode = 0x53
+match = { funct3 = 1, funct7 = "${funct7}" }
+asm = "flt.${p.lower} {dst:gpr:out}, {src:fpr}, {src2:fpr}"
+rows = [
+  { inst = "FLT_S", group = "FLT", word_size = 32, p = "S", funct7 = 0x50 },
+  { inst = "FLT_D", group = "FLT", word_size = 64, p = "D", funct7 = 0x51 },
+]
+
+[family.FEQ]
+form = "R"
+opcode = 0x53
+match = { funct3 = 2, funct7 = "${funct7}" }
+asm = "feq.${p.lower} {dst:gpr:out}, {src:fpr}, {src2:fpr}"
+rows = [
+  { inst = "FEQ_S", group = "FEQ", word_size = 32, p = "S", funct7 = 0x50 },
+  { inst = "FEQ_D", group = "FEQ", word_size = 64, p = "D", funct7 = 0x51 },
+]
+
+[family.FLE]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = "${funct7}" }
+asm = "fle.${p.lower} {dst:gpr:out}, {src:fpr}, {src2:fpr}"
+rows = [
+  { inst = "FLE_S", group = "FLE", word_size = 32, p = "S", funct7 = 0x50 },
+  { inst = "FLE_D", group = "FLE", word_size = 64, p = "D", funct7 = 0x51 },
+]
+
+[family.FMIN]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = "${funct7}" }
+asm = "fmin.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+rows = [
+  { inst = "FMIN_S", p = "S", funct7 = 0x14 },
+  { inst = "FMIN_D", p = "D", funct7 = 0x15 },
+]
+
+[family.FMAX]
+form = "R"
+opcode = 0x53
+match = { funct3 = 1, funct7 = "${funct7}" }
+asm = "fmax.${p.lower} {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+rows = [
+  { inst = "FMAX_S", p = "S", funct7 = 0x14 },
+  { inst = "FMAX_D", p = "D", funct7 = 0x15 },
+]
+
+[family.FMV_X]
+form = "R"
+opcode = 0x53
+match = { funct3 = 0, funct7 = "${funct7}" }
+asm = "fmv.x.${p.lower} {dst:gpr:out}, {src:fpr}"
+rows = [
+  # FPR 的位模式 → GPR（类间位搬移，见 `FMV_W_X` 上的注释）——`data_width` 说宽度。
+  { inst = "FMV_X_W", p = "W", funct7 = 0x70, data_width = 32 },
+  { inst = "FMV_X_D", only_variants = { xlen = [64] }, p = "D", funct7 = 0x71, data_width = 64 },
+]
+
+[family.AMOADD]
+form = "R"
+opcode = 0x2F
+match = { aq = 0, funct3 = "${funct3}", funct5 = 0, rl = 0 }
+asm = "amoadd.${p.lower} {dst:gpr:out#0}, {src2:gpr#2}, ({src:gpr#1})"
+rows = [
+  { inst = "AMOADD_W", group = "amo_add", word_size = 32, p = "W", funct3 = 2 },
+  { inst = "AMOADD_D", only_variants = { xlen = [64] }, group = "amo_add", word_size = 64, p = "D", funct3 = 3 },
+]
+
+[family.AMOSWAP]
+form = "R"
+opcode = 0x2F
+match = { aq = 0, funct3 = "${funct3}", funct5 = 1, rl = 0 }
+asm = "amoswap.${p.lower} {dst:gpr:out#0}, {src2:gpr#2}, ({src:gpr#1})"
+rows = [
+  { inst = "AMOSWAP_W", group = "amo_swap", word_size = 32, p = "W", funct3 = 2 },
+  { inst = "AMOSWAP_D", only_variants = { xlen = [64] }, group = "amo_swap", word_size = 64, p = "D", funct3 = 3 },
+]
+
+[family.LR]
+# XLEN 限制来自指令语义：双字原子只属于 RV64；aq／rl 变体继承相同准入，不能泄入 RV32。
+form = "R"
+requires = ["a"]
+opcode = 0x2F
+match = { aq = "${aq}", funct3 = "${funct3}", funct5 = 2, rl = "${rl}", rs2 = 0 }
+asm = "lr.${p.lower}${suffix} {dst:gpr:out}, ({src:gpr})"
+effect = ["Read"]
+rows = [
+  { inst = "LR_W", group = "lr_xlen", word_size = 32, p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
+  { inst = "LR_W_AQ", p = "W", funct3 = 2, aq = 1, rl = 0, suffix = ".aq" },
+  { inst = "LR_W_RL", p = "W", funct3 = 2, aq = 0, rl = 1, suffix = ".rl" },
+  { inst = "LR_W_AQ_RL", p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "LR_D", only_variants = { xlen = [64] }, group = "lr_xlen", word_size = 64, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
+  { inst = "LR_D_AQ", only_variants = { xlen = [64] }, p = "D", funct3 = 3, aq = 1, rl = 0, suffix = ".aq" },
+  { inst = "LR_D_RL", only_variants = { xlen = [64] }, p = "D", funct3 = 3, aq = 0, rl = 1, suffix = ".rl" },
+  { inst = "LR_D_AQ_RL", only_variants = { xlen = [64] }, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+]
+
+[family.SC]
+# 存储条件的双字形式与 LR.D 一样限制 XLEN；W 形式仍保留给 RV32／RV64。
+form = "R"
+requires = ["a"]
+opcode = 0x2F
+match = { aq = "${aq}", funct3 = "${funct3}", funct5 = 3, rl = "${rl}" }
+asm = "sc.${p.lower}${suffix} {dst:gpr:out#0}, {src2:gpr#2}, ({src:gpr#1})"
+effect = ["Read", "Write"]
+rows = [
+  { inst = "SC_W", p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
+  { inst = "SC_W_AQ", p = "W", funct3 = 2, aq = 1, rl = 0, suffix = ".aq" },
+  { inst = "SC_W_RL", p = "W", funct3 = 2, aq = 0, rl = 1, suffix = ".rl" },
+  { inst = "SC_W_AQ_RL", p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "SC_D", only_variants = { xlen = [64] }, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
+  { inst = "SC_D_AQ", only_variants = { xlen = [64] }, p = "D", funct3 = 3, aq = 1, rl = 0, suffix = ".aq" },
+  { inst = "SC_D_RL", only_variants = { xlen = [64] }, p = "D", funct3 = 3, aq = 0, rl = 1, suffix = ".rl" },
+  { inst = "SC_D_AQ_RL", only_variants = { xlen = [64] }, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+]
+
+# ── 谱内测试向量（v19 V3））────────────────────────────────────────────
+#
+# 迁移来源：`crates/backend/forge-codegen/tests/riscv64_tests.rs` 的三张 oracle 表
+# （`golden_gpr_spec_bytes` / `f_inst_spec_bytes`（`r_type(...)` 期望值已按同一布局算成字面量）/
+# `s_type_spec_bytes`），2026-09-23 迁移（v19 V3a）。迁移前后字节集合 sha256 相同。
+#
+# 每条 = `asm` + `bytes`：`assemble → encode` 必须**逐字节等于** `bytes`，`decode(bytes)`
+# 必须吃满且再编码一致。断言由生成物里的 `__spec_tests::spec_vector_*` 执行
+# （`cargo test -p forge-codegen --lib`），也可单跑 `cargo run -p forge-isa -- test isa/riscv64.toml`。
+# 字节 oracle 依据：RISC-V 规范位布局（R/I/S/J 型 + F 扩展；v11 的 F 索引与 S 型散布
+# 曾是错的，谱内索引/规范布局才对——这些向量就是那两处修复的回归网）。
+
+
+[machine]
+int_widths = [8, 16, 32, 64]
+# 原生整数能力随根谱默认变体选择；地址与保存槽独立声明。
+int_widths_variant = { param = "xlen", by = { "32" = [8, 16, 32], "64" = [8, 16, 32, 64] } }
+# ── 寄存器类指针（v21 W1）：宽度只在 `[reg.<名>]` 表头里，这里只指"哪一组" ──
+fpr = "fpr64"
+# 机器事实（v20 A5）：溢出与栈参数收参用的 scratch（emission 的 spill load/store 也用它）。
+scratch = ["X5", "X6", "F5", "F6"]
+# callee-saved 不再由谱面声明（v21 W9）：唯一来源 = 约定数据（AbiPlan/绑定），
+# 序言按 plan 的整张表推。
+# regalloc 不可分配：X0=zero（写入无效）、X1=ra（prologue 保存 + call 返回
+# 地址）、X3/X4=gp/tp（固定用途）——不排除会分配出垃圾（实测 subw x0）。
+# X7 专供大帧地址物化，不能复用仍承载 spill 值的 X5/X6。
+fixed = ["X0", "X1", "X3", "X4", "X7"]
+# 链接寄存器：AUIPC/JALR 调用序列写返回地址。x86 的 CALL 写栈，故 x86 不声明。
+link = "X1"
+# 帧形状：ra/fp/callee_saved 保存槽在帧**内顶部**，帧分配立即数取负
+#（`addi sp, sp, -N`）。min_frame_bytes(104 = fp_push 16 + 11×8)、
+# callee_saved_bytes_override(0)、stack_slot_shift(16) 三个值全部由运行期推导
+#（pipeline/frame_layout.rs::frame_layout_info），不手写魔法数。
+
+[machine.frame]
+sp = "X2"            # sp
+fp = "X8"            # s0/fp
+alloc_neg = true     # addi sp, sp, -frame_size
+layout = "fp-inside"
+saved = ["X1", "X8"]
+address_scratch = "X7"
+address_add = "ADDI"
+
+
+[machine.frame.unwind]
+return_register = 1
+cfa_offset = 0
+
+[machine.frame.unwind.registers.fpr64]
+columns = { F0 = 32, F1 = 33, F2 = 34, F3 = 35, F4 = 36, F5 = 37, F6 = 38, F7 = 39, F8 = 40, F9 = 41, F10 = 42, F11 = 43, F12 = 44, F13 = 45, F14 = 46, F15 = 47, F16 = 48, F17 = 49, F18 = 50, F19 = 51, F20 = 52, F21 = 53, F22 = 54, F23 = 55, F24 = 56, F25 = 57, F26 = 58, F27 = 59, F28 = 60, F29 = 61, F30 = 62, F31 = 63 }
+register_bytes = 8
+
+# ── 立即数修饰（`[[conventions.imm_fn]]`）的字节钉住：语义在谱里，字节就该由谱内向量守 ──
+# 期望字节取自上游语料注释（rv32i-valid.s 的 `encoding:` 行），逐字节相同。
+
+[[lower.Jmp]]
+insts = ["JAL X0, {target}"]
+
+# v21 W6：终结层谱面——条件分支（riscv 用 beq cond,x0,false 再 jal x0,true）。
+
+[[lower.Br]]
+insts = ["BEQ {cond}, X0, {false}", "JAL X0, {true}"]
+# 返回与调用共用本谱搬运能力；FSGNJ 的两个源字段都绑定同一个实际返回值。
+# 窄宽度访存 + i1（v27 M6-104，与 arm64 同口径）：LLVM 把 bool 存成一个字节；
+# 字节/半字**零扩展**载入（`lbu`/`lhu`），符号扩展由 IR 的 Sextend 单独表达；
+# i1 载入后再 `andi 1` 归一化。
+
+[[lower.Load]]
+when = { eq = ["rd", 8] }
+insts = ["LBU {out}, {0}, 0"]
+
+
+[[lower.Load]]
+when = { eq = ["rd", 16] }
+insts = ["LHU {out}, {0}, 0"]
+
+
+[[lower.Load]]
+when = { eq = ["rd", 1] }
+insts = ["LBU {out}, {0}, 0", "ANDI {out}, {out}, 1"]
+
+
+[[lower.Store]]
+when = { eq = ["rs1_width", 8] }
+insts = ["SB {0}, {1}, 0"]
+
+
+[[lower.Store]]
+when = { eq = ["rs1_width", 16] }
+insts = ["SH {0}, {1}, 0"]
+
+
+[[lower.Store]]
+when = { eq = ["rs1_width", 1] }
+insts = ["SB {0}, {1}, 0"]

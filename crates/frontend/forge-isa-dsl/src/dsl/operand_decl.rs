@@ -5,7 +5,7 @@
 //! 1. 键收敛：`bits`（原 `width`）、`range = [lo, hi]`（合 `min`+`max`）、
 //!    `value`（原 `float`）、`literal`（原 `wrap`）、`enum`（原 `table`/`names`）、
 //!    `suffix`（原 `arrangement`）、`symbol = { allow, require, modifiers }`
-//!    （合 `symbols`/`require_symbol`/`imm_fns`）、`zero`/`sp`（原 `zr31`）；
+//!    （合 `symbols`/`require_symbol`/`imm_fns`）；
 //! 2. `[operand.<mem>].text` / `.size_words` → `[conventions.mem]`（内部仍是全局一份，
 //!    两个槽声明不同文本 ⇒ 报错，不静默取一个）；
 //! 3. `[operand.<槽>].byte = true`（原槽级 `byte_reg`）：**8 位寄存器编码**。设计文档原打算
@@ -73,16 +73,6 @@ pub fn lower_operand_layer(m: &mut IsaModel) -> Result<(), String> {
 
 /// 单条声明 → 内部槽（含全部互斥/一致性检查）。
 fn decl_to_slot(name: &str, d: &OperandDecl) -> Result<OperandSlot, String> {
-    if d.zero == Some(true) && d.sp == Some(true) {
-        return Err(format!(
-            "`[operand.{name}]`: `zero` 与 `sp` 互斥（31 号寄存器只能是其一）"
-        ));
-    }
-    let zr31 = match (d.zero, d.sp) {
-        (Some(true), _) => Some(true),
-        (_, Some(true)) => Some(false),
-        _ => None,
-    };
     let (symbols, require_symbol, imm_fns) = match &d.symbol {
         None => (None, None, None),
         Some(s) => (s.allow, s.require, s.modifiers.clone()),
@@ -134,7 +124,7 @@ fn decl_to_slot(name: &str, d: &OperandDecl) -> Result<OperandSlot, String> {
             _ => None,
         }),
         classes: d.class.as_ref().map(|c| c.to_vec()),
-        zr31,
+        registers: d.registers.clone(),
         byte_reg: d.byte,
         width: d.bits,
         signed: d.signed,
@@ -223,21 +213,14 @@ symbol = { allow = true, require = true, modifiers = ["abs_g0"] }
     }
 
     #[test]
-    fn zero_and_sp_are_exclusive() {
+    fn register_encoding_table_is_preserved() {
         assert_eq!(
-            decl_to_slot("z", &decl("kind = \"reg\"\nzero = true"))
+            decl_to_slot("r", &decl("kind = \"reg\"\nregisters = { R = 7 }"))
                 .unwrap()
-                .zr31,
-            Some(true)
+                .registers
+                .unwrap()["R"],
+            7
         );
-        assert_eq!(
-            decl_to_slot("s", &decl("kind = \"reg\"\nsp = true"))
-                .unwrap()
-                .zr31,
-            Some(false)
-        );
-        let bad = decl_to_slot("b", &decl("kind = \"reg\"\nzero = true\nsp = true"));
-        assert!(bad.unwrap_err().contains("互斥"));
     }
 
     #[test]
@@ -266,6 +249,8 @@ symbol = { allow = true, require = true, modifiers = ["abs_g0"] }
             "kind = \"imm\"\nrequire_symbol = true",
             "kind = \"imm\"\nimm_fns = [\"a\"]",
             "kind = \"reg\"\nzr31 = true",
+            "kind = \"reg\"\nzero = true",
+            "kind = \"reg\"\nsp = true",
             "kind = \"reg\"\nbyte_reg = true",
         ] {
             assert!(
@@ -294,9 +279,9 @@ kind = "reg"
 class = "gpr32"
 [form.M]
 fields = [
-  "u8[15:8]:opcode",
-  "u4[7:4]:dst",
-  "u4[3:0]:src",
+  "opcode[15:8]",
+  "dst[7:4]",
+  "src[3:0]",
 ]
 [inst.LD]
 form = "M"

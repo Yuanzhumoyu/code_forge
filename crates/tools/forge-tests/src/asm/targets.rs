@@ -1,105 +1,93 @@
-//! 三架构的汇编器适配（[`AsmTarget`]）与执行适配。
-//!
-//! 全部走**生成物**的公开面：`Assembler::parse_insts`（[`TargetAssembler`]）、
-//! `assemble`、`encode`、`could_be_instruction`（线性扫描探针）、`Inst`。
-//! 测试侧不重解析 TOML、不另立助记符清单——"本 ISA 认不认这条指令"由**扫描器自己**回答。
-//!
-//! [`TargetAssembler`]: code_forge::backend::machine::assembler::TargetAssembler
-
-use code_forge::backend::machine::assembler::TargetAssembler;
-
+//! 汇编测试适配器由调用方提供真实能力；此处不维护 ISA 目录或目标布局默认值。
 use super::classify::{AsmTarget, ParseErr};
+use code_forge::backend::machine::assembler::{AsmError, TargetAssembler};
+use code_forge::backend::{CompiledFunction, TargetSpec};
+use std::sync::Arc;
 
-/// 把生成物的 `AsmError` 折成 [`ParseErr`]（只有"标签没定义"要单独认）。
-fn map_err(e: code_forge::backend::machine::assembler::AsmError) -> ParseErr {
-    use code_forge::backend::machine::assembler::AsmError;
-    match e {
-        AsmError::UndefinedLabel(_) => ParseErr::UndefinedLabel,
-        other => ParseErr::Other(other.to_string()),
-    }
+/// 解析、编码与反汇编使用同一个适配实例，避免按名字再次选择另一份实现。
+pub trait AssemblyTarget: AsmTarget {
+    fn assemble(&self, source: &str) -> Result<CompiledFunction, String>;
+    fn disassemble(&self, bytes: &[u8]) -> Result<String, String>;
 }
 
-macro_rules! asm_target {
-    ($ty:ident, $isa:literal, $module:ident) => {
-        /// 该 ISA 的汇编器适配。
-        pub struct $ty;
+type Encode<I> = fn(&I) -> Result<Vec<u8>, String>;
 
-        impl AsmTarget for $ty {
-            fn isa(&self) -> &'static str {
-                $isa
-            }
+pub struct Adapter<A: TargetAssembler> {
+    assembler: A,
+    probe: fn(&str) -> bool,
+    encode: Encode<A::Inst>,
+    disassemble: fn(&[u8]) -> Result<String, String>,
+    target: Arc<TargetSpec>,
+    alignment: u32,
+}
 
-            fn parse(&self, src: &str) -> Result<usize, ParseErr> {
-                code_forge::backend::$module::Assembler
-                    .parse_insts(src)
-                    .map(|v| v.len())
-                    .map_err(map_err)
-            }
-
-            fn could_be_instruction(&self, src: &str) -> bool {
-                code_forge::backend::$module::could_be_instruction(src)
-            }
+impl<A: TargetAssembler> Adapter<A> {
+    /// 布局、指令对齐和编码方法是调用方独立交付的事实；适配器不从指针宽度猜测。
+    pub fn new(
+        assembler: A,
+        probe: fn(&str) -> bool,
+        encode: Encode<A::Inst>,
+        disassemble: fn(&[u8]) -> Result<String, String>,
+        target: Arc<TargetSpec>,
+        alignment: u32,
+    ) -> Result<Self, String> {
+        if !alignment.is_power_of_two() {
+            return Err(format!("非法代码对齐 {alignment}"));
         }
-    };
-}
-
-asm_target!(X86, "x86", x86);
-asm_target!(Riscv64, "riscv64", riscv64);
-asm_target!(Aarch64, "aarch64", arm64);
-
-/// 按 ISA 名取适配器。
-pub fn target_for(isa: &str) -> Option<&'static dyn AsmTarget> {
-    match isa {
-        "x86" => Some(&X86),
-        "riscv64" => Some(&Riscv64),
-        "aarch64" => Some(&Aarch64),
-        _ => None,
+        Ok(Self {
+            assembler,
+            probe,
+            encode,
+            disassemble,
+            target,
+            alignment,
+        })
     }
 }
 
-/// 汇编一段源码 → 机器码字节（parse + 逐条 encode 拼接）。
-pub fn assemble_to_bytes(isa: &str, src: &str) -> Result<Vec<u8>, String> {
-    macro_rules! bytes {
-        ($module:ident) => {{
-            let insts = code_forge::backend::$module::Assembler
-                .parse_insts(src)
-                .map_err(|e| format!("parse: {e}"))?;
-            let mut out = Vec::new();
-            for i in insts {
-                let b = code_forge::backend::$module::encode(&i)
-                    .map_err(|e| format!("encode {i:?}: {e}"))?;
-                out.extend_from_slice(&b);
-            }
-            Ok(out)
-        }};
+impl<A: TargetAssembler> AsmTarget for Adapter<A> {
+    fn isa(&self) -> &str {
+        self.target.isa()
     }
-    match isa {
-        "x86" => bytes!(x86),
-        "riscv64" => bytes!(riscv64),
-        "aarch64" => bytes!(arm64),
-        other => Err(format!("未知 ISA `{other}`")),
+    fn parse(&self, source: &str) -> Result<usize, ParseErr> {
+        self.assembler
+            .parse_insts(source)
+            .map(|insts| insts.len())
+            .map_err(|e| match e {
+                AsmError::UndefinedLabel(_) => ParseErr::UndefinedLabel,
+                other => ParseErr::Other(other.to_string()),
+            })
+    }
+    fn could_be_instruction(&self, source: &str) -> bool {
+        (self.probe)(source)
     }
 }
 
-/// 解一串字节再反汇编（**等价性判定**用：两串字节若解出同一条指令、渲染同一文本，
-/// 就是同一指令的两种合法编码，例如 x86 `xor rax, 12` 的 imm32 形式与符号扩展 imm8 形式）。
-///
-/// 要求 `decode` 把 `bytes` **吃满**（尾部有剩 ⇒ 不是同一条编码）。
-pub fn disassemble_bytes(isa: &str, bytes: &[u8]) -> Result<String, String> {
-    macro_rules! decompile {
-        ($module:ident) => {{
-            let (inst, n) = code_forge::backend::$module::decode(bytes)
-                .ok_or_else(|| format!("decode 失败（{} 字节）", bytes.len()))?;
-            if n != bytes.len() {
-                return Err(format!("decode 只吃掉 {n}/{} 字节", bytes.len()));
-            }
-            Ok(code_forge::backend::$module::disassemble(&inst))
-        }};
+impl<A: TargetAssembler> AssemblyTarget for Adapter<A> {
+    fn assemble(&self, source: &str) -> Result<CompiledFunction, String> {
+        let insts = self
+            .assembler
+            .parse_insts(source)
+            .map_err(|e| format!("parse: {e}"))?;
+        let mut code = Vec::new();
+        for inst in insts {
+            code.extend((self.encode)(&inst)?);
+        }
+        if code.is_empty() {
+            return Err("汇编结果为空，不能作为可执行函数".into());
+        }
+        Ok(CompiledFunction {
+            target: self.target.clone(),
+            alignment: self.alignment,
+            code_size: code.len(),
+            code,
+            relocations: Vec::new(),
+            line_entries: Vec::new(),
+            cfi: None,
+            stack_objects: Vec::new(),
+        })
     }
-    match isa {
-        "x86" => decompile!(x86),
-        "riscv64" => decompile!(riscv64),
-        "aarch64" => decompile!(arm64),
-        other => Err(format!("未知 ISA `{other}`")),
+    fn disassemble(&self, bytes: &[u8]) -> Result<String, String> {
+        (self.disassemble)(bytes)
     }
 }

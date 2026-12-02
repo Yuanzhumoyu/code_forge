@@ -1,0 +1,5 @@
+include = ["cfi32.toml"]
+[[override]]
+key = "machine.frame.unwind.registers.gpr32.columns"
+value = { A1 = 501, A2 = 900, A3 = 307, A4 = 46, A5 = 55, A6 = 706, A7 = 807 }
+# A0 可编码、可分配，但没有 CFI 列。让错误发生在实际保存／恢复指令之后。

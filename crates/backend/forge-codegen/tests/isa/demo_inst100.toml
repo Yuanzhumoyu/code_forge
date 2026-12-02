@@ -55,17 +55,17 @@ roles = "inout"
 
 [form.R3]
 fields = [
-  "u8[99:92]:opcode",
-  "u4[79:76]:rd",
-  "u4[67:64]:rs1",
-  "u4[7:4]:rs2",
+  "opcode[99:92]",
+  "rd[79:76]",
+  "rs1[67:64]",
+  "rs2[7:4]",
 ]
 
 [form.R2]
 fields = [
-  "u8[99:92]:opcode",
-  "u4[79:76]:rd",
-  "u4[67:64]:rs1",
+  "opcode[99:92]",
+  "rd[79:76]",
+  "rs1[67:64]",
 ]
 
 # ─────────────────────────── 指令 ───────────────────────────
@@ -88,5 +88,6 @@ opcode = 2
 asm = "mov {dst:r4:out}, {src:r4}"
 
 [machine]
+int_widths = [8]
 addr = "gpr8"
 value_gpr = "gpr8"

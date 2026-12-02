@@ -6,9 +6,35 @@
 mod common;
 
 use common::*;
+
+#[test]
+fn ilp32d_variadic_shape_has_pointer_width_and_double_object_width() {
+    let reg = registry();
+    let rules = reg.rules("ilp32d").unwrap();
+    let shape = rules.hidden.va_list.as_ref().unwrap().resolve().unwrap();
+    assert_eq!((shape.size, shape.align), (4, 4));
+    assert_eq!((shape.fields[0].offset, shape.fields[0].size), (0, 4));
+    let save = shape.save.as_ref().unwrap();
+    assert_eq!(
+        (save.int_slot, save.float_slot, save.contiguous),
+        (4, 0, true)
+    );
+    assert_eq!(
+        shape.float_arg.step,
+        Some(8),
+        "double 不能按指针大小截断推进"
+    );
+    let sig = Signature::new(
+        vec![("v".into(), TyView::int(8, 8))],
+        Some(TyView::int(8, 8)),
+    );
+    let plan = reg.plan(&riscv32(), "ilp32d", &sig).unwrap();
+    assert_eq!(plan.stack.slot_bytes, 4);
+}
 use forge_abi::{
     AbiBinding, AbiError, AbiHooks, AbiPlan, AbiRegistry, AbiRules, AbiTarget, ArgLoc, ClassAction,
-    ClassDir, DeclAttrs, Extension, Placement, Purpose, RetLoc, Signature, TyView,
+    ClassDir, DeclAttrs, Extension, Placement, PoolSlot, Purpose, RetLoc, Signature, SretInput,
+    TyView,
 };
 
 fn registry() -> AbiRegistry {
@@ -62,10 +88,35 @@ fn by_class_advances_two_independent_cursors() {
     assert_eq!(place_reg(&p.args[1].place), "F10");
 }
 
+#[test]
+fn return_pools_can_count_independently_of_parameter_positions() {
+    let sig = Signature::with_rets(
+        vec![("n".into(), i64_()), ("x".into(), f64_())],
+        vec![f64_(), i64_()],
+    );
+    let p = plan(&registry(), "x86_64", "rust", &sig);
+    assert_eq!(place_reg(&p.args[0].place), "RCX");
+    assert_eq!(place_reg(&p.args[1].place), "XMM1");
+    assert_eq!(
+        p.ret
+            .reg_refs()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["XMM0", "RAX"]
+    );
+}
+
 fn place_reg(p: &Placement) -> String {
     match p {
         Placement::Reg { reg, .. } => reg.name.clone(),
         Placement::RegPair { lo, hi } => format!("{}:{}", lo.name, hi.name),
+        Placement::RegStack { regs, offset, .. } => format!(
+            "{}:stack@{offset}",
+            regs.iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(":")
+        ),
         Placement::RegGroup { regs } => regs
             .iter()
             .map(|r| r.name.clone())
@@ -73,10 +124,13 @@ fn place_reg(p: &Placement) -> String {
             .join(":"),
         Placement::Stack { offset, .. } => format!("stack@{offset}"),
         Placement::StackByVal { offset, .. } => format!("stack_byval@{offset}"),
-        Placement::Indirect { ptr, .. } => {
+        Placement::Indirect { pointer, .. } => {
             format!(
                 "indirect({})",
-                ptr.as_ref().map(|r| r.name.clone()).unwrap_or("-".into())
+                pointer
+                    .as_reg()
+                    .map(|r| r.name.clone())
+                    .unwrap_or("stack".into())
             )
         }
         Placement::Ignore => "ignore".into(),
@@ -112,7 +166,7 @@ fn single_member_hfa_takes_one_slot() {
     assert_eq!(place_reg(&p.args[1].place), "F11");
 }
 
-/// 4 成员 HFA（AAPCS64）用 `RegGroup`：V0-V3 连续四槽。
+/// 4 成员 HFA（AAPCS64）用 `RegGroup`：Q0-Q3 连续四槽。
 #[test]
 fn four_member_hfa_uses_register_group() {
     let mut reg = registry();
@@ -127,16 +181,16 @@ fn four_member_hfa_uses_register_group() {
     match &p.args[0].place {
         Placement::RegGroup { regs } => {
             let names: Vec<&str> = regs.iter().map(|r| r.name.as_str()).collect();
-            assert_eq!(names, ["V0", "V1", "V2", "V3"]);
+            assert_eq!(names, ["Q0", "Q1", "Q2", "Q3"]);
         }
         other => panic!("期望 RegGroup，实际 {other:?}"),
     }
 
     // 2 成员 HFA 仍是 RegPair（拆分的两个槽），1 成员是单寄存器。
     let p = reg.plan(&t, "aapcs64", &param_only(hfa2())).expect("HFA2");
-    assert_eq!(place_reg(arg0(&p)), "V0:V1");
+    assert_eq!(place_reg(arg0(&p)), "Q0:Q1");
     let p = reg.plan(&t, "aapcs64", &param_only(hfa1())).expect("HFA1");
-    assert_eq!(place_reg(arg0(&p)), "V0");
+    assert_eq!(place_reg(arg0(&p)), "Q0");
 }
 
 /// 浮点寄存器不够时**整块走栈**（而不是"取一半"）。
@@ -146,24 +200,50 @@ fn insufficient_hfa_registers_fall_back_to_stack_as_a_whole() {
     reg.insert_binding_toml(AAPCS64_FULL_BINDING)
         .expect("合成绑定");
     let t = arm64_with_fpr();
-    // 先用掉 V0-V4（5 个 f64），float 池只剩 V5-V7 = 3 个，装不下 4 成员 HFA。
+    // 先用掉 Q0-Q4（5 个 f64），float 池只剩 Q5-Q7 = 3 个，装不下 4 成员 HFA。
     let mut params: Vec<(String, TyView)> = (0..5).map(|i| (format!("x{i}"), f64_())).collect();
     params.push(("s".into(), hfa4()));
-    let sig = Signature::new(params, None);
+    params.push(("tail".into(), f64_()));
+    params.push(("integer".into(), i64_()));
+    let sig = Signature::new(params, None).variadic(6);
     let p = reg.plan(&t, "aapcs64", &sig).expect("plan");
     assert_eq!(
         place_reg(&p.args[4].place),
-        "V4",
-        "前 5 个 f64 应占满 V0-V4"
+        "Q4",
+        "前 5 个 f64 应占满 Q0-Q4"
     );
     match &p.args[5].place {
-        // 聚合整块走栈 = **按值**（`StackByVal`，2026-10-08 起与标量的 `Stack` 分开）；
-        // 这里兼容两种写法，尺寸都必须 = 16。
-        Placement::Stack { size, .. } | Placement::StackByVal { size, .. } => {
+        Placement::StackByVal { size, .. } => {
             assert_eq!(*size, 16)
         }
         other => panic!("期望整块走栈，实际 {other:?}"),
     }
+    assert!(matches!(
+        p.args[6].place,
+        Placement::Stack { offset: 16, .. }
+    ));
+    assert_eq!(place_reg(&p.args[7].place), "X0", "耗尽 FP 不影响 GP");
+    let start = &p.va_area.as_ref().unwrap().start;
+    assert_eq!(
+        (start.float_slots, start.int_slots, start.stack_bytes),
+        (8, 0, 16)
+    );
+}
+
+#[test]
+fn padded_float_members_use_each_abis_own_classification() {
+    let reg = registry();
+    let padded = TyView::agg(
+        16,
+        vec![TyView::float(forge_ir::ir::types::FloatFmt::F32, 4, 4); 2],
+    );
+    let sig = one(padded);
+    let a64 = plan(&reg, "arm64", "aapcs64", &sig);
+    assert_eq!(place_reg(arg0(&a64)), "X0:X1");
+    assert_eq!(ret_reg(&a64.ret), "X0:X1");
+    let rv = plan(&reg, "riscv64", "lp64d", &sig);
+    assert_eq!(place_reg(arg0(&rv)), "F10:F11");
+    assert_eq!(ret_reg(&rv.ret), "F10:F11");
 }
 
 // ───────────────── 返回位：独立的返回寄存器 ─────────────────
@@ -175,7 +255,7 @@ fn insufficient_hfa_registers_fall_back_to_stack_as_a_whole() {
 /// （win64 阈值 `>8B`、其余三份 `>16B`），`RetLoc` 也**没有**栈变体（只有
 /// `Reg`/`RegPair`/`RegGroup`/`Indirect`/`Void`）；即便某份约定给返回位写
 /// `do = { stack = {} }`，引擎那条臂也会把它**走 sret 指针**（"栈上返回需要约定声明
-/// `hidden.sret_pool`"）。所以"`>16B` 非 sret 栈返回"这个待办**没有消费者**——
+/// `hidden.sret`"）。所以"`>16B` 非 sret 栈返回"这个待办**没有消费者**——
 /// 发射侧的 `ArgPlace::StackByVal` 说的是**实参**（sysv64 `>16B` 实参按值进传出区，已接）。
 #[test]
 fn wide_return_uses_each_conventions_own_sret_slot() {
@@ -196,6 +276,7 @@ fn wide_return_uses_each_conventions_own_sret_slot() {
             .hidden
             .sret
             .as_ref()
+            .and_then(forge_abi::PointerLoc::as_reg)
             .unwrap_or_else(|| panic!("{conv} 没给 sret"));
         assert_eq!(sret.name, want, "{conv} 的 sret 落点");
         // sret 指针**不占**用户参数：第一个用户参数不能与它同号。
@@ -269,17 +350,16 @@ fn plan_invariants_hold_for_every_case() {
                         case.name,
                         p.stack.first_arg_offset
                     );
-                    ends.push(*offset as u32 + *size as u32);
+                    ends.push(*offset as u32 + *size);
                 }
                 if let Placement::Indirect {
-                    at: Some(at),
-                    on_stack: true,
+                    copy_offset: Some(at),
                     ..
                 } = &a.place
                 {
                     wants_byval = true;
                     assert!(
-                        *at >= 0 && (*at as u32) < p.stack.byval_area_bytes,
+                        *at < p.stack.byval_area_bytes,
                         "{isa}/{conv}/{}: byval 副本偏移 {at} 不在临时区（{} 字节）内",
                         case.name,
                         p.stack.byval_area_bytes
@@ -294,14 +374,13 @@ fn plan_invariants_hold_for_every_case() {
                 case.name,
                 p.stack.byval_area_bytes
             );
-            for h in [
-                &p.hidden.sret,
-                &p.hidden.context,
-                &p.hidden.va_meta,
-                &p.hidden.va_len,
-            ]
-            .into_iter()
-            .flatten()
+            for h in p
+                .hidden
+                .sret
+                .iter()
+                .filter_map(forge_abi::PointerLoc::as_reg)
+                .chain(p.hidden.context.iter())
+                .chain(p.hidden.variadic.iter().map(|meta| &meta.reg))
             {
                 regs.push(h.index);
             }
@@ -328,19 +407,21 @@ fn plan_invariants_hold_for_every_case() {
             }
 
             // 被保存集 ∩ clobber = ∅，且 clobber 都是可分配的物理寄存器。
-            let cs: Vec<u32> = p.callee_saved.regs.iter().map(|r| r.index).collect();
             for c in &p.clobbers {
                 assert!(
-                    !cs.contains(&c.index),
-                    "{isa}/{conv}/{}: {} 既被保存又被列为 clobber",
+                    !p.callee_saved
+                        .regs
+                        .iter()
+                        .any(|r| t.register_topology().affects(c.physical(), r.preg())),
+                    "{isa}/{conv}/{}: {:?} 既被保存又被列为 clobber",
                     case.name,
-                    c.name
+                    c
                 );
                 assert!(
-                    t.allocatable().contains(&c.index),
-                    "{isa}/{conv}/{}: clobber {} 不可分配",
+                    t.allocatable_views().contains(&c.reg),
+                    "{isa}/{conv}/{}: clobber {:?} 不可分配",
                     case.name,
-                    c.name
+                    c
                 );
             }
 
@@ -367,9 +448,11 @@ fn collect_regs(p: &Placement, out: &mut Vec<u32>) {
             out.push(lo.index);
             out.push(hi.index);
         }
-        Placement::RegGroup { regs } => out.extend(regs.iter().map(|r| r.index)),
-        Placement::Indirect { ptr, .. } => {
-            if let Some(p) = ptr {
+        Placement::RegGroup { regs } | Placement::RegStack { regs, .. } => {
+            out.extend(regs.iter().map(|r| r.index))
+        }
+        Placement::Indirect { pointer, .. } => {
+            if let Some(p) = pointer.as_reg() {
                 out.push(p.index);
             }
         }
@@ -424,13 +507,13 @@ fn variadic_unnamed_arguments_follow_the_convention() {
         "SysV 的未命名实参继续用寄存器"
     );
     assert_eq!(
-        p.hidden.va_meta.as_ref().map(|r| r.name.as_str()),
-        Some("RAX"),
+        p.hidden.variadic.first().map(|m| m.reg.name.as_str()),
+        Some("AL"),
         "SysV 变参要报 `%al`"
     );
 }
 
-/// **未命名实参专属分类**（v20 V7 `variadic_classify`）：psABI 可以说"变参按**另一套**约定传"
+/// **未命名实参专属分类**（v20 Q7 `variadic_classify`）：psABI 可以说"变参按**另一套**约定传"
 /// ——RISC-V 的 `riscv-cc.adoc` 在浮点调用约定一节写着 *"The remainder of this section applies
 /// only to named arguments. **Variadic arguments are passed according to the integer
 /// calling convention.**"* ⇒ LP64D 上变参的浮点也走整数寄存器。
@@ -499,7 +582,7 @@ ret_int = ["RAX"]
     );
 }
 
-/// **保存区可以只收一个类**（v20 V7，`save.float_slot = 0`）：RISC-V 定本说保存区装的是
+/// **保存区可以只收一个类**（v20 Q7，`save.float_slot = 0`）：RISC-V 定本说保存区装的是
 /// "**integer argument registers** not used for named arguments"——变参实参一律按整数约定传，
 /// 所以浮点池**不占槽**。这一条很要紧：线性游标要靠"整数寄存器之后紧接栈实参"才成立。
 #[test]
@@ -568,16 +651,11 @@ ret_int = ["RAX"]
     assert_eq!(save.size, 2 * 8 + 2 * 16);
 }
 
-/// callee-saved 的保存机制来自约定（x86 = push，riscv/arm64 = 存帧内）。
+/// 约定声明保存池与固定资源义务，具体保存方式由目标帧实现决定。
 #[test]
-fn callee_save_mechanism_comes_from_the_convention() {
+fn callee_save_obligations_come_from_the_convention() {
     let reg = registry();
     let p = plan(&reg, "x86_64", "win64", &one(i64_()));
-    assert_eq!(
-        format!("{:?}", p.callee_saved.mechanism),
-        "Push",
-        "x86 用 push/pop"
-    );
     assert!(p.callee_saved.includes_fp, "x86 的 prologue 保存帧指针");
     let names: Vec<&str> = p
         .callee_saved
@@ -589,7 +667,6 @@ fn callee_save_mechanism_comes_from_the_convention() {
     assert!(!names.contains(&"RBP"), "RBP 由帧件负责，不进池");
 
     let p = plan(&reg, "riscv64", "lp64d", &one(i64_()));
-    assert_eq!(format!("{:?}", p.callee_saved.mechanism), "StoreToFrame");
     assert!(p.callee_saved.includes_link, "riscv 的 ra 也要保存");
 }
 
@@ -612,8 +689,8 @@ classify = [
 ret_classify = [
   { when = { kind = "scalar", size_le = 8 }, do = { direct = { pool = "ret_int" } } },
 ]
-hidden = { sret_pool = "sret", sret_slot = 0, context_pool = "ctx", context_slot = 0, va_len_pool = "va_len", va_list = "sysv_reg_save" }
-callee_saved = { mechanism = "push", pools = ["cs_gpr"], includes_fp = true }
+hidden = { sret = [{ input={kind='fixed',pool= "sret" } }], context_pool = "ctx", context_slot = 0, variadic = [{ pool = "va_len", carrier = { integer = { bits = 32 } }, value = { kind = "argument_count", unnamed = true } }], va_list = "sysv_reg_save" }
+callee_saved = { pools = ["cs_gpr"], includes_fp = true }
 callee_pop = "sum_stack_args"
 variadic_stack_only = true
 "#;
@@ -639,6 +716,19 @@ fn poc_target() -> PocTarget {
 }
 
 impl forge_abi::AbiTarget for PocTarget {
+    fn register_topology(&self) -> forge_ir::RegTopology {
+        forge_ir::RegTopology::new((0..11).map(|i| {
+            let region = forge_ir::RegRegion::new(i, 0, 64);
+            (
+                forge_ir::PReg::new(i, forge_ir::RegClass::GPR(64)),
+                forge_ir::RegStorage::new(region, region),
+            )
+        }))
+        .unwrap()
+    }
+    fn pointer_layout(&self) -> forge_abi::TyView {
+        forge_abi::TyView::ptr(8)
+    }
     fn isa_name(&self) -> &str {
         "poc_isa"
     }
@@ -650,7 +740,7 @@ impl forge_abi::AbiTarget for PocTarget {
     }
     /// 测试替身：单一整数类（8 字节），类内号 = 物理号。
     fn reg_class(&self, _index: u32) -> forge_ir::RegClass {
-        forge_ir::RegClass::GPR(8)
+        forge_ir::RegClass::GPR(64)
     }
     fn reg_slot(&self, index: u32) -> u32 {
         index
@@ -658,20 +748,11 @@ impl forge_abi::AbiTarget for PocTarget {
     fn reg_index(&self, name: &str) -> Option<u32> {
         name.strip_prefix('R')?.parse().ok()
     }
-    fn reg_width(&self, _index: u32) -> u8 {
-        8
-    }
     fn pinned(&self, _index: u32) -> bool {
         false
     }
     fn allocatable(&self) -> Vec<u32> {
         (0..11).collect()
-    }
-    fn cap(&self, cap: forge_abi::Capability) -> Option<u16> {
-        match cap {
-            forge_abi::Capability::GprMov => Some(64),
-            _ => None,
-        }
     }
 }
 
@@ -681,7 +762,13 @@ struct Hook {
 }
 
 impl AbiHooks for Hook {
-    fn classify(&self, _rules: &AbiRules, ty: &TyView, dir: ClassDir) -> Option<ClassAction> {
+    fn classify(
+        &self,
+        _rules: &AbiRules,
+        ty: &TyView,
+        dir: ClassDir,
+        _attrs: &DeclAttrs,
+    ) -> Option<ClassAction> {
         self.dirs.lock().unwrap().push(dir);
         // 语言规则：16 字节聚合**当参数**按值拆两槽，**当返回**走 sret。
         if ty.is_aggregate() && dir == ClassDir::Ret {
@@ -704,7 +791,7 @@ fn hooks_can_override_classification_and_adjust_the_plan() {
     reg.insert_binding_toml(POC_BINDING).expect("PoC 绑定");
     reg.insert_hooks(
         "poc",
-        Box::new(Hook {
+        std::sync::Arc::new(Hook {
             dirs: std::sync::Mutex::new(Vec::new()),
         }),
     );
@@ -722,13 +809,20 @@ fn hooks_can_override_classification_and_adjust_the_plan() {
         Some("R7")
     );
     assert_eq!(
-        p.hidden.va_len.as_ref().map(|r| r.name.as_str()),
+        p.hidden.variadic.first().map(|m| m.reg.name.as_str()),
         Some("R9")
     );
     assert_eq!(p.note.as_deref(), Some("hooked"));
     // 返回值被钩子改成 sret（独立池 → R8），指针不占用户参数槽。
     assert!(matches!(p.ret, RetLoc::Indirect { .. }));
-    assert_eq!(p.hidden.sret.as_ref().map(|r| r.name.as_str()), Some("R8"));
+    assert_eq!(
+        p.hidden
+            .sret
+            .as_ref()
+            .and_then(forge_abi::PointerLoc::as_reg)
+            .map(|r| r.name.as_str()),
+        Some("R8")
+    );
     assert_eq!(place_reg(arg0(&p)), "R1");
     assert!(p.callee_pop_bytes > 0, "SumStackArgs 应算出实际栈参字节数");
 }
@@ -784,7 +878,7 @@ fn custom_convention_is_usable_from_data_only() {
 
 /// **声明属性真的改变规划**（v20 A2b）——不是装饰：
 ///
-/// - `byval(N)` → 该形参变"调用方栈上副本 + 指针"（`Indirect{on_stack}`），副本进 byval 区；
+/// - `byval` → 按完整对象分类，间接副本大小来自对象，寄存器对象保留载体；
 /// - `sret` → 该形参占约定声明的 **hidden sret 槽**（不再按普通参数分类），并记进 `hidden.sret`；
 /// - `zeroext`/`signext` → 落点带 `Extension`；
 /// - `inreg` → 分类说走栈时再试一次寄存器；
@@ -793,45 +887,52 @@ fn custom_convention_is_usable_from_data_only() {
 fn declared_attributes_change_the_plan() {
     let reg = registry();
 
-    // ① byval(24)：win64 上 24B 聚合本来就 byval；这里用 i64 标量做对照——无属性时落寄存器，
-    //    声明 byval 后必须变成"栈上副本 + 指针"。
+    // ① 对象类型决定大小和间接传递；byval 标记不能把 i64 另改成 24 字节。
     let plain = plan(&reg, "x86_64", "win64", &one(i64_()));
     assert_eq!(place_reg(arg0(&plain)), "RCX");
-    let byval_sig = Signature::new(vec![("p".into(), i64_())], None).with_attrs(vec![DeclAttrs {
-        byval: Some(24),
-        ..DeclAttrs::default()
-    }]);
+    let byval_sig = Signature::new(vec![("p".into(), TyView::aggregate(24, 8, vec![]))], None)
+        .with_attrs(vec![DeclAttrs {
+            byval: true,
+            ..DeclAttrs::default()
+        }]);
     let p = plan(&reg, "x86_64", "win64", &byval_sig);
     match arg0(&p) {
         Placement::Indirect {
-            ptr,
-            at: Some(0),
-            on_stack: true,
-        } => assert_eq!(ptr.as_ref().map(|r| r.name.as_str()), Some("RCX")),
+            pointer,
+            copy_offset: Some(0),
+        } => assert_eq!(pointer.as_reg().map(|r| r.name.as_str()), Some("RCX")),
         other => panic!("byval 应变成栈上副本 + 指针，实际 {other:?}"),
     }
-    assert_eq!(p.stack.byval_area_bytes, 24, "副本区要按声明的 N 字节算");
+    assert_eq!(p.stack.byval_area_bytes, 24, "副本区按完整对象大小计算");
 
     // ② sret：形参占 hidden sret 槽（win64 = RCX；AAPCS64 = **x8**，本片 arm64 无浮点池不影响）。
     let sret_sig = Signature::new(vec![("out".into(), ptr_())], None).with_attrs(vec![DeclAttrs {
         sret: true,
         ..DeclAttrs::default()
     }]);
-    for (isa, conv, want) in [("x86_64", "win64", "RCX"), ("riscv64", "lp64d", "X10")] {
+    for (isa, conv, want) in [
+        ("x86_64", "win64", "RCX"),
+        ("riscv64", "lp64d", "X10"),
+        ("arm64", "aapcs64", "X8"),
+    ] {
         let p = plan(&reg, isa, conv, &sret_sig);
         assert_eq!(
-            p.hidden.sret.as_ref().map(|r| r.name.as_str()),
+            p.hidden
+                .sret
+                .as_ref()
+                .and_then(forge_abi::PointerLoc::as_reg)
+                .map(|r| r.name.as_str()),
             Some(want),
             "{conv} 的 sret 槽"
         );
-        // 形参本身是"间接"落点（指针在 sret 槽里），不是普通寄存器参数。
+        // 参数值是缓冲指针本身，不读取缓冲内容；用途保留隐藏返回语义。
         match arg0(&p) {
-            Placement::Indirect {
-                ptr: Some(reg),
-                at: None,
-                on_stack: false,
+            Placement::Reg {
+                reg,
+                purpose: forge_abi::Purpose::StructReturn,
+                ..
             } => assert_eq!(reg.name, want, "{conv}：sret 指针所在寄存器"),
-            other => panic!("{conv}：`sret` 形参应是间接落点，实际 {other:?}"),
+            other => panic!("{conv}：`sret` 形参应直接传递缓冲指针，实际 {other:?}"),
         }
         // 用户实参不能与 sret 指针撞号：下一参数从别的槽开始。
         let two = Signature::new(vec![("out".into(), ptr_()), ("x".into(), i64_())], None)
@@ -904,12 +1005,143 @@ fn declared_attributes_change_the_plan() {
     let _ = sig;
 }
 
-/// `inreg` 让"分类说要走栈"的参数改走寄存器（池够时）。
+/// 隐藏结果地址从聚合返回转成显式 sret 指针后，用户参数的物理位置必须不变。
+/// 浮点首参验证 Win64 共享槽预留；AArch64 的独立 x8 池不得推迟 d0/x0。
 #[test]
-fn inreg_overrides_a_stack_classification() {
+fn materialized_sret_preserves_user_argument_locations() {
     let reg = registry();
-    // win64 的 byval 规则会把 >8B 聚合判成"栈上副本"（indirect），`inreg` 不该改它；
-    // 这里用**第 5 个 int 参数**（分类说走栈）来验：`inreg` 时优先寄存器。
+    for (isa, conv) in [
+        ("x86_64", "win64"),
+        ("x86_64", "sysv64"),
+        ("arm64", "aapcs64"),
+        ("riscv64", "lp64d"),
+    ] {
+        let params = vec![("fp".into(), f64_()), ("n".into(), i64_())];
+        let implicit = plan(
+            &reg,
+            isa,
+            conv,
+            &Signature::new(params.clone(), Some(TyView::agg(8, vec![i64_(); 3]))),
+        );
+        let mut explicit_params = vec![("out".into(), ptr_())];
+        explicit_params.extend(params);
+        let explicit = plan(
+            &reg,
+            isa,
+            conv,
+            &Signature::new(explicit_params, None).with_attrs(vec![DeclAttrs {
+                sret: true,
+                ..Default::default()
+            }]),
+        );
+        assert_eq!(implicit.hidden.sret, explicit.hidden.sret, "{conv}");
+        for (original, materialized) in implicit.args.iter().zip(&explicit.args[1..]) {
+            assert_eq!(
+                original.place, materialized.place,
+                "{conv}: {}",
+                original.what
+            );
+        }
+        if conv == "win64" {
+            assert_eq!(implicit.args[0].place.as_reg().unwrap().name, "XMM1");
+        }
+    }
+}
+
+/// “入口在哪”与“是否回送”是两件事：RISC-V 的 a0 兼作普通返回槽也不构成回送保证。
+#[test]
+fn sret_echo_is_an_independent_physical_output() {
+    let registry = registry();
+    for (isa, conv, echo) in [
+        ("x86_64", "win64", Some("RAX")),
+        ("x86_64", "sysv64", Some("RAX")),
+        ("arm64", "aapcs64", None),
+        ("riscv64", "lp64d", None),
+    ] {
+        let implicit = Signature::new(vec![], Some(TyView::agg(8, vec![i64_(); 3])));
+        let explicit =
+            Signature::new(vec![("out".into(), ptr_())], None).with_attrs(vec![DeclAttrs {
+                sret: true,
+                ..Default::default()
+            }]);
+        for sig in [implicit, explicit] {
+            let p = plan(&registry, isa, conv, &sig);
+            assert_eq!(
+                p.hidden.sret_echo.as_ref().map(|r| r.name.as_str()),
+                echo,
+                "{conv}"
+            );
+        }
+        assert!(
+            plan(&registry, isa, conv, &one(i64_()))
+                .hidden
+                .sret_echo
+                .is_none()
+        );
+    }
+}
+
+/// 晚出现的 sret 按声明选择源位置分配或提前预留，不能一律占用首个整数槽。
+#[test]
+fn late_sret_parameter_follows_the_declared_reservation_policy() {
+    let sig =
+        Signature::new(vec![("n".into(), i64_()), ("out".into(), ptr_())], None).with_attrs(vec![
+            DeclAttrs::default(),
+            DeclAttrs {
+                sret: true,
+                ..Default::default()
+            },
+        ]);
+    let mut reg = registry();
+    let rules = reg.rules("win64").unwrap().clone();
+    let binding = reg.binding("x86_64", "win64").unwrap().clone();
+    assert!(matches!(
+        rules.hidden.sret[0].input,
+        SretInput::SourceParameter { .. }
+    ));
+    for (conv, input, ordinary, result_pointer) in [
+        (
+            "late_sret_source",
+            rules.hidden.sret[0].input.clone(),
+            "RCX",
+            "RDX",
+        ),
+        (
+            "late_sret_fixed",
+            SretInput::Fixed(PoolSlot {
+                pool: rules.int_pool.clone(),
+                slot: 0,
+            }),
+            "RDX",
+            "RCX",
+        ),
+    ] {
+        let mut declared = rules.clone();
+        declared.name = conv.into();
+        declared.hidden.sret[0].input = input;
+        let mut selected = binding.clone();
+        selected.conv = conv.into();
+        reg.insert_rules(declared).unwrap();
+        reg.insert_binding(selected).unwrap();
+        let p = plan(&reg, "x86_64", conv, &sig);
+        assert_eq!(p.args[0].place.as_reg().unwrap().name, ordinary, "{conv}");
+        assert_eq!(
+            p.args[1].place.as_reg().unwrap().name,
+            result_pointer,
+            "{conv}"
+        );
+        assert_eq!(
+            p.hidden.sret.as_ref().unwrap().as_reg().unwrap().name,
+            result_pointer,
+            "{conv}"
+        );
+    }
+}
+
+/// inreg 必须由约定明确分类；内置 Win64 未声明时不能隐式重试整数池。
+#[test]
+fn inreg_requires_explicit_convention_classification() {
+    let reg = registry();
     let mut params: Vec<(String, TyView)> = (0..4).map(|i| (format!("a{i}"), i64_())).collect();
     params.push(("x".into(), i64_()));
     let plain = plan(
@@ -927,22 +1159,14 @@ fn inreg_overrides_a_stack_classification() {
         inreg: true,
         ..DeclAttrs::default()
     });
-    // win64 的 int 池只有 4 个槽且已耗尽 ⇒ `inreg` 也只能走栈（不静默换寄存器）。
-    let p = plan(
-        &reg,
-        "x86_64",
-        "win64",
-        &Signature::new(params.clone(), None).with_attrs(attrs),
-    );
-    assert!(
-        matches!(p.args[4].place, Placement::Stack { .. }),
-        "池耗尽时 inreg 不硬凑"
-    );
-
-    // sysv64 的 int 池有 6 个槽：第 7 个参数走栈、声明 inreg 后抢到寄存器（本测试只取前者）。
-    let many: Vec<(String, TyView)> = (0..6).map(|i| (format!("a{i}"), i64_())).collect();
-    let p = plan(&reg, "x86_64", "sysv64", &Signature::new(many, None));
-    assert!(matches!(p.args[5].place, Placement::Reg { .. }));
+    let error = reg
+        .plan(
+            &x86_64(),
+            "win64",
+            &Signature::new(params, None).with_attrs(attrs),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("inreg"));
 }
 
 /// `AbiBinding` 的具名选择子与索引选择子等价（同一台机器两种写法）。
@@ -1031,13 +1255,13 @@ fn multi_value_returns_take_one_register_each() {
             other => panic!("{other:?}"),
         }
     }
-    // aapcs64：**四个** f32 返回 → V0..V3（`RegGroup`；AAPCS64 的浮点返回池有 4 个槽）。
+    // aapcs64：**四个** f32 返回 → Q0..Q3（`RegGroup`；AAPCS64 的浮点返回池有 4 个槽）。
     {
         let sig = Signature::with_rets(vec![], vec![f32_(), f32_(), f32_(), f32_()]);
         match plan(&reg, "arm64", "aapcs64", &sig).ret {
             RetLoc::RegGroup { regs } => assert_eq!(
                 regs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
-                ["V0", "V1", "V2", "V3"]
+                ["Q0", "Q1", "Q2", "Q3"]
             ),
             other => panic!("{other:?}"),
         }
@@ -1075,7 +1299,7 @@ fn multi_value_returns_fail_closed_on_gaps() {
     assert!(matches!(e, AbiError::Unsupported { .. }), "{e:?}");
 }
 
-/// **变参形状的文档 ↔ 引擎一致性**（v20 A8）：`docs/archive/varargs-plan.md` §2 那张表
+/// 变参形状与现行 reference 文档一致；历史归档不能继续作为生产契约。
 /// （四份内置约定的 `va_list` 形态）必须与引擎实际算出来的 `AbiPlan` 逐格相同。
 ///
 /// 这张表的价值在于它是"变参现在做到哪一步"的索引——写歪了就会把后来的人引错，
@@ -1083,7 +1307,7 @@ fn multi_value_returns_fail_closed_on_gaps() {
 #[test]
 fn va_shapes_match_the_documented_table() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../docs/archive/varargs-plan.md");
+        .join("../../../docs/reference/calling-conventions.md");
     let doc =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("读不到 {}：{e}", path.display()));
 
@@ -1113,7 +1337,7 @@ fn va_shapes_match_the_documented_table() {
         let row = doc
             .lines()
             .find(|l| l.starts_with(&format!("| `{conv}` |")))
-            .unwrap_or_else(|| panic!("varargs-plan.md §2 缺 `{conv}` 一行"));
+            .unwrap_or_else(|| panic!("calling-conventions.md 缺 `{conv}` 形状一行"));
         let cells: Vec<&str> = row.split('|').map(|c| c.trim()).collect();
         let want = [
             format!("`{}`", shape_name(va)),
@@ -1135,8 +1359,8 @@ fn va_shapes_match_the_documented_table() {
             );
         }
         // va_meta 列：有寄存器就写名字（含反引号），否则 `—`。
-        let want_meta = match p.hidden.va_meta.as_ref() {
-            Some(r) => format!("`{}`", r.name),
+        let want_meta = match p.hidden.variadic.first() {
+            Some(m) => format!("`{}`", m.reg.name),
             None => "—".to_string(),
         };
         assert_eq!(
@@ -1148,7 +1372,7 @@ fn va_shapes_match_the_documented_table() {
     assert_eq!(checked, 4, "四份内置约定都要核对到");
 }
 
-/// **`va_list` 对象的形状**（v20 变参 V3）：字段布局 + 寄存器保存区必须与 **psABI 的数字**
+/// **`va_list` 对象的形状**（v20 变参 Q3）：字段布局 + 寄存器保存区必须与 **psABI 的数字**
 /// 逐条一致——`va_arg` 的游标按这些槽宽/偏移推进，算错就是**静默错值**（不是编译错误）。
 ///
 /// 这里特意**不拿"寄存器类宽"当槽宽**：psABI 规定的是保存区的槽宽。实测教训：
@@ -1168,13 +1392,8 @@ fn va_object_layout_matches_the_psabi_numbers() {
         (
             "win64",
             "x86_64",
-            vec![
-                "gp_offset@0+4",
-                "fp_offset@4+4",
-                "overflow_arg_area@8+8",
-                "reg_save_area@16+8",
-            ],
-            Some((96, 16, 4, 4, 8, 16)),
+            vec!["cursor@0+8"],
+            Some((32, 8, 4, 0, 8, 0)),
         ),
         (
             "sysv64",
@@ -1203,7 +1422,7 @@ fn va_object_layout_matches_the_psabi_numbers() {
             "lp64d",
             "riscv64",
             vec!["area@0+8"],
-            // 保存区**只装整数参数寄存器**（v20 V7，定本：*"integer argument registers"*）：
+            // 保存区**只装整数参数寄存器**（v20 Q7，定本：*"integer argument registers"*）：
             // 8 个 GP 槽 × 8 = 64 字节，浮点槽数 0（LP64D 的变参浮点也按整数约定传）。
             Some((64, 8, 8, 0, 8, 8)),
         ),

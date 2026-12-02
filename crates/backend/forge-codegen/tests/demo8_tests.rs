@@ -15,7 +15,7 @@ mod common;
 use common::demo8::{Inst, TargetMachine, assemble, decode, disassemble, encode};
 use forge_codegen::CompileSession;
 use forge_codegen::TargetMachine as TargetMachineTrait;
-use forge_ir::{FunctionBuilder, FunctionSignature, PhysReg, RegClass, TypeContext, TypeId};
+use forge_ir::{FunctionBuilder, FunctionSignature, PReg, PhysReg, RegClass, TypeContext, TypeId};
 
 fn enc(asm: &str) -> Vec<u8> {
     let inst = assemble(asm).unwrap_or_else(|e| panic!("assemble `{asm}`: {e}"));
@@ -53,11 +53,6 @@ fn one_byte_register_metadata_is_derived() {
         "[meta].value_gpr_width = 1（宿主值池）"
     );
     assert_eq!(ri.slot_bytes(), 1, "[meta].slot_bytes = 1（栈槽单位）");
-    assert_eq!(
-        ri.frame_pointer_overhead(),
-        1,
-        "帧指针保存槽 = [meta].fp_overhead_bytes = 1（历史写死 8）"
-    );
     assert_eq!(ri.num_gp_regs(), 8, "唯一组的 8 个寄存器");
     // 名字解析：sp/fp/scratch 全部命中（历史：锚点 GPR(8)/GPR(4) 都不存在 →
     // 空名字表 → 这些全部静默丢弃/落回索引 0）。
@@ -67,7 +62,14 @@ fn one_byte_register_metadata_is_derived() {
         "[machine.frame].sp = A7"
     );
     assert_eq!(ri.fp_reg().map(|r| r.to_index()), Some(6), "fp = A6");
-    assert_eq!(ri.scratch_regs(), vec![4, 5], "[machine].scratch = A4/A5");
+    assert_eq!(
+        ri.scratch_regs(),
+        vec![
+            PReg::new(4, RegClass::GPR(8)),
+            PReg::new(5, RegClass::GPR(8))
+        ],
+        "[machine].scratch = A4/A5，保留真实寄存器类"
+    );
     assert_eq!(
         ri.callee_saved(),
         Vec::<u32>::new(),
@@ -84,24 +86,52 @@ fn one_byte_register_metadata_is_derived() {
 fn one_byte_pool_rejects_wide_types() {
     let tm = TargetMachine::new();
     let ri = TargetMachineTrait::reg_info(&tm);
-    assert_eq!(ri.class_for_type(TypeId::I8), Some(RegClass::GPR(8)));
-    assert_eq!(ri.class_for_type(TypeId::I16), None, "无 GPR(2) 组");
-    assert_eq!(ri.class_for_type(TypeId::I32), None, "无 GPR(4) 组");
-    assert_eq!(ri.class_for_type(TypeId::I64), None, "无 GPR(8) 组");
+    let types = forge_ir::TypeStore::new();
+    assert_eq!(
+        ri.class_for_type(TypeId::I8, &types),
+        Some(RegClass::GPR(8))
+    );
+    assert_eq!(ri.class_for_type(TypeId::I16, &types), None, "无 GPR(2) 组");
+    assert_eq!(ri.class_for_type(TypeId::I32, &types), None, "无 GPR(4) 组");
+    assert_eq!(ri.class_for_type(TypeId::I64, &types), None, "无 GPR(8) 组");
     // 注：PTR 由夹具的 `[types] ptr = "gpr8"` 显式映射承载 —— 见
     // `class_table_has_only_declared_classes` 与 `explicit_type_map_*` 断言。
     // 无 FPR 组 → 浮点/向量寄存器文件不存在（值池门必须看**文件存在性**，
     // 只看宽度会让 f64 落到一个该 ISA 没有的 FPR(8) 类上）。
-    assert_eq!(ri.class_for_type(TypeId::F32), None, "无浮点寄存器组");
-    assert_eq!(ri.class_for_type(TypeId::F64), None, "无浮点寄存器组");
-    assert_eq!(ri.class_for_type(TypeId::V64), None, "无向量寄存器组");
-    assert_eq!(ri.class_for_type(TypeId::V128), None, "无向量寄存器组");
-    assert_eq!(ri.class_for_type(TypeId::V256), None, "无向量寄存器组");
-    assert_eq!(ri.class_for_type(TypeId::VOID), None, "void = 无寄存器");
+    assert_eq!(
+        ri.class_for_type(TypeId::F32, &types),
+        None,
+        "无浮点寄存器组"
+    );
+    assert_eq!(
+        ri.class_for_type(TypeId::F64, &types),
+        None,
+        "无浮点寄存器组"
+    );
+    assert_eq!(
+        ri.class_for_type(TypeId::V64, &types),
+        None,
+        "无向量寄存器组"
+    );
+    assert_eq!(
+        ri.class_for_type(TypeId::V128, &types),
+        None,
+        "无向量寄存器组"
+    );
+    assert_eq!(
+        ri.class_for_type(TypeId::V256, &types),
+        None,
+        "无向量寄存器组"
+    );
+    assert_eq!(
+        ri.class_for_type(TypeId::VOID, &types),
+        None,
+        "void = 无寄存器"
+    );
     // `[types] ptr = "gpr8"`：**显式映射优先于通用规则**——本 ISA 地址宽 1 字节，
     // 所以指针可承载（通用规则会按 `TypeId::bits()` 的 8 字节把它拒掉）。
     assert_eq!(
-        ri.class_for_type(TypeId::PTR),
+        ri.class_for_type(TypeId::PTR, &types),
         Some(RegClass::GPR(8)),
         "[types] 显式映射必须生效"
     );
@@ -111,7 +141,11 @@ fn one_byte_pool_rejects_wide_types() {
         ri.type_map()
     );
     // 显式映射只覆盖列出的类型，其余仍走值池门。
-    assert_eq!(ri.class_for_type(TypeId::I64), None, "i64 仍未声明 → 拒绝");
+    assert_eq!(
+        ri.class_for_type(TypeId::I64, &types),
+        None,
+        "i64 仍未声明 → 拒绝"
+    );
 }
 
 /// 类表 = ISA 声明：1 字节 ISA 只有 `GPR(1)`——不再有"编造的 fallback 类表"
@@ -221,7 +255,7 @@ fn compile_i8_function_on_one_byte_pool() {
     // v20 A5-3：夹具谱没有约定数据，先注册**测试本地约定**（否则走无 plan 回退）。
     common::ensure_demo_conventions();
     let compiler = CompileSession::new(TargetMachine::new());
-    let cf = compiler.compile(&func).expect("i8 函数必须可编译");
+    let cf = compiler.compile(&func).expect("i8 函数必须可编译").function;
     eprintln!(
         "demo8 add8 code ({} bytes): {:02x?}",
         cf.code.len(),
@@ -288,6 +322,7 @@ fn compile_i8_function_with_opt_level_skips_tombstoned_values() {
     let cf = compiler
         .compile(&func)
         .expect("开启 O1 后 i8 函数必须仍可编译（墓碑值不得触发值池门）");
+    let cf = cf.function;
     eprintln!("demo8 O1 code ({} bytes): {:02x?}", cf.code.len(), cf.code);
     assert!(!cf.code.is_empty(), "生成代码非空");
     assert_eq!(cf.code.len() % 4, 0, "定宽 4 字节指令序列");

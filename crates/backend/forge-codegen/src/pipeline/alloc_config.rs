@@ -3,6 +3,7 @@
 //! 从 TargetRegInfo 构建，ISA 无关。
 
 use forge_ir::*;
+pub use forge_isa_runtime::machine::frame::SpillLayout;
 use std::collections::HashMap;
 
 /// 寄存器分配器配置 — ISA 特定的分配参数。
@@ -10,33 +11,32 @@ use std::collections::HashMap;
 /// 由 `CompilerState::build_regalloc_config()` 从 `TargetRegInfo` 构建。
 #[derive(Clone, Debug)]
 pub struct RegAllocConfig {
+    /// 后端物理资源描述；值类或编码号自身不决定别名关系。
+    pub topology: RegTopology,
+    /// 当前函数的显式诊断快照；独立分配器调用也不隐式读取环境。
+    pub diagnostics: crate::pipeline::trace::FunctionDiagnostics,
     /// 所有寄存器类及其分配参数
     pub classes: HashMap<RegClass, ClassConfig>,
 
-    /// 栈指针物理寄存器索引
-    pub sp_reg: u32,
-    /// 帧指针物理寄存器索引（可选）
-    pub fp_reg: Option<u32>,
+    /// 栈指针物理视图；保留关系来自拓扑，不能假设它与整数类同号。
+    pub sp_reg: Option<PReg>,
+    /// 帧指针物理视图（可选）。
+    pub fp_reg: Option<PReg>,
 
     /// callee-saved 寄存器：**(类, 该类内的号)** 一张表（v23 M5 的 C4 收口）。
     ///
     /// 以前是两份平行列表（主 GPR 类一份、主 FPR 类一份），消费端两处都**只比号不比类**：
     /// `pop_free` 的"优先用 callee-saved"因此会让 GPR 号与 FPR 号互相误判（arm64 的 V8 与
     /// X8 同号）；保存集那一侧又各写一遍扫描逻辑。合成一张表之后，① 偏好过滤是 `(类, 号)`
-    /// 精确匹配；② 保存集按类一次扫完。
-    ///
-    /// 这张表只表达"哪些是 callee-saved"，**不**表达"存不存"——两类在保存阶段的语义仍不同
-    ///（GPR 整表推、FPR 只存实际用到的：后者是 arm64 QEMU 通道的历史闸门，见
-    /// `regalloc_bt.rs` 的注释）。
+    /// 精确匹配。实际保存义务与槽位由帧布局中的 SavedRegisters 统一给出，
+    /// 不在分配器里按整数／浮点类别再构造另一份保存表。
     pub callee_saved: Vec<(RegClass, u32)>,
 
     /// scratch 寄存器池（spill reload 时借用）
     pub scratch_regs: Vec<PReg>,
-
-    /// 主整数类（lowering 默认 alloc_xreg 目标；由 TargetRegInfo::default_gpr_class 提供）
-    pub main_gpr_class: RegClass,
-    /// 主浮点类（同上，default_fpr_class）
-    pub main_fpr_class: RegClass,
+    /// 指令开始前已装入、后续仍需读取的固定物理值；溢出暂存也必须避开。
+    /// 与 clobber 不同，这些寄存器此刻保存有效值，不能当作空闲 scratch。
+    pub protected_regs: HashMap<usize, Vec<PReg>>,
 
     /// 函数参数 XReg（live range 需从程序点 0 开始）
     pub param_xregs: Vec<XReg>,
@@ -70,44 +70,71 @@ pub struct RegAllocConfig {
 pub struct ClassConfig {
     /// 此类可分配的物理寄存器编号列表
     pub allocatable: Vec<u32>,
-    /// 寄存器的字节宽度（用于计算栈槽大小）
-    pub reg_width: u8,
+    /// 后端帧搬运声明的容量和对齐；None 不能被宽度默认值替代。
+    pub spill: Option<SpillLayout>,
 }
 
 impl RegAllocConfig {
     /// 从原始参数构造最小配置（用于测试）。
+    #[cfg(test)]
     pub fn new(num_gp_regs: u32, num_fp_regs: u32, sp_reg: u32, fp_reg: Option<u32>) -> Self {
         let mut classes = HashMap::new();
         classes.insert(
             RegClass::GPR64,
             ClassConfig {
                 allocatable: (0..num_gp_regs).collect(),
-                reg_width: 8,
+                spill: Some(SpillLayout { size: 8, align: 8 }),
             },
         );
         classes.insert(
             RegClass::FPR64,
             ClassConfig {
                 allocatable: (0..num_fp_regs).collect(),
-                reg_width: 8,
+                spill: Some(SpillLayout { size: 8, align: 8 }),
             },
         );
         Self {
+            topology: test_topology(),
+            diagnostics: Default::default(),
             classes,
-            sp_reg,
-            fp_reg,
+            sp_reg: Some(PReg::new(sp_reg, RegClass::GPR64)),
+            fp_reg: fp_reg.map(|num| PReg::new(num, RegClass::GPR64)),
             callee_saved: Vec::new(),
             // 空池：真正的后端由 TargetRegInfo::scratch_regs() 填（这里有值就是写死类，
             // 会撞「宿主生产代码不得出现写死寄存器类」守卫）。测试若要走溢出编辑，在测试
             // 模块里自己塞一个（见 egalloc_bt.rs 的 make_config）。
             scratch_regs: Vec::new(),
+            protected_regs: HashMap::new(),
             param_xregs: Vec::new(),
             param_reg_count: 0,
             entry_arg_srcs: Vec::new(),
-            main_gpr_class: RegClass::GPR64,
-            main_fpr_class: RegClass::FPR64,
         }
     }
+}
+
+/// 合成测试机器显式声明三个资源文件及其宽度；生产后端没有类别回退。
+#[cfg(test)]
+pub(crate) fn test_topology() -> RegTopology {
+    let mut views = Vec::new();
+    for slot in 0..64 {
+        for bits in [1, 4, 8, 16, 32, 64, 128, 256, 512] {
+            for (file, class) in [
+                (0, RegClass::GPR(bits)),
+                (1, RegClass::FPR(bits)),
+                (1, RegClass::VEC(bits)),
+                (2, RegClass::KReg(bits)),
+            ] {
+                views.push((
+                    PReg::new(slot, class),
+                    RegStorage::new(
+                        RegRegion::new(file * 64 + slot, 0, u32::from(bits)),
+                        RegRegion::new(file * 64 + slot, 0, 512),
+                    ),
+                ));
+            }
+        }
+    }
+    RegTopology::new(views).unwrap()
 }
 
 // Tests
@@ -120,8 +147,8 @@ mod tests {
     #[test]
     fn test_config_new_defaults() {
         let cfg = RegAllocConfig::new(16, 16, 13, Some(14));
-        assert_eq!(cfg.sp_reg, 13);
-        assert_eq!(cfg.fp_reg, Some(14));
+        assert_eq!(cfg.sp_reg, Some(PReg::new(13, RegClass::GPR64)));
+        assert_eq!(cfg.fp_reg, Some(PReg::new(14, RegClass::GPR64)));
         assert_eq!(cfg.classes.len(), 2);
         assert!(cfg.callee_saved.is_empty());
         assert!(cfg.param_xregs.is_empty());
@@ -132,7 +159,7 @@ mod tests {
         let cfg = RegAllocConfig::new(8, 0, 7, None);
         let gpr = cfg.classes.get(&RegClass::GPR64).unwrap();
         assert_eq!(gpr.allocatable.len(), 8);
-        assert_eq!(gpr.reg_width, 8);
+        assert_eq!(gpr.spill, Some(SpillLayout { size: 8, align: 8 }));
     }
 
     #[test]
@@ -140,6 +167,6 @@ mod tests {
         let cfg = RegAllocConfig::new(0, 16, 7, None);
         let fpr = cfg.classes.get(&RegClass::FPR64).unwrap();
         assert_eq!(fpr.allocatable.len(), 16);
-        assert_eq!(fpr.reg_width, 8);
+        assert_eq!(fpr.spill, Some(SpillLayout { size: 8, align: 8 }));
     }
 }

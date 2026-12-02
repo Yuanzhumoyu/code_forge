@@ -27,6 +27,7 @@
 
 mod cache;
 mod consts;
+mod data_relocation;
 pub mod format;
 mod funcs;
 mod globals;
@@ -180,10 +181,24 @@ fn decode_module(bytes: &[u8]) -> Result<Module, IrError> {
     if let Some(cursor) = reader.section(SectionId::Module) {
         globals::decode_module_section(&mut module, cursor, reader.strings())?;
     }
+    module
+        .validate_tls_addresses()
+        .map_err(|error| IrError::BinaryDecode {
+            offset: bytes.len(),
+            msg: error.to_string(),
+        })?;
     validate_metadata_refs(&module).map_err(|msg| IrError::BinaryDecode {
         offset: bytes.len(),
         msg,
     })?;
+    for function in module.iter_functions() {
+        function
+            .validate_vector_shuffles()
+            .map_err(|error| IrError::BinaryDecode {
+                offset: bytes.len(),
+                msg: error.to_string(),
+            })?;
+    }
     Ok(module)
 }
 

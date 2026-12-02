@@ -124,6 +124,8 @@ pub enum Token {
     Notail,
     #[token("alloca", priority = 2)]
     Alloca,
+    #[token("tls_addr", priority = 2)]
+    TlsAddr,
     #[token("load", priority = 2)]
     Load,
     #[token("store", priority = 2)]
@@ -289,6 +291,8 @@ pub enum Token {
     // 参数/返回属性补全（2.7）：inreg / byval(Type) / sret(Type)
     #[token("inreg", priority = 2)]
     InregKw,
+    #[token("consecutive", priority = 2)]
+    ConsecutiveKw,
     #[token("byval", priority = 2)]
     ByvalKw,
     #[token("sret", priority = 2)]
@@ -325,6 +329,10 @@ pub enum Token {
     Fpext,
     #[token("fptosi", priority = 2)]
     Fptosi,
+    #[token("fptosi_sat", priority = 2)]
+    FptosiSat,
+    #[token("fptoui_sat", priority = 2)]
+    FptouiSat,
     #[token("sitofp", priority = 2)]
     Sitofp,
     #[token("fptoui", priority = 2)]
@@ -423,6 +431,8 @@ pub enum Token {
     FnegKw,
     #[token("asm", priority = 2)]
     AsmKw,
+    #[token("asm_br", priority = 2)]
+    AsmBrKw,
     #[token("blockaddress", priority = 2)]
     BlockaddressKw,
     #[token("gc", priority = 2)]
@@ -431,7 +441,7 @@ pub enum Token {
     PtrauthKw,
     // define + linkage 合并单 token（第十五轮：grammar 层方案四轮均 LALR 冲突——
     // lexer 最长匹配消歧，payload 为 linkage 名）
-    #[regex(r"define[ \t]+(internal|private|external|weak|linkonce|linkonce_odr|appending|available_externally|common)", |lex| {
+    #[regex(r"define[ \t]+(internal|private|external|weak|weak_odr|linkonce|linkonce_odr|appending|available_externally|common|extern_weak)[ \t\r\n]+", |lex| {
         lex.slice().trim_start_matches("define").trim().to_string()
     })]
     DefineLinkageKw(String),
@@ -515,13 +525,15 @@ pub enum Token {
     VecZeroInitLit(String),
 
     // shufflevector 掩码（单 token）：`<i32 0, i32 1, i32 2, i32 3>`（带类型 lane）
-    #[regex(r"<i[1-9][0-9]*\s+(-?[0-9]+)(\s*,\s*i[1-9][0-9]*\s+-?[0-9]+)*>", |lex| lex.slice().to_string())]
+    #[regex(r"<i[1-9][0-9]*\s+(-?[0-9]+|poison|undef)(\s*,\s*i[1-9][0-9]*\s+(-?[0-9]+|poison|undef))*>", |lex| lex.slice().to_string())]
     MaskVecLit(String),
     // ── 标识符 ──
     #[regex(r"@[a-zA-Z0-9_$.]+", |lex| lex.slice().to_string())]
     // 引号全局名（`@"_ZTV1N3FooE"`——第十五轮 index-value-order）
     #[regex(r#"@"[^"]*""#, |lex| lex.slice().to_string())]
     GlobalId(String),
+    /// TokenStream 以一个 token 前瞻识别定义头；消除全局声明与裸引用初值的歧义。
+    GlobalDefId(String),
     // 旧式 typed pointer（`%fum*`——LLVM 废弃语法；第十五轮 lexer 合并防
     // LocalId 状态爆炸，payload 保留原名）
     #[regex(r"%[a-zA-Z_][a-zA-Z0-9_.-]*\*", |lex| lex.slice().trim_end_matches('*').to_string())]
@@ -546,11 +558,11 @@ pub enum Token {
     // ── 字面量 ──
     #[regex(r"-?0x[0-9a-fA-F]+", |lex| {
         let (neg, digits) = lex.slice().strip_prefix('-').map(|r| (true, r)).unwrap_or((false, lex.slice()));
-        let v = u64::from_str_radix(digits.trim_start_matches("0x").replace('_', "").as_str(), 16).unwrap_or(0);
+        let v = dashu::Natural::from_str_radix(digits.trim_start_matches("0x"), 16).expect("hex token digits");
         if neg {
             crate::util::big::Big::Signed(-dashu::Integer::from(v))
         } else {
-            crate::util::big::Big::Unsigned(dashu::Natural::from(v))
+            crate::util::big::Big::Unsigned(v)
         }
     })]
     HexLit(crate::util::big::Big),
@@ -596,12 +608,6 @@ pub enum Token {
     #[regex(r"[a-zA-Z_][a-zA-Z0-9_]*[ \t]*:[ \t]*\{[ \t]*![0-9]*(?:\{[^}]*\})?[^}]*\}", |lex| lex.slice().to_string())]
     #[regex(r"[a-zA-Z_][a-zA-Z0-9_]*[ \t]*:[ \t]*\{\}", |lex| lex.slice().to_string())]
     MetadataFieldTupleLit(String),
-    // `global ptr [addrspace(N)] @ref` 裸引用 init 合并单 token
-    // （`@B = global ptr @A`——L6 裸全局引用;GlobalId 后 Eq vs 换行的
-    // 2-lookahead 歧义经 lexer 消解;形态限定:类型必须 ptr,其余 init
-    // 表达式形态（trunc/inttoptr/addrspacecast 等）不匹配,无误吞）
-    #[regex(r"global[ \t]+ptr( addrspace\([0-9]+\))?[ \t]+@[a-zA-Z0-9_$.]+", |lex| lex.slice().to_string())]
-    GlobalPtrInitKw(String),
     // #dbg_* debug record 前缀（参数交 grammar 做数量/形态校验——
     // dbg-record-invalid-2/6/7/8;未知类型如 #dbg_invalid 不匹配 →
     // lexer 拒绝;终结符后无 grammar 位置 → parse 拒绝;第二十一轮）
@@ -807,6 +813,14 @@ impl<'a> Iterator for TokenStream<'a> {
         match self.lexer.next() {
             Some(Ok(tok)) => {
                 let span = self.lexer.span();
+                if let Token::GlobalId(name) = &tok {
+                    let mut lookahead = self.lexer.clone();
+                    if matches!(lookahead.next(), Some(Ok(Token::Eq))) {
+                        let end = lookahead.span().end;
+                        self.lexer = lookahead;
+                        return Some(Ok((span.start, Token::GlobalDefId(name.clone()), end)));
+                    }
+                }
                 Some(Ok((span.start, tok, span.end)))
             }
             Some(Err(_)) => {

@@ -1,4 +1,5 @@
-//! v32 M2-a：聚合按引用安全绑定（`bind_ref`/`bind_ref_mut`）。
+#![cfg(feature = "jit")]
+//! 聚合引用适配：签名绑定与执行信任边界分别验证。
 //! 绑定层只传 ptr，不需要字段布局；JIT 函数读/写宿主 `#[repr(C)]` 结构体。
 use forge_codegen::jit::JitLoader;
 use forge_codegen::x86;
@@ -13,7 +14,7 @@ struct Pair {
 }
 
 #[test]
-fn aggregate_by_ref_safe_calls() {
+fn aggregate_by_ref_calls() {
     x86::ensure_registered();
     let mut module = Module::new();
 
@@ -42,12 +43,14 @@ fn aggregate_by_ref_safe_calls() {
 
     let read_ref = jit.bind_ref::<Pair, i64>("read_b").expect("bind_ref");
     let mut pair = Pair { a: 1, b: 9 };
-    assert_eq!(read_ref.call(&pair), 9);
+    // SAFETY: read_b 只按 Pair 的 repr(C) 布局读取 b，不保留引用。
+    assert_eq!(unsafe { read_ref.call(&pair) }, 9);
 
     let write_ref = jit
         .bind_ref_mut::<Pair, ()>("write_a")
         .expect("bind_ref_mut");
-    write_ref.call(&mut pair);
+    // SAFETY: write_a 只将 a 改为有效 i64，pair 的独占借用覆盖本次调用。
+    unsafe { write_ref.call(&mut pair) };
     assert_eq!(pair.a, 42);
     println!("bind_ref read_b=9, bind_ref_mut write_a=42");
 }

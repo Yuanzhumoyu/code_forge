@@ -1,7 +1,7 @@
 //! v31：**合法化后完整 IR 校验**（`CompileOptions::with_verify(On)`）。
 //!
 //! 这两条用例把契约钉在公开面上：
-//! 1. GEP 展开产生的 `add ptr, i64` 是 `binop_ptr_off` 的**正式形状**，合法化后的
+//! 1. GEP 展开使用目标指针宽度的整数运算和显式指针转换，合法化后的
 //!    IR 必须能通过完整 `Verifier`；
 //! 2. 真把类型改坏时，`Verify` 错误必须带着函数名与错误明细从编译入口返回
 //!    （而不是静默生成错码）。
@@ -18,7 +18,7 @@ fn ptr_gep_function() -> Function {
     let mut b = FunctionBuilder::new("gep_dyn", TypeContext::new(), sig);
     let (blk, p) = b.create_block_with_params(&[(i64, "base"), (i64, "idx")]);
     b.switch_to_block(blk);
-    // 地址先物化成 ptr，再做 GEP（GEP 展开会生成 `add ptr, i64` = binop_ptr_off）。
+    // 地址先物化成 ptr，再做 GEP；展开中的整数计算和指针转换都须通过校验。
     let addr = b.inttoptr(p[0], TypeId::PTR);
     let slot = b.gep(addr, &[p[1]], i64);
     let v = b.load(slot, i64);
@@ -58,7 +58,7 @@ fn gep_expansion_passes_full_verifier() {
         .with_options(opts)
         .compile(&ptr_gep_function())
         .expect("GEP 展开后的 IR 必须通过完整 Verifier");
-    assert!(!cf.code.is_empty());
+    assert!(!cf.function.code.is_empty());
 }
 
 #[test]

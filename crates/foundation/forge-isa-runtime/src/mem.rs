@@ -1,4 +1,4 @@
-﻿//! 可执行内存分配器 — JIT 编译核心工具（`forge-isa-runtime::mem`，v26 M2 从独立 crate
+//! 可执行内存分配器 — JIT 编译核心工具（`forge-isa-runtime::mem`，v26 M2 从独立 crate
 //! `forge-mem` 折叠进来：那个 crate 全仓只有 `jit.rs` 一处使用，`CpuFeatures` 更是零调用者）。
 //!
 //! 提供跨平台的可执行内存分配/释放功能，使编译后的机器码可以在运行时直接调用。
@@ -9,19 +9,14 @@
 //! 1. 分配 RW (可读写) 内存
 //! 2. 写入代码字节
 //! 3. 切换为 RX (可读可执行) — 不可同时写入
-//! 4. 刷新指令缓存（ARM 必需，x86 为 no-op）
+//! 4. 完成目标平台的指令缓存和多核流水线同步
 //!
-//! # Example
-//! ```ignore
-//! use codegen_lib::executable_memory::ExecutableMemory;
+//! Windows 块池使用同一存储的独立 RW／RX 视图；修改期间仍须禁止并发执行。
 //!
-//! let func = compile::<MyIsa>("add", &sig, |b| { ... })?;
-//! let exec_mem = ExecutableMemory::new(&func.code)?;
-//! let add_fn: extern "C" fn(i32, i32) -> i32 = unsafe { exec_mem.get_fn(0) };
-//! assert_eq!(unsafe { add_fn(1, 2) }, 3);
-//! ```
+//! 低层映射只保存字节和权限，不校验 ABI、外部资源或机器码语义。
+//! 函数指针导出及一次性执行须由调用者承担独立的 unsafe 契约。
 
-/// Error type for executable memory operations.
+/// 可执行内存操作的错误。
 #[derive(Debug, Clone)]
 pub struct MemError(pub String);
 
@@ -45,6 +40,9 @@ impl From<&str> for MemError {
     }
 }
 
+mod data;
+pub use data::DataMemory;
+
 // ============================================================
 // JIT 块分配器（jit-allocator2 风格：块 + 位图 + 子页复用）
 // ============================================================
@@ -52,14 +50,14 @@ impl From<&str> for MemError {
 /// 子页分配粒度：指令起点 16 字节对齐足够，64 字节给分支/常量留余量。
 const JIT_GRANULARITY: usize = 64;
 /// 每个块 64 KiB；多个小函数共享一个 dual-mapped 块。
+#[cfg(windows)]
 const JIT_BLOCK_SIZE: usize = 64 * 1024;
 /// 空闲块保留上限：超出则真正 unmap，避免只涨不缩。
 const JIT_MAX_EMPTY_BLOCKS: usize = 4;
 
 /// 一块 dual-mapped JIT 内存，用位图管理 `JIT_GRANULARITY` 子页。
 struct JitBlock {
-    rx: *mut u8,
-    rw: *mut u8,
+    mapping: CodeMapping,
     size: usize,
     used: std::sync::Mutex<Vec<bool>>,
 }
@@ -71,10 +69,9 @@ unsafe impl Sync for JitBlock {}
 impl JitBlock {
     #[cfg(windows)]
     fn new() -> Option<std::sync::Arc<Self>> {
-        let (rx, rw) = alloc_dual(JIT_BLOCK_SIZE).ok()?;
+        let mapping = alloc_dual(JIT_BLOCK_SIZE).ok()?;
         Some(std::sync::Arc::new(Self {
-            rx,
-            rw,
+            mapping,
             size: JIT_BLOCK_SIZE,
             used: std::sync::Mutex::new(vec![false; JIT_BLOCK_SIZE / JIT_GRANULARITY]),
         }))
@@ -128,15 +125,6 @@ impl JitBlock {
             .lock()
             .map(|u| u.iter().all(|b| !b))
             .unwrap_or(false)
-    }
-}
-
-impl Drop for JitBlock {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        unsafe {
-            free_dual(self.rx, self.rw);
-        }
     }
 }
 
@@ -195,11 +183,54 @@ enum Backing {
         block: std::sync::Arc<JitBlock>,
         offset: usize,
     },
-    Mapping {
+    Mapping(CodeMapping),
+}
+
+/// 代码视图和原始映射共同拥有；保护或初始化失败时也由此对象释放。
+struct CodeMapping {
+    rx: *mut u8,
+    rw: *mut u8,
+    allocation: MappingAllocation,
+}
+
+enum MappingAllocation {
+    Single {
         base: *mut u8,
         total: usize,
-        dual: bool,
     },
+    #[cfg(windows)]
+    Dual,
+}
+
+impl CodeMapping {
+    fn single(base: *mut u8, total: usize, address: *mut u8) -> Self {
+        Self {
+            rx: address,
+            rw: address,
+            allocation: MappingAllocation::Single { base, total },
+        }
+    }
+
+    fn is_dual(&self) -> bool {
+        match self.allocation {
+            MappingAllocation::Single { .. } => false,
+            #[cfg(windows)]
+            MappingAllocation::Dual => true,
+        }
+    }
+}
+
+impl Drop for CodeMapping {
+    fn drop(&mut self) {
+        // 释放策略随实际映射一起创建，内部代码地址不能替代原始映射基址。
+        unsafe {
+            match self.allocation {
+                MappingAllocation::Single { base, total } => free_executable(base, total),
+                #[cfg(windows)]
+                MappingAllocation::Dual => free_dual(self.rx, self.rw),
+            }
+        }
+    }
 }
 
 /// 一块包含已编译代码的可执行内存区域。
@@ -231,45 +262,35 @@ impl ExecutableMemory {
         }
 
         let size = code.len();
-        let alloc_size = size.div_ceil(JIT_GRANULARITY) * JIT_GRANULARITY;
+        let alloc_size = rounded_size(size, JIT_GRANULARITY)?;
 
         // 1. 优先从块分配器拿一个子页区间（Windows dual mapping）。
         if let Some((block, offset)) = pool_alloc(alloc_size) {
-            let ptr = unsafe { block.rx.add(offset) };
-            let rw = unsafe { block.rw.add(offset) };
+            let ptr = unsafe { block.mapping.rx.add(offset) };
+            let rw = unsafe { block.mapping.rw.add(offset) };
             unsafe {
-                core::ptr::write_bytes(rw, 0xCC, alloc_size);
+                // 尾部只填零，不在通用映射层植入特定 ISA 的陷阱指令。
+                core::ptr::write_bytes(rw, 0, alloc_size);
                 core::ptr::copy_nonoverlapping(code.as_ptr(), rw, size);
             }
-            flush_icache(ptr, alloc_size);
-            return Ok(Self {
+            let memory = Self {
                 ptr,
                 rw,
                 size: alloc_size,
                 is_sealed: true,
                 backing: Backing::Pooled { block, offset },
-            });
+            };
+            clear_icache(ptr, alloc_size)?;
+            sync_instruction_pipeline()?;
+            return Ok(memory);
         }
 
         // 2. 回退：整页独立映射（非 Windows 或块分配失败）。
-        let page = page_size();
-        let alloc_size = size.div_ceil(page) * page;
-        let (ptr, rw, base, total, dual) = alloc_code(alloc_size, false)?;
-        unsafe {
-            core::ptr::write_bytes(rw, 0xCC, alloc_size);
-            core::ptr::copy_nonoverlapping(code.as_ptr(), rw, size);
-        }
-        flush_icache(ptr, alloc_size);
-        if !dual {
-            make_executable(ptr, alloc_size)?;
-        }
-        Ok(Self {
-            ptr,
-            rw,
-            size: alloc_size,
-            is_sealed: true,
-            backing: Backing::Mapping { base, total, dual },
-        })
+        let page = page_size()?;
+        let alloc_size = rounded_size(size, page)?;
+        let mut memory = Self::initialize(alloc_code(alloc_size, false)?, alloc_size, code);
+        memory.seal()?;
+        Ok(memory)
     }
 
     /// 带 guard page 的分配：代码区前后各一页不可访问，越界立刻 fault。
@@ -280,24 +301,11 @@ impl ExecutableMemory {
             return Err(MemError("empty code".into()));
         }
         let size = code.len();
-        let page = page_size();
-        let alloc_size = (size + page - 1) & !(page - 1);
-        let (ptr, rw, base, total, dual) = alloc_code(alloc_size, true)?;
-        unsafe {
-            core::ptr::write_bytes(rw, 0xCC, alloc_size);
-            core::ptr::copy_nonoverlapping(code.as_ptr(), rw, size);
-        }
-        flush_icache(ptr, alloc_size);
-        if !dual {
-            make_executable(ptr, alloc_size)?;
-        }
-        Ok(Self {
-            ptr,
-            rw,
-            size: alloc_size,
-            is_sealed: true,
-            backing: Backing::Mapping { base, total, dual },
-        })
+        let page = page_size()?;
+        let alloc_size = rounded_size(size, page)?;
+        let mut memory = Self::initialize(alloc_code(alloc_size, true)?, alloc_size, code);
+        memory.seal()?;
+        Ok(memory)
     }
 
     /// 分配可写内存，稍后可调用 `seal()` 切换为可执行。
@@ -309,32 +317,38 @@ impl ExecutableMemory {
         }
 
         let size = code.len();
-        let page_size = page_size();
-        let alloc_size = (size + page_size - 1) & !(page_size - 1);
+        let page_size = page_size()?;
+        let alloc_size = rounded_size(size, page_size)?;
 
         let ptr = alloc_rw(alloc_size)?;
+        Ok(Self::initialize(
+            CodeMapping::single(ptr, alloc_size, ptr),
+            alloc_size,
+            code,
+        ))
+    }
 
-        unsafe {
-            core::ptr::copy_nonoverlapping(code.as_ptr(), ptr, size);
-        }
-
-        if alloc_size > size {
-            unsafe {
-                core::ptr::write_bytes(ptr.add(size), 0xCC, alloc_size - size);
-            }
-        }
-
-        Ok(Self {
-            ptr,
-            rw: ptr,
-            size: alloc_size,
+    fn initialize(mapping: CodeMapping, size: usize, code: &[u8]) -> Self {
+        let memory = Self {
+            ptr: mapping.rx,
+            rw: mapping.rw,
+            size,
             is_sealed: false,
-            backing: Backing::Mapping {
-                base: ptr,
-                total: alloc_size,
-                dual: false,
-            },
-        })
+            backing: Backing::Mapping(mapping),
+        };
+        // 已拥有的独占映射覆盖全部写入范围；复制和填充都使用可写视图。
+        unsafe {
+            core::ptr::copy_nonoverlapping(code.as_ptr(), memory.rw, code.len());
+            core::ptr::write_bytes(memory.rw.add(code.len()), 0, size - code.len());
+        }
+        memory
+    }
+
+    fn needs_protection(&self) -> bool {
+        match &self.backing {
+            Backing::Pooled { .. } => false,
+            Backing::Mapping(mapping) => !mapping.is_dual(),
+        }
     }
 
     /// 将内存切换为可执行（RX），之后不可再写入。
@@ -344,11 +358,13 @@ impl ExecutableMemory {
         if self.is_sealed {
             return Ok(());
         }
-        flush_icache(self.ptr, self.size);
-        let need_protect = matches!(self.backing, Backing::Mapping { dual: false, .. });
-        if need_protect {
+        clear_icache(self.ptr, self.size)?;
+        if self.needs_protection() {
             make_executable(self.ptr, self.size)?;
         }
+        // 与 Cranelift 的发布顺序一致：写入、缓存处理、权限切换，最后同步流水线。
+        // Linux AArch64 的上游缓存实现依赖这次 mprotect，不能在它之前广播同步。
+        sync_instruction_pipeline()?;
         self.is_sealed = true;
         Ok(())
     }
@@ -363,8 +379,7 @@ impl ExecutableMemory {
         F: FnOnce(&mut [u8]),
     {
         if self.is_sealed {
-            let need_protect = matches!(self.backing, Backing::Mapping { dual: false, .. });
-            if need_protect {
+            if self.needs_protection() {
                 make_writable(self.ptr, self.size)?;
             }
             self.is_sealed = false;
@@ -411,7 +426,7 @@ impl ExecutableMemory {
                 "shrink 仅支持块分配器（独立 mapping 不能部分 unmap）".into(),
             ));
         };
-        let new_alloc = new_size.div_ceil(JIT_GRANULARITY) * JIT_GRANULARITY;
+        let new_alloc = rounded_size(new_size, JIT_GRANULARITY)?;
         if new_alloc < self.size {
             block.free(offset + new_alloc, self.size - new_alloc);
             self.size = new_alloc;
@@ -429,12 +444,21 @@ impl ExecutableMemory {
 
     /// 从可执行内存中获取函数指针。
     ///
-    /// Returns `Err(MemError(...))` if the offset is out of bounds.
+    /// 偏移越界时返回 `Err(MemError(...))`。
     ///
     /// # Safety
     ///
-    /// - 调用者必须确保类型 `F` 的函数签名与偏移处代码的实际调用约定匹配
-    /// - 代码必须在这一偏移处开始一个有效的函数入口点
+    /// `F` 必须是有效函数指针类型，表示大小、调用约定和参数／返回布局均须匹配入口。
+    /// 每次调用时本映射及代码、数据、动态库和外部符号所有者都必须存活；映射须已 seal，
+    /// 目标及 CPU 扩展可在当前机器执行，重定位已完成，代码遵守内存、值有效性和展开规则。
+    /// 若 `F` 是安全函数指针，其所有安全调用也须满足这些条件；本方法不提供该证明。
+    ///
+    /// ```compile_fail,E0133
+    /// use forge_isa_runtime::mem::ExecutableMemory;
+    /// fn export(memory: &ExecutableMemory) -> unsafe extern "C" fn() {
+    ///     memory.get_fn(0).unwrap()
+    /// }
+    /// ```
     pub unsafe fn get_fn<F>(&self, offset: usize) -> Result<F, MemError> {
         if offset >= self.size {
             return Err(MemError(format!(
@@ -452,7 +476,15 @@ impl ExecutableMemory {
     ///
     /// # Safety
     ///
-    /// 调用者必须确保类型参数匹配代码的实际调用约定和签名。
+    /// 须满足 [`Self::get_fn`] 的全部条件。本方法只保活映射到闭包结束，
+    /// 闭包不得留下需要这段映射的后续调用或引用；外部资源仍由调用者保活。
+    ///
+    /// ```compile_fail,E0133
+    /// use forge_isa_runtime::mem::ExecutableMemory;
+    /// fn execute(bytes: &[u8]) {
+    ///     let _ = ExecutableMemory::exec_once::<unsafe extern "C" fn(), ()>(bytes, |_| ());
+    /// }
+    /// ```
     pub unsafe fn exec_once<F, R>(code: &[u8], f: impl FnOnce(F) -> R) -> Result<R, MemError> {
         let mem = Self::new(code)?;
         let fn_ptr: F = unsafe { mem.get_fn(0)? };
@@ -462,26 +494,10 @@ impl ExecutableMemory {
 
 impl Drop for ExecutableMemory {
     fn drop(&mut self) {
-        match &self.backing {
-            Backing::Pooled { block, offset } => {
-                block.free(*offset, self.size);
-                pool_release(block);
-            }
-            Backing::Mapping { base, total, dual } => {
-                if !base.is_null() {
-                    unsafe {
-                        if *dual {
-                            free_dual(self.ptr, self.rw);
-                        } else {
-                            free_executable(*base, *total);
-                        }
-                    }
-                }
-            }
+        if let Backing::Pooled { block, offset } = &self.backing {
+            block.free(*offset, self.size);
+            pool_release(block);
         }
-        self.ptr = core::ptr::null_mut();
-        self.rw = core::ptr::null_mut();
-        self.size = 0;
     }
 }
 
@@ -489,7 +505,7 @@ impl core::fmt::Debug for ExecutableMemory {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let (kind, dual) = match &self.backing {
             Backing::Pooled { .. } => ("pooled", true),
-            Backing::Mapping { dual, .. } => ("mapping", *dual),
+            Backing::Mapping(mapping) => ("mapping", mapping.is_dual()),
         };
         f.debug_struct("ExecutableMemory")
             .field("ptr", &self.ptr)
@@ -506,86 +522,78 @@ impl core::fmt::Debug for ExecutableMemory {
 // 平台特定实现
 // ============================================================
 
-/// 分配代码区：返回 `(rx, rw, mapping_base, mapping_size, dual)`。
+fn rounded_size(size: usize, alignment: usize) -> Result<usize, MemError> {
+    size.div_ceil(alignment)
+        .checked_mul(alignment)
+        .filter(|&size| size <= isize::MAX as usize)
+        .ok_or_else(|| MemError("代码映射大小超出地址容量".into()))
+}
+
+fn guarded_size(size: usize, page: usize) -> Result<usize, MemError> {
+    page.checked_mul(2)
+        .and_then(|guards| size.checked_add(guards))
+        .filter(|&size| size <= isize::MAX as usize)
+        .ok_or_else(|| MemError("保护页映射大小超出地址容量".into()))
+}
+
+/// 分配代码区，同时交付视图和拥有原始映射的释放策略。
 ///
 /// - Windows 优先 dual mapping：同一物理页的 RX/RW 两个视图，天然 W^X；
 ///   失败则回落单映射。
 /// - `guard=true` 时前后各留一页不可访问（单映射路径）。
-fn alloc_code(
-    size: usize,
-    guard: bool,
-) -> Result<(*mut u8, *mut u8, *mut u8, usize, bool), MemError> {
+fn alloc_code(size: usize, guard: bool) -> Result<CodeMapping, MemError> {
     #[cfg(windows)]
     {
-        if !guard && let Ok((rx, rw)) = alloc_dual(size) {
-            return Ok((rx, rw, rx, size, true));
+        if !guard && let Ok(mapping) = alloc_dual(size) {
+            return Ok(mapping);
         }
         if guard {
-            let page = page_size();
-            let total = size + 2 * page;
+            let page = page_size()?;
+            let total = guarded_size(size, page)?;
             let base = alloc_rw(total)?;
+            let mid = unsafe { base.add(page) };
+            let mapping = CodeMapping::single(base, total, mid);
             protect_noaccess(base, page)?;
             protect_noaccess(unsafe { base.add(page + size) }, page)?;
-            let mid = unsafe { base.add(page) };
-            return Ok((mid, mid, base, total, false));
+            return Ok(mapping);
         }
         let ptr = alloc_rw(size)?;
-        Ok((ptr, ptr, ptr, size, false))
+        Ok(CodeMapping::single(ptr, size, ptr))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
         if guard {
-            let page = page_size();
-            let total = size + 2 * page;
-            let base = mmap_prot(total, 0)?; // PROT_NONE
+            let page = page_size()?;
+            let total = guarded_size(size, page)?;
+            let base = mmap_prot(total, libc::PROT_NONE)?;
             let mid = unsafe { base.add(page) };
-            if let Err(e) = mprotect_region(mid, size, true) {
-                unsafe {
-                    free_executable(base, total);
-                }
-                return Err(e);
-            }
-            return Ok((mid, mid, base, total, false));
+            let mapping = CodeMapping::single(base, total, mid);
+            mprotect_region(mid, size, libc::PROT_READ | libc::PROT_WRITE)?;
+            return Ok(mapping);
         }
         let ptr = alloc_rw(size)?;
-        Ok((ptr, ptr, ptr, size, false))
+        Ok(CodeMapping::single(ptr, size, ptr))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (size, guard);
+        Err(MemError("当前平台未提供代码映射".into()))
     }
 }
 
 #[cfg(windows)]
-fn alloc_dual(size: usize) -> Result<(*mut u8, *mut u8), MemError> {
-    type Handle = *mut core::ffi::c_void;
-    #[allow(unsafe_code)]
-    unsafe extern "system" {
-        fn CreateFileMappingW(
-            hFile: Handle,
-            lpAttributes: *mut core::ffi::c_void,
-            flProtect: u32,
-            dwMaximumSizeHigh: u32,
-            dwMaximumSizeLow: u32,
-            lpName: *const u16,
-        ) -> Handle;
-        fn MapViewOfFile(
-            hFileMappingObject: Handle,
-            dwDesiredAccess: u32,
-            dwFileOffsetHigh: u32,
-            dwFileOffsetLow: u32,
-            dwNumberOfBytesToMap: usize,
-        ) -> *mut core::ffi::c_void;
-        fn CloseHandle(hObject: Handle) -> i32;
-        fn UnmapViewOfFile(lpBaseAddress: *const core::ffi::c_void) -> i32;
-    }
-    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
-    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-    const FILE_MAP_WRITE: u32 = 0x0002;
-    const FILE_MAP_READ: u32 = 0x0004;
-    const FILE_MAP_EXECUTE: u32 = 0x0020;
+fn alloc_dual(size: usize) -> Result<CodeMapping, MemError> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_EXECUTE, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile,
+        PAGE_EXECUTE_READWRITE, UnmapViewOfFile,
+    };
 
     let handle = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
-            core::ptr::null_mut(),
+            core::ptr::null(),
             PAGE_EXECUTE_READWRITE,
             (size as u64 >> 32) as u32,
             (size as u64 & 0xFFFF_FFFF) as u32,
@@ -597,55 +605,43 @@ fn alloc_dual(size: usize) -> Result<(*mut u8, *mut u8), MemError> {
             "CreateFileMappingW failed for {size} bytes"
         )));
     }
-    let rx =
-        unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, size) } as *mut u8;
-    let rw =
-        unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size) } as *mut u8;
+    let rx = unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, size) };
+    let rw = unsafe { MapViewOfFile(handle, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size) };
     unsafe {
         CloseHandle(handle);
     }
-    if rx.is_null() || rw.is_null() {
+    if rx.Value.is_null() || rw.Value.is_null() {
         unsafe {
-            if !rx.is_null() {
-                UnmapViewOfFile(rx as *const _);
+            if !rx.Value.is_null() {
+                UnmapViewOfFile(rx);
             }
-            if !rw.is_null() {
-                UnmapViewOfFile(rw as *const _);
+            if !rw.Value.is_null() {
+                UnmapViewOfFile(rw);
             }
         }
         return Err(MemError(format!("MapViewOfFile failed for {size} bytes")));
     }
-    Ok((rx, rw))
+    Ok(CodeMapping {
+        rx: rx.Value.cast(),
+        rw: rw.Value.cast(),
+        allocation: MappingAllocation::Dual,
+    })
 }
 
 #[cfg(windows)]
 unsafe fn free_dual(rx: *mut u8, rw: *mut u8) {
-    #[allow(unsafe_code)]
-    unsafe extern "system" {
-        fn UnmapViewOfFile(lpBaseAddress: *const core::ffi::c_void) -> i32;
-    }
+    use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
     unsafe {
-        UnmapViewOfFile(rx as *const _);
+        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: rx.cast() });
         if rx != rw {
-            UnmapViewOfFile(rw as *const _);
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: rw.cast() });
         }
     }
 }
 
-// 页级 dual-mapping 缓存：最多保留 16 MiB，超出即真正 unmap。
-
 #[cfg(windows)]
 fn protect_noaccess(ptr: *mut u8, size: usize) -> Result<(), MemError> {
-    #[allow(unsafe_code)]
-    unsafe extern "system" {
-        fn VirtualProtect(
-            lpAddress: *mut core::ffi::c_void,
-            dwSize: usize,
-            flNewProtect: u32,
-            lpflOldProtect: *mut u32,
-        ) -> i32;
-    }
-    const PAGE_NOACCESS: u32 = 0x01;
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
     let mut old = 0u32;
     let ok =
         unsafe { VirtualProtect(ptr as *mut core::ffi::c_void, size, PAGE_NOACCESS, &mut old) };
@@ -657,98 +653,72 @@ fn protect_noaccess(ptr: *mut u8, size: usize) -> Result<(), MemError> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 fn mmap_prot(size: usize, prot: i32) -> Result<*mut u8, MemError> {
-    #[allow(unsafe_code)]
-    unsafe extern "C" {
-        fn mmap(
-            addr: *mut core::ffi::c_void,
-            length: usize,
-            prot: i32,
-            flags: i32,
-            fd: i32,
-            offset: i64,
-        ) -> *mut core::ffi::c_void;
-    }
-    const MAP_PRIVATE: i32 = 2;
-    #[cfg(target_os = "macos")]
-    const MAP_ANON: i32 = 0x1000;
-    #[cfg(not(target_os = "macos"))]
-    const MAP_ANON: i32 = 0x20;
+    // off_t、标志和错误哨兵由当前目标的 libc 定义，不猜测系统或位宽。
     let ptr = unsafe {
-        mmap(
+        libc::mmap(
             core::ptr::null_mut(),
             size,
             prot,
-            MAP_PRIVATE | MAP_ANON,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
             -1,
             0,
         )
     };
-    if ptr as usize == usize::MAX || ptr.is_null() {
-        return Err(MemError(format!("mmap failed for {size} bytes")));
+    if ptr == libc::MAP_FAILED {
+        return Err(MemError(std::io::Error::last_os_error().to_string()));
+    }
+    if ptr.is_null() {
+        unsafe {
+            libc::munmap(ptr, size);
+        }
+        return Err(MemError("系统返回空代码映射地址".into()));
     }
     Ok(ptr as *mut u8)
 }
 
-#[cfg(not(windows))]
-fn mprotect_region(ptr: *mut u8, size: usize, writable: bool) -> Result<(), MemError> {
-    #[allow(unsafe_code)]
-    unsafe extern "C" {
-        fn mprotect(addr: *mut core::ffi::c_void, len: usize, prot: i32) -> i32;
-    }
-    const PROT_READ: i32 = 1;
-    const PROT_WRITE: i32 = 2;
-    let prot = if writable {
-        PROT_READ | PROT_WRITE
-    } else {
-        PROT_READ
-    };
-    let ret = unsafe { mprotect(ptr as *mut core::ffi::c_void, size, prot) };
+#[cfg(unix)]
+fn mprotect_region(ptr: *mut u8, size: usize, prot: i32) -> Result<(), MemError> {
+    let ret = unsafe { libc::mprotect(ptr.cast(), size, prot) };
     if ret != 0 {
-        return Err(MemError(format!("mprotect failed for {size} bytes")));
+        return Err(MemError(std::io::Error::last_os_error().to_string()));
     }
     Ok(())
 }
 
 /// 获取系统页大小（进程级缓存；jit-allocator2/pager-lang 同样只查一次）。
-fn page_size() -> usize {
-    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *PAGE_SIZE.get_or_init(query_page_size)
+fn page_size() -> Result<usize, MemError> {
+    static PAGE_SIZE: std::sync::OnceLock<Result<usize, MemError>> = std::sync::OnceLock::new();
+    PAGE_SIZE.get_or_init(query_page_size).clone()
 }
 
-fn query_page_size() -> usize {
+fn query_page_size() -> Result<usize, MemError> {
     #[cfg(windows)]
     {
-        #[repr(C)]
-        #[allow(non_snake_case)]
-        struct SystemInfo {
-            _union1: [u8; 4],
-            dwPageSize: u32,
-            _rest: [u8; 56],
-        }
-
-        #[allow(unsafe_code)]
-        unsafe extern "system" {
-            fn GetSystemInfo(lpSystemInfo: *mut SystemInfo);
-        }
-
-        let mut info = SystemInfo {
-            _union1: [0; 4],
-            dwPageSize: 0,
-            _rest: [0; 56],
-        };
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+        // SDK 定义当前 Windows 目标的完整结构，避免手写32/64位尾部和对齐。
+        let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
         unsafe {
-            GetSystemInfo(&mut info as *mut SystemInfo);
+            GetSystemInfo(&mut info);
         }
-        info.dwPageSize as usize
+        usize::try_from(info.dwPageSize)
+            .ok()
+            .filter(|&size| size > 0)
+            .ok_or_else(|| MemError("系统没有交付有效页大小".into()))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        // 在 Linux/macOS 上通常为 4096
-        // 可通过 sysconf(_SC_PAGESIZE) 获取，但 4K 是安全的默认值
-        4096
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(size)
+            .ok()
+            .filter(|&size| size > 0)
+            .ok_or_else(|| MemError("系统没有交付有效页大小".into()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        Err(MemError("当前平台未提供页大小查询".into()))
     }
 }
 
@@ -757,23 +727,13 @@ fn query_page_size() -> usize {
 fn alloc_rw(size: usize) -> Result<*mut u8, MemError> {
     #[cfg(windows)]
     {
-        #[allow(unsafe_code)]
-        unsafe extern "system" {
-            fn VirtualAlloc(
-                lpAddress: *mut core::ffi::c_void,
-                dwSize: usize,
-                flAllocationType: u32,
-                flProtect: u32,
-            ) -> *mut core::ffi::c_void;
-        }
-
-        const MEM_COMMIT: u32 = 0x00001000;
-        const MEM_RESERVE: u32 = 0x00002000;
-        const PAGE_READWRITE: u32 = 0x04;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
 
         let ptr = unsafe {
             VirtualAlloc(
-                core::ptr::null_mut(),
+                core::ptr::null(),
                 size,
                 MEM_COMMIT | MEM_RESERVE,
                 PAGE_READWRITE,
@@ -787,41 +747,14 @@ fn alloc_rw(size: usize) -> Result<*mut u8, MemError> {
         Ok(ptr as *mut u8)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        #[allow(unsafe_code)]
-        unsafe extern "C" {
-            fn mmap(
-                addr: *mut core::ffi::c_void,
-                length: usize,
-                prot: i32,
-                flags: i32,
-                fd: i32,
-                offset: i64,
-            ) -> *mut core::ffi::c_void;
-        }
-
-        const PROT_READ: i32 = 1;
-        const PROT_WRITE: i32 = 2;
-        const MAP_PRIVATE: i32 = 2;
-
-        #[cfg(target_os = "macos")]
-        const MAP_ANON: i32 = 0x1000;
-        #[cfg(not(target_os = "macos"))]
-        const MAP_ANON: i32 = 0x20;
-
-        let prot = PROT_READ | PROT_WRITE;
-        let flags = MAP_PRIVATE | MAP_ANON;
-        let fd = -1i32;
-        let offset = 0i64;
-
-        let ptr = unsafe { mmap(core::ptr::null_mut(), size, prot, flags, fd, offset) };
-
-        if ptr as usize == usize::MAX || ptr.is_null() {
-            return Err(MemError(format!("mmap failed for {size} bytes")));
-        }
-
-        Ok(ptr as *mut u8)
+        mmap_prot(size, libc::PROT_READ | libc::PROT_WRITE)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = size;
+        Err(MemError("当前平台未提供代码映射".into()))
     }
 }
 
@@ -829,17 +762,7 @@ fn alloc_rw(size: usize) -> Result<*mut u8, MemError> {
 fn make_executable(ptr: *mut u8, size: usize) -> Result<(), MemError> {
     #[cfg(windows)]
     {
-        #[allow(unsafe_code)]
-        unsafe extern "system" {
-            fn VirtualProtect(
-                lpAddress: *mut core::ffi::c_void,
-                dwSize: usize,
-                flNewProtect: u32,
-                lpflOldProtect: *mut u32,
-            ) -> i32;
-        }
-
-        const PAGE_EXECUTE_READ: u32 = 0x20;
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
         let mut old_protect: u32 = 0;
 
         let ret = unsafe {
@@ -858,23 +781,14 @@ fn make_executable(ptr: *mut u8, size: usize) -> Result<(), MemError> {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        #[allow(unsafe_code)]
-        unsafe extern "C" {
-            fn mprotect(addr: *mut core::ffi::c_void, len: usize, prot: i32) -> i32;
-        }
-
-        const PROT_READ: i32 = 1;
-        const PROT_EXEC: i32 = 4;
-
-        let ret = unsafe { mprotect(ptr as *mut core::ffi::c_void, size, PROT_READ | PROT_EXEC) };
-
-        if ret != 0 {
-            return Err(MemError(format!(
-                "mprotect(READ|EXEC) failed for {size} bytes"
-            )));
-        }
+        mprotect_region(ptr, size, libc::PROT_READ | libc::PROT_EXEC)?;
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (ptr, size);
+        return Err(MemError("当前平台未提供代码保护".into()));
     }
 
     Ok(())
@@ -884,17 +798,7 @@ fn make_executable(ptr: *mut u8, size: usize) -> Result<(), MemError> {
 fn make_writable(ptr: *mut u8, size: usize) -> Result<(), MemError> {
     #[cfg(windows)]
     {
-        #[allow(unsafe_code)]
-        unsafe extern "system" {
-            fn VirtualProtect(
-                lpAddress: *mut core::ffi::c_void,
-                dwSize: usize,
-                flNewProtect: u32,
-                lpflOldProtect: *mut u32,
-            ) -> i32;
-        }
-
-        const PAGE_READWRITE: u32 = 0x04;
+        use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
         let mut old_protect: u32 = 0;
 
         let ret = unsafe {
@@ -913,102 +817,51 @@ fn make_writable(ptr: *mut u8, size: usize) -> Result<(), MemError> {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        #[allow(unsafe_code)]
-        unsafe extern "C" {
-            fn mprotect(addr: *mut core::ffi::c_void, len: usize, prot: i32) -> i32;
-        }
-
-        const PROT_READ: i32 = 1;
-        const PROT_WRITE: i32 = 2;
-
-        let ret = unsafe { mprotect(ptr as *mut core::ffi::c_void, size, PROT_READ | PROT_WRITE) };
-
-        if ret != 0 {
-            return Err(MemError(format!(
-                "mprotect(READ|WRITE) failed for {size} bytes"
-            )));
-        }
+        mprotect_region(ptr, size, libc::PROT_READ | libc::PROT_WRITE)?;
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (ptr, size);
+        return Err(MemError("当前平台未提供代码保护".into()));
     }
 
     Ok(())
 }
 
-/// 刷新指令缓存。
-///
-/// 在 ARM 上，写入代码后必须刷新 icache 才能正确执行。
-/// 在 x86_64 上，指令缓存是自动一致的，此函数为 no-op。
-fn flush_icache(ptr: *mut u8, size: usize) {
+/// 在切换页权限前处理已写入代码的指令缓存。
+fn clear_icache(ptr: *mut u8, size: usize) -> Result<(), MemError> {
     #[cfg(windows)]
     {
-        #[allow(unsafe_code)]
-        unsafe extern "system" {
-            fn FlushInstructionCache(
-                hProcess: *mut core::ffi::c_void,
-                lpBaseAddress: *const core::ffi::c_void,
-                dwSize: usize,
-            ) -> i32;
-            fn GetCurrentProcess() -> *mut core::ffi::c_void;
-        }
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-        unsafe {
-            FlushInstructionCache(GetCurrentProcess(), ptr as *const core::ffi::c_void, size);
+        if unsafe { FlushInstructionCache(GetCurrentProcess(), ptr.cast(), size) } == 0 {
+            return Err(MemError(std::io::Error::last_os_error().to_string()));
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        // x86_64: 指令缓存自动一致，无需操作
-        // ARM: 需要 `__clear_cache` 内建函数或 syscall
-        // 使用 compiler_fence 确保写入对 icache 可见
-        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-        {
-            // ARM 平台：使用 __clear_cache（GCC/Clang 内建）
-            // 通过 FFI 调用 libc 的 __clear_cache，或使用内联汇编
-            #[allow(unsafe_code)]
-            unsafe {
-                // __clear_cache 在不同平台上可能有不同签名
-                // 此处在 ARM Linux 上通过 syscall cacheflush 实现
-                #[cfg(target_os = "linux")]
-                {
-                    // ARM Linux cacheflush syscall
-                    core::arch::asm!(
-                        "mov x0, {ptr}",
-                        "mov x1, {end}",
-                        "mov x2, #0",
-                        "mov x8, #0", // __ARM_NR_cacheflush (may vary)
-                        "svc #0",
-                        ptr = in(reg) ptr as u64,
-                        end = in(reg) (ptr as u64).wrapping_add(size as u64),
-                        out("x0") _,
-                        out("x1") _,
-                        out("x2") _,
-                        out("x8") _,
-                        options(nostack)
-                    );
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    // macOS/other: 尝试使用 __clear_cache（edition 2024：
-                    // extern 块必须是 unsafe extern）
-                    #[allow(unsafe_code)]
-                    unsafe extern "C" {
-                        fn __clear_cache(start: *mut u8, end: *mut u8);
-                    }
-                    __clear_cache(ptr, ptr.add(size));
-                }
-            }
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-        {
-            // x86_64 / other: 使用编译器屏障确保写入顺序
-            // （ptr/size 在此平台无操作数用途——显式消费，避免
-            // -D warnings 下 unused variable 编译错误）
-            let _ = (ptr, size);
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        }
+        // 当前调用只针对存活映射的完整代码视图。
+        unsafe { wasmtime_jit_icache_coherence::clear_cache(ptr.cast(), size) }
+            .map_err(|error| MemError(error.to_string()))?;
     }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (ptr, size);
+        return Err(MemError("当前平台未提供指令缓存同步".into()));
+    }
+    Ok(())
+}
+
+/// 页权限已切换后广播流水线同步；成功前不交付封存句柄。
+fn sync_instruction_pipeline() -> Result<(), MemError> {
+    #[cfg(unix)]
+    wasmtime_jit_icache_coherence::pipeline_flush_mt()
+        .map_err(|error| MemError(error.to_string()))?;
+    Ok(())
 }
 
 // ============================================================
@@ -1088,7 +941,7 @@ fn create_jit_symfile(ptr: *mut u8, size: usize, name: &str) -> Vec<u8> {
     use std::io::Write;
     let mut buf = Vec::new();
 
-    // ELF header (64-bit, little-endian)
+    // ELF 文件头：64 位、小端。
     let _ = write!(&mut buf, "\x7FELF"); // ELF magic
     buf.push(2); // 64-bit
     buf.push(1); // little-endian
@@ -1115,29 +968,29 @@ fn create_jit_symfile(ptr: *mut u8, size: usize, name: &str) -> Vec<u8> {
     buf.extend_from_slice(&0u16.to_le_bytes()); // section header count
     buf.extend_from_slice(&0u16.to_le_bytes()); // section name string table index
 
-    // Symbol name
+    // 符号名。
     let symname = format!("{name}\0");
     let symname_bytes = symname.as_bytes();
 
-    // Simple string table
+    // 基础字符串表。
     let strtab_offset = 64u64 + size as u64;
     let symbol_offset = strtab_offset;
     let name_in_strtab = 1u32; // starts at offset 1 (after initial \0)
 
-    // Extended bytes to reach reasonable size
+    // 保留文件头之后的节空间。
     while buf.len() < 64 {
         buf.push(0);
     }
-    // Append code content so GDB can read it
+    // 附加代码内容供 GDB 读取。
     unsafe {
         let code_slice = core::slice::from_raw_parts(ptr, size);
         buf.extend_from_slice(code_slice);
     }
-    // String table (starts with \0)
+    // 字符串表以空字符开头。
     buf.push(0);
     buf.extend_from_slice(symname_bytes);
 
-    // ELF symbol (simplified)
+    // ELF 符号记录。
     let st_name = name_in_strtab;
     let st_info: u8 = 0x12; // STB_GLOBAL | STT_FUNC
     let st_other: u8 = 0;
@@ -1153,16 +1006,16 @@ fn create_jit_symfile(ptr: *mut u8, size: usize, name: &str) -> Vec<u8> {
     buf.extend_from_slice(&st_value.to_le_bytes());
     buf.extend_from_slice(&st_size.to_le_bytes());
 
-    // Pad to 16-byte alignment
+    // 填充到16字节对齐。
     while buf.len() % 16 != 0 {
         buf.push(0);
     }
 
-    // Fix up section header offset
+    // 回填节头偏移。
     let shdr_offset = buf.len() as u64;
     buf[40..48].copy_from_slice(&shdr_offset.to_le_bytes());
 
-    // Single SHT_SYMTAB section header
+    // 单个 SHT_SYMTAB 节头。
     buf.extend_from_slice(&0u32.to_le_bytes()); // sh_name
     buf.extend_from_slice(&2u32.to_le_bytes()); // SHT_SYMTAB
     buf.extend_from_slice(&0u64.to_le_bytes()); // sh_flags
@@ -1174,7 +1027,7 @@ fn create_jit_symfile(ptr: *mut u8, size: usize, name: &str) -> Vec<u8> {
     buf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
     buf.extend_from_slice(&8u64.to_le_bytes()); // sh_addralign
     buf.extend_from_slice(&24u64.to_le_bytes()); // sh_entsize
-    // Section name string table header
+    // 节名字符串表的节头。
     buf.extend_from_slice(&1u32.to_le_bytes()); // sh_name
     buf.extend_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
     buf.extend_from_slice(&0u64.to_le_bytes()); // sh_flags
@@ -1185,7 +1038,7 @@ fn create_jit_symfile(ptr: *mut u8, size: usize, name: &str) -> Vec<u8> {
     buf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
     buf.extend_from_slice(&1u64.to_le_bytes()); // sh_addralign
     buf.extend_from_slice(&0u64.to_le_bytes()); // sh_entsize
-    // Section name string table entry
+    // 节名字符串表的内容。
     let shstrtab_offset = buf.len() as u64;
     buf[56..64].copy_from_slice(&shstrtab_offset.to_le_bytes());
     buf.push(0); // null name
@@ -1199,30 +1052,23 @@ fn create_jit_symfile(ptr: *mut u8, size: usize, name: &str) -> Vec<u8> {
 unsafe fn free_executable(ptr: *mut u8, size: usize) {
     #[cfg(windows)]
     {
-        #[allow(unsafe_code)]
-        unsafe extern "system" {
-            fn VirtualFree(
-                lpAddress: *mut core::ffi::c_void,
-                dwSize: usize,
-                dwFreeType: u32,
-            ) -> i32;
-        }
-        const MEM_RELEASE: u32 = 0x00008000;
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         unsafe {
             VirtualFree(ptr as *mut core::ffi::c_void, 0, MEM_RELEASE);
         }
         let _ = size;
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        #[allow(unsafe_code)]
-        unsafe extern "C" {
-            fn munmap(addr: *mut core::ffi::c_void, length: usize) -> i32;
-        }
         unsafe {
-            munmap(ptr as *mut core::ffi::c_void, size);
+            libc::munmap(ptr.cast(), size);
         }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (ptr, size);
+        unreachable!("不支持映射的平台不能产生映射所有者");
     }
 }
 
@@ -1234,6 +1080,25 @@ unsafe fn free_executable(ptr: *mut u8, size: usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mapping_size_rejects_address_overflow() {
+        assert!(rounded_size(usize::MAX, JIT_GRANULARITY).is_err());
+        assert!(rounded_size(isize::MAX as usize, JIT_GRANULARITY).is_err());
+        assert!(guarded_size(isize::MAX as usize, 1).is_err());
+        assert!(guarded_size(1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn writable_mapping_uses_system_pages() {
+        let page = query_page_size().expect("system page size");
+        // 超过一页的输入验证实际系统对齐，而不是仅比较缓存查询结果。
+        let code = vec![0; page + 1];
+        let memory = ExecutableMemory::new_writable(&code).expect("writable mapping");
+        assert_eq!(memory.len(), 2 * page);
+        assert_eq!(memory.as_ptr() as usize % page, 0);
+        assert!(!memory.is_sealed);
+    }
+
     /// x86_64 的简单加法函数: lea eax, [rcx+rdx]; ret（仅 x86_64——字节码是
     /// x86 指令，aarch64 上执行即 SIGILL）
     #[cfg(all(target_arch = "x86_64", windows))]
@@ -1244,8 +1109,8 @@ mod tests {
         ]
     }
 
-    /// x86_64 返回常量函数: mov eax, 42; ret（同 add_code，仅 x86_64）
-    #[cfg(all(target_arch = "x86_64", windows))]
+    /// x86_64 的无参数常量返回不涉及平台参数寄存器，可在各系统执行。
+    #[cfg(target_arch = "x86_64")]
     fn constant_code() -> Vec<u8> {
         vec![
             0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax, 42
@@ -1276,7 +1141,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_arch = "x86_64", windows))]
+    #[cfg(target_arch = "x86_64")]
     fn test_call_constant() {
         let code = constant_code();
         let mem = ExecutableMemory::new(&code).expect("allocate");
@@ -1296,7 +1161,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_arch = "x86_64", windows))]
+    #[cfg(target_arch = "x86_64")]
     fn test_guard_pages_execute() {
         let mem = ExecutableMemory::with_guard_pages(&constant_code()).expect("guard map");
         let get_answer: extern "C" fn() -> i32 = unsafe { mem.get_fn(0).unwrap() };
@@ -1316,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(all(windows, target_arch = "x86_64"))]
     fn test_pool_allocates_subpage_and_shares_block() {
         let a = ExecutableMemory::new(&constant_code()).expect("a");
         let b = ExecutableMemory::new(&constant_code()).expect("b");
@@ -1338,7 +1203,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(all(windows, target_arch = "x86_64"))]
     fn test_pool_reuses_released_subpage() {
         let a = ExecutableMemory::new(&constant_code()).expect("a");
         let p = a.as_ptr() as usize;
@@ -1348,7 +1213,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(all(windows, target_arch = "x86_64"))]
     fn test_query_shrink_and_reset() {
         let mut m = ExecutableMemory::new(&[0x90u8; 128]).expect("alloc 128");
         let (rx, rw, size) = m.query();
@@ -1384,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_arch = "x86_64", windows))]
+    #[cfg(target_arch = "x86_64")]
     fn test_seal_and_modify() {
         let mut mem = ExecutableMemory::new_writable(&constant_code()).expect("allocate");
         assert!(!mem.is_sealed);
@@ -1402,7 +1267,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_arch = "x86_64", windows))]
+    #[cfg(target_arch = "x86_64")]
     fn test_writable_then_seal() {
         let mut mem = ExecutableMemory::new_writable(&constant_code()).expect("allocate");
         assert!(!mem.is_sealed);

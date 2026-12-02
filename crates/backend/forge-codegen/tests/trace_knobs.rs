@@ -1,5 +1,5 @@
 //! **观测开关台账守卫**（v24 M4 立，v26 M1 扩到两侧）：`diagnostics::KNOBS`、
-//! 源码里的 `FORGE_TRACE_*` 字面量、`docs/reference/backend-pipeline.md` 的表格
+//! 生产查询及消费映射、`docs/reference/backend-pipeline.md` 的表格
 //! **三方双向相等**。
 //!
 //! ## 为什么是三方 + 双向
@@ -8,7 +8,7 @@
 //! 探针一句不打印而没人发现（`FORGE_TRACE_AGG` 死了几个月，`FORGE_TRACE_M4` 同病；
 //! 白名单里的 `FORGE_TRACE_ISEL` 则一处调用点都没有——死条目）。所以这条守卫要同时钉住：
 //!
-//! 1. **源码**：`knob("FORGE_TRACE_X")` 与 `trace_enabled("X")` 的字面量集合 —— 真实用到的开关
+//! 1. **源码**：`knob("FORGE_TRACE_X")`、`trace_enabled("X")` 与消费的 `Trace` 映射 —— 真实用到的开关
 //!    （含**直读** `env::var_os("FORGE_TRACE_X")` 的写法：v26 M1 之前有 4 处绕过台账）；
 //! 2. **台账**：`forge_isa_runtime::diagnostics::KNOBS` —— 我们声称拥有的开关与用途；
 //! 3. **文档**：契约文档「观测开关」小节的表 —— 使用者看到的清单。
@@ -19,6 +19,10 @@
 //! 另外钉住 M4 的验收判据：全仓 `TRACE_KEYS` == 0（旧白名单不许回潮）。
 
 use std::collections::BTreeSet;
+#[path = "common/production_source.rs"]
+mod production_source;
+#[path = "common/trace_calls.rs"]
+mod trace_calls;
 
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -36,12 +40,10 @@ fn table_knobs() -> BTreeSet<String> {
 }
 
 fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             rs_files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
@@ -49,55 +51,17 @@ fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// 源码里的开关名：`FORGE_TRACE_*` 字面量 ∪ `trace_enabled("后缀")`。
-///
-/// * 跳过台账定义文件（否则"台账里的每个名字都在源码里"恒真，死条目永远抓不到）；
-/// * 跳过注释行（文档注释里会举 `FORGE_TRACE_ISEL` 这类历史名）；
-/// * 每个文件在第一个 `#[cfg(test)]` 处截断（测试夹具名如
-///   `FORGE_TRACE_NOT_REGISTERED_AT_ALL` 不属于生产面——本仓扫描型守卫的既有惯用法）。
+/// 生产查询与实际消费的 Trace 映射。测试项、提示、台账和删除名称不满足契约。
 fn source_knobs(root: &std::path::Path) -> BTreeSet<String> {
     let mut files = Vec::new();
     rs_files(&root.join("crates"), &mut files);
+    rs_files(&root.join("src"), &mut files);
     let mut out = BTreeSet::new();
     for p in &files {
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name == "diagnostics.rs" || name == "trace_knobs.rs" {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(p) else {
+        let Some(file) = production_source::read(p) else {
             continue;
         };
-        for line in text.lines() {
-            let t = line.trim_start();
-            if t.starts_with("//") {
-                continue;
-            }
-            if t.contains("#[cfg(test)]") {
-                break; // 之后的都是测试面
-            }
-            // 全名字面量（knob("FORGE_TRACE_X") / env::var_os("FORGE_TRACE_X")）
-            let mut rest = line;
-            while let Some(i) = rest.find("FORGE_TRACE_") {
-                let tail = &rest[i + "FORGE_TRACE_".len()..];
-                let n: String = tail
-                    .chars()
-                    .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
-                    .collect();
-                if !n.is_empty() {
-                    out.insert(format!("FORGE_TRACE_{n}"));
-                }
-                rest = tail;
-            }
-            // `trace_enabled("后缀")`（forge-rustc 侧写法）
-            let mut rest = line;
-            while let Some(i) = rest.find("trace_enabled(\"") {
-                let tail = &rest[i + "trace_enabled(\"".len()..];
-                if let Some((suffix, _)) = tail.split_once('"') {
-                    out.insert(format!("FORGE_TRACE_{suffix}"));
-                }
-                rest = tail;
-            }
-        }
+        out.extend(trace_calls::names(&file));
     }
     out
 }
@@ -128,7 +92,7 @@ fn trace_knobs_are_bijective() {
 
     assert!(
         table.len() > 10,
-        "台账只有 {} 条——守卫本身失效了？（v26 M1 后应为 41 条：后端 + forge-rustc）",
+        "台账只有 {} 条——守卫本身失效了？",
         table.len()
     );
 
@@ -161,12 +125,10 @@ fn old_whitelist_is_gone() {
     let mut hits: Vec<String> = Vec::new();
     let mut stack = vec![root.join("crates")];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
+        let entries = forge_test_model::filesystem::read_dir(&dir);
+        for e in entries {
             let p = e.path();
-            if p.is_dir() {
+            if forge_test_model::filesystem::is_directory(&e) {
                 stack.push(p);
                 continue;
             }
@@ -177,9 +139,7 @@ fn old_whitelist_is_gone() {
             if p.file_name().is_some_and(|n| n == "trace_knobs.rs") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
+            let text = forge_test_model::filesystem::read_text(&p);
             for (i, line) in text.lines().enumerate() {
                 if line.contains("TRACE_KEYS") {
                     hits.push(format!(
@@ -197,4 +157,93 @@ fn old_whitelist_is_gone() {
         "旧的 `TRACE_KEYS` 白名单回潮了（v24 M4 已改为开放查询 + `KNOBS` 台账）：\n{}",
         hits.join("\n")
     );
+}
+
+#[test]
+fn frontend_and_ir_only_read_environment_at_configuration_entry() {
+    use syn::visit::Visit;
+    #[derive(Default)]
+    struct EnvironmentPaths(Vec<String>);
+    impl<'ast> Visit<'ast> for EnvironmentPaths {
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            let parts = path
+                .segments
+                .iter()
+                .map(|part| part.ident.to_string())
+                .collect::<Vec<_>>();
+            if parts.len() > 1 && parts.iter().any(|part| part == "env") {
+                self.0.push(parts.join("::"));
+            }
+            syn::visit::visit_path(self, path);
+        }
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            fn imports(tree: &syn::UseTree, mut parts: Vec<String>, paths: &mut Vec<String>) {
+                match tree {
+                    syn::UseTree::Path(path) => {
+                        parts.push(path.ident.to_string());
+                        imports(&path.tree, parts, paths);
+                        return;
+                    }
+                    syn::UseTree::Group(group) => {
+                        for tree in &group.items {
+                            imports(tree, parts.clone(), paths);
+                        }
+                        return;
+                    }
+                    syn::UseTree::Name(name) => parts.push(name.ident.to_string()),
+                    syn::UseTree::Rename(rename) => parts.push(rename.ident.to_string()),
+                    syn::UseTree::Glob(_) => parts.push("*".into()),
+                }
+                if parts.len() > 1 && parts.iter().any(|part| part == "env") {
+                    paths.push(parts.join("::"));
+                }
+            }
+            imports(&item.tree, Vec::new(), &mut self.0);
+        }
+    }
+    let root = repo_root();
+    let entry = root.join("crates/tools/forge-rustc/src/compile/configuration.rs");
+    let mut files = Vec::new();
+    for directory in [
+        "crates/tools/forge-rustc/src",
+        "crates/foundation/forge-ir/src",
+    ] {
+        rs_files(&root.join(directory), &mut files);
+    }
+    let mut entries = 0;
+    for path in files {
+        let Some(file) = production_source::read(&path) else {
+            continue;
+        };
+        let mut reads = EnvironmentPaths::default();
+        reads.visit_file(&file);
+        if path == entry {
+            assert_eq!(
+                reads.0,
+                ["std::env::vars_os"],
+                "configuration must capture once"
+            );
+            entries += 1;
+        } else {
+            assert!(
+                reads.0.is_empty(),
+                "deep environment access in {}: {:?}",
+                path.display(),
+                reads.0
+            );
+        }
+    }
+    assert_eq!(entries, 1, "configuration entry was not inspected");
+    // 早期测试模块不能遮掉后续生产读取；直接导入也必须被守卫发现。
+    let file = production_source::parse(
+        "#[cfg(test)] mod tests { fn test() { std::env::var_os(\"IGNORED\"); } }\nuse std::env; fn later(env: &str) { let _ = env; env::var_os(\"FORGE_TRACE_IR\"); }",
+    ).unwrap();
+    let mut reads = EnvironmentPaths::default();
+    reads.visit_file(&file);
+    assert_eq!(reads.0, ["std::env", "env::var_os"]);
+    let file =
+        production_source::parse("use std::{env::var_os as read, env as process_env};").unwrap();
+    let mut reads = EnvironmentPaths::default();
+    reads.visit_file(&file);
+    assert_eq!(reads.0, ["std::env::var_os", "std::env"]);
 }

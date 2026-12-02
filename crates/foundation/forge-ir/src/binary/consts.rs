@@ -83,7 +83,7 @@ const TAG_VECTOR: u8 = 2;
 const TAG_AGG: u8 = 3;
 
 /// `Big` 三个变体：有符号整数 / 无符号整数 / 任意精度实数。
-fn encode_big(out: &mut Vec<u8>, value: &Big) {
+pub(super) fn encode_big(out: &mut Vec<u8>, value: &Big) {
     match value {
         Big::Signed(i) => {
             writer::put_u8(out, 0);
@@ -213,7 +213,7 @@ pub(crate) fn decode_pool(pool: &mut ConstantPool, c: &mut Cursor<'_>) -> Result
     Ok(())
 }
 
-fn decode_big(c: &mut Cursor<'_>) -> Result<Big, IrError> {
+pub(super) fn decode_big(c: &mut Cursor<'_>) -> Result<Big, IrError> {
     let at = c.offset();
     Ok(match c.read_u8()? {
         0 => Big::Signed(dashu::Integer::from_le_bytes(c.read_len_prefixed()?)),

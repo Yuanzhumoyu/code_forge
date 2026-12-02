@@ -26,16 +26,16 @@ signed = true
 
 [form.RR]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[10:8]:rd",
-  "u3[7:5]:rs1",
+  "opcode[15:12]",
+  "rd[10:8]",
+  "rs1[7:5]",
 ]
 
 [form.RI]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[10:8]:rd",
-  "u5[4:0]:imm",
+  "opcode[15:12]",
+  "rd[10:8]",
+  "imm[4:0]",
 ]
 
 [inst.ADD]

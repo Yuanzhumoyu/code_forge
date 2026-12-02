@@ -20,6 +20,7 @@ fn main() {
             "asm".to_string(),
         ])
         .expect("部件名合法"),
+        ..Default::default()
     };
     let args = forge_isa_dsl::gen_file::MacroArgs { path: spec, opts };
     let dir = forge_isa_dsl::gen_file::generated_dir().expect("OUT_DIR");

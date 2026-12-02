@@ -11,7 +11,8 @@
 //! vector = ["XMM0", "XMM1", "XMM2", "XMM3"]
 //! ```
 //!
-//! 池里的选择子两种写法：`"RCX"`（名字，ISA 侧解析）或 `7`（该 ISA 的寄存器号）。
+//! 池里的选择子两种写法：`"RCX"`（名字，ISA 侧解析）或 `7`（后端具名视图目录下标）。
+//! 目录下标不是编码号；建议用名字，避免新增或调整视图顺序改变整数选择子的含义。
 //! 解析不到 → [`crate::error::AbiError::UnresolvedReg`]（fail-closed，不猜）。
 
 use std::collections::BTreeMap;
@@ -21,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use crate::engine::AbiTarget;
 use crate::error::AbiError;
 use crate::plan::RegRef;
+
+mod object;
+pub use object::ObjectAbi;
 
 /// 池里的一个寄存器选择子。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,15 +50,19 @@ impl std::fmt::Display for RegSelector {
 /// 这是**目标工具链事实**（LLVM 的 `*ELFObjectWriter::getRelocType`、rustc 的
 /// `Target`/`TargetOptions` 都在目标层），放在约定数据里 ⇒ 新增指令集只需要加
 /// TOML，`forge-object`/`forge-rustc` 不改代码。
+pub type LinkEntry = forge_abi_model::LinkEncoding;
+
+/// 前端规范 ABI 到本绑定的显式映射。随绑定发布，插件无需第二次注册。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LinkEntry {
-    /// 链接器重定位类型号（ELF `r_type` / COFF `typ` / MachO `r_type`）。
-    #[serde(rename = "type")]
-    pub rtype: u32,
-    /// 链接器要重写的位段（写对象前 `word &= !clear_mask`）；0 = 不清。
-    #[serde(default)]
-    pub clear_mask: u32,
+pub struct FrontendAbi {
+    /// 前端命名空间，例如 rustc；引擎不解释其语言语义。
+    pub frontend: String,
+    /// 前端提供的规范 ABI 名称；大小写敏感，不从 Debug 文本推断。
+    pub abi: String,
+    /// 完整目标三元组模式；仅 * 表示任意长度文本，其余字符均按字面匹配。
+    /// 必须显式填写，避免将同 ISA 的某个系统 ABI 自动推广到所有平台。
+    pub targets: Vec<String>,
 }
 
 /// (ISA, 约定) 的寄存器绑定。
@@ -65,12 +73,19 @@ pub struct AbiBinding {
     pub isa: String,
     /// 约定名（与 `AbiRules::name` 一致）。
     pub conv: String,
+    /// 前端规范 ABI 的目标适用范围；缺省不对任何前端声明映射。
+    #[serde(default)]
+    pub frontend: Vec<FrontendAbi>,
     /// 池名 → 有序寄存器列表。
     pub pools: BTreeMap<String, Vec<RegSelector>>,
-    /// 对象格式 → (ISA 语义名 → 链接器重定位类型)。省略 = 全部走对象库的
-    /// Generic 映射（x86 现状）。
+    /// 对象格式 → (ISA 语义名 → 字段编码)。命名字段缺少条目时拒绝，
+    /// 完整整数字段须显式声明 integer；不从名称猜测其含义。
     #[serde(default)]
     pub link: BTreeMap<String, BTreeMap<String, LinkEntry>>,
+    /// 对象格式 → 目标 ABI 标志；与寄存器及链接声明一起进入快照。
+    /// 省略表示没有额外标志声明，不能接纳前端指定的非空机器 ABI。
+    #[serde(default)]
+    pub object: BTreeMap<String, ObjectAbi>,
 }
 
 impl AbiBinding {
@@ -117,6 +132,16 @@ impl AbiBinding {
                     ),
                 });
             }
+            let physical = forge_ir::PReg::new(target.reg_slot(index), target.reg_class(index));
+            if target.register_topology().get(physical).is_none() {
+                return Err(AbiError::UnresolvedReg {
+                    binding: self.isa.clone(),
+                    pool: pool.to_string(),
+                    index: i,
+                    sel: sel.to_string(),
+                    why: format!("undeclared physical storage for {physical:?}"),
+                });
+            }
             out.push(RegRef::new(
                 index,
                 target.reg_slot(index),
@@ -138,6 +163,18 @@ impl AbiBinding {
         if self.isa.trim().is_empty() || self.conv.trim().is_empty() {
             return Err(bad("isa/conv 不能为空".into()));
         }
+        for mapping in &self.frontend {
+            if mapping.frontend.trim().is_empty()
+                || mapping.abi.trim().is_empty()
+                || mapping.targets.is_empty()
+                || mapping
+                    .targets
+                    .iter()
+                    .any(|target| target.trim().is_empty())
+            {
+                return Err(bad("frontend 映射必须声明命名空间、ABI 和目标模式".into()));
+            }
+        }
         for (pool, list) in &self.pools {
             if list.is_empty() {
                 return Err(bad(format!("池 `{pool}` 为空——要么删掉它，要么给寄存器")));
@@ -150,11 +187,19 @@ impl AbiBinding {
                     "`[link.{format}]` 不是已知对象格式（elf / coff / macho）"
                 )));
             }
-            for name in entries.keys() {
+            for (name, encoding) in entries {
                 if name.trim().is_empty() {
                     return Err(bad(format!("`[link.{format}]` 里的重定位语义名不能为空")));
                 }
+                encoding
+                    .validate()
+                    .map_err(|error| bad(format!("`[link.{format}] {name}`: {error}")))?;
             }
+        }
+        for (format, declaration) in &self.object {
+            declaration
+                .validate(format)
+                .map_err(|why| bad(format!("`[object.{format}]`: {why}")))?;
         }
         Ok(())
     }
@@ -172,8 +217,7 @@ impl AbiBinding {
                     .map(|(name, e)| forge_abi_model::LinkReloc {
                         format,
                         name: name.clone(),
-                        rtype: e.rtype,
-                        clear_mask: e.clear_mask,
+                        encoding: e.clone(),
                     })
                     .collect()
             })

@@ -1,7 +1,7 @@
 //! 声明注释（`doc`）：继承 / 插值 / 落进生成物 / 未知占位符报错（v21，2026-10-08）。
 //!
 //! 口径（与 `docs/reference/isa-dsl.md` 的「声明注释」一节同源）：
-//! `[inst].doc` > family `body.doc` > `[form].doc`；占位符是**固定小集 + 操作数派生**，
+//! `[inst].doc` > family 共享 `doc` > `[form].doc`；占位符是**固定小集 + 操作数派生**，
 //! 写别的键**报错**（注释没有第二个消费者）；三处都不写 ⇒ 生成物一字不加。
 //!
 //! 断言两面：① `report::insts` 的 `doc` 列（已插值的解析结果，也是 `insts --json` 的主体）；
@@ -31,10 +31,10 @@ class = "gpr"
 
 [form.F]
 doc = "form共享:{ops}|槽={dst.slot}"
-fields = ["u8[31:24]:opcode", "u5[11:7]:rd", "u5[12:8]:imm"]
+fields = ["opcode[31:24]", "rd[11:7]", "imm[12:8]"]
 
 [form.G]
-fields = ["u8[31:24]:opcode", "u5[11:7]:rd", "u5[12:8]:imm"]
+fields = ["opcode[31:24]", "rd[11:7]", "imm[12:8]"]
 
 [inst.INHERIT]
 form = "F"
@@ -55,7 +55,9 @@ opcode = 0x12
 asm = "nodoc {dst:r:out}"
 
 [family.ALU]
-body = { form = "F", doc = "族:{family}/{name}/{cc}", asm = "alu {cc} {dst:r:out}" }
+form = "F"
+doc = "族:{family}/{name}/${cc}"
+asm = "alu ${cc} {dst:r:out}"
 rows = [
   { inst = "ADDX", opcode = 0x20, cc = "add" },
   { inst = "SUBX", opcode = 0x21, cc = "sub" },
@@ -70,6 +72,9 @@ fn opts() -> ExpandOptions {
         name: None,
         parts: Parts::all(),
         params: Default::default(),
+        host_abi: None,
+        default_abi_target: None,
+        runtime_symbols: None,
     }
 }
 

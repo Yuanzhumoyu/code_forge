@@ -7,6 +7,7 @@
 
 use forge_ir::Big;
 use forge_ir::TypeId;
+use forge_ir::{ConstId, ConstantPool, Opcode};
 
 /// A compile-time known value.
 ///
@@ -23,6 +24,60 @@ pub enum ConstValue {
 }
 
 impl ConstValue {
+    /// 从 IR 常量读取带类型的数值。浮点 Bits 是 IEEE 位模式，不能调用
+    /// as_big 把它解释成整数；无法表示的 NaN 保守留在原 IR 中。
+    pub(crate) fn decode(
+        pool: &ConstantPool,
+        id: ConstId,
+        opcode: Opcode,
+        ty: TypeId,
+    ) -> Option<Self> {
+        match opcode {
+            Opcode::Iconst => Some(Self::Int(pool.as_big(id)?, ty)),
+            Opcode::Fconst => {
+                let fmt = ty.try_float_format()?;
+                let bits = pool.bits(id)?;
+                if bits.width != fmt.total_bits() {
+                    return None;
+                }
+                Some(Self::Float(Big::from_float_bits(bits.bits, fmt)?, ty))
+            }
+            _ => None,
+        }
+    }
+
+    /// 每条浮点指令结束即形成一次目标精度舍入边界；已知值表、SCCP lattice
+    /// 和 GVN 必须传播此值，而不是尚未舍入的高精度中间结果。
+    pub(crate) fn rounded(self) -> Option<Self> {
+        match self {
+            Self::Float(value, ty) => {
+                let fmt = ty.try_float_format()?;
+                let bits = value.to_float_bits(fmt)?;
+                Some(Self::Float(Big::from_float_bits(bits, fmt)?, ty))
+            }
+            other => Some(other),
+        }
+    }
+
+    /// 所有 pass 共用常量写回契约：浮点写 Bits 并使用 Fconst，整数／布尔
+    /// 写 Iconst。类型仍由原 SSA 结果决定，不从第一个输入的类型反推。
+    pub(crate) fn encode(&self, pool: &mut ConstantPool) -> Option<(Opcode, ConstId)> {
+        Some(match self {
+            Self::Int(value, _) => (Opcode::Iconst, pool.intern_big(value.clone())),
+            Self::Float(value, ty) => {
+                let fmt = ty.try_float_format()?;
+                (
+                    Opcode::Fconst,
+                    pool.intern_float(value.to_float_bits(fmt)?, fmt.total_bits() as u16),
+                )
+            }
+            Self::Bool(value) => (
+                Opcode::Iconst,
+                pool.intern_big(Big::from_i64(i64::from(*value))),
+            ),
+        })
+    }
+
     /// If this value is an integer, return its value and type.
     pub fn as_int(&self) -> Option<(&Big, TypeId)> {
         match self {

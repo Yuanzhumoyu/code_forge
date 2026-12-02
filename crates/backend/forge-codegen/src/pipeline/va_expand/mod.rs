@@ -50,17 +50,13 @@ pub(crate) struct AbiSlots {
     pub obj_depth: u32,
     /// 保存区相对**帧基址**的偏移（序言 spill 用；`-depth - stack_slot_shift`）。
     pub save_off: i64,
-    /// 保存区基址的 `StackAddr` 立即数（`va_start` 的 `SaveOff` 初值按它算）：
-    /// 地址 = `fp + 本值 - stack_slot_shift`。不连续 = `-save_depth`（历史口径）；
-    /// 连续 = `shift - save.size`（地址 = `fp - save.size`，**与 shift 无关**）。
+    /// 保存区基址的 StackAddr 立即数。最终地址为 FP + save_base_v - shift；
+    /// 固定入口区使用实际 entry_offset 转换，不依赖 FP 位于保存区哪一侧。
     pub save_base_v: i64,
-    /// 帧顶给保存区留出的字节数（v20 V7）：> 0 时 ra/fp、callee-saved 的保存槽与局部槽
-    /// 整体下移这么多（生成物读 `AllocResult.va_top`，局部槽读 `stack_slot_shift`）。
-    pub va_top: u32,
     /// 帧基址 → 局部槽区起点的平移：`StackAddr(v)` 的地址 = `fp + v - shift`，
     /// 所以"帧基址相对偏移 X"要发 `StackAddr(X + shift)`。
     pub shift: i64,
-    /// ABI 槽占用的总深度（喂给 `CompileState`，让帧尺寸覆盖到）。
+    /// 局部区深度（不含 frame_layout 已计入的固定保存与 ABI 保存前缀）。
     pub max_depth: u32,
 }
 
@@ -69,5 +65,5 @@ mod slots;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use expand::expand_va;
+pub(crate) use expand::{expand_arguments, expand_va};
 pub(crate) use slots::{has_va_op, plan_abi_slots, va_info_for_expansion};

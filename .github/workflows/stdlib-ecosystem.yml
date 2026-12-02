@@ -1,0 +1,65 @@
+name: Native standard-library ecosystem
+
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  ecosystem:
+    name: Full ecosystem (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      # 某一宿主失败时，其他两台仍须交付各自的实际结果。
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - name: Prepare locked inputs
+        shell: bash
+        env:
+          CARGO_HOME: ${{ github.workspace }}/target/cargo-home
+        run: |
+          set -euo pipefail
+          if ! command -v rg >/dev/null; then
+            cargo install --locked --version 14.1.1 --root "$RUNNER_TEMP/forge-verify-tools" ripgrep
+            echo "$RUNNER_TEMP/forge-verify-tools/bin" >> "$GITHUB_PATH"
+          fi
+          cargo fetch --locked --manifest-path Cargo.toml
+          cargo fetch --locked --manifest-path examples/forge-rustc-std-hello/Cargo.toml
+      - name: Build the native backend and run the full fixture offline
+        shell: bash
+        env:
+          # 准备和验证使用同一个仓库内的注册表目录；不从其他运行恢复产物或报告。
+          CARGO_HOME: ${{ github.workspace }}/target/cargo-home
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          cargo run --frozen -p cargo-forge -- gate --step rustc-build --report target/ecosystem-ci/build.json
+          cargo run --frozen -p cargo-forge -- gate --step rustc-std --report target/ecosystem-ci/stdlib.json
+      - name: Preserve reports, original logs and delivered programs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-ecosystem-${{ matrix.os }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+          # 不打包依赖缓存、临时文件或中间目录。失败时也保留已执行到的命令与原始流。
+          path: |
+            target/toolchain-identity.json
+            target/ecosystem-ci/*.json
+            target/gate/*/*.log
+            target/stdlib-programs/run-*/*.json
+            target/stdlib-programs/run-*/*.log
+            target/stdlib-programs/run-*/*.toml
+            target/stdlib-programs/run-*/forge-o*/*
+            target/stdlib-programs/run-*/llvm-o*/*
+            target/stdlib-programs/backends/*/*

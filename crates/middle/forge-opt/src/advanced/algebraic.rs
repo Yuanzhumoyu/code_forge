@@ -5,7 +5,7 @@
 //! # Rule categories
 //!
 //! - **Arithmetic**: x+0→x, x-0→x, x-x→0, x*1→x, x*0→0, const∘const→const
-//! - **Division**: x/1→x, 0/x→0, x%1→0, 0%x→0, x%x→0
+//! - **Division**: x/1→x, x%1→0, 0%x→0, x%x→0（除零也有定值语义）
 //! - **Bitwise**: x&0→0, x&-1→x, x|0→x, x|-1→-1, x^0→x, x^x→0, x&x→x, x|x→x
 //! - **Shift**: x<<0→x, 0<<x→0, x>>0→x, 0>>x→0
 //! - **Comparison**: icmp.eq x,x→1, icmp.ne x,x→0
@@ -174,7 +174,7 @@ pub fn apply_rewrite_rules(func: &mut Function) -> Result<PassResult, IrError> {
             let ty = func.dfg.value_data(result).ty;
             {
                 // 同步 use-lists：清掉旧 operands 的使用记录
-                func.use_lists.remove_inst(&func.dfg, inst_id);
+                func.use_lists.remove_inst(inst_id);
                 let inst = func.dfg.inst_mut(inst_id);
 
                 match action {
@@ -274,19 +274,13 @@ fn try_rewrite(inst: &Instruction, cache: &ConstCache, ty: TypeId) -> Option<Rep
         }
         // === Udiv / Sdiv ===
         Opcode::Udiv | Opcode::Sdiv => {
-            if let Some(bv) = b {
-                if cache.is_one(bv) {
-                    return Some(ReplaceAction::Copy { src: a });
-                }
-                if cache.is_zero(a) {
-                    return Some(ReplaceAction::Const { value: 0 });
-                }
-                if let (Some(c1), Some(c2)) = (cache.try_to_i64(a), cache.try_to_i64(bv))
-                    && c2 != 0
-                {
-                    return Some(ReplaceAction::Const { value: c1 / c2 });
-                }
+            if let Some(bv) = b
+                && cache.is_one(bv)
+            {
+                return Some(ReplaceAction::Copy { src: a });
             }
+            // 0/x 在 x=0 时是全 1；不能无条件折成 0。常量除法交给
+            // 按源位宽及符号性求值的 const_fold，禁止经宿主 i64 再算一遍。
             None
         }
         // === Urem / Srem ===
@@ -300,11 +294,6 @@ fn try_rewrite(inst: &Instruction, cache: &ConstCache, ty: TypeId) -> Option<Rep
                 }
                 if a == bv {
                     return Some(ReplaceAction::Const { value: 0 });
-                }
-                if let (Some(c1), Some(c2)) = (cache.try_to_i64(a), cache.try_to_i64(bv))
-                    && c2 != 0
-                {
-                    return Some(ReplaceAction::Const { value: c1 % c2 });
                 }
             }
             None
@@ -422,6 +411,11 @@ fn try_rewrite(inst: &Instruction, cache: &ConstCache, ty: TypeId) -> Option<Rep
         }
         // === Icmp eq/ne: x cmp x → 1/0 ===
         Opcode::Icmp => {
+            // 此重写只会创建标量 Iconst；向量相等应得到每 lane 为真的谓词，
+            // 不能把整个掩码替换成一个值为 1 的标量常量。
+            if ty != TypeId::BOOL {
+                return None;
+            }
             if let Some(bv) = b
                 && a == bv
             {

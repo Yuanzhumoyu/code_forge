@@ -1,0 +1,38 @@
+# 16 位值、8 位指令；身份 41..43 与字段值无关。
+[meta]
+name = "operand_registers"
+mode = 16
+endian = "little"
+[encoding]
+kind = "fixed"
+bits = 8
+[reg.gpr16]
+base_index = 41
+names = ["A", "Stack", "Zero"]
+aliases = { StackAlias = 1 }
+[operand.address]
+kind = "reg"
+class = "gpr16"
+registers = { A = 0, StackAlias = 3 }
+[operand.value]
+kind = "reg"
+class = "gpr16"
+registers = { A = 0, Zero = 3 }
+[operand.fallback]
+kind = "reg"
+class = "gpr16"
+registers = { Zero = 1 }
+[form.R]
+fields = ["opcode[7:2]", "reg[1:0]"]
+[inst.ADDRESS]
+form = "R"
+opcode = 1
+asm = "read {reg:address}"
+[inst.VALUE]
+form = "R"
+opcode = 2
+asm = "read {reg:value}"
+[inst.FALLBACK]
+form = "R"
+opcode = 1
+asm = "fallback {reg:fallback}"

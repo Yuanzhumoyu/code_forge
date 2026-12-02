@@ -4,14 +4,14 @@
 //! 不执行（执行经 QEMU，见 forge-tests 的 riscv64 runner）。
 //! 验证：整数运算/常量/加载存储/帧序言的机器码生成 + decode 回环契约。
 
-use forge_codegen::CompileSession;
+use forge_codegen::{CompileSession, TargetMachine};
 use forge_ir::{FunctionBuilder, FunctionSignature, TypeContext, TypeId};
 
 /// 编译 `fn name(a, b) -> ret`（i64 参数）为机器码。
-fn compile_binop(
+fn compile_binop_artifact(
     name: &str,
     build: impl FnOnce(&mut FunctionBuilder, &[forge_ir::Value]) -> forge_ir::Value,
-) -> forge_codegen::CompiledFunction {
+) -> forge_codegen::CompiledArtifact {
     let sig = FunctionSignature::new(&[(TypeId::I64, "a"), (TypeId::I64, "b")], &[TypeId::I64]);
     let mut b = FunctionBuilder::new(name, TypeContext::new(), sig);
     let (entry, params) = b.create_block_with_params(&[(TypeId::I64, "a"), (TypeId::I64, "b")]);
@@ -23,6 +23,13 @@ fn compile_binop(
     compiler.compile(&func).expect("compile")
 }
 
+fn compile_binop(
+    name: &str,
+    build: impl FnOnce(&mut FunctionBuilder, &[forge_ir::Value]) -> forge_ir::Value,
+) -> forge_codegen::CompiledFunction {
+    compile_binop_artifact(name, build).function
+}
+
 /// 编译无参常量函数 `fn name() -> i64`。
 fn compile_const(name: &str, v: i64) -> forge_codegen::CompiledFunction {
     let sig = FunctionSignature::new(&[], &[TypeId::I64]);
@@ -32,7 +39,7 @@ fn compile_const(name: &str, v: i64) -> forge_codegen::CompiledFunction {
     b.ret(&[c]);
     let func = b.finish().expect("build");
     let compiler = CompileSession::new(forge_codegen::riscv64::TargetMachine::new());
-    compiler.compile(&func).expect("compile")
+    compiler.compile(&func).expect("compile").function
 }
 
 /// 32 位指令字查找：全字节中某 4 字节 == 给定小端字。
@@ -50,15 +57,33 @@ fn find_opcode(code: &[u8], opcode: u32) -> bool {
 #[test]
 fn tm_compile_add() {
     // add a, b → ADD（opcode 0x33, funct3=0, funct7=0；指令字低 7 位 = 0x33）
-    let cf = compile_binop("add", |b, p| b.iadd(p[0], p[1]));
+    let artifact = compile_binop_artifact("add", |b, p| b.iadd(p[0], p[1]));
+    let plan = &artifact.signature.original_entry_plan;
+    let machine = forge_codegen::riscv64::TargetMachine::new();
+    // 这个函数没有局部槽、溢出或调用区；帧须容纳实际 ABI 保存义务和固定保存区。
+    let saved_bytes: u32 = plan
+        .callee_saved
+        .regs
+        .iter()
+        .map(|reg| u32::from(reg.class.bytes()))
+        .sum();
+    let fixed_bytes: u32 = machine
+        .frame_lowering()
+        .fixed_saved_registers()
+        .iter()
+        .map(|reg| u32::from(reg.class.bytes()))
+        .sum();
+    let frame_bytes = (saved_bytes + fixed_bytes).next_multiple_of(plan.stack.align);
+    let cf = artifact.function;
     eprintln!("add code ({} bytes): {:02x?}", cf.code.len(), cf.code);
     assert!(!cf.code.is_empty());
-    // prologue: addi sp, sp, -112（min_frame_bytes=104 覆盖 callee_saved
-    // 保存区 + @push_callee 按需保存）→ 指令字 0xF9010113
-    assert!(
-        find_word(&cf.code, 0xF901_0113),
-        "prologue addi sp,sp,-112: {:02x?}",
-        cf.code
+    // 不固定旧的 112 字节：新增浮点保存义务也须参与帧大小与对齐。
+    let first = u32::from_le_bytes(cf.code[..4].try_into().unwrap());
+    assert_eq!(first & 0x000f_ffff, 0x0001_0113, "prologue must adjust SP");
+    assert_eq!(
+        i64::from((first as i32) >> 20),
+        -i64::from(frame_bytes),
+        "prologue must cover the complete save plan"
     );
     // **整表保存**（v21 W9 选项 A）：序言按 plan 的**整张表**推/存 callee-saved
     //（不再"只存实际分配到的"）——帧基准（plan）与运行时保存数因此同源，
@@ -99,7 +124,7 @@ fn tm_compile_addw_width_dispatch() {
     b.ret(&[v]);
     let func = b.finish().expect("build");
     let compiler = CompileSession::new(forge_codegen::riscv64::TargetMachine::new());
-    let cf = compiler.compile(&func).expect("compile addw");
+    let cf = compiler.compile(&func).expect("compile addw").function;
     assert!(
         find_opcode(&cf.code, 0x3B),
         "i32 Iadd 应选 ADDW (opcode 0x3B): {:02x?}",
@@ -176,11 +201,9 @@ fn tm_decode_roundtrip() {
 /// **lp64d 变参的"被调方一侧"编译路径**（v20 V6）：`va_start`（物化 `va_list` 对象）+ 两次
 /// `va_arg(i64)` 由**管线按约定数据**展开成显式 IR，再走 RISC-V 的降级与编码。
 ///
-/// 为什么这条守卫重要：riscv 的**调用方一侧**还接不上（把未命名实参写进传出区要
-/// `stack_arg_store` 角色，而生成器要求它是 Reg+Mem 形状、riscv 谱的 `SD` 是 base+disp 模板形状
-/// ——见 `docs/archive/varargs-plan.md`），所以矩阵里的变参用例在 riscv 上 Skip。但**被调方不依赖
-/// 那条能力**：形状（`area` 单指针 + 保存区）/逐字段初值/取值 IR 全在数据里，这里证明它们能
-/// 走完真后端的全部阶段（lowering → regalloc → frame → encode）。
+/// 形状（`area` 单指针 + 保存区）/逐字段初值/取值 IR 全在约定数据里，
+/// 这里验证被调方走完 lowering → regalloc → frame → encode；调用侧栈参数
+/// 已统一为普通 Store，跨架构执行另由 QEMU 矩阵覆盖。
 #[test]
 fn tm_compiles_riscv_varargs_callee_side() {
     let sig = FunctionSignature::new(&[(TypeId::I64, "fmt")], &[TypeId::I64]).with_variadic(true);
@@ -197,6 +220,7 @@ fn tm_compiles_riscv_varargs_callee_side() {
     let cf = compiler
         .compile(&func)
         .expect("lp64d 的被调方变参必须编得出（形状/初值/取值 IR 全在数据里）");
+    let cf = cf.function;
     assert!(!cf.code.is_empty(), "应产出机器码");
     // 序言 `addi sp, sp, -N`（opcode 0x13、rd = rn = sp = X2）：帧里要装下 `va_list` 对象与
     // 保存区（8×8 GP + 8×8 FP = 128）——编得出来但帧太小说明数据没走到发射侧。

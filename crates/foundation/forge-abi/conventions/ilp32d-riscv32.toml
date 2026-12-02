@@ -1,0 +1,47 @@
+# (ISA, 约定) 寄存器绑定：RISC-V ILP32D → riscv32
+#
+# 按**类**计数：整数序列 a0-a7 与浮点序列 fa0-fa7 各自推进（与 Win64 的
+# "按位置共享游标"相反）。浮点参数走 F 寄存器组（D 扩展；f32 也占一个槽）。
+
+isa = "riscv32"
+conv = "ilp32d"
+# 仅声明 ILP32D；不冒认 ILP32／ILP32F 或软浮点目标。
+frontend = [
+  { frontend = "forge-ir", abi = "c", targets = ["riscv32gc-unknown-none-elf", "riscv32gc-*-linux-gnu", "riscv32gc-*-linux-musl"] },
+  { frontend = "rustc", abi = "C", targets = ["riscv32gc-unknown-none-elf", "riscv32gc-*-linux-gnu", "riscv32gc-*-linux-musl"] },
+  { frontend = "rustc", abi = "Rust", targets = ["riscv32gc-unknown-none-elf", "riscv32gc-*-linux-gnu", "riscv32gc-*-linux-musl"] },
+]
+
+# 与 rustc 的已解析 LlvmAbi 和内部特性一致：psABI DOUBLE=4、RVC=1、TSO=16。
+# 软浮点自定义目标即使沿用 gc triple，也不能借用此对象身份。
+[object.elf]
+target_abi = "ilp32d"
+flags = 4
+feature_flags = { zca = 1, ztso = 16 }
+
+# RISC-V psABI 的 R_RISCV_JAL = 17；UJ 立即数散布在指令 [31:12]。
+# ELF RELA 独立保存 addend，只清立即数，保留 rd 和 opcode；未声明格式拒绝导出。
+[link.elf]
+jal = { encoding = "native", type = 17, clear_bits = [{ start = 12, width = 20 }] }
+# psABI：PCREL_LO12_I引用AUIPC位置的局部符号，由链接器找到HI20的真实目标与addend。
+pcrel_hi = { encoding = "native", type = 23, clear_bits = [{ start = 12, width = 20 }] }
+pcrel_lo = { encoding = "anchored", type = 24, anchor = "pcrel_hi", offset = -4, clear_bits = [{ start = 20, width = 12 }] }
+
+[pools]
+
+# a0-a7 = X10-X17。sret 指针占 a0（规则侧 `hidden = { sret = [{ input={kind='fixed',pool= "int" } }] }`）。
+int = ["X10", "X11", "X12", "X13", "X14", "X15", "X16", "X17"]
+
+# fa0-fa7 = F10-F17。
+float = ["F10", "F11", "F12", "F13", "F14", "F15", "F16", "F17"]
+
+# s0/s1 + s2-s11 = X9 + X18-X27（ra 由 `includes_link = true` 表达，不入此表）。
+cs_gpr = ["X9", "X18", "X19", "X20", "X21", "X22", "X23", "X24", "X25", "X26", "X27"]
+
+# fs0/fs1 + fs2-fs11：ILP32D 的 ABI_FLEN = 64，保存完整双精度物理值。
+cs_fpr = ["F8", "F9", "F18", "F19", "F20", "F21", "F22", "F23", "F24", "F25", "F26", "F27"]
+
+# 返回寄存器：a0:a1 = X10:X11（psABI 的返回值就在 a0/a1——与参数池**同号**是这份约定
+# 的事实，但仍然是两套位置序列，所以单独声明）。
+ret_int = ["X10", "X11"]
+ret_float = ["F10", "F11"]

@@ -38,7 +38,7 @@ pub struct SuiteReport {
 pub struct IsaReport {
     pub isa: String,
     pub suites: Vec<SuiteReport>,
-    /// 语料目录存在吗（缺语料 ⇒ 该 ISA 档 skip，不假绿）。
+    /// 是否实际读到语料套件；必需套件缺失时调用方必须报错。
     pub corpus_present: bool,
 }
 

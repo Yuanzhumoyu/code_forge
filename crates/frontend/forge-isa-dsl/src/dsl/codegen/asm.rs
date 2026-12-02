@@ -59,6 +59,8 @@ pub(crate) fn gen_disassemble(infos: &[InstInfo]) -> Result<TokenStream, String>
                     ".byte {}",
                     bytes.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(", ")
                 ),
+                Inst::FixedSequence(sequence) => sequence.instructions().iter()
+                    .map(disassemble).collect::<Vec<_>>().join("\n"),
             }
         }
     })
@@ -668,7 +670,7 @@ fn gen_asm_primitives(model: &IsaModel, infos: &[InstInfo]) -> Result<TokenStrea
                 it.pos += 1;
                 Some((r, <Reg as forge_ir::PhysReg>::class(r)))
             }
-            /// 约束集 + 固定宽度过滤（wreq 位；None = 不约束）。失败回滚（不消费）。
+            /// 约束集 + 固定宽度过滤（wreq 字节；None = 不约束）。失败回滚（不消费）。
             fn __reg_f(
                 it: &mut __Iter,
                 classes: &[forge_ir::RegClass],
@@ -681,7 +683,7 @@ fn gen_asm_primitives(model: &IsaModel, infos: &[InstInfo]) -> Result<TokenStrea
                     return None;
                 }
                 if let Some(w) = wreq {
-                    if <Reg as forge_ir::PhysReg>::width(r) != w {
+                    if u32::from(<Reg as forge_ir::PhysReg>::width(r)) != u32::from(w) * 8 {
                         it.pos = save;
                         return None;
                     }
@@ -1347,8 +1349,22 @@ fn split_arrangement_ident(toks: Vec<Tok>) -> Vec<Tok> {
 }
 
 fn lit_seg_expr(l: &str, idx: usize, case_insensitive: bool) -> Result<TokenStream, String> {
-    let toks = tokenize(l).map_err(|e| format!("asm template literal '{l}': {e}"))?;
-    let toks = split_arrangement_ident(toks);
+    // 模板把寄存器和后缀切成两段；运行时却以整个 v17.16b 分词。
+    // 对紧跟占位符的排列复用整词切分，不把 .16b 误拆为小数或多个字面量。
+    let suffix = l.strip_prefix('.').and_then(|rest| {
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(rest.len());
+        let candidate = format!("r.{}", &rest[..end]);
+        split_reg_arr_str(&candidate).map(|_| (&rest[..end], &rest[end..]))
+    });
+    let (mut toks, tail) = match suffix.filter(|_| idx != 0) {
+        Some((arr, tail)) => (vec![Tok::Dot, Tok::Ident(arr.into())], tail),
+        None => (Vec::new(), l),
+    };
+    toks.extend(split_arrangement_ident(
+        tokenize(tail).map_err(|e| format!("asm template literal '{l}': {e}"))?,
+    ));
     let leading_name = if idx == 0 && case_insensitive && toks.len() == 1 {
         match &toks[0] {
             Tok::Ident(s) => Some(s.as_str()),
@@ -1429,7 +1445,7 @@ fn gen_scan_probe(infos: &[InstInfo], case_insensitive: bool) -> Result<TokenStr
 }
 
 /// 单操作数的解析表达式 + 匹配模式 + （可选）宽度一致性绑定名。
-/// `wreq`：form opsize = r<宽> 时对全 GPR 槽的固定宽度过滤（位）。
+/// `wreq`：form opsize = r<宽> 时对 GPR 数据槽的固定宽度过滤（字节）。
 fn operand_parse_tok(
     model: &IsaModel,
     slot: &OperandSlot,
@@ -1439,19 +1455,41 @@ fn operand_parse_tok(
 ) -> Result<(TokenStream, TokenStream, Option<syn::Ident>), String> {
     let all_gpr = |cs: &[RegClass]| cs.iter().all(|c| matches!(c, RegClass::GPR(_)));
     let gpr_only = slot.classes().as_deref().map(all_gpr).unwrap_or(true);
-    // `PhysReg::width()` 返回组 payload（字节，如 gpr8 → 8）；Opsize::Reg(w)
-    // 的 w 同为字节（r8 = 64 位）——同单位比较。**只作用于多类槽**：
+    // 地址角色来自编码字段，不能凭槽名或寄存器类别猜测。地址宽度由目标地址类
+    // 与覆盖前缀决定，独立于数据宽度；如 64 位地址可以承载 16 位数据访问。
+    let address = super::vlen::address_operand(info, model, n)?;
+    // Opsize::Reg(w) 的 w 是字节，__reg_f 转为位后再与 PhysReg::width() 比较。
+    // 固定宽度过滤只作用于多类槽：
     // 单类槽（含内存基址寄存器）已由 class 过滤保证宽度，不受 opsize 影响。
     let op = info.form.opsize.clone();
     let wreq = match op {
-        Some(Opsize::Reg(w)) if gpr_only && slot.classes().map(|c| c.len() > 1).unwrap_or(true) => {
+        Some(Opsize::Reg(w))
+            if !address && gpr_only && slot.classes().map(|c| c.len() > 1).unwrap_or(true) =>
+        {
             Some(w)
         }
         _ => None,
     };
     match slot.kind {
         OperandKind::Reg => {
-            let classes = slot.classes().unwrap_or_default();
+            let mut classes = slot.classes().unwrap_or_default();
+            if address {
+                let supported = std::iter::once(model.addr_class()?).chain(
+                    model
+                        .addr_size_override()?
+                        .map(|(_, bytes)| RegClass::GPR(bytes * 8)),
+                );
+                let declared = classes;
+                classes = supported
+                    .filter(|c| declared.is_empty() || declared.contains(c))
+                    .collect();
+                if classes.is_empty() {
+                    return Err(format!(
+                        "[inst.{}]: address operand {} has no supported address class",
+                        info.inst.name, slot.name
+                    ));
+                }
+            }
             let class_toks: Vec<_> = classes.iter().map(|c| quote! { #c }).collect();
             let wreq_ts = match wreq {
                 Some(w) => quote! { Some(#w) },
@@ -1460,7 +1498,8 @@ fn operand_parse_tok(
             // 一致性检查对 opsize=Slot/Max 的多宽 GPR form（宽度由操作数推导）
             // ——`max` 只放宽 IR 降级的混宽编码，汇编文本仍要求同宽
             // （`cmp RAX, EBX` 拒绝）。
-            let need_cls = matches!(op, Some(Opsize::Slot(_) | Opsize::Max)) && gpr_only;
+            let need_cls =
+                !address && matches!(op, Some(Opsize::Slot(_) | Opsize::Max)) && gpr_only;
             let cb = if need_cls {
                 Some(format_ident!("__c{n}"))
             } else {
@@ -1472,6 +1511,12 @@ fn operand_parse_tok(
                 quote! { Some((#fid, _)) }
             };
             let elem = quote! { __reg_f(&mut it, &[#(#class_toks),*], #wreq_ts) };
+            let elem = if slot.registers.is_some() {
+                let enc = super::register_encoding::encoder(slot);
+                quote! { (#elem).filter(|(reg, _)| #enc(*reg).is_some()) }
+            } else {
+                elem
+            };
             Ok((elem, pat, cb))
         }
         OperandKind::Imm => {
@@ -1562,7 +1607,15 @@ fn operand_parse_tok(
                 None,
             ))
         }
-        OperandKind::Mem => Ok((quote! { __mem(&mut it) }, quote! { Some(#fid) }, None)),
+        OperandKind::Mem => {
+            let value = if slot.registers.is_some() {
+                let enc = super::register_encoding::encoder(slot);
+                quote! { __mem(&mut it).filter(|mem| mem.base.into_iter().chain(mem.index).all(|reg| #enc(reg).is_some())) }
+            } else {
+                quote! { __mem(&mut it) }
+            };
+            Ok((value, quote! { Some(#fid) }, None))
+        }
         OperandKind::Cond => match slot.cond_bank {
             // v21 W6+：按槽的银行选那一套解析（整数 / 浮点 / 标志位）。
             crate::dsl::model::CondBank::Int => {
@@ -1657,7 +1710,8 @@ fn gen_assemble_try_tok(
 
 /// form 特异性：候选**能接受的输入越少越先试**（数值越小越靠前）。多 form 同模板时靠它分发。
 ///
-/// - 寄存器槽 = 可接受的**类数**（无 class = 任意类，按 64 计，最不具体）；
+/// - 定宽寄存器槽 = 声明表的成员数，缺省按类的成员数累加；
+///   前缀扫描仍按类数估计（其扩展位、地址宽度有独立的准入规则）；
 /// - 立即数/标签槽 = 可接受的**取值个数**（`imm8s` 的 257 个值 vs `imm32` 的 2^32+1）；
 ///   用 [`crate::dsl::model::OperandSlot::imm_accept_range`]——`wrap` 槽多收另一种读数，
 ///   属"能接受多少输入"（规范值域只影响解码/渲染/边界，见 `imm_range`）。
@@ -1668,10 +1722,24 @@ fn gen_assemble_try_tok(
 /// 单类 `gpr8`——"只看寄存器类数"会把后者排前面，于是 `add rax, -12` 编成 7 字节的
 /// imm32 形式，而规范/上游用 4 字节的符号扩展 imm8 形式（字节 oracle 抓到的）。
 /// 两类都计入"能接受多少输入"后，窄值域的形式自然先试，放不进窄值域的立即数照旧落回宽形式。
-fn form_specificity(info: &InstInfo, _model: &IsaModel) -> u64 {
+fn form_specificity(info: &InstInfo, model: &IsaModel) -> u64 {
     let mut spec = 1u64;
     for (_, _, slot, _) in &info.operands {
         let n = match slot.kind {
+            OperandKind::Reg | OperandKind::Mem if slot.registers.is_some() => {
+                slot.registers.as_ref().unwrap().len() as u64
+            }
+            OperandKind::Reg if !model.is_prefix_scan() => slot.registers.as_ref().map_or_else(
+                || {
+                    slot.classes()
+                        .unwrap_or_else(|| model.reg.keys().copied().collect())
+                        .iter()
+                        .map(|&c| model.names_of(c).map_or(0, |names| names.len() as u64))
+                        .sum::<u64>()
+                        .max(1)
+                },
+                |table| table.len() as u64,
+            ),
             OperandKind::Reg => slot.classes().map(|c| c.len() as u64).unwrap_or(64).max(1),
             OperandKind::Imm | OperandKind::Label => {
                 let (lo, hi) = slot.imm_accept_range().unwrap_or((i64::MIN, i64::MAX));
@@ -1705,13 +1773,17 @@ fn type_signature(info: &InstInfo) -> Result<String, String> {
             Seg::Op { idx: n, .. } => {
                 let slot = &info.operands[*n].2;
                 let sig = match slot.kind {
-                    OperandKind::Reg => format!("R{:?}", slot.classes().unwrap_or_default()),
+                    OperandKind::Reg => format!(
+                        "R{:?}:{:?}",
+                        slot.classes().unwrap_or_default(),
+                        slot.registers
+                    ),
                     OperandKind::Imm => {
                         let (lo, hi) = slot.imm_accept_range().unwrap_or((i64::MIN, i64::MAX));
                         format!("I{lo}:{hi}")
                     }
                     OperandKind::Label => "L".to_string(),
-                    OperandKind::Mem => "M".to_string(),
+                    OperandKind::Mem => format!("M{:?}", slot.registers),
                     OperandKind::Cond => "C".to_string(),
                     // 命名位集合：签名带上表（不同表的名字空间不同，不能互相当候选）
                     OperandKind::Bits => format!("S{}", slot.table.as_deref().unwrap_or("")),
@@ -1740,9 +1812,16 @@ fn type_signature(info: &InstInfo) -> Result<String, String> {
 /// 2. `__apply_imm_fn`：按修饰下标把值过一遍修饰（没有 `imm_fn` 的谱不发这个函数）。
 fn gen_symbol_setter(infos: &[InstInfo], model: &IsaModel) -> TokenStream {
     let mut arms: Vec<TokenStream> = Vec::new();
+    let mut block_arms: Vec<TokenStream> = Vec::new();
     for info in infos {
         let vn = &info.vn;
         for (n, (_, fid, s, _)) in info.operands.iter().enumerate() {
+            // 机器分支目标字段承载 Block 身份；unit 只作用于数值汇编位移。
+            if s.kind == OperandKind::Label {
+                block_arms.push(quote! {
+                    (Inst::#vn { #fid, .. }, #n) => { *#fid = i64::from(block.index()); true }
+                });
+            }
             // **两个 kind 的准入条件不同，不能合并判断**——这正是这里出过回归的地方：
             // 早先把「imm 槽要 `symbols`」与「label 槽天然是符号」写成一个条件，
             // 顺手对两者一起跳过 `unit > 1`，于是 A64 的 `b L1`（label 槽 + `unit = 4`）
@@ -1791,6 +1870,14 @@ fn gen_symbol_setter(infos: &[InstInfo], model: &IsaModel) -> TokenStream {
         }
     };
     quote! {
+        /// 外部 CFG 出口不经过立即数修饰、位移缩放或指针宽度转换。
+        fn __set_block_operand(inst: &mut Inst, idx: usize, block: crate::prelude::Block) -> bool {
+            match (inst, idx) {
+                #(#block_arms,)*
+                _ => false,
+            }
+        }
+
         /// 回填（两遍布局的第二遍）：把符号的值写进对应操作数。
         fn __set_symbol_operand(inst: &mut Inst, idx: usize, val: i64) -> bool {
             match (inst, idx) {

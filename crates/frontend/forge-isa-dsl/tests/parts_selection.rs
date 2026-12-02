@@ -17,6 +17,9 @@ fn opts(parts: Parts) -> ExpandOptions {
         name: None,
         parts,
         params: Default::default(),
+        host_abi: None,
+        default_abi_target: None,
+        runtime_symbols: None,
     }
 }
 
@@ -156,11 +159,26 @@ fn spec_tests_do_not_require_tm_parts() {
     for f in ["fnencode", "fndecode", "fnassemble", "fndisassemble"] {
         assert!(t.contains(f), "编解码 + 汇编三件套应在（缺 {f}）：{t}");
     }
-    // `tm` 关掉 ⇒ 集成层的宏调用不发射（也就不需要任何编译管线注册）。
-    assert!(
-        !t.contains("impl_erased_target_machine"),
-        "不含 tm 时不应发射集成层宏调用"
-    );
+    // 没请求 tm 时不生成机器；编译器适配器始终属于宿主编译层。
+    assert!(!t.contains("structTargetMachine"), "不含 tm 时不应生成机器");
+}
+
+#[test]
+fn target_machine_generation_has_no_compiler_registration() {
+    let t = flat(&expand_file(SPEC, &opts(Parts::all())).unwrap());
+    assert!(t.contains("structTargetMachine"));
+    for forbidden in [
+        "impl_erased_target_machine",
+        "Registry",
+        "register_pipeline",
+        "ensure_registered",
+        "forge_codegen",
+    ] {
+        assert!(
+            !t.contains(forbidden),
+            "DSL 机器不得依赖编译器注册：{forbidden}"
+        );
+    }
 }
 
 #[test]

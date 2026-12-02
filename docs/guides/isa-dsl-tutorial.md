@@ -39,16 +39,16 @@ signed = true
 
 [form.RR]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[11:8]:rd",
-  "u3[7:5]:rs1",
+  "opcode[15:12]",
+  "rd:u3[11:8]",
+  "rs1[7:5]",
 ]
 
 [form.RI]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[11:8]:rd",
-  "u5[4:0]:imm",
+  "opcode[15:12]",
+  "rd:u3[11:8]",
+  "imm[4:0]",
 ]
 
 [inst.ADD]
@@ -100,7 +100,7 @@ forge-isa-dsl = { path = "../../frontend/forge-isa-dsl" }
 ```rust
 // build.rs
 fn main() {
-    forge_isa_dsl::pregenerate_host().expect("ISA 预生成失败");
+    forge_isa_dsl::pregenerate_host(&["src/lib.rs"]).expect("ISA 预生成失败");
 }
 ```
 
@@ -136,7 +136,7 @@ targets = ["toy16"]
 | `[meta]` | ISA 名（`ensure_registered` 用它注册）、端序、地址位宽 | `IsaInfo::name/version/address_size/endianness` |
 | `[encoding]` | `kind = "fixed"` + `bits = 16` | 每条指令的字长（字节数组 `[u8; 2]`）与编解码路径 |
 | `[reg.gpr8]` | 寄存器组名 + 名字表或 `count` | `Reg` 枚举、`PhysReg` impl、寄存器名表 |
-| `fields = ["u4[15:12]:opcode", …]`（在 form/指令上） | 就地声明位域：`类型[位区间]:名字=默认值`（散射写 `[值位段 -> 词位块,…]`） | 编解码用的位域布局 + 接口名 + 常量 |
+| `fields = ["opcode[15:12]", …]`（在 form/指令上） | 就地声明位域：`名字[:类型][位区间]`（散射写 `名字[:类型][值位段->词位块,…]`） | 编解码用的位域布局与接口名；普通无符号位宽自动推导 |
 
 注意三点：
 
@@ -175,7 +175,7 @@ asm = "add {dst:g:out}, {src:g}"              # {名字:槽[:角色]}：声明 +
 - **打印序 = 编码序**（默认）：上面就是 `dst` 在前。要反过来写就加序号 `{src:g#0} … {dst:g:out#1}`
   （一条指令里**全标或全不标**）。
 - **只声明、不打印**的操作数写成"只声明"的占位符（渲染空串），例如 `asm = "op {dst:g:out}{k:imm5}"`。
-- **操作数 → 位域的绑定（口径 A）**：`{@字段:槽}` 显式优先 → 否则**同名** → 否则按 `fields` 的
+- **操作数 → 位域的绑定**：`{名字:槽[:角色]@字段}` 显式优先 → 否则**同名** → 否则按 `fields` 的
   **声明序**取第 i 个（跳过主 opcode 字段）。所以第 0 个 `dst` → `rd`、第 1 个 `src` → `rs1`；
   `forge-isa insts/explain` 会把这些绑定的**来源**标出来。
 - **`asm` 是必填的**，助记符就是模板首段字面量；`disassemble` 由同一个模板反向渲染。
@@ -205,27 +205,30 @@ ISA toy16 （encoding = fixed 16 位；4 条指令）
 同一族指令（只差 opcode/宽度/寄存器类）写成**一张表**，而不是抄 N 遍：
 
 ```toml
-[family.ARITH]                        # 族名：诊断/explain 溯源用，也是默认 ref 名
-body = { form = "RR", effect = ["Pure"] }   # 族级共享字段
+[family.ARITH]                        # 族名只用于组织与溯源
+form = "RR"
+effect = ["Pure"]
+asm = "${inst.lower} {dst:${ty=g}:${role=out}}, {src:${ty}}"
 
 rows = [                              # 每行一条指令
-  { inst = "ADD", opcode = 1, asm = "add {dst:g:out}, {src:g}" },
-  { inst = "SUB", opcode = 2, asm = "sub {dst:g:out}, {src:g}" },
+  { inst = "ADD", opcode = 1 },
+  { inst = "SUB", opcode = 2 },
 ]
 ```
 
-- 行里的键 = 指令字段空间：可以覆盖 `form`/编码键/`roles`/`asm`，`body` 提供共享值。
-- 需要按行插值（如助记符带后缀）时用行键写模板，例如 `asm = "{inst.lower}.s {dst:g:out}, {src:g}"`。
-- 别名（同一件事多个名字）用**成员指令上的 `ref`**：多条共用同一个 `ref` = 多态分发。
+- `${参数}` 读取行值；`${参数=默认值}` 只声明一次默认值，其他位置可直接复用。
+- 行内可覆盖公共指令属性，表递归合并、数组整体替换；`asm` 始终共享，差异由宏参数提供。
+- 助记符不同于实例名时，用 `${mn}` 并在行内提供 `mn`；不同形状可用完整操作数片段参数。
+- 多态引用用显式的 `group`；族名不会自动注入分组。
 - 用 `cargo run -p forge-isa -- explain toy16.toml ADD` 可以确认某条指令来自哪个模板的哪一行。
 
 ### 顺手给指令写注释（`doc`，可选）
 
 `doc` 会进生成物的 `#[doc]`（rustdoc 可见）与 `isa insts`/`explain` 的 `doc` 列。写在
-`[inst.<名>]`、`[form.<名>]`，或（最省事的）写在族模板的 `body` 里让整族共享：
+`[inst.<名>]`、`[form.<名>]`，或直接写在 `[family.<名>]` 中让整族共享：
 
 ```toml
-[templates.body]
+# 写在上面的 [family.ARITH] 节中
 doc = "{name}：把 {src.width} 位的 {src.slot} 相加写回 {dst.slot}（族 {family}）"
 ```
 
@@ -295,7 +298,7 @@ classify = [
 ret_classify = [
   { when = { kind = "scalar", size_le = 2 }, do = { direct = { pool = "ret_int" } } },
 ]
-callee_saved = { mechanism = "push", pools = ["cs_gpr"] }
+callee_saved = { pools = ["cs_gpr"] }
 "#)?;
 
 // ② 绑定：(ISA, 约定) → 这台机器的具体寄存器名（池名与规则里的一致）。

@@ -1,4 +1,4 @@
-﻿#[cfg(test)]
+#[cfg(test)]
 #[allow(clippy::module_inception)]
 mod tests {
     use crate::arch::x86::*;
@@ -17,7 +17,7 @@ mod tests {
         builder.ret(&[sum]);
         let func = builder.finish().expect("build");
         let compiler = CompileSession::new(TargetMachine::new());
-        let compiled = compiler.compile(&func).expect("compile add");
+        let compiled = compiler.compile(&func).expect("compile add").function;
         eprintln!("ISA-DSL e2e add ({} bytes):", compiled.code.len());
         for (i, &byte) in compiled.code.iter().enumerate() {
             eprint!("{byte:02x} ");
@@ -47,7 +47,7 @@ mod tests {
         }
         let compiler = CompileSession::new(TargetMachine::new());
         let func = m.get_function(forge_ir::FuncRef::new(0));
-        let cf = compiler.compile(func).expect("compile const42");
+        let cf = compiler.compile(func).expect("compile const42").function;
         eprintln!("const42 code ({} bytes):", cf.code.len());
         for (i, &byte) in cf.code.iter().enumerate() {
             eprint!("{byte:02x} ");
@@ -75,8 +75,15 @@ mod tests {
         }
         let mut jit = crate::jit::JitLoader::new(TargetMachine::new());
         jit.compile_module(&m).expect("module compile");
-        let f: extern "C" fn() -> i64 = jit.get("const42").expect("const42");
-        assert_eq!(f(), 42, "ISA-DSL JIT 执行 const42 应返回 42");
+        let f = jit
+            .bind::<extern "C" fn() -> i64>("const42")
+            .expect("const42");
+        // SAFETY: callee 只返回整数常量，没有外部内存访问。
+        assert_eq!(
+            unsafe { f.call() },
+            42,
+            "ISA-DSL JIT 执行 const42 应返回 42"
+        );
     }
 
     /// 端到端 + JIT 执行：fn add(a: i64, b: i64) -> i64 { a + b }。
@@ -99,8 +106,15 @@ mod tests {
         }
         let mut jit = crate::jit::JitLoader::new(TargetMachine::new());
         jit.compile_module(&m).expect("module compile");
-        let f: extern "C" fn(i64, i64) -> i64 = jit.get("add").expect("add");
-        assert_eq!(f(2, 3), 5, "ISA-DSL JIT add(2,3) 应返回 5");
-        assert_eq!(f(-7, 100), 93, "ISA-DSL JIT add(-7,100) 应返回 93");
+        let f = jit
+            .bind::<extern "C" fn(i64, i64) -> i64>("add")
+            .expect("add");
+        // SAFETY: 上面的 IR 仅做整数加法，输入与返回均为无额外有效值约束的 i64。
+        assert_eq!(unsafe { f.call(2, 3) }, 5, "ISA-DSL JIT add(2,3) 应返回 5");
+        assert_eq!(
+            unsafe { f.call(-7, 100) },
+            93,
+            "ISA-DSL JIT add(-7,100) 应返回 93"
+        );
     }
 }

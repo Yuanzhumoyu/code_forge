@@ -14,6 +14,82 @@
 use forge_codegen::x86::{Inst, Reg, assemble, decode, disassemble, encode};
 use forge_ir::{PhysReg, RegClass};
 
+#[test]
+fn read_modify_write_instructions_keep_the_destination_input() {
+    use forge_codegen::{MachineInst, machine::inst::OperandRole};
+    let dst = Reg::from_index(0, RegClass::GPR(64));
+    let conditions = [
+        Inst::SetccRm8 {
+            dst,
+            cc: forge_ir::IntCC::Eq,
+        },
+        Inst::SetccF {
+            dst,
+            cc: forge_ir::FloatCC::Oeq,
+        },
+        Inst::SetccFlag {
+            dst,
+            cc: forge_codegen::x86::FlagCC::O,
+        },
+    ];
+    let arithmetic = [
+        "imul RAX, RCX",
+        "imul RAX, [RBX]",
+        "add RAX, [RBX]",
+        "or RAX, [RBX]",
+        "adc RAX, [RBX]",
+        "sbb RAX, [RBX]",
+        "and RAX, [RBX]",
+        "sub RAX, [RBX]",
+        "xor RAX, [RBX]",
+        "add AL, [RBX]",
+        "or AL, [RBX]",
+        "adc AL, [RBX]",
+        "sbb AL, [RBX]",
+        "and AL, [RBX]",
+        "sub AL, [RBX]",
+        "xor AL, [RBX]",
+        "addss XMM0, XMM1",
+        "subss XMM0, XMM1",
+        "mulss XMM0, XMM1",
+        "divss XMM0, XMM1",
+        "minss XMM0, XMM1",
+        "maxss XMM0, XMM1",
+        "addsd XMM0, XMM1",
+        "subsd XMM0, XMM1",
+        "mulsd XMM0, XMM1",
+        "divsd XMM0, XMM1",
+        "minsd XMM0, XMM1",
+        "maxsd XMM0, XMM1",
+        "addps XMM0, XMM1",
+        "subps XMM0, XMM1",
+        "mulps XMM0, XMM1",
+        "divps XMM0, XMM1",
+        "xorps XMM0, XMM1",
+        "andps XMM0, XMM1",
+        "orps XMM0, XMM1",
+        "addpd XMM0, XMM1",
+        "subpd XMM0, XMM1",
+        "mulpd XMM0, XMM1",
+        "divpd XMM0, XMM1",
+        "paddd XMM0, XMM1",
+        "psubd XMM0, XMM1",
+        "paddq XMM0, XMM1",
+        "psubq XMM0, XMM1",
+    ]
+    .into_iter()
+    .map(|text| assemble(text).unwrap_or_else(|e| panic!("{text}: {e}")));
+    for inst in conditions.into_iter().chain(arithmetic) {
+        let ops = inst.operands();
+        let dst = ops.iter().find(|o| o.role == OperandRole::Def).unwrap();
+        assert!(
+            ops.iter()
+                .any(|o| o.field == dst.field && o.role == OperandRole::Use),
+            "{inst:?}: {ops:?}"
+        );
+    }
+}
+
 // ─────────────────── 规范字节：GPR @modrm/@modrm_imm32/内存 ───────────────────
 
 #[test]
@@ -196,26 +272,28 @@ fn class_table_is_declared_isa_data() {
         !classes.contains(&RegClass::FPR(32)),
         "未声明的 FPR(4) 不得出现：{classes:?}"
     );
-    // 每个类都必须有非空可分配池（否则 regalloc 会在该类的值上死循环/报错）。
+    // 编码视图不等于分配池；谱显式关闭的 FPR256 与掩码组仍应出现在类目录，
+    // 但不可交给分配器。值向量视图由 FPR128 组声明，另按各自池分配。
     for c in forge_codegen::TargetMachine::reg_info(&tm).register_classes() {
-        assert!(
-            !c.allocatable.is_empty(),
-            "类 {}（{:?}）可分配池为空",
+        assert_eq!(
+            c.allocatable.is_empty(),
+            matches!(c.reg_class, RegClass::FPR(256) | RegClass::KReg(64)),
+            "类 {}（{:?}）的分配权限与谱声明不符",
             c.name,
             c.reg_class
         );
     }
-    // VEC(64)（V512）池必须来自浮点文件（x86 的 ZMM 与 XMM 同编号空间）。
+    // VEC(512) 池来自声明的浮点存储视图。
     let v512 = forge_codegen::TargetMachine::reg_info(&tm)
         .register_classes()
         .into_iter()
         .find(|c| c.reg_class == RegClass::VEC(512))
-        .expect("VEC(64)");
-    assert_eq!(v512.width, 64, "VEC(64).width 必须是 64（spill 槽按值宽）");
+        .expect("VEC(512)");
+    assert_eq!(v512.width, 64, "VEC(512) 的值宽为 64 字节");
     assert!(v512.allocatable.contains(&15), "池应含 XMM15：{v512:?}");
 }
 
-/// `[machine] reg_move` 生成的 `make_reg_move`（块参数拷贝的基础设施）。
+/// data_width 搬移表生成的 make_reg_move（块参数拷贝的基础设施）。
 ///
 /// 为什么需要它：块参数过去靠"复用跳转实参的寄存器"省拷贝，**同一实参喂多个
 /// 参数**时会静默错值（v27 M6 实测）。正解是发显式拷贝，而拷贝需要"造一条搬移
@@ -225,15 +303,35 @@ fn make_reg_move_builds_a_real_move() {
     use forge_ir::RegClass;
     // `make_reg_move` 是 `MachineInst` 的关联函数 ⇒ trait 必须在作用域里。
     use forge_isa_runtime::machine::inst::MachineInst as _;
-    let mv = Inst::make_reg_move(0, 1, RegClass::GPR(64)).expect("x86 声明了 reg_move");
-    // 是搬移、且方向正确（dst=字段0 的值，src=字段1）。
+    let mv = Inst::make_reg_move(
+        forge_isa_runtime::machine::inst::MoveOperand::Physical(forge_ir::PReg::new(
+            0,
+            RegClass::GPR(64),
+        )),
+        forge_isa_runtime::machine::inst::MoveOperand::Physical(forge_ir::PReg::new(
+            1,
+            RegClass::GPR(64),
+        )),
+        64,
+        &Default::default(),
+    )
+    .expect("x86 有整数搬移");
+    // 候选由 data_width 表选出，不固定为某个变体或字段顺序。
+    // is_move 是额外的合并优化提示；InOut 目的候选可能保守返回 None。
+    use forge_isa_runtime::machine::inst::OperandRole;
+    let ops = mv.operands();
+    let dest = ops.iter().find(|o| o.role == OperandRole::Def).unwrap();
+    let source = ops
+        .iter()
+        .find(|o| o.role == OperandRole::Use && o.field != dest.field)
+        .unwrap();
     assert_eq!(
-        mv.is_move(),
-        Some((0, 1)),
-        "必须被识别为 Move 且 dst/src 就位"
+        (
+            mv.reg_field(dest.field as usize),
+            mv.reg_field(source.field as usize)
+        ),
+        (0, 1)
     );
-    // 宽度跟着 class 走：64 位视图 → dst/src 都是 64 位寄存器名。
-    let d = mv.reg_field(0);
-    let s = mv.reg_field(1);
-    assert_eq!((d, s), (0, 1), "字段回读与构造参数一致");
+    let bytes = encode(&mv).unwrap();
+    assert!(!bytes.is_empty());
 }

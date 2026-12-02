@@ -1,0 +1,22 @@
+# 地址仅 16 位，寄存器可超过 255 字节；目录不能另存截断后的字节容量。
+include = ["demo16.toml"]
+
+[reg.vec4096]
+names = ["W0", "W1"]
+base_index = 40
+
+[reg.kreg65535]
+names = ["M0", "M1"]
+base_index = 50
+
+[operand.wide]
+kind = "reg"
+class = "vec4096"
+registers = { W0 = 0, W1 = 1 }
+bits = 4096
+
+[inst.WIDE_MOVE]
+data_width = 4096
+form = "RR"
+opcode = 0x60
+asm = "wide {dst:wide:out}, {src:wide}"

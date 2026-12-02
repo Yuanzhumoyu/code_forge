@@ -6,7 +6,7 @@
 //! - **有序段 = 发射序**（内联表数组；比"名字列表 + 命名子表"少一处重复，
 //!   且 `[form.<名>]` 的子表路径在 TOML 里有二义性——见执行清单的偏离记录）；
 //! - 段 kind 是**闭集**（[`SegKind`]）：写错由 serde 报 unknown variant 并列出闭集；
-//! - 每段用 W2 的**同一套字段语法**声明自己的字节布局（`"u1[7]:w"`），
+//! - 每段用 W2 的**同一套字段语法**声明自己的字节布局（`"w[7]"`），
 //!   段的位域并进 `form.fields`，因此"位域表 / `opcode_field` / `operand_fields`"
 //!   仍由 [`crate::dsl::field_decl`] 一处展开。
 //!
@@ -21,15 +21,22 @@ use super::model::{EncKeys, Form, IsaModel, PrefixKey, RexW, SegKind, SegmentByt
 
 /// 把 `kind = "stream"`（写了 `segments`）的 form 降级回语义键 + `fields`；
 /// 并把**指令级结构段**（选项 B）也降级。
-/// v21 W5：`[family.<名>]` → 一条 [`Template`]（族名兼作各行的 `group`）。
+/// `[family.<名>]` 降级为内部模板，族名不自动成为各行的 `group`。
 ///
-/// **代码生成一行不改**：`family` 只是 `[family.<名>]` 的"名字来自表键 + 名字即多态引用名"
-/// 写法，降级后与模板完全同构。
+/// 作者面的共享属性降为内部模板；族名只用于溯源，不注入多态引用。
 pub(crate) fn lower_families(m: &mut IsaModel, source: &str) -> Result<(), String> {
     let Some(fams) = m.families.clone() else {
         return Ok(());
     };
     m.families = None;
+    #[derive(serde::Deserialize)]
+    struct Positions {
+        #[serde(default)]
+        family: std::collections::BTreeMap<String, toml::Spanned<toml::Value>>,
+    }
+    // 使用解析器的真实跨度，带引号的表头与注释中的伪表头也不会改变展开顺序。
+    let positions: Positions =
+        toml::from_str(source).map_err(|e| format!("[family]：无法读取族声明位置：{e}"))?;
     // ⚠️ **必须按源码里的声明序展开**（2026-10-08 二分定位到的根因）：`families` 是
     // `BTreeMap` ⇒ 按名字**字母序**迭代；而模板/指令的**声明序**决定别名首匹配与 lowering
     // 解析结果 ⇒ 顺序一变，生成物就可能选到别的指令（实测 `PS_BIN_V` 一族即可让 JIT 矩阵
@@ -37,8 +44,10 @@ pub(crate) fn lower_families(m: &mut IsaModel, source: &str) -> Result<(), Strin
     let mut ordered: Vec<(usize, String, super::model::FamilyDecl)> = fams
         .into_iter()
         .map(|(name, decl)| {
-            let at = source
-                .find(&format!("[family.{name}]"))
+            let at = positions
+                .family
+                .get(&name)
+                .map(|v| v.span().start)
                 .unwrap_or(usize::MAX);
             (at, name, decl)
         })
@@ -50,43 +59,12 @@ pub(crate) fn lower_families(m: &mut IsaModel, source: &str) -> Result<(), Strin
         // （三谱实测量：**0 处**引用模板/族名，纯属无用户的语义变更），JIT 矩阵会因此崩
         // （`STATUS_ILLEGAL_INSTRUCTION`）。族名要生效，由**行里显式写 `group`** 或后续
         // 合并族时按需引用——不在这里铺开。
-        // **`vary` 生成行**（v21 W5，与 `[[lower.<op>]].vary` 共用 `Lowering::zip_vary`）：
-        // `name` 列表给每行的 `inst`，其余键成为该行的字段；与显式 `rows` 互斥。
-        let rows = if let Some(v) = &decl.vary {
-            if !decl.rows.is_empty() {
-                return Err(format!(
-                    "[[family.{name}]]: `vary` 与 `rows` 不能同时给（`vary` 自己生成行）"
-                ));
-            }
-            let zipped = super::model::Lowering::zip_vary(&format!("[[family.{name}]].vary"), v)?;
-            let mut rs = Vec::with_capacity(zipped.len());
-            for row in zipped {
-                let mut fields = toml::Table::new();
-                let mut inst: Option<String> = None;
-                for (k, val) in row {
-                    if k == "name" {
-                        inst = Some(val.as_text());
-                    } else if let Some(i) = val.as_int() {
-                        fields.insert(k, toml::Value::Integer(i));
-                    } else {
-                        fields.insert(k, toml::Value::String(val.as_text()));
-                    }
-                }
-                let Some(inst) = inst else {
-                    return Err(format!(
-                        "[[family.{name}]].vary: 缺少 `name` 列表（它就是每行的指令名）"
-                    ));
-                };
-                rs.push(super::model::TemplateRow { inst, fields });
-            }
-            rs
-        } else {
-            decl.rows.clone()
-        };
+        let mut shared = decl.shared;
+        shared.insert("asm".into(), decl.asm);
         m.templates.push(super::model::Template {
             name: Some(name),
-            body: decl.body,
-            rows,
+            body: Some(shared),
+            rows: decl.rows,
 
             from_family: true,
         });
@@ -254,18 +232,7 @@ pub fn match_prefix_bytes(m: &IsaModel) -> std::collections::BTreeSet<u8> {
 }
 /// 效果名 → [`PrefixEffect`]（[`PrefixEffect::NAMES`] 是闭集，这里是它的解析）。
 fn effect_from_name(n: &str) -> Option<super::model::PrefixEffect> {
-    use super::model::PrefixEffect as E;
-    Some(match n {
-        "opsize16" => E::Opsize16,
-        "lock" => E::Lock,
-        "repe" => E::Repe,
-        "repne" => E::Repne,
-        "addr16" => E::AddrSize(16),
-        "addr32" => E::AddrSize(32),
-        "rex" => E::Rex,
-        "rex2" => E::Rex2,
-        _ => return None,
-    })
+    super::model::PrefixEffect::try_from(n).ok()
 }
 
 /// **生效的前缀扫描表**：谱声明了就用它，**否则为空**（v21 W4.4 起没有内置兜底——
@@ -361,14 +328,17 @@ fn prefix_key(where_: &str, seg: &SegmentDecl) -> Result<PrefixKey, String> {
     };
     let mut parts = Vec::new();
     for (byte, effect) in effects {
-        if !super::model::PrefixEffect::NAMES.contains(&effect.as_str()) {
+        if effect_from_name(&effect).is_none() {
             return Err(format!(
                 "{where_}.prefix: 未知的前缀效果名 `{effect}`（可用：{}）",
                 super::model::PrefixEffect::NAMES.join(" / ")
             ));
         }
         parse_byte(&byte).map_err(|e| format!("{where_}.prefix: {e}"))?;
-        if effect == "opsize16" {
+        if matches!(
+            effect_from_name(&effect),
+            Some(super::model::PrefixEffect::Opsize(_))
+        ) {
             parts.push("opsize".to_string());
         } else {
             parts.push(byte);
@@ -483,7 +453,7 @@ fn lower_one(form: &mut Form, fixed: bool) -> Result<(), String> {
             SegKind::Prefix => {
                 // 三种前缀段：
                 // ① `bytes = { "0x66" = "opsize16" }`——**字节是常量 + 效果名**（哪个字节代表什么效果）；
-                // ② `fields = ["u8[7:0]:prefix"]`——**字节由字段给**（SSE 的 66/F2/F3/0 逐指令不同，
+                // ② `fields = ["prefix[7:0]"]`——**字节由字段给**（SSE 的 66/F2/F3/0 逐指令不同，
                 //    值写在指令的 `match = { prefix = 0xF2 }` 里）；
                 // ③ `bytes = ["0xF2", "0xF0"]`——**有序字节列表**（发射序 = 写序；效果名沿用
                 //    全局前缀表，W4.4 才收敛到 form）。XACQUIRE+XACQUIRE 这类多前缀指令必须用它：
@@ -529,14 +499,14 @@ fn lower_one(form: &mut Form, fixed: bool) -> Result<(), String> {
                     // 不留给下游按字符串比对（三处硬编码名字集一旦不同步就是静默漏派发）。
                     //
                     // 降级到经典 `prefix` 键时口径不同：经典键只在 `"opsize"` 处表达语义
-                    //（`PrefixEffect::Opsize16` ⇔ 经典写法的 `"opsize"`），其余前缀按**字节**写。
+                    //（`PrefixEffect::Opsize(_)` ⇔ 经典写法的 `"opsize"`），其余前缀按**字节**写。
                     //
                     // 已知限制（记入执行清单）：经典校验要求 `"opsize"` **单独出现**，所以
                     // "同时有 opsize 与其它前缀"的 form 现在还降不过去；W4 的"前缀表按 form
                     // 显式化"（段成为唯一事实源）会取代该限制。
                     let mut parts = Vec::new();
                     for (byte, effect) in effects {
-                        if !super::model::PrefixEffect::NAMES.contains(&effect.as_str()) {
+                        if effect_from_name(&effect).is_none() {
                             return Err(format!(
                                 "[form.{fname}].prefix: 未知的前缀效果名 `{effect}`\
                              （可用：{}）",
@@ -544,7 +514,10 @@ fn lower_one(form: &mut Form, fixed: bool) -> Result<(), String> {
                             ));
                         }
                         parse_byte(&byte).map_err(|e| format!("[form.{fname}].prefix: {e}"))?;
-                        if effect == "opsize16" {
+                        if matches!(
+                            effect_from_name(&effect),
+                            Some(super::model::PrefixEffect::Opsize(_))
+                        ) {
                             parts.push("opsize".to_string());
                         } else {
                             parts.push(byte);
@@ -581,7 +554,7 @@ fn lower_one(form: &mut Form, fixed: bool) -> Result<(), String> {
             SegKind::Rex => {
                 keys.rex = Some("auto".to_string());
                 // REX 的高 4 位恒为 0x40——由段 kind **蕴含**，谱里不必再写一遍
-                //（设计文档的例子写了 `u4[3:0]=0x4`；无名常量槽不在 W2 支持面内，而
+                //（设计文档的例子写了 `_[3:0]=0x4`；无名常量槽不在 W2 支持面内，而
                 // "这堆字节是 REX"本来就是结构承载的事实 ⇒ 不再写第二遍）。
                 //
                 // W 位来源：段里 `w` 字段**带显式默认值** ⇒ 固定（`=0` 不置位 / `=1` 恒置位）；
@@ -749,16 +722,16 @@ kind = "reg"
 class = "gpr64"
 [form.S]
 segments = [
-  { kind = "prefix", bytes = { "0xF0" = "lock" } },
+  { kind = "prefix", bytes = { "0xF0" = "marker" } },
   { kind = "escape", bytes = ["0x0F"] },
-  { kind = "rex", fields = ["u1[7]:w", "u1[6]:r", "u1[5]:x", "u1[4]:b"] },
-  { kind = "opcode", fields = ["u8[7:0]:opcode"] },
-  { kind = "modrm", fields = ["u2[7:6]:mod", "u3[5:3]:reg", "u3[2:0]:rm"] },
+  { kind = "rex", fields = ["w[7]", "r[6]", "x[5]", "b[4]"] },
+  { kind = "opcode", fields = ["opcode[7:0]"] },
+  { kind = "modrm", fields = ["mod[7:6]", "reg[5:3]", "rm[2:0]"] },
 ]
 [inst.N]
 form = "S"
 match = { opcode = 0x8B }
-asm = "n {@reg:g:out}{dst:g:out}, {@rm:g}{src:g}"
+asm = "n {dst:g:out@reg}, {src:g@rm}"
 "#;
 
     const CLASSIC: &str = r#"
@@ -786,6 +759,30 @@ asm = "n {dst:g:out}, {src:g}"
     fn form_of(src: &str) -> Form {
         let m = crate::dsl::parse_and_validate(src).expect("谱合法");
         m.forms.into_iter().find(|f| f.name == "S").expect("form S")
+    }
+
+    /// 内存槽已经携带形态信息，绑定中无需再次写方括号。
+    #[test]
+    fn memory_slot_infers_address_binding() {
+        let source = STREAM
+            .replace("[form.S]", "[operand.mem]\nkind = \"mem\"\n[form.S]")
+            .replace("{src:g@rm}", "{src:mem@rm}");
+        let mut model = crate::dsl::parse(&source).expect("语法合法");
+        crate::dsl::inline_ops::extract_inline_ops(&mut model).expect("抽取声明");
+        let binding = model.instructions[0].bind.as_ref().unwrap();
+        assert_eq!(binding.get("rm").map(String::as_str), Some("[src]"));
+    }
+
+    /// 变长编码的字段绑定不能被后一个操作数静默覆盖。
+    #[test]
+    fn competing_stream_bindings_are_rejected() {
+        let source = STREAM.replace("{src:g@rm}", "{src:g@reg}");
+        let mut model = crate::dsl::parse(&source).expect("语法合法");
+        assert!(
+            crate::dsl::inline_ops::extract_inline_ops(&mut model)
+                .unwrap_err()
+                .contains("不能绑定多个操作数")
+        );
     }
 
     #[test]
@@ -886,9 +883,12 @@ group = "addw"
 word_size = 32
 opcode = 0x11
 asm = "addw {dst:g:out}, {src:g}, {src2:g}"
+[inst.ADDI]
+opcode = 0x12
+asm = "addi {dst:g:out}, {src:g}, {src2:g}"
 [[lower.Copy]]
 dispatch = "rs1_width"
-insts = ["ADD {out}, {0}, {1}"]
+insts = ["ADD {g}, {0}, {1}", "ADD {out}, {g}, {1}", "ADDI {out}, {out}, {1}"]
 "#;
         let m = crate::dsl::parse_and_validate(src).expect("谱合法");
         let rules: Vec<_> = m
@@ -906,11 +906,15 @@ insts = ["ADD {out}, {0}, {1}"]
         for r in &rules {
             let w = format!("{:?}", r.when);
             assert!(w.contains("rs1_width"), "应带 rs1_width 分派：{w}");
+            assert_eq!(
+                r.insts[0].split_whitespace().next(),
+                r.insts[1].split_whitespace().next(),
+                "同一规则的后续重载指令必须使用相同宽度"
+            );
+            assert!(r.insts[2].starts_with("ADDI "), "不能按前缀替换非重载指令");
         }
     }
 
-    /// **v21 W5**：`[family.<名>]` 与等价 `[family.<名>]` 展开后**指令集逐条相同**，
-    /// 且族名自动成为各行的 `group`（"族名即多态引用名"）。
     /// **v21 W4.4 守卫**：段里声明的**前缀字节**必须被生效扫描表覆盖，字典形态写了效果名时
     /// 效果必须一致（删 `default_prefix_scan()`、解码条件按 form 前缀段生成之前的安全网）。
     #[test]
@@ -921,7 +925,10 @@ insts = ["ADD {out}, {0}, {1}"]
             ("arm64", "arm64.toml"),
             ("riscv64", "riscv64.toml"),
         ] {
-            let text = std::fs::read_to_string(format!("{root}/{file}")).expect("读发行谱");
+            let text =
+                crate::loader::LoadedSpec::load(std::path::Path::new(&format!("{root}/{file}")))
+                    .expect("读发行谱")
+                    .text;
             let m = crate::dsl::parse_and_validate(&text)
                 .unwrap_or_else(|e| panic!("{name} 谱应合法：{e}"));
             let table = effective_prefix_scan(&m);
@@ -972,7 +979,7 @@ segments = [
 ]
 opcode = 0x10
 match = { reg = 2 }
-asm = "n {@rm:g:out}{dst:g:out}, {src:g}"
+asm = "n {dst:g:out@rm}, {src:g}"
 "#;
         let classic = r#"
 [meta]
@@ -1027,17 +1034,17 @@ asm = "n {dst:g:out}"
 
     #[test]
     fn unknown_prefix_effect_is_rejected_with_the_closed_set() {
-        let bad = STREAM.replace("\"0xF0\" = \"lock\"", "\"0xF0\" = \"locked\"");
+        let bad = STREAM.replace("\"0xF0\" = \"marker\"", "\"0xF0\" = \"locked\"");
         let err = format!("{:?}", crate::dsl::parse_and_validate(&bad).unwrap_err());
         assert!(err.contains("locked"), "err: {err}");
-        assert!(err.contains("opsize16"), "闭集应列在消息里：{err}");
+        assert!(err.contains("opsize<bits>"), "效果语法应列在消息里：{err}");
     }
 
     /// `opsize16`（闭集名）降级到经典键的 `"opsize"`（经典口径），单独出现时合法。
     #[test]
     fn opsize16_effect_lowers_to_classic_opsize() {
         let stream = STREAM.replace(
-            "{ kind = \"prefix\", bytes = { \"0xF0\" = \"lock\" } },",
+            "{ kind = \"prefix\", bytes = { \"0xF0\" = \"marker\" } },",
             "{ kind = \"prefix\", bytes = { \"0x66\" = \"opsize16\" } },",
         );
         let classic = CLASSIC.replace("prefix = \"0xF0\"", "prefix = \"opsize\"");
@@ -1049,8 +1056,8 @@ asm = "n {dst:g:out}"
     #[test]
     fn vex_segment_without_any_source_key_is_rejected() {
         let bad = STREAM.replace(
-            "{ kind = \"opcode\", fields = [\"u8[7:0]:opcode\"] }",
-            "{ kind = \"opcode\", fields = [\"u8[7:0]:opcode\"] }, { kind = \"vex\" }",
+            "{ kind = \"opcode\", fields = [\"opcode[7:0]\"] }",
+            "{ kind = \"opcode\", fields = [\"opcode[7:0]\"] }, { kind = \"vex\" }",
         );
         let err = format!("{:?}", crate::dsl::parse_and_validate(&bad).unwrap_err());
         assert!(err.contains("vex"), "err: {err}");
@@ -1060,7 +1067,7 @@ asm = "n {dst:g:out}"
     #[test]
     fn opcode_reg_segment_needs_value() {
         let bad = STREAM.replace(
-            "{ kind = \"opcode\", fields = [\"u8[7:0]:opcode\"] }",
+            "{ kind = \"opcode\", fields = [\"opcode[7:0]\"] }",
             "{ kind = \"opcode_reg\" }",
         );
         let err = format!("{:?}", crate::dsl::parse_and_validate(&bad).unwrap_err());
@@ -1090,15 +1097,15 @@ class = "fpr128"
 [form.V]
 segments = [
   { kind = "vex", map = "field", pp = "0x0F", w = "0", l = "0" },
-  { kind = "opcode", fields = ["u8[7:0]:opcode"] },
-  { kind = "modrm", fields = ["u2[7:6]:mod", "u3[5:3]:reg", "u3[2:0]:rm"] },
-  { kind = "sib", fields = ["u2[7:6]:scale", "u3[5:3]:index", "u3[2:0]:base"] },
-  { kind = "disp", fields = ["u8[7:0]:disp8"] },
+  { kind = "opcode", fields = ["opcode[7:0]"] },
+  { kind = "modrm", fields = ["mod[7:6]", "reg[5:3]", "rm[2:0]"] },
+  { kind = "sib", fields = ["scale[7:6]", "index[5:3]", "base[2:0]"] },
+  { kind = "disp", fields = ["disp8[7:0]"] },
 ]
 [inst.N]
 form = "V"
 match = { opcode = 0x58 }
-asm = "n {@reg:f:out}{dst:f:out}, {@rm:f}{src:f}"
+asm = "n {dst:f:out@reg}, {src:f@rm}"
 "#;
         let m = crate::dsl::parse_and_validate(src).expect("谱合法");
         let f = m.forms.iter().find(|f| f.name == "V").unwrap();
@@ -1124,8 +1131,8 @@ asm = "n {@reg:f:out}{dst:f:out}, {@rm:f}{src:f}"
     #[test]
     fn duplicate_segment_kind_is_rejected() {
         let bad = STREAM.replace(
-            "{ kind = \"modrm\", fields = [\"u2[7:6]:mod\", \"u3[5:3]:reg\", \"u3[2:0]:rm\"] }",
-            "{ kind = \"modrm\", fields = [\"u3[2:0]:rm\"] }, { kind = \"modrm\" }",
+            "{ kind = \"modrm\", fields = [\"mod[7:6]\", \"reg[5:3]\", \"rm[2:0]\"] }",
+            "{ kind = \"modrm\", fields = [\"rm[2:0]\"] }, { kind = \"modrm\" }",
         );
         let err = format!("{:?}", crate::dsl::parse_and_validate(&bad).unwrap_err());
         assert!(err.contains("modrm"), "err: {err}");

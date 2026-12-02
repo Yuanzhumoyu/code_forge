@@ -66,6 +66,7 @@ kind = "prefix_scan"
 max_len = 15
 
 [reg.gpr64]
+storage = { file = "integer", write = [0, 64] }
 names = [
   "RAX",
   "RCX",
@@ -108,7 +109,35 @@ alloc_count = 16
 # 别名**解析认、渲染不认**（反汇编仍出 `RAX`），不污染输出。
 aliases = { ax = 0, cx = 1, dx = 2, bx = 3, sp = 4, bp = 5, si = 6, di = 7 }
 
+# Rust 汇编约束的载体与文本视图分开；字节约束只接受低八位，但通过整数值池搬运。
+[machine.asm.reg]
+carrier = "gpr64"
+spelling = "gpr64"
+# rustc 的 x86-64 约束不分配 RBX：stdarch 的 CPUID 序列以此保存原 RBX。
+# 声明源语言可选子集，不能将这一限制施加到普通机器寄存器或其他架构。
+registers = ["RAX", "RCX", "RDX", "RSI", "RDI", "R8", "R9", "R12", "R13", "R14", "R15"]
+modifiers = { l = "gpr8", x = "gpr16", e = "gpr32", r = "gpr64" }
+
+[machine.asm.reg_byte]
+carrier = "gpr64"
+spelling = "gpr8"
+max_bits = 8
+registers = ["RAX", "RCX", "RDX", "RSI", "RDI", "R8", "R9", "R12", "R13", "R14", "R15"]
+
+[machine.asm.reg_abcd]
+carrier = "gpr64"
+spelling = "gpr64"
+registers = ["RAX", "RCX", "RDX"]
+modifiers = { l = "gpr8", x = "gpr16", e = "gpr32", r = "gpr64" }
+
+[machine.asm.xmm_reg]
+carrier = "vec128"
+spelling = "fpr128"
+modifiers = { x = "fpr128" }
+
 [reg.gpr32]
+alloc_count = 16
+storage = { file = "integer", write = [0, 64] }
 base_index = 0
 names = [
   "EAX",
@@ -146,6 +175,8 @@ names = [
 ]
 
 [reg.gpr16]
+alloc_count = 16
+storage = { file = "integer" }
 base_index = 0
 names = [
   "AX",
@@ -183,6 +214,8 @@ names = [
 ]
 
 [reg.gpr8]
+alloc_count = 16
+storage = { file = "integer" }
 base_index = 0
 names = [
   "AL",
@@ -219,11 +252,9 @@ names = [
   "R31B",
 ]
 
-[reg.fpr64]
-base_index = 0
-names = ["MM0", "MM1", "MM2", "MM3", "MM4", "MM5", "MM6", "MM7"]
-
 [reg.fpr128]
+views = ["fpr64", "vec128", "vec256", "vec512"]
+storage = { file = "vector", write = [0, 512] }
 names = [
   "XMM0",
   "XMM1",
@@ -247,6 +278,8 @@ names = [
 # 强制 disp8=0 编码（与 v11 一致）
 
 [reg.fpr256]
+alloc_count = 0
+storage = { file = "vector", write = [0, 512] }
 names = [
   "ZMM0",
   "ZMM1",
@@ -284,6 +317,7 @@ names = [
 
 # AVX-512 掩码寄存器（opmask，k0-k7；EVEX P2 aaa 位）
 [reg.kreg64]
+alloc_count = 0
 names = ["K0", "K1", "K2", "K3", "K4", "K5", "K6", "K7"]
 [conventions.modrm]
 force_disp_base = [5, 13]
@@ -357,24 +391,29 @@ ns = { code = 9, ir = "ns" }
 p = { code = 10, ir = "p" }   # PF：奇偶（浮点比较后即"有 NaN"，但作为**标志位**读也合法）
 np = { code = 11, ir = "np" } # PF 清零
 
-# v13：变长解码前缀扫描表（缺省即此表；66/F0/F2/F3/67/REX 扫描集）
+# 前缀字节与效果由后端声明。LOCK/REP 是指令选择标记，无公共助记符枚举。
 [[conventions.prefix_scan]]
 byte = 0x66
 effects = ["opsize16"]
 [[conventions.prefix_scan]]
 byte = 0xF0
-effects = ["lock"]
+effects = ["marker"]
 [[conventions.prefix_scan]]
 byte = 0xF2
-effects = ["repne"]
+effects = ["marker"]
 [[conventions.prefix_scan]]
 byte = 0xF3
-effects = ["repe"]
+effects = ["marker"]
+
+# FS 段覆盖是目标前缀，扫描后仍由具体指令守卫消费；不能把它当 opcode 的字节。
+[[conventions.prefix_scan]]
+byte = 0x64
+effects = ["marker"]
 [[conventions.prefix_scan]]
 byte = 0x67
 effects = ["addr32"]
 [[conventions.prefix_scan]]
-range = "0x40..0x4F"
+range = "0x40..=0x4F"
 effects = ["rex"]
 # APX 的 REX2（`0xD5` + 1 字节 payload）：**吃两个字节**——payload 低 4 位是 REX
 # 的低 4 位（W/R3/X3/B3），高位是 5 位寄存器字段的第 4 位（R4/X4/B4）+ M0。M0 取代
@@ -527,12 +566,12 @@ cond_bank = "flag"
 opsize = "out"
 segments = [
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -541,12 +580,12 @@ segments = [
 opsize = "out"
 segments = [
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -554,12 +593,12 @@ segments = [
 opsize = 64
 segments = [
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -571,12 +610,12 @@ segments = [
     "0x0F",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -592,18 +631,18 @@ escape = [0x0F]
 opsize = 64
 segments = [
   { kind = "prefix", fields = [
-    "u8[7:0]:prefix",
+    "prefix[7:0]",
   ] },
   { kind = "escape", bytes = [
     "0x0F",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -611,18 +650,18 @@ segments = [
 opsize = "auto"
 segments = [
   { kind = "prefix", fields = [
-    "u8[7:0]:prefix",
+    "prefix[7:0]",
   ] },
   { kind = "escape", bytes = [
     "0x0F",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -631,15 +670,15 @@ segments = [
 opsize = "auto"
 segments = [
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
   { kind = "imm", fields = [
-    "u32[31:0]:imm32",
+    "imm32[31:0]",
   ] },
 ]
 
@@ -648,15 +687,15 @@ segments = [
 opsize = "auto"
 segments = [
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
   { kind = "imm", fields = [
-    "u8[7:0]:imm8",
+    "imm8[7:0]",
   ] },
 ]
 
@@ -664,21 +703,21 @@ segments = [
 # v21 W4：段形态（prefix 字段 + 0F escape + rex.W 字段 + opcode + modrm）
 segments = [
   { kind = "prefix", fields = [
-    "u8[7:0]:prefix",
+    "prefix[7:0]",
   ] },
   { kind = "escape", bytes = [
     "0x0F",
   ] },
   { kind = "rex", fields = [
-    "u1[7]:w",
+    "w[7]",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -686,12 +725,12 @@ segments = [
 segments = [
   { kind = "evex", map = "field", pp = "field", w = "field", l = "field", disp_scale = "field" },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -699,12 +738,12 @@ segments = [
 segments = [
   { kind = "evex", map = "field", pp = "field", w = "field", l = "field", disp_scale = "field" },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -712,12 +751,12 @@ segments = [
 segments = [
   { kind = "vex", map = "field", pp = "field", w = "field", l = "field" },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -725,12 +764,12 @@ segments = [
 segments = [
   { kind = "vex", map = "field", pp = "field", w = "field", l = "field" },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -738,12 +777,12 @@ segments = [
 segments = [
   { kind = "vex", map = "field", pp = "field", w = "field", l = "field" },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -754,12 +793,12 @@ segments = [
     "0x0F",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -768,12 +807,12 @@ segments = [
 opsize = "auto"
 segments = [
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -781,12 +820,12 @@ segments = [
 opsize = 64
 segments = [
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -794,15 +833,15 @@ segments = [
 opsize = "auto"
 segments = [
   { kind = "prefix", fields = [
-    "u8[7:0]:prefix",
+    "prefix[7:0]",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -810,18 +849,18 @@ segments = [
 opsize = 32
 segments = [
   { kind = "prefix", fields = [
-    "u8[7:0]:prefix",
+    "prefix[7:0]",
   ] },
   { kind = "escape", bytes = [
     "0x0F",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -833,12 +872,12 @@ segments = [
     "0xF0",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -850,12 +889,12 @@ segments = [
     "0xF0",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -867,12 +906,12 @@ segments = [
     "0x0F",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -881,12 +920,12 @@ segments = [
 opsize = "auto"
 segments = [
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -894,12 +933,12 @@ segments = [
 opsize = 64
 segments = [
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
 ]
 
@@ -907,25 +946,25 @@ segments = [
 # v21 W4：段形态（由无 form 指令的骨架自动归组）
 segments = [
   { kind = "prefix", fields = [
-    "u8[7:0]:prefix",
+    "prefix[7:0]",
   ] },
   { kind = "escape", bytes = [
     "0x0F",
     "0x3A",
   ] },
   { kind = "rex", fields = [
-    "u1[7]:w",
+    "w[7]",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
   { kind = "imm", fields = [
-    "u8[7:0]:imm8",
+    "imm8[7:0]",
   ] },
 ]
 
@@ -933,24 +972,24 @@ segments = [
 # v21 W4：段形态（由无 form 指令的骨架自动归组）
 segments = [
   { kind = "prefix", fields = [
-    "u8[7:0]:prefix",
+    "prefix[7:0]",
   ] },
   { kind = "escape", bytes = [
     "0x0F",
   ] },
   { kind = "rex", fields = [
-    "u1[7]:w",
+    "w[7]",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
   { kind = "imm", fields = [
-    "u8[7:0]:imm8",
+    "imm8[7:0]",
   ] },
 ]
 
@@ -961,10 +1000,10 @@ segments = [
     "0x0F",
   ] },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "imm", fields = [
-    "u32[31:0]:imm32",
+    "imm32[31:0]",
   ] },
 ]
 
@@ -973,15 +1012,15 @@ segments = [
 segments = [
   { kind = "vex", map = "field", pp = "field", w = "field", l = "field" },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
   { kind = "imm", fields = [
-    "u8[7:0]:imm8",
+    "imm8[7:0]",
   ] },
 ]
 
@@ -990,20 +1029,22 @@ segments = [
 segments = [
   { kind = "evex", map = "field", pp = "field", w = "field", l = "field" },
   { kind = "opcode", fields = [
-    "u8[7:0]:opcode",
+    "opcode[7:0]",
   ] },
   { kind = "modrm", fields = [
-    "u2[7:6]:mod",
-    "u3[5:3]:reg",
-    "u3[2:0]:rm",
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
   ] },
   { kind = "imm", fields = [
-    "u8[7:0]:imm8",
+    "imm8[7:0]",
   ] },
 ]
 
 [inst.MOV_R_RM]
 group = "mov"
+# 16/32 位搬运按实际视图编码，必须进入搬运候选；不能用 64 位写入覆盖窄分配。
+data_width = 32
 form = "RR_SEG"
 match = { opcode = 0x8B }
 # v13-：与 MOV_RM_R/MOV64_RR 合并为同一助记符 `mov`——16/32/64 位寄存器
@@ -1016,6 +1057,7 @@ effect = ["Move"]
 
 [inst.MOV_R8_RM8]
 group = "mov"
+data_width = 8
 opcode = 0x8A
 # v13：8 位 mov——gpr8b 槽（byte_reg 强制 REX：spl/bpl/sil/dil）。与 16/32/64 位
 # 共享助记符 `mov`（`mov al, bl` → 8A C3）。gprx 显式排除 gpr8（防 8B 误编码）。
@@ -1073,7 +1115,6 @@ asm = "movsxd {dst:gpr:out}, {src:gpr32}"
 # `iadd(stack_addr, iconst_i32(-4))` 实证）。目的槽 = IR 结果值 XReg，其
 # 类型恒为 upcast 结果（≥ 两操作数），故 s1 == 结果宽度 == 正确编码宽度。
 [inst.ADD_RM_R]
-roles = ["arg_bytes_add"]
 group = "add"
 form = "RR_SEG"
 match = { opcode = 0x01 }
@@ -1091,7 +1132,7 @@ asm = "sub {dst:gprx:inout#1}, {src:gprx#0}"
 [inst.IMUL_R_RM]
 form = "MRR_0F_SEG"
 match = { opcode = 0xAF }
-asm = "imul {dst:gprx:out}, {src:gprx}"
+asm = "imul {dst:gprx:inout}, {src:gprx}"
 
 # 两操作数 `imul` 的**内存源**形态（`0F AF /r`，rm = 内存）。
 # 与 `IMUL_R_RM` 同编码、同模板，只是 rm 是 MemRef——宽度由目的寄存器（`s0`）驱动，
@@ -1100,7 +1141,7 @@ asm = "imul {dst:gprx:out}, {src:gprx}"
 form = "MRR_MEM_0F_SEG"
 
 match = { opcode = 0xAF }
-asm = "imul {@reg:gprx:out}{dst:gprx:out}, {@[rm]:mem}{mem:mem}"
+asm = "imul {dst:gprx:inout@reg}, {mem:mem@rm}"
 
 [inst.XOR_RM_R]
 group = "xor"
@@ -1132,6 +1173,26 @@ match = { opcode = 0x39 }
 opsize = "max"
 asm = "cmp {src2:gprx#1}, {src:gprx#0}"
 
+# 字节比较使用独立 opcode 38 /r；39 /r 即使源值只有 8 位也会比较更宽的寄存器。
+# byte 槽同时保证 SPL/BPL/SIL/DIL 与高编号寄存器带正确 REX。
+[inst.CMP_RM8_R]
+form = "RR_SEG"
+match = { opcode = 0x38 }
+opsize = 8
+asm = "cmp {src2:gpr8b#1}, {src:gpr8b#0}"
+
+[[vectors]]
+asm = "cmp al, cl"
+bytes = [0x38, 0xC8]
+
+[[vectors]]
+asm = "cmp spl, dil"
+bytes = [0x40, 0x38, 0xFC]
+
+[[vectors]]
+asm = "cmp r8b, r9b"
+bytes = [0x45, 0x38, 0xC8]
+
 [inst.TEST_RM_R]
 roles = ["test"]
 form = "RR_SEG"
@@ -1155,16 +1216,19 @@ asm = "test {src2:gprx#1}, {src:gprx#0}"
 [family.ALU_MR]
 # v21 W4：段形态（`MRR_MEMREF_SEG` + `bind = { rm = "[mem]" }`）；SEG 形式写死 `opsize = 64`
 # ⇒ 这里显式恢复 `opsize = "auto"`（宽度由首个 Reg 操作数驱动）。
-body = { form = "MRR_MEMREF_SEG", opsize = "auto", doc = "{name}（族 {family}）：ALU 的内存形式——内存操作数参与运算（{ops}）；写内存有副作用。" }
+form = "MRR_MEMREF_SEG"
+opsize = "auto"
+doc = "{name}（族 {family}）：ALU 的内存形式——内存操作数参与运算（{ops}）；写内存有副作用。"
+asm = "${mn} {mem:mem:${role=inout}@rm#1}, {src:gprx#0}"
 rows = [
-  { inst = "ADD_MR", opcode = 0x01, asm = "add {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gprx#0}" },
-  { inst = "OR_MR", opcode = 0x09, asm = "or {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gprx#0}" },
-  { inst = "ADC_MR", opcode = 0x11, asm = "adc {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gprx#0}" },
-  { inst = "SBB_MR", opcode = 0x19, asm = "sbb {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gprx#0}" },
-  { inst = "AND_MR", opcode = 0x21, asm = "and {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gprx#0}" },
-  { inst = "SUB_MR", opcode = 0x29, asm = "sub {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gprx#0}" },
-  { inst = "XOR_MR", opcode = 0x31, asm = "xor {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gprx#0}" },
-  { inst = "CMP_MR", opcode = 0x39, asm = "cmp {@[rm]:mem}{mem:mem#1}, {src:gprx#0}",  },
+  { inst = "ADD_MR", mn = "add", opcode = 0x01 },
+  { inst = "OR_MR", mn = "or", opcode = 0x09 },
+  { inst = "ADC_MR", mn = "adc", opcode = 0x11 },
+  { inst = "SBB_MR", mn = "sbb", opcode = 0x19 },
+  { inst = "AND_MR", mn = "and", opcode = 0x21 },
+  { inst = "SUB_MR", mn = "sub", opcode = 0x29 },
+  { inst = "XOR_MR", mn = "xor", opcode = 0x31 },
+  { inst = "CMP_MR", mn = "cmp", role = "in", opcode = 0x39 },
 ]
 
 # ── 锁 + 内存序提示（Intel：`F2`/`F3` 前缀 + `LOCK`）──
@@ -1176,24 +1240,27 @@ rows = [
 [inst.ACQUIRE_LOCK_ADD_MR]
 form = "MRR_MEM_XACQ_SEG"
 match = { opcode = 0x01 }
-asm = "acquire lock add {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gprx#0}"
+asm = "acquire lock add {mem:mem:inout@rm#1}, {src:gprx#0}"
 
 [inst.RELEASE_LOCK_ADD_MR]
 form = "MRR_MEM_XREL_SEG"
 match = { opcode = 0x01 }
-asm = "release lock add {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gprx#0}"
+asm = "release lock add {mem:mem:inout@rm#1}, {src:gprx#0}"
 
 [family.ALU_R_MEM]
-body = { form = "MRR_MEMREF_SEG", opsize = "auto", doc = "ALU 的 load 形式——读内存操作数参与运算，结果写回寄存器；操作数 {ops}。" }
+form = "MRR_MEMREF_SEG"
+opsize = "auto"
+doc = "ALU 的 load 形式——读内存操作数参与运算，结果写回寄存器；操作数 {ops}。"
+asm = "${mn} {${dst=dst}:gprx:${role=inout}}, {mem:mem@rm}"
 rows = [
-  { inst = "ADD_R_MEM", opcode = 0x03, asm = "add {dst:gprx:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "OR_R_MEM", opcode = 0x0B, asm = "or {dst:gprx:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "ADC_R_MEM", opcode = 0x13, asm = "adc {dst:gprx:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "SBB_R_MEM", opcode = 0x1B, asm = "sbb {dst:gprx:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "AND_R_MEM", opcode = 0x23, asm = "and {dst:gprx:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "SUB_R_MEM", opcode = 0x2B, asm = "sub {dst:gprx:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "XOR_R_MEM", opcode = 0x33, asm = "xor {dst:gprx:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "CMP_R_MEM", opcode = 0x3B, asm = "cmp {src:gprx}, {@[rm]:mem}{mem:mem}",  },
+  { inst = "ADD_R_MEM", mn = "add", opcode = 0x03 },
+  { inst = "OR_R_MEM", mn = "or", opcode = 0x0B },
+  { inst = "ADC_R_MEM", mn = "adc", opcode = 0x13 },
+  { inst = "SBB_R_MEM", mn = "sbb", opcode = 0x1B },
+  { inst = "AND_R_MEM", mn = "and", opcode = 0x23 },
+  { inst = "SUB_R_MEM", mn = "sub", opcode = 0x2B },
+  { inst = "XOR_R_MEM", mn = "xor", opcode = 0x33 },
+  { inst = "CMP_R_MEM", mn = "cmp", dst = "src", role = "in", opcode = 0x3B },
 ]
 
 # ── 8 位 ALU 族（v20 V10）───────────────────────────────────────────────────
@@ -1207,42 +1274,49 @@ rows = [
 # `STORE_MEM_R_8` 的既有写法。
 
 [family.ALU8_MR]
-body = { form = "MRR_MEMREF_SEG", opsize = "auto",  }
+form = "MRR_MEMREF_SEG"
+opsize = "auto"
+asm = "${mn} {mem:mem:${role=inout}@rm#1}, {src:gpr8b#0}"
 rows = [
-  { inst = "ADD_MR_8", opcode = 0x00, asm = "add {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gpr8b#0}" },
-  { inst = "OR_MR_8", opcode = 0x08, asm = "or {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gpr8b#0}" },
-  { inst = "ADC_MR_8", opcode = 0x10, asm = "adc {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gpr8b#0}" },
-  { inst = "SBB_MR_8", opcode = 0x18, asm = "sbb {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gpr8b#0}" },
-  { inst = "AND_MR_8", opcode = 0x20, asm = "and {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gpr8b#0}" },
-  { inst = "SUB_MR_8", opcode = 0x28, asm = "sub {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gpr8b#0}" },
-  { inst = "XOR_MR_8", opcode = 0x30, asm = "xor {@[rm]:mem:inout}{mem:mem:inout#1}, {src:gpr8b#0}" },
-  { inst = "CMP_MR_8", opcode = 0x38, asm = "cmp {@[rm]:mem}{mem:mem#1}, {src:gpr8b#0}",  },
+  { inst = "ADD_MR_8", mn = "add", opcode = 0x00 },
+  { inst = "OR_MR_8", mn = "or", opcode = 0x08 },
+  { inst = "ADC_MR_8", mn = "adc", opcode = 0x10 },
+  { inst = "SBB_MR_8", mn = "sbb", opcode = 0x18 },
+  { inst = "AND_MR_8", mn = "and", opcode = 0x20 },
+  { inst = "SUB_MR_8", mn = "sub", opcode = 0x28 },
+  { inst = "XOR_MR_8", mn = "xor", opcode = 0x30 },
+  { inst = "CMP_MR_8", mn = "cmp", role = "in", opcode = 0x38 },
 ]
 
 [family.ALU8_R_MEM]
-body = { form = "MRR_MEMREF_SEG", opsize = "auto",  }
+form = "MRR_MEMREF_SEG"
+opsize = "auto"
+asm = "${mn} {${dst=dst}:gpr8b:${role=inout}}, {mem:mem@rm}"
 rows = [
-  { inst = "ADD_R_MEM_8", opcode = 0x02, asm = "add {dst:gpr8b:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "OR_R_MEM_8", opcode = 0x0A, asm = "or {dst:gpr8b:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "ADC_R_MEM_8", opcode = 0x12, asm = "adc {dst:gpr8b:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "SBB_R_MEM_8", opcode = 0x1A, asm = "sbb {dst:gpr8b:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "AND_R_MEM_8", opcode = 0x22, asm = "and {dst:gpr8b:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "SUB_R_MEM_8", opcode = 0x2A, asm = "sub {dst:gpr8b:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "XOR_R_MEM_8", opcode = 0x32, asm = "xor {dst:gpr8b:out}, {@[rm]:mem}{mem:mem}" },
-  { inst = "CMP_R_MEM_8", opcode = 0x3A, asm = "cmp {src:gpr8b}, {@[rm]:mem}{mem:mem}",  },
+  { inst = "ADD_R_MEM_8", mn = "add", opcode = 0x02 },
+  { inst = "OR_R_MEM_8", mn = "or", opcode = 0x0A },
+  { inst = "ADC_R_MEM_8", mn = "adc", opcode = 0x12 },
+  { inst = "SBB_R_MEM_8", mn = "sbb", opcode = 0x1A },
+  { inst = "AND_R_MEM_8", mn = "and", opcode = 0x22 },
+  { inst = "SUB_R_MEM_8", mn = "sub", opcode = 0x2A },
+  { inst = "XOR_R_MEM_8", mn = "xor", opcode = 0x32 },
+  { inst = "CMP_R_MEM_8", mn = "cmp", dst = "src", role = "in", opcode = 0x3A },
 ]
 
 [family.ALU8_RM_IMM8]
-body = { form = "MRR_EXT_IMM8_SEG", imm = 8, doc = "8 位 ALU 的立即数形式：对 {dst.slot} 做立即数运算，结果写回同一寄存器；操作数 {ops}。" }
+form = "MRR_EXT_IMM8_SEG"
+imm = 8
+doc = "8 位 ALU 的立即数形式：对 {dst.slot} 做立即数运算，结果写回同一寄存器；操作数 {ops}。"
+asm = "${mn} {dst:gpr8b:inout@rm}, {imm:imm8}"
 rows = [
-  { inst = "ADD_RM8_IMM8", opcode = 0x80, match = { reg = 0 }, asm = "add {@rm:gpr8b:inout}{dst:gpr8b:inout}, {imm:imm8}" },
-  { inst = "OR_RM8_IMM8", opcode = 0x80, match = { reg = 1 }, asm = "or {@rm:gpr8b:inout}{dst:gpr8b:inout}, {imm:imm8}" },
-  { inst = "ADC_RM8_IMM8", opcode = 0x80, match = { reg = 2 }, asm = "adc {@rm:gpr8b:inout}{dst:gpr8b:inout}, {imm:imm8}" },
-  { inst = "SBB_RM8_IMM8", opcode = 0x80, match = { reg = 3 }, asm = "sbb {@rm:gpr8b:inout}{dst:gpr8b:inout}, {imm:imm8}" },
-  { inst = "AND_RM8_IMM8", opcode = 0x80, match = { reg = 4 }, asm = "and {@rm:gpr8b:inout}{dst:gpr8b:inout}, {imm:imm8}" },
-  { inst = "SUB_RM8_IMM8", opcode = 0x80, match = { reg = 5 }, asm = "sub {@rm:gpr8b:inout}{dst:gpr8b:inout}, {imm:imm8}" },
-  { inst = "XOR_RM8_IMM8", opcode = 0x80, match = { reg = 6 }, asm = "xor {@rm:gpr8b:inout}{dst:gpr8b:inout}, {imm:imm8}" },
-  { inst = "CMP_RM8_IMM8", opcode = 0x80, match = { reg = 7 }, asm = "cmp {@rm:gpr8b:inout}{dst:gpr8b:inout}, {imm:imm8}" },
+  { inst = "ADD_RM8_IMM8", mn = "add", opcode = 0x80, match = { reg = 0 } },
+  { inst = "OR_RM8_IMM8", mn = "or", opcode = 0x80, match = { reg = 1 } },
+  { inst = "ADC_RM8_IMM8", mn = "adc", opcode = 0x80, match = { reg = 2 } },
+  { inst = "SBB_RM8_IMM8", mn = "sbb", opcode = 0x80, match = { reg = 3 } },
+  { inst = "AND_RM8_IMM8", mn = "and", opcode = 0x80, match = { reg = 4 } },
+  { inst = "SUB_RM8_IMM8", mn = "sub", opcode = 0x80, match = { reg = 5 } },
+  { inst = "XOR_RM8_IMM8", mn = "xor", opcode = 0x80, match = { reg = 6 } },
+  { inst = "CMP_RM8_IMM8", mn = "cmp", opcode = 0x80, match = { reg = 7 } },
 ]
 
 # ── movzx / movsx：源宽度只能由**尺寸关键字**给 ──
@@ -1271,7 +1345,7 @@ word_size = 8
 segments = [{ kind = "modrm" }, { kind = "escape", bytes = ["0x0F"] }]
 opcode = 0xB6
 opsize = "out"
-asm = "movzx {dst:gpr:out}, byte ptr [{@[rm]:gpr}{src:gpr}]"
+asm = "movzx {dst:gpr:out}, byte ptr [{src:gpr@[rm]}]"
 
 [inst.MOVZX_R16_MEM]
 group = "load_rd"
@@ -1279,30 +1353,30 @@ word_size = 16
 segments = [{ kind = "modrm" }, { kind = "escape", bytes = ["0x0F"] }]
 opcode = 0xB7
 opsize = "out"
-asm = "movzx {dst:gpr:out}, word ptr [{@[rm]:gpr}{src:gpr}]"
+asm = "movzx {dst:gpr:out}, word ptr [{src:gpr@[rm]}]"
 
 [inst.MOVZX_MEM8]
 form = "MRR_MEM_0F_SEG"
 match = { opcode = 0xB6 }
-asm = "movzx {@reg:gprx:out}{dst:gprx:out}, byte ptr {@[rm]:mem}{mem:mem}"
+asm = "movzx {dst:gprx:out@reg}, byte ptr {mem:mem@rm}"
 effect = ["Pure"]
 
 [inst.MOVZX_MEM16]
 form = "MRR_MEM_0F_SEG"
 match = { opcode = 0xB7 }
-asm = "movzx {@reg:gprx:out}{dst:gprx:out}, word ptr {@[rm]:mem}{mem:mem}"
+asm = "movzx {dst:gprx:out@reg}, word ptr {mem:mem@rm}"
 effect = ["Pure"]
 
 [inst.MOVSX_MEM8]
 form = "MRR_MEM_0F_SEG"
 match = { opcode = 0xBE }
-asm = "movsx {@reg:gprx:out}{dst:gprx:out}, byte ptr {@[rm]:mem}{mem:mem}"
+asm = "movsx {dst:gprx:out@reg}, byte ptr {mem:mem@rm}"
 effect = ["Pure"]
 
 [inst.MOVSX_MEM16]
 form = "MRR_MEM_0F_SEG"
 match = { opcode = 0xBF }
-asm = "movsx {@reg:gprx:out}{dst:gprx:out}, word ptr {@[rm]:mem}{mem:mem}"
+asm = "movsx {dst:gprx:out@reg}, word ptr {mem:mem@rm}"
 effect = ["Pure"]
 
 [inst.CMPXCHG_RM_R]
@@ -1341,7 +1415,8 @@ group = "mov"
 data_width = 64
 form = "RR_SEG"
 match = { opcode = 0x89 }
-asm = "mov {dst:gpr:inout#1}, {src:gpr#0}"           # v13：与 MOV_RM_R 合并（真重复，生成期去重保留首个）"
+# MOV 不读取旧目的值；误标 inout 会令溢出编辑器在捕获前重装未初始化槽。
+asm = "mov {dst:gpr:out#1}, {src:gpr#0}"
 effect = ["Move"]
 
 [inst.MOV_R8_RM64]
@@ -1367,42 +1442,42 @@ effect = ["Move"]
 [inst.ADD_R_IMM8S]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0x83, reg = 0 }
-asm = "add {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm8s}"
+asm = "add {dst:gprx:inout@rm}, {imm:imm8s}"
 
 [inst.OR_R_IMM8S]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0x83, reg = 1 }
-asm = "or {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm8s}"
+asm = "or {dst:gprx:inout@rm}, {imm:imm8s}"
 
 [inst.ADC_R_IMM8S]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0x83, reg = 2 }
-asm = "adc {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm8s}"
+asm = "adc {dst:gprx:inout@rm}, {imm:imm8s}"
 
 [inst.SBB_R_IMM8S]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0x83, reg = 3 }
-asm = "sbb {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm8s}"
+asm = "sbb {dst:gprx:inout@rm}, {imm:imm8s}"
 
 [inst.AND_R_IMM8S]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0x83, reg = 4 }
-asm = "and {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm8s}"
+asm = "and {dst:gprx:inout@rm}, {imm:imm8s}"
 
 [inst.SUB_R_IMM8S]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0x83, reg = 5 }
-asm = "sub {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm8s}"
+asm = "sub {dst:gprx:inout@rm}, {imm:imm8s}"
 
 [inst.XOR_R_IMM8S]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0x83, reg = 6 }
-asm = "xor {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm8s}"
+asm = "xor {dst:gprx:inout@rm}, {imm:imm8s}"
 
 [inst.CMP_R_IMM8S]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0x83, reg = 7 }
-asm = "cmp {@rm:gprx}{src:gprx}, {imm:imm8s}"
+asm = "cmp {src:gprx@rm}, {imm:imm8s}"
 
 # ADC/SBB 的寄存器-寄存器形式（`11 /r`、`19 /r`）——与立即数形式配套。
 [inst.ADC_RM_R]
@@ -1425,29 +1500,29 @@ group = "add"
 roles = ["frame_free"]
 form = "MRR_EXT_IMM32_SEG"
 match = { opcode = 0x81, reg = 0 }
-asm = "add {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm32}"
+asm = "add {dst:gprx:inout@rm}, {imm:imm32}"
 
 [inst.OR_R_IMM32]
 group = "or"
 form = "MRR_EXT_IMM32_SEG"
 match = { opcode = 0x81, reg = 1 }
-asm = "or {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm32}"
+asm = "or {dst:gprx:inout@rm}, {imm:imm32}"
 
 [inst.ADC_R_IMM32]
 form = "MRR_EXT_IMM32_SEG"
 match = { opcode = 0x81, reg = 2 }
-asm = "adc {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm32}"
+asm = "adc {dst:gprx:inout@rm}, {imm:imm32}"
 
 [inst.SBB_R_IMM32]
 form = "MRR_EXT_IMM32_SEG"
 match = { opcode = 0x81, reg = 3 }
-asm = "sbb {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm32}"
+asm = "sbb {dst:gprx:inout@rm}, {imm:imm32}"
 
 [inst.AND_R_IMM32]
 group = "and"
 form = "MRR_EXT_IMM32_SEG"
 match = { opcode = 0x81, reg = 4 }
-asm = "and {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm32}"
+asm = "and {dst:gprx:inout@rm}, {imm:imm32}"
 
 [inst.SUB_R_IMM32]
 group = "sub"
@@ -1455,19 +1530,19 @@ group = "sub"
 roles = ["frame_alloc"]
 form = "MRR_EXT_IMM32_SEG"
 match = { opcode = 0x81, reg = 5 }
-asm = "sub {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm32}"
+asm = "sub {dst:gprx:inout@rm}, {imm:imm32}"
 
 [inst.XOR_R_IMM32]
 group = "xor"
 form = "MRR_EXT_IMM32_SEG"
 match = { opcode = 0x81, reg = 6 }
-asm = "xor {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm32}"
+asm = "xor {dst:gprx:inout@rm}, {imm:imm32}"
 
 [inst.CMP_R_IMM32]
 group = "cmp"
 form = "MRR_EXT_IMM32_SEG"
 match = { opcode = 0x81, reg = 7 }
-asm = "cmp {@rm:gprx}{src:gprx}, {imm:imm32}"
+asm = "cmp {src:gprx@rm}, {imm:imm32}"
 
 # ── @sse_rr 简单指令（prefix=field, w=0）──
 
@@ -1506,6 +1581,22 @@ asm = "cvtss2sd {dst:fpr:out}, {src:fpr}"
 form = "SSE_RR_SEG"
 match = { opcode = 0x54, prefix = 0x66, w = 0 }
 asm = "andpd {dst:fpr:out}, {src:fpr}"
+
+# SSE2 指令声明供任何汇编调用者使用；机器语义保留双操作数的旧目的读取。
+[inst.PCMPEQB]
+form = "SSE_RR_SEG"
+match = { opcode = 0x74, prefix = 0x66, w = 0 }
+asm = "pcmpeqb {dst:fpr:inout}, {src:fpr}"
+
+[inst.PAND]
+form = "SSE_RR_SEG"
+match = { opcode = 0xDB, prefix = 0x66, w = 0 }
+asm = "pand {dst:fpr:inout}, {src:fpr}"
+
+[inst.PMOVMSKB]
+form = "SSE_RR_SEG"
+match = { opcode = 0xD7, prefix = 0x66, w = 0 }
+asm = "pmovmskb {dst:gpr32:out}, {src:fpr}"
 
 [inst.XORPD]
 form = "SSE_RR_SEG"
@@ -1550,7 +1641,7 @@ data_width = 32
 [inst.MOVD_IREG_FREG]
 form = "SSE_RR_SEG"
 match = { opcode = 0x7E, prefix = 0x66, w = 0 }
-asm = "movd {@rm:gpr:out}{dst:gpr:out}, {@reg:fpr}{src:fpr}"
+asm = "movd {dst:gpr:out@rm}, {src:fpr@reg}"
 data_width = 32
 
 [inst.PUNPCKLDQ]
@@ -1591,7 +1682,7 @@ opcode = 0xB1
 # REX.W、I64→RAX 视图 REX.W），rm_mem 宽度自动分发（16/32/64 同 opcode
 # 0F B1 + 66/REX.W；8 位是独立 opcode 0F B0——见 CMPXCHG_MEM_R_8）。
 # 取代固定 _32 变体（CMPXCHG_MEM_R_32 已删——见 WA-35/DSL 回填缺口修复）。
-asm = "lock cmpxchg [{@[rm]:gprx}{src2:gprx#1}], {src:gprx#0}"
+asm = "lock cmpxchg [{src2:gprx@[rm]#1}], {src:gprx#0}"
 effect = ["Write"]
 # cmpxchg 隐式读 RAX（期望值）并写 RAX（旧值）——regalloc 需知 RAX 在本
 # 指令点被破坏，否则会把期望值的 SSA 值留在 RAX 跨过本指令（后续 icmp
@@ -1612,7 +1703,7 @@ segments = [
 opcode = 0xB0
 # 8 位 LOCK CMPXCHG：0F B0（r/m8，隐式 AL——mov RAX 后 AL 即期望值低
 # 字节）。数据槽 gpr8b（byte_reg 强制 REX：spl/bpl/sil/dil）。
-asm = "lock cmpxchg [{@[rm]:gprx}{src2:gprx#1}], {src:gpr8b#0}"
+asm = "lock cmpxchg [{src2:gprx@[rm]#1}], {src:gpr8b#0}"
 effect = ["Write"]
 implicit_regs = ["RAX"]
 
@@ -1631,61 +1722,65 @@ opsize = "dst"
 opcode = 0xC1
 # v14：数据槽 gprx（16/32/64 auto）——AtomicRmw Add/Sub lowering 的 {g1}
 # 临时恒 64 位池（窄域 Add/Sub 走 intrinsics cmpxchg 循环，i64 域用本指令）。
-asm = "xadd [{@[rm]:gprx}{src:gprx#1}], {dst:gprx:inout#0}"
+asm = "xadd [{src:gprx@[rm]#1}], {dst:gprx:inout#0}"
 
 [inst.XCHG_MEM_R]
 form = "MRR_MEM_SEG"
 match = { opcode = 0x87 }
-asm = "xchg [{@[rm]:gprx}{src:gprx#1}], {dst:gprx:inout#0}"
+asm = "xchg [{src:gprx@[rm]#1}], {dst:gprx:inout#0}"
+
+# 两个寄存器均读写；这不是内存交换或累加器短编码的别名。
+[inst.XCHG_R_R]
+form = "RR_SEG"
+match = { opcode = 0x87 }
+opsize = "dst"
+asm = "xchg {dst:gprx:inout#0}, {src:gprx:inout#1}"
 
 [inst.SUB_MEM_R]
 form = "MRR_MEM_PRE_SEG"
 match = { opcode = 0x29, prefix = 0xF0 }
-asm = "lock sub [{@[rm]:gpr}{src2:gpr#1}], {src:gpr#0}"
+asm = "lock sub [{src2:gpr@[rm]#1}], {src:gpr#0}"
 
 [inst.AND_MEM_R]
 form = "MRR_MEM_PRE_SEG"
 match = { opcode = 0x21, prefix = 0xF0 }
-asm = "lock and [{@[rm]:gpr}{src2:gpr#1}], {src:gpr#0}"
+asm = "lock and [{src2:gpr@[rm]#1}], {src:gpr#0}"
 
 [inst.OR_MEM_R]
 form = "MRR_MEM_PRE_SEG"
 match = { opcode = 0x09, prefix = 0xF0 }
-asm = "lock or [{@[rm]:gpr}{src2:gpr#1}], {src:gpr#0}"
+asm = "lock or [{src2:gpr@[rm]#1}], {src:gpr#0}"
 
 [inst.XOR_MEM_R]
 form = "MRR_MEM_PRE_SEG"
 match = { opcode = 0x31, prefix = 0xF0 }
-asm = "lock xor [{@[rm]:gpr}{src2:gpr#1}], {src:gpr#0}"
+asm = "lock xor [{src2:gpr@[rm]#1}], {src:gpr#0}"
 
 [inst.MOV_R_MEM]
 form = "MRR_MEM_SEG"
-roles = ["arg_bytes_load"]
 # 按 vreg 基址读内存的能力（v20 变参 V4）：`dst ← [src]`，宽度随目标类自动。
-# v21 A2′：还作为**按值栈实参拷贝**的寄存器地址 load（`arg_bytes_load`）——
-# 源地址是虚拟寄存器（调用方本地副本），故不能用 `stack_arg_load`（那条的地址是物理基址）。
 match = { opcode = 0x8B }
 # v14：数据槽 gprx——内存 load 宽度由 IR 类型 auto（I16→66、I32→无
 # REX.W、I64→REX.W）。固定 _32 变体已删（WA-35 DSL 修复）。
 # 基址槽 gprx（assemble 兼容 EAX/RAX 视图；编码取同编号寻址）。
-asm = "mov {dst:gprx:out}, [{@[rm]:gprx}{src:gprx}]"
+asm = "mov {dst:gprx:out}, [{src:gprx@[rm]}]"
 
 [inst.MOV_R_MEM_8]
 segments = [{ kind = "modrm" }]
 opcode = 0x8A
 # 8 位内存 load：独立 opcode 8A（gprx 显式排除 gpr8——8 位 mov 是 8A 非
 # 8B）。数据槽 gpr8b（byte_reg：spl/bpl/sil/dil 强制 REX）。
-asm = "mov {dst:gpr8b:out}, [{@[rm]:gprx}{src:gprx}]"
+asm = "mov {dst:gpr8b:out}, [{src:gprx@[rm]}]"
 
 [inst.STORE_MEM_R]
 form = "MRR_MEM_SEG"
 match = { opcode = 0x89 }
-asm = "mov [{@[rm]:gprx}{src2:gprx#1}], {src:gprx#0}"
+asm = "mov [{src2:gprx@[rm]#1}], {src:gprx#0}"
 
 [inst.STORE_MEM_R_8]
 segments = [{ kind = "modrm" }]
 opcode = 0x88
-asm = "mov [{@[rm]:gprx}{src2:gprx#1}], {src:gpr8b#0}"
+asm = "mov [{src2:gprx@[rm]#1}], {src:gpr8b#0}"
 
 [inst.MOVSD_R_MEM]
 group = "load_vec"
@@ -1693,14 +1788,14 @@ word_size = 8
 form = "MRR_MEM_0F_PFX32_SEG"
 match = { opcode = 0x10, prefix = 0xF2 }
 # 按 vreg 基址读**浮点**的能力（v20 变参 V4）：`va_arg(ap, f64)` 取值用它
-asm = "movsd {dst:fpr:out}, [{@[rm]:gpr}{src:gpr}]"
+asm = "movsd {dst:fpr:out}, [{src:gpr@[rm]}]"
 
 [inst.MOVSD_MEM_R]
 group = "fstore_x86"
 word_size = 64
 form = "MRR_MEM_0F_PFX32_SEG"
 match = { opcode = 0x11, prefix = 0xF2 }
-asm = "movsd [{@[rm]:gpr}{src2:gpr#1}], {src:fpr#0}"
+asm = "movsd [{src2:gpr@[rm]#1}], {src:fpr#0}"
 
 [inst.MOV64_RR]
 group = "mov"
@@ -1713,17 +1808,15 @@ asm = "mov {dst:gpr:inout#1}, {src:gpr#0}"
 effect = ["Move"]
 
 [inst.MOV64_RM]
-roles = ["stack_arg_load"]
 form = "MRR_MEMREF_SEG"
 match = { opcode = 0x8B }
-asm = "mov {dst:gpr:out}, {@[rm]:mem}{mem:mem}"
+asm = "mov {dst:gpr:out}, {mem:mem@rm}"
 # 被调方栈参数 load（v20 A5-3 起偏移来自 plan 的 ArgPlace::Stack{offset}，从 [fp+offset] 收第 5+ 参数）
 
 [inst.MOV64_MR]
-roles = ["stack_arg_store"]
 form = "MRR_MEMREF_SEG"
 match = { opcode = 0x89 }
-asm = "mov {@[rm]:mem}{mem:mem#1}, {src:gpr#0}"
+asm = "mov {mem:mem@rm#1}, {src:gpr#0}"
 # 调用方栈参数 store（v20 A5-3 起偏移来自 plan 的 caller_offset(k)，第 5+ 参数写 [sp+shadow+k*槽]）
 
 # ── 内存形式的 mov（8/16/32 位，v20 V10 第七批）──────────────────────────────
@@ -1733,7 +1826,6 @@ asm = "mov {@[rm]:mem}{mem:mem#1}, {src:gpr#0}"
 #   槽（`[{src}]` 简写）——那是给 IR 降级用的 **vreg 基址**，文本里只认 `[RAX]`
 #   （没有位移、没有索引、没有尺寸前缀）；
 # - `MOV64_RM` / `MOV64_MR`：MemRef 风味但 `opsize = 64` 固定，只覆盖 64 位，
-#   而且它们是 ABI 的 `stack_arg_load`/`stack_arg_store`，不能动。
 # 于是真实汇编里最常见的 `mov eax, [rbx+8]`、`mov al, BYTE PTR [rbx]` 没有候选。
 # 这里按 ALU 内存族同款形状补上（内存族的 `opsize = "auto"`：宽度由数据
 # 寄存器驱动，16 → 66 前缀、32 → 无前缀；8 位是独立操作码 8A/88）。
@@ -1744,22 +1836,22 @@ asm = "mov {@[rm]:mem}{mem:mem#1}, {src:gpr#0}"
 [inst.MOV_R_MEM_AUTO]
 form = "MRR_MEM_SEG"
 match = { opcode = 0x8B }
-asm = "mov {dst:gpr192:out}, {@[rm]:mem}{mem:mem}"
+asm = "mov {dst:gpr192:out}, {mem:mem@rm}"
 
 [inst.STORE_MEM_R_AUTO]
 form = "MRR_MEM_SEG"
 match = { opcode = 0x89 }
-asm = "mov {@[rm]:mem}{mem:mem#1}, {src:gpr192#0}"
+asm = "mov {mem:mem@rm#1}, {src:gpr192#0}"
 
 [inst.MOV_R_MEM_8_AUTO]
 form = "MRR_MEM_SEG"
 match = { opcode = 0x8A }
-asm = "mov {dst:gpr8b:out}, {@[rm]:mem}{mem:mem}"
+asm = "mov {dst:gpr8b:out}, {mem:mem@rm}"
 
 [inst.STORE_MEM_R_8_AUTO]
 form = "MRR_MEM_SEG"
 match = { opcode = 0x88 }
-asm = "mov {@[rm]:mem}{mem:mem#1}, {src:gpr8b#0}"
+asm = "mov {mem:mem@rm#1}, {src:gpr8b#0}"
 
 # `movsxd r64, dword ptr [mem]`：已有的是**寄存器**源（`MOVSXD_R_RM`，`MRR_FIX64`），
 # 内存源没有候选。源宽度由操作码 63 决定（dword），目标由 REX.W 决定（64 位），
@@ -1767,7 +1859,7 @@ asm = "mov {@[rm]:mem}{mem:mem#1}, {src:gpr8b#0}"
 [inst.MOVSXD_R_MEM]
 form = "MRR_MEMREF_SEG"
 match = { opcode = 0x63 }
-asm = "movsxd {dst:gpr:out}, {@[rm]:mem}{mem:mem}"
+asm = "movsxd {dst:gpr:out}, {mem:mem@rm}"
 
 # `xchg [mem], r16/32/64`：已有的 `XCHG_MEM_R`（`MRR_MEM`）是 `[{reg}]` 简写风味
 # ——**没有位移**。带位移的 `xchg [rbx+8], rax` 是真实代码里的常见写法（自旋锁/交换），
@@ -1775,7 +1867,7 @@ asm = "movsxd {dst:gpr:out}, {@[rm]:mem}{mem:mem}"
 [inst.XCHG_MEM_R_AUTO]
 form = "MRR_MEM_SEG"
 match = { opcode = 0x87 }
-asm = "xchg {@[rm]:mem}{mem:mem#1}, {dst:gprx:inout#0}"
+asm = "xchg {mem:mem@rm#1}, {dst:gprx:inout#0}"
 
 [inst.MOVSD_RM]
 segments = [
@@ -1789,12 +1881,8 @@ segments = [
 ]
 opsize = 32
 opcode = 0x10
-# 与 `MOVSD_MR` 对称的**浮点收参**能力（`class = "fpr"`，v23 M5）：被调方把**栈上的
-# 浮点形参**直接收进分配到的 XMM 寄存器时用它。缺它时那条路径只能退回"按位搬运进溢出槽"，
-# 而溢出槽只在 regalloc 恰巧没给该形参分配寄存器时才存在（**条件式收参**：池一有余量就
-# 整条收参被跳过 ⇒ 静默错值，2026-10-11 实测定位）。
-roles = [{ role = "stack_arg_load", class = "fpr" }]
-asm = "movsd {dst:fpr:out}, {@[rm]:mem}{mem:mem}"
+# f64 内存读取；入口栈参数与普通 Fload 共用有类型的指令选择。
+asm = "movsd {dst:fpr:out}, {mem:mem@rm}"
 
 [inst.MOVSD_MR]
 segments = [
@@ -1808,10 +1896,8 @@ segments = [
 ]
 opsize = 32
 opcode = 0x11
-# 浮点写内存的能力（v20 变参 V4）：调用方把**浮点栈实参**写进传出区用它
-# （`{ role = "stack_arg_store", class = "fpr" }`——与 MOV64_MR 的整数版分工）。
-roles = [{ role = "stack_arg_store", class = "fpr" }]
-asm = "movsd {@[rm]:mem}{mem:mem#1}, {src:fpr#0}"
+# f64 内存写入；调用侧栈实参通过普通 Fstore 发射。
+asm = "movsd {mem:mem@rm#1}, {src:fpr#0}"
 
 # ── 128 位 SSE 向量内存 load/store（≤16B Direct 向量（V128）值经栈槽
 #    往返用——WA-37 D3：V128 值在 XMM 全宽，8B movsd/movss 会截断）。
@@ -1823,7 +1909,7 @@ group = "load_vec"
 word_size = 16
 form = "MRR_MEM_0F_PFX32_SEG"
 match = { opcode = 0x10, prefix = 0 }
-asm = "movups {dst:fpr:out}, [{@[rm]:gpr}{src:gpr}]"
+asm = "movups {dst:fpr:out}, [{src:gpr@[rm]}]"
 
 [inst.MOVUPS_128_MEM_R]
 group = "store_vec"
@@ -1831,7 +1917,7 @@ word_size = 16
 form = "MRR_MEM_0F_PFX32_SEG"
 
 match = { opcode = 0x11, prefix = 0 }
-asm = "movups [{@[rm]:gpr}{src2:gpr#1}], {src:fpr#0}"
+asm = "movups [{src2:gpr@[rm]#1}], {src:fpr#0}"
 
 # 128 位**MemRef 形式**（base+disp；spill 槽用——上面的 reg 基址形式 disp 恒 0，
 # 表达不了 `[RBP - off]`）。与 MOVSD_RM/MR 同形，只是无 F2 前缀 = 16 字节。
@@ -1839,27 +1925,27 @@ asm = "movups [{@[rm]:gpr}{src2:gpr#1}], {src:fpr#0}"
 form = "MRR_MEM_0F_PFX32_SEG"
 opsize = 32
 match = { opcode = 0x10, prefix = 0 }
-asm = "movups {dst:fpr:out}, {@[rm]:mem}{mem:mem}"
+asm = "movups {dst:fpr:out}, {mem:mem@rm}"
 
 [inst.MOVUPS_MR]
 form = "MRR_MEM_0F_PFX32_SEG"
 opsize = 32
 match = { opcode = 0x11, prefix = 0 }
-asm = "movups {@[rm]:mem:out}{mem:mem:out#1}, {src:fpr#0}"
+asm = "movups {mem:mem:out@rm#1}, {src:fpr#0}"
 
 # ── 标量浮点补齐（Phase 4：F32 内存标量、F32→整数、64 位转换、极值、舍入）──
 
 [inst.MOVSS_R_MEM]
 form = "MRR_MEM_0F_PFX32_SEG"
 match = { opcode = 0x10, prefix = 0xF3 }
-asm = "movss {dst:fpr:out}, [{@[rm]:gpr}{src:gpr}]"
+asm = "movss {dst:fpr:out}, [{src:gpr@[rm]}]"
 
 [inst.MOVSS_MEM_R]
 group = "fstore_x86"
 word_size = 32
 form = "MRR_MEM_0F_PFX32_SEG"
 match = { opcode = 0x11, prefix = 0xF3 }
-asm = "movss [{@[rm]:gpr}{src2:gpr#1}], {src:fpr#0}"
+asm = "movss [{src2:gpr@[rm]#1}], {src:fpr#0}"
 
 # cvtss2si：32 位目的（w=0）与 64 位目的（w=1）合并——目的槽多类 gprx +
 # opsize=s0 驱动 REX.W（eax → 0、rax → 1），按操作数实际宽度自动分发。
@@ -1894,25 +1980,39 @@ asm = "cvttsd2si {dst:gprx:out}, {src:fpr}"
 [inst.ROUNDSS_I]
 form = "SSE_IMM_0F3A_SEG"
 match = { opcode = 0x0A, prefix = 0x66, w = 0 }
-asm = "roundss {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}, {imm:imm8}"
+asm = "roundss {dst:fpr:out@reg}, {src:fpr@rm}, {imm:imm8}"
 effect = ["Pure"]
 
 # ── SSE 族（v11 opcodes 数组 → families → v21 `[family.*]` + rows；`[[templates]]` 已废）──
 
+[inst.MOVSD]
+form = "SSE_RR_SEG"
+match = { prefix = 0xF2, w = 0, opcode = 0x10 }
+data_width = 64
+asm = "movsd {dst:fpr:out@reg}, {src:fpr@rm}"
+# 纯搬移必须显式声明，供溢出编辑安全地借用固定目的寄存器。
+effect = ["Move"]
+
 [family.SD_BIN]
-body = { form = "SSE_RR_SEG", match = { prefix = 0xF2, w = 0 }, asm = "{inst.lower} {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}", doc = "SSE2 标量 double 二元运算（F2 前缀，fpr 槽）；操作数 {ops}。" }
+# legacy SSE 二元算术读取旧目的操作数；纯搬移行显式覆盖为 out。
+form = "SSE_RR_SEG"
+match = { prefix = 0xF2, w = 0 }
+asm = "${mn} {dst:fpr:${role=out}@reg}, {src:fpr@rm}"
+doc = "SSE2 标量 double 二元运算（F2 前缀，fpr 槽）；操作数 {ops}。"
 rows = [
-  { inst = "MOVSD", data_width = 64, opcode = 0x10 },
-  { inst = "MINSD", opcode = 0x5D },
-  { inst = "MAXSD", opcode = 0x5F },
-  { inst = "ADDSD", opcode = 0x58 },
-  { inst = "SUBSD", opcode = 0x5C },
-  { inst = "MULSD", opcode = 0x59 },
-  { inst = "DIVSD", opcode = 0x5E },
+  { inst = "MINSD", mn = "minsd", role = "inout", opcode = 0x5D },
+  { inst = "MAXSD", mn = "maxsd", role = "inout", opcode = 0x5F },
+  { inst = "ADDSD", mn = "addsd", role = "inout", opcode = 0x58 },
+  { inst = "SUBSD", mn = "subsd", role = "inout", opcode = 0x5C },
+  { inst = "MULSD", mn = "mulsd", role = "inout", opcode = 0x59 },
+  { inst = "DIVSD", mn = "divsd", role = "inout", opcode = 0x5E },
 ]
 
 [family.SS_FMOV]
-body = { form = "SSE_RR_SEG", match = { prefix = 0xF3, w = 0 }, asm = "{inst.lower} {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}", doc = "SSE 单精度（F3 前缀）的标量搬移形态；操作数 {ops}。" }
+form = "SSE_RR_SEG"
+match = { prefix = 0xF3, w = 0 }
+asm = "${inst.lower} {dst:fpr:inout@reg}, {src:fpr@rm}"
+doc = "SSE 单精度（F3 前缀）的二元算术；操作数 {ops}。"
 rows = [
   { inst = "ADDSS", opcode = 0x58 },
   { inst = "SUBSS", opcode = 0x5C },
@@ -1923,20 +2023,23 @@ rows = [
 ]
 
 [family.PS_BIN]
-body = { form = "SSE_RR_SEG", asm = "{inst.lower} {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}" }
+form = "SSE_RR_SEG"
+asm = "${mn} {dst:fpr:${role=out}@reg}, {src:fpr@rm}"
 rows = [
-  { inst = "MOVAPS", data_width = 128, opcode = 0x28 },
-  { inst = "ADDPS", opcode = 0x58 },
-  { inst = "SUBPS", opcode = 0x5C },
-  { inst = "MULPS", opcode = 0x59 },
-  { inst = "DIVPS", opcode = 0x5E },
-  { inst = "XORPS", opcode = 0x57 },
-  { inst = "ANDPS", opcode = 0x54 },
-  { inst = "ORPS", opcode = 0x56 },
+  { inst = "MOVAPS", mn = "movaps", data_width = 128, opcode = 0x28 },
+  { inst = "ADDPS", mn = "addps", role = "inout", opcode = 0x58 },
+  { inst = "SUBPS", mn = "subps", role = "inout", opcode = 0x5C },
+  { inst = "MULPS", mn = "mulps", role = "inout", opcode = 0x59 },
+  { inst = "DIVPS", mn = "divps", role = "inout", opcode = 0x5E },
+  { inst = "XORPS", mn = "xorps", role = "inout", opcode = 0x57 },
+  { inst = "ANDPS", mn = "andps", role = "inout", opcode = 0x54 },
+  { inst = "ORPS", mn = "orps", role = "inout", opcode = 0x56 },
 ]
 
 [family.PD_BIN]
-body = { form = "SSE_RR_SEG", match = { prefix = 0x66, w = 0 }, asm = "{inst.lower} {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}" }
+form = "SSE_RR_SEG"
+match = { prefix = 0x66, w = 0 }
+asm = "${inst.lower} {dst:fpr:inout@reg}, {src:fpr@rm}"
 rows = [
   { inst = "ADDPD", opcode = 0x58 },
   { inst = "SUBPD", opcode = 0x5C },
@@ -1945,7 +2048,9 @@ rows = [
 ]
 
 [family.PI_BIN]
-body = { form = "SSE_RR_SEG", match = { prefix = 0x66, w = 0 }, asm = "{inst.lower} {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}" }
+form = "SSE_RR_SEG"
+match = { prefix = 0x66, w = 0 }
+asm = "${inst.lower} {dst:fpr:inout@reg}, {src:fpr@rm}"
 rows = [
   { inst = "PADDD", opcode = 0xFE },
   { inst = "PSUBD", opcode = 0xFA },
@@ -1955,7 +2060,9 @@ rows = [
 
 # ── VEX 家族（256 位向量，三操作数）──
 [family.PS_BIN_V]
-body = { form = "VEX_RRV_SEG", match = { vex_map = 1, vex_pp = 0, vex_w = 0, vex_l = 1 }, asm = "{inst.lower} {@reg:fpr:out}{dst:fpr:out}, {src:fpr}, {@rm:fpr}{src2:fpr}" }
+form = "VEX_RRV_SEG"
+match = { vex_map = 1, vex_pp = 0, vex_w = 0, vex_l = 1 }
+asm = "${inst.lower} {dst:fpr:out@reg}, {src:fpr}, {src2:fpr@rm}"
 rows = [
   { inst = "VADDPS", group = "vaddps", opcode = 0x58 },
   { inst = "VSUBPS", group = "vsubps", opcode = 0x5C },
@@ -1966,7 +2073,9 @@ rows = [
 ]
 
 [family.PD_BIN_V]
-body = { form = "VEX_RRV_SEG", match = { vex_map = 1, vex_pp = 1, vex_w = 0, vex_l = 1 }, asm = "{inst.lower} {@reg:fpr:out}{dst:fpr:out}, {src:fpr}, {@rm:fpr}{src2:fpr}" }
+form = "VEX_RRV_SEG"
+match = { vex_map = 1, vex_pp = 1, vex_w = 0, vex_l = 1 }
+asm = "${inst.lower} {dst:fpr:out@reg}, {src:fpr}, {src2:fpr@rm}"
 rows = [
   { inst = "VADDPD", group = "vaddpd", opcode = 0x58 },
   { inst = "VSUBPD", group = "vsubpd", opcode = 0x5C },
@@ -1978,32 +2087,38 @@ rows = [
 # 助记符与 VEX 版共享（vaddps zmm0,... → EVEX；vaddps xmm0,... → VEX）——
 # 按操作数实际寄存器类（fpr256 vs fpr）自动分发。
 [family.PS_BIN_EV]
-body = { form = "EVEX_RRV_SEG", match = { evex_map = 1, evex_pp = 0, evex_w = 0, evex_l = 2 }, asm = "{inst.lower} {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" }
+form = "EVEX_RRV_SEG"
+match = { evex_map = 1, evex_pp = 0, evex_w = 0, evex_l = 2 }
+asm = "${mn} {dst:fpr256:out@reg}, {src:fpr256}, {src2:fpr256@rm}"
 rows = [
-  { inst = "VADDPS_ZMM", group = "vaddps", opcode = 0x58, asm = "vaddps {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
-  { inst = "VSUBPS_ZMM", group = "vsubps", opcode = 0x5C, asm = "vsubps {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
-  { inst = "VMULPS_ZMM", group = "vmulps", opcode = 0x59, asm = "vmulps {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
-  { inst = "VDIVPS_ZMM", group = "vdivps", opcode = 0x5E, asm = "vdivps {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
+  { inst = "VADDPS_ZMM", mn = "vaddps", group = "vaddps", opcode = 0x58 },
+  { inst = "VSUBPS_ZMM", mn = "vsubps", group = "vsubps", opcode = 0x5C },
+  { inst = "VMULPS_ZMM", mn = "vmulps", group = "vmulps", opcode = 0x59 },
+  { inst = "VDIVPS_ZMM", mn = "vdivps", group = "vdivps", opcode = 0x5E },
 ]
 
 # EVEX 双精度（pd，pp=1）
 [family.PD_BIN_EV]
-body = { form = "EVEX_RRV_SEG", match = { evex_map = 1, evex_pp = 1, evex_w = 0, evex_l = 2 }, asm = "{inst.lower} {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" }
+form = "EVEX_RRV_SEG"
+match = { evex_map = 1, evex_pp = 1, evex_w = 0, evex_l = 2 }
+asm = "${mn} {dst:fpr256:out@reg}, {src:fpr256}, {src2:fpr256@rm}"
 rows = [
-  { inst = "VADDPD_ZMM", group = "vaddpd", opcode = 0x58, match = { evex_w = 1 }, asm = "vaddpd {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
-  { inst = "VSUBPD_ZMM", group = "vsubpd", opcode = 0x5C, match = { evex_w = 1 }, asm = "vsubpd {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
-  { inst = "VMULPD_ZMM", group = "vmulpd", opcode = 0x59, match = { evex_w = 1 }, asm = "vmulpd {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
-  { inst = "VDIVPD_ZMM", group = "vdivpd", opcode = 0x5E, match = { evex_w = 1 }, asm = "vdivpd {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
+  { inst = "VADDPD_ZMM", mn = "vaddpd", group = "vaddpd", opcode = 0x58, match = { evex_w = 1 } },
+  { inst = "VSUBPD_ZMM", mn = "vsubpd", group = "vsubpd", opcode = 0x5C, match = { evex_w = 1 } },
+  { inst = "VMULPD_ZMM", mn = "vmulpd", group = "vmulpd", opcode = 0x59, match = { evex_w = 1 } },
+  { inst = "VDIVPD_ZMM", mn = "vdivpd", group = "vdivpd", opcode = 0x5E, match = { evex_w = 1 } },
 ]
 
 # EVEX 整数（vpaddd/vpsubd/vpaddq/vpsubq，pp=1）
 [family.INT_BIN_EV]
-body = { form = "EVEX_RRV_SEG", match = { evex_map = 1, evex_pp = 1, evex_w = 0, evex_l = 2 }, asm = "{inst.lower} {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" }
+form = "EVEX_RRV_SEG"
+match = { evex_map = 1, evex_pp = 1, evex_w = 0, evex_l = 2 }
+asm = "${mn} {dst:fpr256:out@reg}, {src:fpr256}, {src2:fpr256@rm}"
 rows = [
-  { inst = "VPADDD_ZMM", group = "vpaddd", opcode = 0xFE, asm = "vpaddd {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
-  { inst = "VPSUBD_ZMM", group = "vpsubd", opcode = 0xFA, asm = "vpsubd {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
-  { inst = "VPADDQ_ZMM", group = "vpaddq", opcode = 0xD4, match = { evex_w = 1 }, asm = "vpaddq {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" }, # EVEX 下 W 位区分 dword/qword（vpaddd=W0、vpaddq=W1）
-  { inst = "VPSUBQ_ZMM", group = "vpsubq", opcode = 0xFB, match = { evex_w = 1 }, asm = "vpsubq {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}" },
+  { inst = "VPADDD_ZMM", mn = "vpaddd", group = "vpaddd", opcode = 0xFE },
+  { inst = "VPSUBD_ZMM", mn = "vpsubd", group = "vpsubd", opcode = 0xFA },
+  { inst = "VPADDQ_ZMM", mn = "vpaddq", group = "vpaddq", opcode = 0xD4, match = { evex_w = 1 } }, # EVEX 下 W 位区分 dword/qword（vpaddd=W0、vpaddq=W1）
+  { inst = "VPSUBQ_ZMM", mn = "vpsubq", group = "vpsubq", opcode = 0xFB, match = { evex_w = 1 } },
 ]
 
 # EVEX 无源（2 操作数）：vmovaps zmm, zmm
@@ -2021,7 +2136,7 @@ group = "vmovaps"
 form = "EVEX_RR_MEM_SEG"
 match = { opcode = 0x28, evex_map = 1, evex_pp = 0, evex_w = 0, evex_l = 2, evex_disp_scale = 64 }
 # v13：EVEX 内存形式（512 位，压缩位移 scale=64）——vmovaps zmm, [rax±disp]
-asm = "vmovaps {dst:fpr256:out}, {@[rm]:mem}{mem:mem}"
+asm = "vmovaps {dst:fpr256:out}, {mem:mem@rm}"
 
 # 非对齐 512 位 load（by-ref 传参用；EVEX 0x10 + disp_scale=64）
 [inst.VMOVUPS_ZMM_MEM]
@@ -2029,7 +2144,7 @@ group = "vmovups"
 data_width = 512
 form = "EVEX_RR_MEM_SEG"
 match = { opcode = 0x10, evex_map = 1, evex_pp = 0, evex_w = 0, evex_l = 2, evex_disp_scale = 64 }
-asm = "vmovups {dst:fpr256:out}, {@[rm]:mem}{mem:mem}"
+asm = "vmovups {dst:fpr256:out}, {mem:mem@rm}"
 
 # 非对齐 512 位 store（by-ref 调用方侧副本）
 [inst.VMOVUPS_ZMM_MR]
@@ -2037,7 +2152,7 @@ group = "vmovups"
 data_width = 512
 form = "EVEX_RR_MEM_SEG"
 match = { opcode = 0x11, evex_map = 1, evex_pp = 0, evex_w = 0, evex_l = 2, evex_disp_scale = 64 }
-asm = "vmovups {src:fpr256}, {@[rm]:mem:out}{mem:mem:out}"
+asm = "vmovups {src:fpr256}, {mem:mem:out@rm}"
 
 # 宽向量 IR Load/Store 的 gpr 基址形式（EVEX 512 位；见 VMOVUPS_256_R_MEM 的说明）
 [inst.VMOVUPS_512_R_MEM]
@@ -2045,14 +2160,14 @@ group = "load_vec"
 word_size = 64
 form = "EVEX_RR_MEM_SEG"
 match = { opcode = 0x10, evex_map = 1, evex_pp = 0, evex_w = 0, evex_l = 2, evex_disp_scale = 64 }
-asm = "vmovups {dst:fpr256:out}, [{@[rm]:gpr}{src:gpr}]"
+asm = "vmovups {dst:fpr256:out}, [{src:gpr@[rm]}]"
 
 [inst.VMOVUPS_512_MEM_R]
 group = "store_vec"
 word_size = 64
 form = "EVEX_RR_MEM_SEG"
 match = { opcode = 0x11, evex_map = 1, evex_pp = 0, evex_w = 0, evex_l = 2, evex_disp_scale = 64 }
-asm = "vmovups [{@[rm]:gpr}{src2:gpr#1}], {src:fpr256#0}"
+asm = "vmovups [{src2:gpr@[rm]#1}], {src:fpr256#0}"
 
 # ── EVEX opmask（掩码写合并，z=0）：vaddps zmm, zmm, zmm, k1 ──
 # 与 3 操作数 VADDPS_ZMM 同助记符自动分发（类型签名 O3 不同）；第 4 操作数
@@ -2061,13 +2176,13 @@ asm = "vmovups [{@[rm]:gpr}{src2:gpr#1}], {src:fpr256#0}"
 group = "vaddps"
 form = "EVEX_RRV_SEG"
 match = { opcode = 0x58, evex_map = 1, evex_pp = 0, evex_w = 0, evex_l = 2 }
-asm = "vaddps {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}, {src3:kreg}"
+asm = "vaddps {dst:fpr256:out@reg}, {src:fpr256}, {src2:fpr256@rm}, {src3:kreg}"
 
 # EVEX 零掩码（z=1）：vaddps zmm, zmm, zmm, k1（P2 z 位 = 1；与 z=0 同助记符去重）
 [inst.VADDPS_ZMM_MASKZ]
 form = "EVEX_RRV_SEG"
 match = { opcode = 0x58, evex_map = 1, evex_pp = 0, evex_w = 0, evex_l = 2, evex_z = 1 }
-asm = "vaddps {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr256}{src2:fpr256}, {src3:kreg}"
+asm = "vaddps {dst:fpr256:out@reg}, {src:fpr256}, {src2:fpr256@rm}, {src3:kreg}"
 
 # ── VEX 单指令（无源/立即数）──
 
@@ -2081,7 +2196,7 @@ asm = "vmovaps {dst:fpr:out}, {src:fpr}"
 group = "vmovaps"
 form = "VEX_RR_MEM_SEG"
 match = { opcode = 0x28, vex_map = 1, vex_pp = 0, vex_w = 0, vex_l = 1 }
-asm = "vmovaps {dst:fpr:out}, {@[rm]:mem}{mem:mem}"
+asm = "vmovaps {dst:fpr:out}, {mem:mem@rm}"
 
 # 非对齐向量 load（by-ref 传参用——指针未必 32 字节对齐，vmovups 无对齐要求）
 [inst.VMOVUPS_RM]
@@ -2089,7 +2204,7 @@ group = "vmovups"
 data_width = 256
 form = "VEX_RR_MEM_SEG"
 match = { opcode = 0x10, vex_map = 1, vex_pp = 0, vex_w = 0, vex_l = 1 }
-asm = "vmovups {dst:fpr:out}, {@[rm]:mem}{mem:mem}"
+asm = "vmovups {dst:fpr:out}, {mem:mem@rm}"
 
 # 非对齐向量 store（by-ref 调用方侧：实参 → 栈上副本）
 [inst.VMOVUPS_MR]
@@ -2097,7 +2212,7 @@ group = "vmovups"
 data_width = 256
 form = "VEX_RR_MEM_SEG"
 match = { opcode = 0x11, vex_map = 1, vex_pp = 0, vex_w = 0, vex_l = 1 }
-asm = "vmovups {src:fpr}, {@[rm]:mem:out}{mem:mem:out}"
+asm = "vmovups {src:fpr}, {mem:mem:out@rm}"
 
 # ── 宽向量 IR Load/Store 的 **gpr 基址**形式（W3，2026-09-12）──
 # 与 MOVUPS_128_R_MEM 同形：`modrm = { rm = "[reg]" }` = 仅基址 [base]、disp 恒 0
@@ -2111,14 +2226,14 @@ group = "load_vec"
 word_size = 32
 form = "VEX_RR_MEM_SEG"
 match = { opcode = 0x10, vex_map = 1, vex_pp = 0, vex_w = 0, vex_l = 1 }
-asm = "vmovups {dst:fpr:out}, [{@[rm]:gpr}{src:gpr}]"
+asm = "vmovups {dst:fpr:out}, [{src:gpr@[rm]}]"
 
 [inst.VMOVUPS_256_MEM_R]
 group = "store_vec"
 word_size = 32
 form = "VEX_RR_MEM_SEG"
 match = { opcode = 0x11, vex_map = 1, vex_pp = 0, vex_w = 0, vex_l = 1 }
-asm = "vmovups [{@[rm]:gpr}{src2:gpr#1}], {src:fpr#0}"
+asm = "vmovups [{src2:gpr@[rm]#1}], {src:fpr#0}"
 
 [inst.VBROADCASTSS]
 form = "VEX_RR_SEG"
@@ -2167,12 +2282,12 @@ asm = "vpmulld {dst:fpr:out}, {src:fpr}, {src2:fpr}"
 [inst.VEXTRACTF128]
 form = "VEX_IMM_SEG"
 match = { opcode = 0x19, vex_map = 3, vex_pp = 1, vex_w = 0, vex_l = 1 }
-asm = "vextractf128 {@rm:fpr:out}{dst:fpr:out#1}, {@reg:fpr}{src:fpr#0}, {imm:imm8#2}"
+asm = "vextractf128 {dst:fpr:out@rm#1}, {src:fpr@reg#0}, {imm:imm8#2}"
 
 [inst.VINSERTF128]
 form = "VEX_IMM_SEG"
 match = { opcode = 0x18, vex_map = 3, vex_pp = 1, vex_w = 0, vex_l = 1 }
-asm = "vinsertf128 {@reg:fpr:out}{dst:fpr:out}, {src:fpr}, {@rm:fpr}{src2:fpr}, {imm:imm8}"
+asm = "vinsertf128 {dst:fpr:out@reg}, {src:fpr}, {src2:fpr@rm}, {imm:imm8}"
 
 # EVEX 版（AVX-512F）：VINSERTF32X4 zmm1, zmm2, xmm3/m128, imm8
 # （EVEX.512.66.0F3A.W0 18 /r ib：map=3=0F3A、pp=1=66、L'L=2 → 512 位）。
@@ -2181,7 +2296,7 @@ asm = "vinsertf128 {@reg:fpr:out}{dst:fpr:out}, {src:fpr}, {@rm:fpr}{src2:fpr}, 
 [inst.VINSERTF32X4]
 form = "EVEX_IMM_SEG"
 match = { opcode = 0x18, evex_map = 3, evex_pp = 1, evex_w = 0, evex_l = 2 }
-asm = "vinsertf32x4 {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr}{src2:fpr}, {imm:imm8}"
+asm = "vinsertf32x4 {dst:fpr256:out@reg}, {src:fpr256}, {src2:fpr@rm}, {imm:imm8}"
 
 # EVEX 版（AVX-512F）：VEXTRACTF32X4 xmm1, zmm2, imm8
 # （EVEX.512.66.0F3A.W0 19 /r ib：map=3=0F3A、pp=1=66、L'L=2 → 512 位；
@@ -2191,7 +2306,7 @@ asm = "vinsertf32x4 {@reg:fpr256:out}{dst:fpr256:out}, {src:fpr256}, {@rm:fpr}{s
 [inst.VEXTRACTF32X4]
 form = "EVEX_IMM_SEG"
 match = { opcode = 0x19, evex_map = 3, evex_pp = 1, evex_w = 0, evex_l = 2 }
-asm = "vextractf32x4 {@rm:fpr:out}{dst:fpr:out#1}, {@reg:fpr256}{src:fpr256#0}, {imm:imm8#2}"
+asm = "vextractf32x4 {dst:fpr:out@rm#1}, {src:fpr256@reg#0}, {imm:imm8#2}"
 # ── 收官：@op_rm / @op_rm_imm32 / @sse_rr_imm8 / +r 形式 ──
 
 # ── 一元读改写：`FE /digit`（r/m8）与 `FF /digit`（r/m16/32/64）───────────────
@@ -2203,23 +2318,27 @@ asm = "vextractf32x4 {@rm:fpr:out}{dst:fpr:out#1}, {@reg:fpr256}{src:fpr256#0}, 
 # 不写 `ref`：IR 降级不用它们（`+1`/`-1` 走 ADD/SUB 的立即数形式），只有汇编器入口需要。
 
 [family.INCDEC_RM]
-body = { form = "MRR_EXT_OP_SEG", opcode = 0xFF,  }
+form = "MRR_EXT_OP_SEG"
+opcode = 0xFF
+asm = "${mn} {dst:gprx:inout@rm}"
 rows = [
-  { inst = "INC_RM", match = { reg = 0 }, asm = "inc {@rm:gprx:inout}{dst:gprx:inout}" },
-  { inst = "DEC_RM", match = { reg = 1 }, asm = "dec {@rm:gprx:inout}{dst:gprx:inout}" },
+  { inst = "INC_RM", mn = "inc", match = { reg = 0 } },
+  { inst = "DEC_RM", mn = "dec", match = { reg = 1 } },
 ]
 
 [family.INCDEC_RM_8]
-body = { form = "MRR_EXT_OP_SEG", opcode = 0xFE,  }
+form = "MRR_EXT_OP_SEG"
+opcode = 0xFE
+asm = "${mn} {dst:gpr8b:inout@rm}"
 rows = [
-  { inst = "INC_RM_8", match = { reg = 0 }, asm = "inc {@rm:gpr8b:inout}{dst:gpr8b:inout}" },
-  { inst = "DEC_RM_8", match = { reg = 1 }, asm = "dec {@rm:gpr8b:inout}{dst:gpr8b:inout}" },
+  { inst = "INC_RM_8", mn = "inc", match = { reg = 0 } },
+  { inst = "DEC_RM_8", mn = "dec", match = { reg = 1 } },
 ]
 [inst.NOT_RM]
 form = "MRR_EXT_OP_SEG"
 match = { opcode = 0xF7, reg = 2 }
 # 目的槽用 `gprx`（16/32/64）：`not eax`/`not r16d` 是真实语料里的常态；原来固定 64 位。
-asm = "not {@rm:gprx:inout}{dst:gprx:inout}"
+asm = "not {dst:gprx:inout@rm}"
 
 # ── 一元族的**内存形态**（FF /0,/1 与 F7 /2../7）──
 #
@@ -2232,25 +2351,25 @@ asm = "not {@rm:gprx:inout}{dst:gprx:inout}"
 form = "MRR_MEM_SEG"
 match = { opcode = 0xF7, reg = 2 }
 opsize = 32
-asm = "not dword ptr {@[rm]:mem:inout}{mem:mem:inout}"
+asm = "not dword ptr {mem:mem:inout@rm}"
 
 [inst.NEG_MEM32]
 form = "MRR_MEM_SEG"
 match = { opcode = 0xF7, reg = 3 }
 opsize = 32
-asm = "neg dword ptr {@[rm]:mem:inout}{mem:mem:inout}"
+asm = "neg dword ptr {mem:mem:inout@rm}"
 
 [inst.INC_MEM32]
 form = "MRR_MEM_SEG"
 match = { opcode = 0xFF, reg = 0 }
 opsize = 32
-asm = "inc dword ptr {@[rm]:mem:inout}{mem:mem:inout}"
+asm = "inc dword ptr {mem:mem:inout@rm}"
 
 [inst.DEC_MEM32]
 form = "MRR_MEM_SEG"
 match = { opcode = 0xFF, reg = 1 }
 opsize = 32
-asm = "dec dword ptr {@[rm]:mem:inout}{mem:mem:inout}"
+asm = "dec dword ptr {mem:mem:inout@rm}"
 
 [inst.MUL_MEM32]
 form = "MRR_MEM_SEG"
@@ -2259,7 +2378,7 @@ opsize = 32
 effect = ["Write"]
 # mul 隐式读 RAX 并写 RAX:RDX（128 位积）
 implicit_regs = ["RAX", "RDX"]
-asm = "mul dword ptr {@[rm]:mem}{mem:mem}"
+asm = "mul dword ptr {mem:mem@rm}"
 
 [inst.IMUL_MEM32]
 form = "MRR_MEM_SEG"
@@ -2267,7 +2386,7 @@ match = { opcode = 0xF7, reg = 5 }
 opsize = 32
 effect = ["Write"]
 implicit_regs = ["RAX", "RDX"]
-asm = "imul dword ptr {@[rm]:mem}{mem:mem}"
+asm = "imul dword ptr {mem:mem@rm}"
 
 [inst.DIV_MEM32]
 form = "MRR_MEM_SEG"
@@ -2275,7 +2394,7 @@ match = { opcode = 0xF7, reg = 6 }
 opsize = 32
 effect = ["Write"]
 implicit_regs = ["RAX", "RDX"]
-asm = "div dword ptr {@[rm]:mem}{mem:mem}"
+asm = "div dword ptr {mem:mem@rm}"
 
 [inst.IDIV_MEM32]
 form = "MRR_MEM_SEG"
@@ -2283,7 +2402,7 @@ match = { opcode = 0xF7, reg = 7 }
 opsize = 32
 effect = ["Write"]
 implicit_regs = ["RAX", "RDX"]
-asm = "idiv dword ptr {@[rm]:mem}{mem:mem}"
+asm = "idiv dword ptr {mem:mem@rm}"
 
 # ── 移位：按立即数（`D1 /n` 的 1、`C1 /n ib` 的一般计数）──
 #
@@ -2295,55 +2414,55 @@ asm = "idiv dword ptr {@[rm]:mem}{mem:mem}"
 [inst.SHL_RM_ONE]
 form = "MRR_SHIFT_SEG"
 match = { opcode = 0xD1, reg = 4 }
-asm = "shl {@rm:gprx:inout}{dst:gprx:inout}, 1"
+asm = "shl {dst:gprx:inout@rm}, 1"
 
 [inst.SHR_RM_ONE]
 form = "MRR_SHIFT_SEG"
 match = { opcode = 0xD1, reg = 5 }
-asm = "shr {@rm:gprx:inout}{dst:gprx:inout}, 1"
+asm = "shr {dst:gprx:inout@rm}, 1"
 
 [inst.SAR_RM_ONE]
 form = "MRR_SHIFT_SEG"
 match = { opcode = 0xD1, reg = 7 }
-asm = "sar {@rm:gprx:inout}{dst:gprx:inout}, 1"
+asm = "sar {dst:gprx:inout@rm}, 1"
 
 [inst.SHL_RM_IMM8]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0xC1, reg = 4 }
-asm = "shl {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm8}"
+asm = "shl {dst:gprx:inout@rm}, {imm:imm8}"
 
 [inst.SHR_RM_IMM8]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0xC1, reg = 5 }
 
-asm = "shr {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm8}"
+asm = "shr {dst:gprx:inout@rm}, {imm:imm8}"
 
 [inst.SAR_RM_IMM8]
 form = "MRR_EXT_IMM8_SEG"
 match = { opcode = 0xC1, reg = 7 }
-asm = "sar {@rm:gprx:inout}{dst:gprx:inout}, {imm:imm8}"
+asm = "sar {dst:gprx:inout@rm}, {imm:imm8}"
 
 # ── 移位（D3 /digit，CL 隐式计数；opsize 固定 64 → REX.W）──
 
 [inst.SHL_RM_CL]
 form = "MRR_EXT_OP_F64_SEG"
 match = { opcode = 0xD3, reg = 4 }
-asm = "shl {@rm:gpr:inout}{dst:gpr:inout}, cl"
+asm = "shl {dst:gpr:inout@rm}, cl"
 
 [inst.SHR_RM_CL]
 form = "MRR_EXT_OP_F64_SEG"
 match = { opcode = 0xD3, reg = 5 }
-asm = "shr {@rm:gpr:inout}{dst:gpr:inout}, cl"
+asm = "shr {dst:gpr:inout@rm}, cl"
 
 [inst.SAR_RM_CL]
 form = "MRR_EXT_OP_F64_SEG"
 match = { opcode = 0xD3, reg = 7 }
-asm = "sar {@rm:gpr:inout}{dst:gpr:inout}, cl"
+asm = "sar {dst:gpr:inout@rm}, cl"
 
 [inst.NEG_RM]
 form = "MRR_EXT_OP_SEG"
 match = { opcode = 0xF7, reg = 3 }
-asm = "neg {@rm:gprx:inout}{dst:gprx:inout}"
+asm = "neg {dst:gprx:inout@rm}"
 
 [inst.DIV_RM]
 form = "MRR_EXT_OP_SEG"
@@ -2352,7 +2471,7 @@ effect = ["Write"]
 # div 隐式读 RAX:RDX（128 位被除数）并写 RAX(商)/RDX(余数)
 implicit_regs = ["RAX", "RDX"]
 # `gprx`（16/32/64）：`div ecx`/`div r16d` 同样常见；原来固定 64 位。
-asm = "div {@rm:gprx}{src:gprx}"
+asm = "div {src:gprx@rm}"
 
 [inst.IDIV_RM]
 form = "MRR_EXT_OP_SEG"
@@ -2360,7 +2479,7 @@ match = { opcode = 0xF7, reg = 7 }
 effect = ["Write"]
 # idiv 隐式读 RAX:RDX（128 位被除数）并写 RAX(商)/RDX(余数)
 implicit_regs = ["RAX", "RDX"]
-asm = "idiv {@rm:gprx}{src:gprx}"
+asm = "idiv {src:gprx@rm}"
 
 # 一元 `mul`/`imul`（`F7 /4`、`F7 /5`）：隐式读 RAX、写 RAX:RDX。
 # 与两条目 `imul {dst}, {src}`（`0F AF`）不撞：操作数个数与槽类型都不同。
@@ -2369,24 +2488,24 @@ form = "MRR_EXT_OP_SEG"
 match = { opcode = 0xF7, reg = 4 }
 effect = ["Write"]
 implicit_regs = ["RAX", "RDX"]
-asm = "mul {@rm:gprx}{src:gprx}"
+asm = "mul {src:gprx@rm}"
 
 [inst.IMUL_RM]
 form = "MRR_EXT_OP_SEG"
 match = { opcode = 0xF7, reg = 5 }
 effect = ["Write"]
 implicit_regs = ["RAX", "RDX"]
-asm = "imul {@rm:gprx}{src:gprx}"
+asm = "imul {src:gprx@rm}"
 
 [inst.PSHUFD]
 form = "SSE_IMM_0F_SEG"
 match = { opcode = 0x70, prefix = 0x66, w = 0 }
-asm = "pshufd {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}, {imm:imm8}"
+asm = "pshufd {dst:fpr:out@reg}, {src:fpr@rm}, {imm:imm8}"
 
 [inst.SHUFPS]
 form = "SSE_IMM_0F_SEG"
 match = { opcode = 0xC6, prefix = 0, w = 0 }
-asm = "shufps {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}, {imm:imm8}"
+asm = "shufps {dst:fpr:out@reg}, {src:fpr@rm}, {imm:imm8}"
 
 # ── SSE 比较谓词：`CMPPS/CMPPD/CMPSS/CMPSD`（0F C2 /r ib）（v20 V10 第八批）─────
 #
@@ -2401,22 +2520,22 @@ asm = "shufps {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}, {imm:imm8}"
 [inst.CMPPS]
 form = "SSE_IMM_0F_SEG"
 match = { opcode = 0xC2, prefix = 0, w = 0 }
-asm = "cmpps {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}, {imm:imm8}"
+asm = "cmpps {dst:fpr:out@reg}, {src:fpr@rm}, {imm:imm8}"
 
 [inst.CMPPD]
 form = "SSE_IMM_0F_SEG"
 match = { opcode = 0xC2, prefix = 0x66, w = 0 }
-asm = "cmppd {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}, {imm:imm8}"
+asm = "cmppd {dst:fpr:out@reg}, {src:fpr@rm}, {imm:imm8}"
 
 [inst.CMPSS]
 form = "SSE_IMM_0F_SEG"
 match = { opcode = 0xC2, prefix = 0xF3, w = 0 }
-asm = "cmpss {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}, {imm:imm8}"
+asm = "cmpss {dst:fpr:out@reg}, {src:fpr@rm}, {imm:imm8}"
 
 [inst.CMPSD_SCALAR]
 form = "SSE_IMM_0F_SEG"
 match = { opcode = 0xC2, prefix = 0xF2, w = 0 }
-asm = "cmpsd {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}, {imm:imm8}"
+asm = "cmpsd {dst:fpr:out@reg}, {src:fpr@rm}, {imm:imm8}"
 
 # 经典八谓词的 packed 别名（`cmp<谓词>ps` / `cmp<谓词>pd`）。`[[pseudo]]` = **文本级展开**：
 # 一行别名 → 一行 `cmpps/cmppd {a}, {b}, <谓词>`，编码与手写立即数逐字节相同。
@@ -2501,7 +2620,6 @@ effect = ["Read"]
 asm = "pop {dst:gpr:out}"
 
 [inst.MOV_REG_IMM64]
-roles = ["arg_bytes_imm"]
 # 立即数 → 寄存器能力（v20 变参 V3）：变参 `va_start` 物化对象时要写宿主算好的初值；
 # v20 V7 起也用于**变参元信息寄存器**（SysV 的 `%al`）：调用点按布局算出"用了几个向量
 # 寄存器"再写进去——数字是运行期的，所以必须是"立即数 → 寄存器"这条能力。
@@ -2585,7 +2703,6 @@ asm = "jmp {target:rel}"
 effect = ["Jump"]
 
 [inst.CALL_RIP_REL]
-roles = ["call"]
 segments = [{ kind = "imm", value = 32 }]
 opcode = 0xE8
 asm = "call {target:rel}"
@@ -2597,20 +2714,36 @@ effect = ["Call"]
 opcode = 0x90
 asm = "nop"
 
+# CPU 查询保持真实机器结果；隐式32位写通过存储拓扑覆盖完整整数资源。
+[inst.CPUID]
+segments = [{ kind = "escape", bytes = ["0x0F"] }]
+opcode = 0xA2
+implicit_regs = ["EAX", "EBX", "ECX", "EDX"]
+effect = ["Write"]
+asm = "cpuid"
+
+# ECX选择XCR，EDX:EAX交付64位位图。可否执行由调用者查询OSXSAVE后决定。
+[inst.XGETBV]
+segments = [{ kind = "escape", bytes = ["0x0F"] }, { kind = "modrm", value = 0xD0 }]
+opcode = 0x01
+implicit_regs = ["EAX", "EDX"]
+effect = ["Write"]
+asm = "xgetbv"
+
 # `nop r/m`（`0F 1F /0`）：不是空操作助记符的别名，而是**带操作数**的 NOP——Intel 明确
 # 用它做多字节填充/对齐。寄存器形态（`nop r16d`）由寄存器驱动宽度；内存形态用字面
 # `dword ptr`（同 `NOT_MEM32` 一族：一元形态没有寄存器可驱动宽度）。
 [inst.NOP_RM]
 form = "MRR_EXT_OP_0F_SEG"
 match = { opcode = 0x1F, reg = 0 }
-asm = "nop {@rm:gprx}{dst:gprx}"
+asm = "nop {dst:gprx@rm}"
 effect = ["Pure"]
 
 [inst.NOP_MEM32]
 form = "MRR_MEM_0F_SEG"
 match = { opcode = 0x1F, reg = 0 }
 opsize = 32
-asm = "nop dword ptr {@[rm]:mem}{mem:mem}"
+asm = "nop dword ptr {mem:mem@rm}"
 effect = ["Pure"]
 
 [inst.UD2]
@@ -2618,6 +2751,31 @@ segments = [{ kind = "escape", bytes = ["0x0F"] }]
 opcode = 0x0B
 effect = ["Trap"]
 asm = "ud2"
+
+# 软件中断保留真实向量号；Windows fast-fail 的 0x29 不能替换为 UD2。
+[inst.INT]
+segments = [{ kind = "imm", value = 8 }]
+opcode = 0xCD
+effect = ["Trap"]
+asm = "int {vector:imm8}"
+
+# LLVM 的 Intel 汇编器接受这些立即数拼写，当前 stdarch/std 直接使用 $$。
+# 文本别名由目标声明处理，MIR 模板不做平台特判或全局美元符号替换。
+[asm.immfn.intel_dollar]
+texts = ["${0}", "$${0}"]
+expr = "{0}"
+
+[[vectors]]
+asm = "int 0x29"
+bytes = [0xCD, 0x29]
+
+[[vectors]]
+asm = "int $0x29"
+bytes = [0xCD, 0x29]
+
+[[vectors]]
+asm = "int $$0x29"
+bytes = [0xCD, 0x29]
 
 [inst.MFENCE]
 segments = [
@@ -2641,10 +2799,9 @@ asm = "cqo"
 
 [inst.CALL_RM]
 match = { reg = 2 }
-roles = ["call_indirect"]
 segments = [{ kind = "modrm" }]
 opcode = 0xFF
-asm = "call {@rm:gpr}{src:gpr}"
+asm = "call {src:gpr@rm}"
 effect = ["Call"]
 
 [inst.JCC_REL32]
@@ -2659,8 +2816,8 @@ match = { reg = 0 }
 segments = [{ kind = "modrm" }, { kind = "escape", bytes = ["0x0F"] }]
 opcode = 0x90                                                          # 条件码 = opcode 低 4 位（0x90..0x9F）；reg=0 固定、rm=op0
 # 目的写**64 位名**（`setcc RAX, 4`）——lowering 用 64 位 vreg 承接布尔结果
-# （先 `xor` 清零，故低字节即结果），见槽 `gpr64` 的注释。
-asm = "setcc {@rm:gpr64:out}{dst:gpr64:out}, {cc:cond}"
+# 高 56 位保持旧值；64 位视图必须声明 inout，溢出重装才能保留此前清零的高位。
+asm = "setcc {dst:gpr64:inout@rm}, {cc:cond}"
 effect = ["Pure"]
 
 # 同编码的**8 位名**形态（`setcc AL, 4`）：真实汇编写 `sete al`（走下面的伪指令），
@@ -2670,7 +2827,7 @@ effect = ["Pure"]
 match = { reg = 0 }
 segments = [{ kind = "modrm" }, { kind = "escape", bytes = ["0x0F"] }]
 opcode = 0x90
-asm = "setcc {@rm:gpr8b:out}{dst:gpr8b:out}, {cc:cond}"
+asm = "setcc {dst:gpr8b:out@rm}, {cc:cond}"
 effect = ["Pure"]
 
 # **浮点谓词**形态（v21 W6+）：与上面两条**同一编码**（0F 9x），但条件码槽是
@@ -2680,7 +2837,7 @@ effect = ["Pure"]
 match = { reg = 0 }
 segments = [{ kind = "modrm" }, { kind = "escape", bytes = ["0x0F"] }]
 opcode = 0x90
-asm = "setccf {@rm:gpr64:out}{dst:gpr64:out}, {cc:fcc}"
+asm = "setccf {dst:gpr64:inout@rm}, {cc:fcc}"
 effect = ["Pure"]
 
 # **标志位**形态（v21 W6+ 甲）：同一编码，条件码槽是**标志位银行**
@@ -2689,7 +2846,7 @@ effect = ["Pure"]
 match = { reg = 0 }
 segments = [{ kind = "modrm" }, { kind = "escape", bytes = ["0x0F"] }]
 opcode = 0x90
-asm = "setccfl {@rm:gpr64:out}{dst:gpr64:out}, {cc:flag}"
+asm = "setccfl {dst:gpr64:inout@rm}, {cc:flag}"
 effect = ["Pure"]
 
 # `setcc m8`（`0F 9x /0`，rm = 内存）：宽度靠模板里的字面 `byte ptr`（一元形态无寄存器
@@ -2698,20 +2855,19 @@ effect = ["Pure"]
 form = "MRR_MEM_0F_SEG"
 match = { opcode = 0x90, reg = 0 }
 opsize = 8                         # 写 1 字节：`opsize` 取不了 `s0`（op0 是内存）
-asm = "setcc byte ptr {@[rm]:mem:out}{mem:mem:out}, {cc:cond}"
+asm = "setcc byte ptr {mem:mem:out@rm}, {cc:cond}"
 effect = ["Pure"]
 
 [inst.LEA_R64_SIB]
 form = "MRR_MEMREF_SEG"
 match = { opcode = 0x8D }
-asm = "lea {dst:gpr:out}, {@[rm]:mem}{mem:mem}"
+asm = "lea {dst:gpr:out}, {mem:mem@rm}"
 effect = ["Pure"]
 
 [inst.LEA_RBP_OFF]
-roles = ["frame_addr"]
 form = "MRR_MEMREF_SEG"
 match = { opcode = 0x8D }
-asm = "lea {dst:gpr:out}, {@[rm]:mem}{mem:mem}"
+asm = "lea {dst:gpr:out}, {mem:mem@rm}"
 effect = ["Pure"]
 
 [inst.MOVABS_GLOBAL]
@@ -2724,12 +2880,99 @@ asm = "mov {dst:gpr:out}, {imm:imm64}"
 effect = ["Pure"]
 reloc = "abs64"
 
+# ELF PIC 通过 RIP 相对 GOT 槽读取完整地址。rm=5、mod=0 是该寻址编码，
+# 位移字段由 got_pc32 声明，公共生成器不按指令名或宿主平台分派。
+[form.RIP_ADDR_SEG]
+opsize = 64
+segments = [
+  { kind = "opcode", fields = ["opcode[7:0]"] },
+  { kind = "modrm", fields = ["mod[7:6]", "reg[5:3]", "rm[2:0]"] },
+  { kind = "imm", fields = ["imm32[31:0]"] },
+]
+
+[inst.MOV_GOT_ADDR]
+form = "RIP_ADDR_SEG"
+match = { opcode = 0x8B, mod = 0, rm = 5 }
+asm = "mov_got {dst:gpr:out@reg}, {disp:imm32}"
+effect = ["Read"]
+reloc = "got_pc32"
+
+# ELF LP64 TLS 的固定 ABI 槽；表是完整准入集合，不能直接构造另一寄存器却编码 RAX/RDI。
+[operand.tls_rax]
+kind = "reg"
+class = "gpr64"
+registers = { RAX = 0 }
+
+[operand.tls_rdi]
+kind = "reg"
+class = "gpr64"
+registers = { RDI = 0 }
+
+# GD 的 66 + REX.W，以及调用的 66 66 + REX.W 是链接器松弛协议的一部分。
+# 语义操作数保留完整物理身份；固定 ModRM 与有序前缀来自目标声明。
+[inst.TLS_GD_INDEX]
+opcode = 0x8D
+segments = [{ kind = "prefix", bytes = ["0x66"] }, { kind = "rex", value = 1 }, { kind = "modrm", value = 0x3D }, { kind = "imm", value = 32 }]
+asm = "tls_gd_index {dst:tls_rdi:out}, {offset:imm32}"
+reloc = "tls_gd_pc32"
+effect = ["Pure"]
+
+[inst.TLS_LD_INDEX]
+opcode = 0x8D
+segments = [{ kind = "rex", value = 1 }, { kind = "modrm", value = 0x3D }, { kind = "imm", value = 32 }]
+asm = "tls_ld_index {dst:tls_rdi:out}, {offset:imm32}"
+reloc = "tls_ld_pc32"
+effect = ["Pure"]
+
+[inst.TLS_GD_CALL]
+opcode = 0xE8
+segments = [{ kind = "prefix", bytes = ["0x66", "0x66"] }, { kind = "rex", value = 1 }, { kind = "imm", value = 32 }]
+asm = "tls_gd_call {arg:tls_rdi}, {result:tls_rax:out}, {resolver:imm32}"
+reloc = "helper_plt32"
+effect = ["Call"]
+
+[inst.TLS_LD_CALL]
+opcode = 0xE8
+segments = [{ kind = "imm", value = 32 }]
+asm = "tls_ld_call {arg:tls_rdi}, {result:tls_rax:out}, {resolver:imm32}"
+reloc = "helper_plt32"
+effect = ["Call"]
+
+# FS:0 是线程指针，A1 的 64 位绝对地址字段为零；这里读取线程控制块，不是 TLS 数学偏移。
+[inst.TLS_THREAD_POINTER]
+opcode = 0xA1
+segments = [{ kind = "prefix", bytes = ["0x64"] }, { kind = "rex", value = 1 }, { kind = "imm", value = 64 }]
+asm = "tls_thread_pointer {dst:tls_rax:out}, {address:imm64}"
+effect = ["Read"]
+
+[inst.TLS_THREAD_OFFSET]
+opcode = 0x8D
+segments = [{ kind = "rex", value = 1 }, { kind = "modrm", value = 0x80 }, { kind = "imm", value = 32 }]
+asm = "tls_thread_offset {base:tls_rax:inout}, {offset:imm32}"
+reloc = "tls_tp32"
+effect = ["Pure"]
+
+[inst.TLS_MODULE_OFFSET]
+opcode = 0x8D
+segments = [{ kind = "rex", value = 1 }, { kind = "modrm", value = 0x80 }, { kind = "imm", value = 32 }]
+asm = "tls_module_offset {base:tls_rax:inout}, {offset:imm32}"
+reloc = "tls_dtp32"
+effect = ["Pure"]
+
+# IE 读取 GOT 中的线程偏移并加到线程指针；动态装载时由系统解析 GOTTPOFF。
+[inst.TLS_ADD_GOT_OFFSET]
+opcode = 0x03
+segments = [{ kind = "rex", value = 1 }, { kind = "modrm", value = 0x05 }, { kind = "imm", value = 32 }]
+asm = "tls_add_got_offset {base:tls_rax:inout}, {offset:imm32}"
+reloc = "tls_gottp_pc32"
+effect = ["Read"]
+
 [inst.CMOVCC_R_RM]
 # 宽度由目的槽驱动（`MRR_0F` 的 `opsize = "auto"`）：`cmovl rax, rcx`（64 位）与
 # `cmovl eax, r16d`（32 位，真实语料）都要收——原来固定 64 位（`MRR_0F_FIX64`）。
 form = "MRR_0F_SEG"
 match = { opcode = 0x40 }                       # 条件码 = opcode 低 4 位（0x40..0x4F）
-asm = "cmovcc {@reg:gprx:inout}{dst:gprx:inout}, {@rm:gprx}{src:gprx}, {cc:cond}"
+asm = "cmovcc {dst:gprx:inout@reg}, {src:gprx@rm}, {cc:cond}"
 effect = ["Pure"]
 
 # **标志位**形态（v21 W6+ 甲）：同一编码（0F 4x），条件码槽是标志位银行
@@ -2737,7 +2980,7 @@ effect = ["Pure"]
 [inst.CMOVCC_FLAG]
 form = "MRR_0F_SEG"
 match = { opcode = 0x40 }
-asm = "cmovccfl {@reg:gprx:inout}{dst:gprx:inout}, {@rm:gprx}{src:gprx}, {cc:flag}"
+asm = "cmovccfl {dst:gprx:inout@reg}, {src:gprx@rm}, {cc:flag}"
 effect = ["Pure"]
 
 # `cmovcc r, m`（`0F 4x /r`，rm = 内存）：与寄存器形式同编码、同掩码边（0F 4x）。
@@ -2745,7 +2988,7 @@ effect = ["Pure"]
 form = "MRR_MEM_0F_SEG"
 
 match = { opcode = 0x40 }
-asm = "cmovcc {@reg:gprx:inout}{dst:gprx:inout}, {@[rm]:mem}{mem:mem}, {cc:cond}"
+asm = "cmovcc {dst:gprx:inout@reg}, {mem:mem@rm}, {cc:cond}"
 effect = ["Pure"]
 
 # ── 真实汇编写法：**助记符自带条件后缀**（`sete`/`cmovl`）——走 `[[pseudo]]` 文本展开 ──
@@ -2782,7 +3025,7 @@ emit = ["cmovcc {dst}, {mem}, l"]
 [inst.ROUNDSD_I]
 form = "SSE_IMM_0F3A_SEG"
 match = { opcode = 0x0B, prefix = 0x66, w = 1 }
-asm = "roundsd {@reg:fpr:out}{dst:fpr:out}, {@rm:fpr}{src:fpr}, {imm:imm8}"
+asm = "roundsd {dst:fpr:out@reg}, {src:fpr@rm}, {imm:imm8}"
 effect = ["Pure"]
 
 [inst.PMULLD]
@@ -2807,7 +3050,7 @@ data_width = 64
 [inst.MOVQ_R64_XMM]
 form = "MRR_0F_F64_PFX_SEG"
 match = { opcode = 0x7E, prefix = 0x66, w = 1 }
-asm = "movq {@rm:gpr:out}{dst:gpr:out}, {@reg:fpr}{src:fpr}"
+asm = "movq {dst:gpr:out@rm}, {src:fpr@reg}"
 effect = ["Pure"]
 data_width = 64
 
@@ -2855,13 +3098,13 @@ effect = ["Pure"]
 form = "MRR_EXT_OP_SEG"
 match = { opcode = 0xD3, reg = 0 }
 effect = ["Pure"]
-asm = "rol {@rm:gprx:inout}{dst:gprx:inout}"
+asm = "rol {dst:gprx:inout@rm}"
 
 [inst.ROR_RM]
 form = "MRR_EXT_OP_SEG"
 match = { opcode = 0xD3, reg = 1 }
 effect = ["Pure"]
-asm = "ror {@rm:gprx:inout}{dst:gprx:inout}"
+asm = "ror {dst:gprx:inout@rm}"
 
 # ============================================================
 # 调用约定：v20 A5-3 起谱侧不再声明参数池/返回槽（`[abi]` 整节已下线）；
@@ -2870,7 +3113,6 @@ asm = "ror {@rm:gprx:inout}{dst:gprx:inout}"
 [machine.stack]
 slot = 64    # 位（= 8 字节）
 align = 128  # 位（= 16 字节）
-fp_save = 64 # 位
 
 # 位置计数规则（by-position：int/float 共享位置游标）自 v20 A5-3 起是**机器事实**，
 # 写在 [machine].arg_place（约定侧的正式位置是 AbiRules::position，进 plan 后优先）。
@@ -2878,7 +3120,6 @@ fp_save = 64 # 位
 # Windows x64 栈参数布局（shadow = 32、被调方首个栈参偏移 = 2 槽）**已不在谱里声明**
 # （v20 A5-3）：它随约定而变，归 `AbiRules`（`shadow_bytes` + `stack.first_offset_slots`），
 # 引擎算成 plan 的 `CallLayout`；被调方按 `ArgPlace::Stack { offset }` 收参、调用方按
-# `caller_offset(k)` 写参。谱侧只剩能力申报：`roles = ["stack_arg_load"/"stack_arg_store"]`。
 
 
 # 溢出模板（基址 = RBP 帧指针）——**按 class 宽度分派**（v21 W9 起按 class，WA-46）：
@@ -2928,6 +3169,41 @@ align_pad = 0x90 # `.align` 伪指令填充字节 = NOP
 semantics = "absolute"
 operand = "imm64"
 
+[asm.reloc.got_pc32]
+semantics = "got"
+pc_relative = true
+operand = "imm32"
+
+# TLS 数学语义与目标 ELF 类型号分别声明，公共对象出口不按架构分派。
+[asm.reloc.tls_gd_pc32]
+semantics = "tls_got_dynamic_index"
+pc_relative = true
+operand = "imm32"
+
+[asm.reloc.tls_ld_pc32]
+semantics = "tls_got_module_index"
+pc_relative = true
+operand = "imm32"
+
+[asm.reloc.tls_tp32]
+semantics = "tls_thread_offset"
+pc_relative = false
+operand = "imm32"
+
+[asm.reloc.tls_dtp32]
+semantics = "tls_module_offset"
+pc_relative = false
+operand = "imm32"
+
+[asm.reloc.tls_gottp_pc32]
+semantics = "tls_got_thread_offset"
+pc_relative = true
+operand = "imm32"
+
+[asm.reloc.helper_plt32]
+semantics = "pc_relative"
+operand = "imm32"
+
 # ── 引用名（多态分派）：见各指令的 `ref`（S10e 的 [[aliases]] 已并入指令属性）──
 [[lower.Iconst]]
 insts = ["MOV_REG_IMM64 {out}, {iconst}"]
@@ -2955,6 +3231,10 @@ insts = ["mov {out}, {0}", "IMUL_R_RM {out}, {1}"]
 [[lower.Icmp]]
 insts = ["xor {out}, {out}", "cmp {1}, {0}", "SETCC_RM8 {out}, {cc}"]
 
+[[lower.Icmp]]
+when = { eq = ["rs1_width", 8] }
+insts = ["xor {out}, {out}", "CMP_RM8_R {1}, {0}", "SETCC_RM8 {out}, {cc}"]
+
 [[lower.Load]]
 dispatch = "rd"
 insts = ["MOVZX_R8_MEM {out}, [{0}]"]
@@ -2970,6 +3250,11 @@ insts = ["MOVZX_R8_MEM {out}, [{0}]"]
 dispatch = "rd_vec"
 insts = ["MOVSD_R_MEM {out}, [{0}]"]
 
+[[lower.Load]]
+priority = 1
+when = { eq = ["rd_vec", 4] }
+insts = ["MOVSS_R_MEM {out}, [{0}]"]
+
 # 默认（非向量 / 未覆盖宽度）——8 字节 MOV。宽向量**不会**落到这里：
 # 32B/64B 有上面的专用规则，其它 >16B 宽度由编译入口显式拒绝。
 [[lower.Load]]
@@ -2984,6 +3269,11 @@ dispatch = "rs1_vec"
 insts = ["MOVUPS_128_MEM_R [{0}], {1}"]
 
 [[lower.Store]]
+priority = 1
+when = { eq = ["rs1_vec", 4] }
+insts = ["MOVSS_MEM_R [{0}], {1}"]
+
+[[lower.Store]]
 when = { eq = ["rs1_vec", 8] }
 insts = ["MOVSD_MEM_R [{0}], {1}"]
 
@@ -2995,21 +3285,20 @@ insts = ["STORE_MEM_R [{0}], {1}"]
 [[lower.Copy]]
 insts = ["mov {out}, {0}"]
 
-# ── Sextend：按源宽分派——8/16 位源 movsx（0F BE/BF，源槽 gpr8b/gpr16
-#    movsx 合并助记符自动分发），32 位源 movsxd。原实现恒 movsxd（读低
-#    32 符号扩展）——I8 源 0xCE(movzx 206) 被扩成 +206 而非 -50（WA-36
-#    i8 signed 值符号扩展实证）。──
+# 标量转换按实际有效位宽规范化；临时值使用 x86-64 GPR 的 64 位容量。
+# i1/i3/i63 等不能依赖 movsx/movsxd 的固定源宽，也不能把高位垃圾带入扩展。
+[placeholder.extend_shift]
+expr = "64 - scalar_bits(arg(0))"
+[placeholder.reduce_shift]
+expr = "64 - scalar_bits(out)"
 
 [[lower.Uextend]]
-insts = ["mov {out}, {0}"]
+insts = ["mov {g}, {0}", "SHL_RM_IMM8 {g}, {extend_shift}", "SHR_RM_IMM8 {g}, {extend_shift}", "mov {out}, {g}"]
 
 
 [[lower.Ireduce]]
-insts = ["mov {out}, {0}"]
+insts = ["mov {g}, {0}", "SHL_RM_IMM8 {g}, {reduce_shift}", "SHR_RM_IMM8 {g}, {reduce_shift}", "mov {out}, {g}"]
 
-
-[[lower.Freeze]]
-insts = ["mov {out}, {0}"]
 
 [[lower.Ptrtoint]]
 insts = ["mov {out}, {0}"]
@@ -3018,17 +3307,17 @@ insts = ["mov {out}, {0}"]
 insts = ["mov {out}, {0}"]
 
 [[lower.Sextend]]
-vary = { rs1_width = [8, 16], sfx = ["SS", "SD"] }
-insts = ["movsx {out}, {0}"]
-
-[[lower.Sextend]]
-insts = ["movsxd {out}, {0}"]
+insts = ["mov {g}, {0}", "SHL_RM_IMM8 {g}, {extend_shift}", "SAR_RM_IMM8 {g}, {extend_shift}", "mov {out}, {g}"]
 
 [[lower.Bnot]]
 insts = ["mov {out}, {0}", "NOT_RM {out}"]
 
 [[lower.StackAddr]]
 insts = ["LEA_R64_SIB {out}, [RBP+{off}]"]
+
+# 传出区以调用点 SP 为基址；有效对象偏移与精确复制由 IR 合法化表达。
+[[lower.OutgoingArgAddr]]
+insts = ["LEA_R64_SIB {out}, [RSP+0]"]
 
 # ── 移位（v11 语义：计数搬 RCX（CL 隐式计数）→ D3 /digit）──
 
@@ -3041,31 +3330,12 @@ insts = ["mov {out}, {0}", "mov RCX, {1}", "SHR_RM_CL {out}"]
 [[lower.Sshr]]
 insts = ["movsxd {out}, {0}", "mov RCX, {1}", "SAR_RM_CL {out}"]
 
-# ── 除法（v11 语义：movsxd RAX,rs1 + cqo + idiv %t + mov rd,RAX/RDX）──
+# 64 位源已经包含自己的符号位；movsxd 会丢弃高 32 位，破坏宽整数顶肢扩展。
+[[lower.Sshr]]
+when = { eq = ["rs1_width", 64] }
+insts = ["mov {out}, {0}", "mov RCX, {1}", "SAR_RM_CL {out}"]
 
-[[lower.Sdiv]]
-insts = [
-  "mov {g}, {1}",
-  "movsxd RAX, {0}",
-  "CQO",
-  "IDIV_RM {g}",
-  "mov {out}, RAX",
-]
-
-[[lower.Srem]]
-insts = [
-  "mov {g}, {1}",
-  "movsxd RAX, {0}",
-  "CQO",
-  "IDIV_RM {g}",
-  "mov {out}, RDX",
-]
-
-[[lower.Udiv]]
-insts = ["xor RDX, RDX", "mov RAX, {0}", "DIV_RM {1}", "mov {out}, RAX"]
-
-[[lower.Urem]]
-insts = ["xor RDX, RDX", "mov RAX, {0}", "DIV_RM {1}", "mov {out}, RDX"]
+# 整数除法由通用合法化建立循环；机器 DIV/IDIV 保留汇编编码用途。
 
 # ════════════════════════════════════════════════════════════════
 # 迭代 6 续（JIT 矩阵补齐）——整数全量 lowering
@@ -3076,64 +3346,13 @@ insts = ["xor RDX, RDX", "mov RAX, {0}", "DIV_RM {1}", "mov {out}, RDX"]
 [[lower.Select]]
 insts = ["TEST_RM_R {0}, {0}", "mov {out}, {2}", "CMOVCC_R_RM {out}, {1}, 5"]
 
-# ── Uextend：按源宽分派（movzx 合并助记符，源槽 gpr8b/gpr16 自动分发）──
-
-[[lower.Uextend]]
-vary = { rs1_width = [8, 16], sfx = ["SS", "SD"] }
-insts = ["movzx {out}, {0}"]
-
-[[lower.Rotl]]
-insts = ["mov {out}, {0}", "mov RCX, {1}", "ROL_RM {out}"]
-
-[[lower.Rotr]]
-insts = ["mov {out}, {0}", "mov RCX, {1}", "ROR_RM {out}"]
-
-[[lower.Smin]]
-insts = ["mov {out}, {0}", "cmp {1}, {0}", "CMOVCC_R_RM {out}, {1}, 13"]
-
-[[lower.Smax]]
-insts = ["mov {out}, {0}", "cmp {1}, {0}", "CMOVCC_R_RM {out}, {1}, 14"]
-
-[[lower.Umin]]
-insts = ["mov {out}, {0}", "cmp {1}, {0}", "CMOVCC_R_RM {out}, {1}, 3"]
-
-[[lower.Umax]]
-insts = ["mov {out}, {0}", "cmp {1}, {0}", "CMOVCC_R_RM {out}, {1}, 6"]
-
-# ── Abs：rd = |rs1|（neg + cmovl=12）──
-
-[[lower.Abs]]
-insts = [
-  "mov {g}, {0}",
-  "NEG_RM {g}",
-  "mov {out}, {0}",
-  "TEST_RM_R {0}, {0}",
-  "CMOVCC_R_RM {out}, {g}, 12",
-]
+# min/max、Abs、空指针判断与 Freeze 由通用合法化处理，不重复定义固定寄存器宽度语义。
 
 # ── 前导/尾随零、popcount、字节交换 ──
 
-[[lower.Clz]]
-# 32 位输入用 lzcntl（gpr256 类）；否则 64 位 lzcntq——否则 32 位输入
-# 被零扩展后 lzcntq 返回 63 而非 31（u32::leading_zeros 错值）。
-insts = ["mov {out}, {0}", "LZCNT_R {out}, {0}"]
-
-[[lower.Ctz]]
-insts = ["mov {out}, {0}", "TZCNT_R {out}, {0}"]
-
-[[lower.Popcnt]]
-insts = ["mov {out}, {0}", "POPCNT_R {out}, {0}"]
-
-[[lower.Bswap]]
-insts = ["mov {out}, {0}", "BSWAP_R {out}"]
+# Clz/Ctz/Popcnt/Bswap/Bitreverse 由通用位操作合法化展开，按源整数位宽计数和反转。
 
 # ── 空指针判断 / Freeze / Trap / Fence ──
-
-[[lower.IsNull]]
-insts = ["xor {out}, {out}", "TEST_RM_R {0}, {0}", "SETCC_RM8 {out}, 4"]
-
-[[lower.IsNotNull]]
-insts = ["xor {out}, {out}", "TEST_RM_R {0}, {0}", "SETCC_RM8 {out}, 5"]
 
 [[lower.Trap]]
 insts = ["UD2"]
@@ -3141,215 +3360,40 @@ insts = ["UD2"]
 [[lower.Fence]]
 insts = ["MFENCE"]
 
+# 原子访问绝不按寄存器池扩宽。x86 TSO 的对齐 MOV 满足 acquire load / release
+# store；seq_cst store 后加 MFENCE，关闭 Store→Load 重排。relaxed 仍是独立原子 IR。
+[[lower.AtomicLoad]]
+when = { eq = ["atomic_width", 8] }
+insts = ["MOVZX_R8_MEM {out}, [{0}]"]
+
+[[lower.AtomicLoad]]
+when = { in = ["atomic_width", [16, 32, 64]] }
+insts = ["MOV_R_MEM {out}, [{0}]"]
+
+[[lower.AtomicStore]]
+when = { and = [{ eq = ["atomic_width", 8] }, { eq = ["atomic_order", 6] }] }
+insts = ["STORE_MEM_R_8 [{0}], {1}", "MFENCE"]
+
+[[lower.AtomicStore]]
+when = { eq = ["atomic_width", 8] }
+insts = ["STORE_MEM_R_8 [{0}], {1}"]
+
+[[lower.AtomicStore]]
+when = { and = [{ in = ["atomic_width", [16, 32, 64]] }, { eq = ["atomic_order", 6] }] }
+insts = ["STORE_MEM_R [{0}], {1}", "MFENCE"]
+
+[[lower.AtomicStore]]
+when = { in = ["atomic_width", [16, 32, 64]] }
+insts = ["STORE_MEM_R [{0}], {1}"]
+
 # ── Alloca：栈槽地址（current_alloca_offset）──
 
 [[lower.Alloca]]
 insts = ["LEA_R64_SIB {out}, [RBP+{alloca}]"]
 
-# ── 溢出 6 条：{out}=值、{out2}=flag（seto=0/setb=2）──
-#
-# **已知限制（2026-10-19，v27 M6-㊸/㊽）**：这 6 条规则**只在操作数真的落在本类型宽度上**
-# 时才给出正确的标志位——x86 的 8 位 reg-reg 算术是**另一个 opcode**（`00 /r`），而
-# `ADD_RM_R` 只有 16/32/64 形态（`gprx` 显式排除 8 位），8 位操作数因此落到 16/32 位编码上，
-# `setb/seto` 反映的是加宽后的进位/溢出 ⇒ **IR 层 `*add_overflow` 直接喂 8 位值会得到恒 0 的
-# 标志**（JIT 复现 `jit_uadd_overflow_flag_is_correct`）。
-# **但真实 rustc 代码不受影响**：`forge-rustc` 的 `lower_checked_op` 对 8/16 位的
-# 加/减改成"扩宽到 I32 算 + 比较区间出标志 + 截回"，完全不依赖 CF/OF
-# （实测 `200u8 + 100u8` 在 `-Coverflow-checks=on` 下真的 panic）。
-# 端口化修法（未做）：让 reg-reg form 支持按 opsize 换 opcode，或给这 6 条规则按位宽
-# 分派到 8 位指令名。见 `docs/archive/forge-rustc-v27-milestones.md` 的 M6-㊽。
-
-[[lower.SaddOverflow]]
-insts = [
-  "xor {out2}, {out2}",
-  "mov {out}, {0}",
-  "add {1}, {out}",
-  "SETCC_FLAG {out2}, 0",
-]
-
-[[lower.UaddOverflow]]
-insts = [
-  "xor {out2}, {out2}",
-  "mov {out}, {0}",
-  "add {1}, {out}",
-  "SETCC_FLAG {out2}, 2",
-]
-
-[[lower.SsubOverflow]]
-insts = [
-  "xor {out2}, {out2}",
-  "mov {out}, {0}",
-  "sub {1}, {out}",
-  "SETCC_FLAG {out2}, 0",
-]
-
-[[lower.UsubOverflow]]
-insts = [
-  "xor {out2}, {out2}",
-  "mov {out}, {0}",
-  "sub {1}, {out}",
-  "SETCC_FLAG {out2}, 2",
-]
-
-[[lower.SmulOverflow]]
-insts = [
-  "xor {out2}, {out2}",
-  "mov {out}, {0}",
-  "IMUL_R_RM {out}, {1}",
-  "SETCC_FLAG {out2}, 0",
-]
-
-[[lower.UmulOverflow]]
-insts = [
-  "mov {out}, {0}",
-  "IMUL_R_RM {out}, {1}",
-  "xor {out2}, {out2}",
-  "cmp {0}, {out}",
-  "SETCC_FLAG {out2}, 2",
-  "xor {g}, {g}",
-  "TEST_RM_R {1}, {1}",
-  "SETCC_RM8 {g}, 5",
-  "and {g}, {out2}",
-]
-
-[[lower.SaddSat]]
-when = { eq = ["rs1_width", 32] }
-insts = [
-  "mov {out}, {0}",
-  "add {1}, {out}",
-  "SETCC_FLAG {g1}, 0",
-  "MOV_REG_IMM64 {g2}, 0x7FFFFFFF",
-  "MOV_REG_IMM64 {g3}, 0x80000000",
-  "TEST_RM_R {0}, {0}",
-  "CMOVCC_FLAG {g4}, {g2}, 9",
-  "CMOVCC_FLAG {g4}, {g3}, 8",
-  "TEST_RM_R {g1}, {g1}",
-  "CMOVCC_R_RM {out}, {g4}, 5",
-]
-
-[[lower.SaddSat]]
-when = { eq = ["rs1_width", 64] }
-insts = [
-  "mov {out}, {0}",
-  "add {1}, {out}",
-  "SETCC_FLAG {g1}, 0",
-  "MOV_REG_IMM64 {g2}, 0x7FFFFFFFFFFFFFFF",
-  "MOV_REG_IMM64 {g3}, 0x8000000000000000",
-  "TEST_RM_R {0}, {0}",
-  "CMOVCC_FLAG {g4}, {g2}, 9",
-  "CMOVCC_FLAG {g4}, {g3}, 8",
-  "TEST_RM_R {g1}, {g1}",
-  "CMOVCC_R_RM {out}, {g4}, 5",
-]
-
-[[lower.UaddSat]]
-insts = [
-  "mov {out}, {0}",
-  "add {1}, {out}",
-  "SETCC_RM8 {g1}, 2",
-  "MOV_REG_IMM64 {g2}, 0xFFFFFFFFFFFFFFFF",
-  "TEST_RM_R {g1}, {g1}",
-  "CMOVCC_R_RM {out}, {g2}, 5",
-]
-
-[[lower.UsubSat]]
-insts = [
-  "mov {out}, {0}",
-  "sub {1}, {out}",
-  "SETCC_RM8 {g1}, 2",
-  "xor {g2}, {g2}",
-  "TEST_RM_R {g1}, {g1}",
-  "CMOVCC_R_RM {out}, {g2}, 5",
-]
-
-# ── Bitreverse：64 位（Hacker's Delight n=1/2/4 掩码移位 + bswap）──
-# ── Bitreverse：32 位输入用 32 位掩码 SWAR + bswap（64 位掩码对 u32
-#    会反转高位垃圾 → 结果错值；u32::reverse_bits 回归实证）──
-
-[[lower.Bitreverse]]
-when = { eq = ["rs1_width", 32] }
-insts = [
-  "mov {out}, {0}",
-  "MOV_REG_IMM64 {g1}, 1",
-  "MOV_REG_IMM64 {g2}, 0x55555555",
-  "mov {g3}, {out}",
-  "mov RCX, {g1}",
-  "SHR_RM_CL {g3}",
-  "and {g2}, {g3}",
-  "mov {g4}, {out}",
-  "and {g2}, {g4}",
-  "mov RCX, {g1}",
-  "SHL_RM_CL {g4}",
-  "or {g4}, {g3}",
-  "MOV_REG_IMM64 {g1}, 2",
-  "MOV_REG_IMM64 {g2}, 0x33333333",
-  "mov {g5}, {g3}",
-  "mov RCX, {g1}",
-  "SHR_RM_CL {g5}",
-  "and {g2}, {g5}",
-  "mov {g4}, {g3}",
-  "and {g2}, {g4}",
-  "mov RCX, {g1}",
-  "SHL_RM_CL {g4}",
-  "or {g4}, {g5}",
-  "MOV_REG_IMM64 {g1}, 4",
-  "MOV_REG_IMM64 {g2}, 0x0F0F0F0F",
-  "mov {g3}, {g5}",
-  "mov RCX, {g1}",
-  "SHR_RM_CL {g3}",
-  "and {g2}, {g3}",
-  "mov {g4}, {g5}",
-  "and {g2}, {g4}",
-  "mov RCX, {g1}",
-  "SHL_RM_CL {g4}",
-  "or {g4}, {g3}",
-  "mov {out}, {g3}",
-  "BSWAP_R {out}",
-  "MOV_REG_IMM64 {g1}, 32",
-  "mov RCX, {g1}",
-  "SHR_RM_CL {out}",
-]
-
-[[lower.Bitreverse]]
-insts = [
-  "mov {out}, {0}",
-  "MOV_REG_IMM64 {g1}, 1",
-  "MOV_REG_IMM64 {g2}, 0x5555555555555555",
-  "mov {g3}, {out}",
-  "mov RCX, {g1}",
-  "SHR_RM_CL {g3}",
-  "and {g2}, {g3}",
-  "mov {g4}, {out}",
-  "and {g2}, {g4}",
-  "mov RCX, {g1}",
-  "SHL_RM_CL {g4}",
-  "or {g4}, {g3}",
-  "MOV_REG_IMM64 {g1}, 2",
-  "MOV_REG_IMM64 {g2}, 0x3333333333333333",
-  "mov {g5}, {g3}",
-  "mov RCX, {g1}",
-  "SHR_RM_CL {g5}",
-  "and {g2}, {g5}",
-  "mov {g4}, {g3}",
-  "and {g2}, {g4}",
-  "mov RCX, {g1}",
-  "SHL_RM_CL {g4}",
-  "or {g4}, {g5}",
-  "MOV_REG_IMM64 {g1}, 4",
-  "MOV_REG_IMM64 {g2}, 0x0F0F0F0F0F0F0F0F",
-  "mov {g3}, {g5}",
-  "mov RCX, {g1}",
-  "SHR_RM_CL {g3}",
-  "and {g2}, {g3}",
-  "mov {g4}, {g5}",
-  "and {g2}, {g4}",
-  "mov RCX, {g1}",
-  "SHL_RM_CL {g4}",
-  "or {g4}, {g3}",
-  "mov {out}, {g3}",
-  "BSWAP_R {out}",
-]
-
+# 六种检查算术由 wide_split 按实际整数位宽产出数值和标志。
+# ISA 只处理其展开后的计算肢，不另用固定机器宽度的 CF/OF 猜原类型溢出。
+# 四种饱和算术共用同一溢出算法，按源位宽选择边界，不另写 CF/OF 快路径。
 # ════════════════════════════════════════════════════════════
 # 迭代 7（Phase 4）——标量浮点全量 lowering
 # ════════════════════════════════════════════════════════════
@@ -3416,21 +3460,27 @@ insts = [
 vary = { elem = [1, 2], sfx = ["SS", "SD"] }
 insts = ["MOV{sfx} {out}, {0}", "SQRT{sfx} {out}, {0}"]
 
-# ── Fmin / Fmax ──
+# Fmin/Fmax use shared scalar legalization. MIN/MAX choose the second operand
+# for NaNs and equal zeros, which does not implement the IR contract.
 
-[[lower.Fmin]]
-vary = { elem = [1, 2], sfx = ["SS", "SD"] }
-insts = ["MOV{sfx} {out}, {0}", "MIN{sfx} {out}, {1}"]
+# Fma 要求单次最终舍入。未声明原生融合指令时使用共享的精确整数合法化，
+# 不能以 MUL + ADD 或直接提升到 f64 代替。
 
-[[lower.Fmax]]
-vary = { elem = [1, 2], sfx = ["SS", "SD"] }
-insts = ["MOV{sfx} {out}, {0}", "MAX{sfx} {out}, {1}"]
-
-# ── Fma：a*b + c（mul + add 序列）──
+# VEX.128.66.0F38.W0/W1 A9 /r：213 的旧 dst 与 src 相乘，再加 src2。
+# 参考 LLVM 独立汇编字节；目标请求必须同时声明 AVX 与 FMA，核心不探测 CPU。
+[family.FMADD213_SCALAR]
+form = "VEX_RRV_SEG"
+requires = ["avx", "fma"]
+match = { vex_map = 2, vex_pp = 1, vex_l = 0, vex_w = "${w}" }
+asm = "vfmadd213${sfx.lower} {dst:fpr:inout@reg}, {src:fpr}, {src2:fpr@rm}"
+rows = [
+  { inst = "VFMADD213SS", sfx = "SS", w = 0, opcode = 0xA9 },
+  { inst = "VFMADD213SD", sfx = "SD", w = 1, opcode = 0xA9 },
+]
 
 [[lower.Fma]]
 vary = { elem = [1, 2], sfx = ["SS", "SD"] }
-insts = ["MOV{sfx} {out}, {0}", "MUL{sfx} {out}, {1}", "ADD{sfx} {out}, {2}"]
+insts = ["MOV{sfx} {out}, {0}", "VFMADD213{sfx} {out}, {1}, {2}"]
 
 # ── [[pattern]]（S6）：Fadd(Fmul(a,b), c) → mul+add 融合 ──
 # 树型多 op 匹配：内部节点 Fmul 要求单 use、同块，整棵子树 fused 成 3 条
@@ -3448,32 +3498,10 @@ match = "Fadd(Fmul(a, b), c)"
 when = { eq = ["elem", 2] }
 insts = ["MOVSD {out}, {a}", "MULSD {out}, {b}", "ADDSD {out}, {c}"]
 
-# ── 舍入（ROUNDSD/ROUNDSS：0=near, 1=floor, 2=ceil）──
+# 取整使用共享的浮点格式合法化：有限宽度整数转换不能覆盖全部浮点值，
+# 也不能保留无穷与零的符号。
 
-[[lower.Ffloor]]
-vary = { elem = [1, 2], sfx = ["SS", "SD"] }
-insts = ["MOV{sfx} {out}, {0}", "ROUND{sfx}_I {out}, {0}, 1"]
-
-[[lower.Fceil]]
-vary = { elem = [1, 2], sfx = ["SS", "SD"] }
-insts = ["MOV{sfx} {out}, {0}", "ROUND{sfx}_I {out}, {0}, 2"]
-
-[[lower.Fround]]
-vary = { elem = [1, 2], sfx = ["SS", "SD"] }
-insts = ["MOV{sfx} {out}, {0}", "ROUND{sfx}_I {out}, {0}, 0"]
-
-# ── Ftrunc：截断到 0（cvtt 无条件截断 + 往返；64 位整数域）──
-
-[[lower.Ftrunc]]
-vary = { elem = [1, 2], sfx = ["SS", "SD"] }
-insts = [
-  "MOV{sfx} {out}, {0}",
-  "CVTT{sfx}2SI {g}, {0}",
-  "CVTSI2{sfx} {out}, {g}",
-]
-
-# ── Fpext（f32 → f64）/ Fptrunc（f64 → f32）──
-
+# 精度扩展 Fpext（f32 → f64）／精度截断 Fptrunc（f64 → f32）。
 [[lower.Fpext]]
 insts = ["MOVSS {out}, {0}", "CVTSS2SD {out}, {0}"]
 
@@ -3502,84 +3530,8 @@ dispatch = "rs1_width"
 # 不必再手写两条 `when` 分派。
 insts = ["MOVSS_MEM_R [{0}], {1}"]
 
-# ── 转换：Sitofp（整数 → 浮点；rs1_width 源宽度、elem 结果类型）──
-
-[[lower.Sitofp]]
-when = { and = [{ eq = ["rs1_width", 32] }, { eq = ["elem", 2] }] }
-insts = ["CVTSI2SD {out}, {0}"]
-
-[[lower.Sitofp]]
-when = { and = [{ eq = ["rs1_width", 64] }, { eq = ["elem", 2] }] }
-insts = ["CVTSI2SD {out}, {0}"]
-
-[[lower.Uitofp]]
-when = { and = [{ eq = ["rs1_width", 64] }, { eq = ["elem", 2] }] }
-insts = ["CVTSI2SD {out}, {0}"]
-
-[[lower.Sitofp]]
-when = { and = [{ eq = ["rs1_width", 32] }, { eq = ["elem", 1] }] }
-insts = ["CVTSI2SS {out}, {0}"]
-
-[[lower.Sitofp]]
-when = { eq = ["rs1_width", 64] }
-insts = ["CVTSI2SS {out}, {0}"]
-
-# ── Fptosi（浮点 → 整数，截断向零；elem 结果整数类型）──
-
-[[lower.Uitofp]]
-when = { eq = ["rs1_width", 64] }
-insts = ["CVTSI2SS {out}, {0}"]
-
-
-[[lower.Fptosi]]
-when = { and = [{ eq = ["rs1_width", 64] }, { in = ["elem", [3, 4]] }] }
-insts = ["CVTTSD2SI {out}, {0}"]
-
-[[lower.Fptoui]]
-when = { and = [{ eq = ["rs1_width", 64] }, { in = ["elem", [3, 4]] }] }
-insts = ["CVTTSD2SI {out}, {0}"]
-
-[[lower.Fptosi]]
-when = { and = [{ eq = ["rs1_width", 32] }, { eq = ["elem", 4] }] }
-insts = ["CVTTSS2SI {out}, {0}"]
-
-[[lower.Fptosi]]
-when = { eq = ["rs1_width", 32] }
-insts = ["CVTTSS2SI {out}, {0}"]
-
-# v27 M5 缺陷②：`f64 → i8/i16` 此前**没有规则** ⇒ `3.99f64 as u8` 报
-# `Fptosi no matching rule`。关键事实：`elem` 谓词用的是 `elem_id_of` 的**自有编号**
-# （F32=1/F64=2/I32=3/I64=4/**I8=5**/**I16=6**），既不是位宽也不是 TypeId——
-# 既有 `{ in = ["elem", [3, 4]] }` 覆盖的是 i32/i64。
-# x86 的 `cvttsd2si` 只有 32/64 位目的形式 ⇒ 先按 32 位目的截断（`as` 的语义就是截断向零）。
-[[lower.Fptosi]]
-when = { and = [{ eq = ["rs1_width", 64] }, { in = ["elem", [5, 6]] }] }
-insts = ["CVTTSD2SI {out}, {0}"]
-
-[[lower.Fptoui]]
-when = { and = [{ eq = ["rs1_width", 64] }, { in = ["elem", [5, 6]] }] }
-insts = ["CVTTSD2SI {out}, {0}"]
-
-
-
-# ── Fptoui / Uitofp（无符号；32 位域精确，u64 ≥ 2^63 边界 Phase 7）──
-
-[[lower.Fptoui]]
-when = { eq = ["rs1_width", 32] }
-insts = ["CVTTSS2SI {out}, {0}"]
-
-
-[[lower.Fptoui]]
-when = { and = [{ eq = ["rs1_width", 32] }, { eq = ["elem", 3] }] }
-insts = ["CVTTSS2SI {out}, {0}"]
-
-[[lower.Uitofp]]
-when = { and = [{ eq = ["rs1_width", 32] }, { eq = ["elem", 2] }] }
-insts = ["mov {g}, {0}", "CVTSI2SD {out}, {g}"]
-
-[[lower.Uitofp]]
-when = { and = [{ eq = ["rs1_width", 32] }, { eq = ["elem", 1] }] }
-insts = ["mov {g}, {0}", "CVTSI2SS {out}, {g}"]
+# 整数／浮点数值转换由通用 float-convert 合法化按完整格式、符号和舍入语义展开。
+# 不保留将无符号转换直接映射到有符号硬件指令的旧规则。
 
 [[lower.Fcopysign]]
 when = { eq = ["elem", 1] }
@@ -3613,13 +3565,15 @@ insts = [
 # o* 有序条件须 ∧ !PF（setnp）；u* 无序-or 条件 = 单 setcc 或 ∨ 组合。
 
 # 形状 A：单 setcc（8 个条件码）
+# 比较结果是 i1，elem 描述结果类型，不能用于选择 f32/f64；精度取源操作数宽度。
 
 [[lower.Fcmp]]
-when = { eq = ["elem", 1] }                                                   # f32
+when = { eq = ["rs1_width", 32] }
 vary = { cond = [1, 2, 4, 7, 8, 11, 14, 15], k = [11, 10, 5, 7, 3, 4, 2, 6] }
 insts = ["xor {out}, {out}", "COMISS {0}, {1}", "SETCC_F {out}, {k}"]
 
 [[lower.Fcmp]]
+when = { eq = ["rs1_width", 64] }
 vary = { cond = [1, 2, 4, 7, 8, 11, 14, 15], k = [11, 10, 5, 7, 3, 4, 2, 6] }
 insts = ["xor {out}, {out}", "COMISD {0}, {1}", "SETCC_F {out}, {k}"]
 
@@ -3633,7 +3587,7 @@ insts = ["xor {out}, {out}", "COMISD {0}, {1}", "SETCC_F {out}, {k}"]
 # 寄存器上，调用方读到的是未被组合的那一半）。
 
 [[lower.Fcmp]]
-when = { eq = ["elem", 1] } # f32
+when = { eq = ["rs1_width", 32] }
 vary = { cond = [3, 5, 6], k = [4, 2, 6] }
 insts = [
   "xor {out}, {out}",
@@ -3645,6 +3599,7 @@ insts = [
 ]
 
 [[lower.Fcmp]]
+when = { eq = ["rs1_width", 64] }
 vary = { cond = [3, 5, 6], k = [4, 2, 6] }
 insts = [
   "xor {out}, {out}",
@@ -3658,7 +3613,7 @@ insts = [
 # 形状 C：setcc 10（NaN）与 setcc k 取并——无序比较（清零/写回纪律同形状 B）
 
 [[lower.Fcmp]]
-when = { eq = ["elem", 1] } # f32
+when = { eq = ["rs1_width", 32] }
 vary = { cond = [12, 13, 16], k = [7, 3, 5] }
 insts = [
   "xor {out}, {out}",
@@ -3670,6 +3625,7 @@ insts = [
 ]
 
 [[lower.Fcmp]]
+when = { eq = ["rs1_width", 64] }
 vary = { cond = [12, 13, 16], k = [7, 3, 5] }
 insts = [
   "xor {out}, {out}",
@@ -4281,51 +4237,13 @@ insts = ["VEXTRACTF128 {0}, {out}, {sfx}"]
 [[lower.Vconcat]]
 insts = ["VINSERTF128 {out}, {0}, {1}, 1"]
 
-# ── ShuffleVector（SHUFPS 双源重排；V256 拆半）──
+# 固定向量混洗由共享合法化按完整掩码展开，不再截断两源索引到 SHUFPS imm8。
 
-[[lower.ShuffleVector]]
-when = { and = [{ eq = ["rd", 256] }, { eq = ["elem", 1] }] }
-insts = [
-  "VEXTRACTF128 {0}, {f1}, 0",
-  "VEXTRACTF128 {1}, {f2}, 0",
-  "SHUFPS {f1}, {f2}, {shufps_imm8}",
-  "VEXTRACTF128 {0}, {f3}, 1",
-  "VEXTRACTF128 {1}, {f4}, 1",
-  "SHUFPS {f3}, {f4}, {shufps_imm8_hi}",
-  "VINSERTF128 {out}, {f1}, {f3}, 1",
-]
-
-[[lower.ShuffleVector]]
-when = { eq = ["elem", 1] }
-insts = ["MOVAPS {out}, {0}", "SHUFPS {out}, {1}, {shufps_imm8}"]
-
-# ── Vconst（常量池 lane 恢复 → XMM/YMM）──
+# ── Vconst（连续对象字节 → XMM/YMM/ZMM，拼装不依赖元素类型）──
 
 [[lower.Vconst]]
 when = { eq = ["rd", 64] }
 insts = ["MOV_REG_IMM64 {g}, {vconst_lo2}", "MOVQ_XMM_R64 {out}, {g}"]
-
-[[lower.Vconst]]
-when = { and = [{ eq = ["rd", 128] }, { eq = ["elem", 1] }] }
-insts = [
-  "MOV_REG_IMM64 {g1}, {vconst_lo}",
-  "MOVQ_XMM_R64 {f1}, {g1}",
-  "MOV_REG_IMM64 {g2}, {vconst_hi}",
-  "MOVQ_XMM_R64 {f2}, {g2}",
-  "PUNPCKLDQ {f1}, {f2}",
-  "MOVAPS {out}, {f1}",
-]
-
-[[lower.Vconst]]
-when = { and = [{ eq = ["rd", 128] }, { eq = ["elem", 3] }] }
-insts = [
-  "MOV_REG_IMM64 {g1}, {vconst_lo}",
-  "MOVQ_XMM_R64 {f1}, {g1}",
-  "MOV_REG_IMM64 {g2}, {vconst_hi}",
-  "MOVQ_XMM_R64 {f2}, {g2}",
-  "PUNPCKLDQ {f1}, {f2}",
-  "MOVAPS {out}, {f1}",
-]
 
 [[lower.Vconst]]
 when = { eq = ["rd", 128] }
@@ -4336,38 +4254,6 @@ insts = [
   "MOVQ_XMM_R64 {f2}, {g2}",
   "PUNPCKLQDQ {f1}, {f2}",
   "MOVAPS {out}, {f1}",
-]
-
-[[lower.Vconst]]
-when = { and = [{ eq = ["rd", 256] }, { eq = ["elem", 1] }] }
-insts = [
-  "MOV_REG_IMM64 {g1}, {vconst_lo}",
-  "MOVQ_XMM_R64 {f1}, {g1}",
-  "MOV_REG_IMM64 {g2}, {vconst_hi}",
-  "MOVQ_XMM_R64 {f2}, {g2}",
-  "PUNPCKLDQ {f1}, {f2}",
-  "MOV_REG_IMM64 {g3}, {vconst_lo_hi}",
-  "MOVQ_XMM_R64 {f3}, {g3}",
-  "MOV_REG_IMM64 {g4}, {vconst_hi_hi}",
-  "MOVQ_XMM_R64 {f4}, {g4}",
-  "PUNPCKLDQ {f3}, {f4}",
-  "VINSERTF128 {out}, {f1}, {f3}, 1",
-]
-
-[[lower.Vconst]]
-when = { and = [{ eq = ["rd", 256] }, { eq = ["elem", 3] }] }
-insts = [
-  "MOV_REG_IMM64 {g1}, {vconst_lo}",
-  "MOVQ_XMM_R64 {f1}, {g1}",
-  "MOV_REG_IMM64 {g2}, {vconst_hi}",
-  "MOVQ_XMM_R64 {f2}, {g2}",
-  "PUNPCKLDQ {f1}, {f2}",
-  "MOV_REG_IMM64 {g3}, {vconst_lo_hi}",
-  "MOVQ_XMM_R64 {f3}, {g3}",
-  "MOV_REG_IMM64 {g4}, {vconst_hi_hi}",
-  "MOVQ_XMM_R64 {f4}, {g4}",
-  "PUNPCKLDQ {f3}, {f4}",
-  "VINSERTF128 {out}, {f1}, {f3}, 1",
 ]
 
 [[lower.Vconst]]
@@ -4389,40 +4275,11 @@ insts = [
 # ── V512（64 字节 = 4×128 位段）：每段按 128 位常量装好后 4 条 EVEX 插入 ──
 # 语义说明：`VINSERTF32X4 {out}, {out}, {f1}, k` 的 src1 与 dst 同为 {out}——
 # 即把结果寄存器自身当累加器。**初始值不影响结果**：4 条插入的 imm 覆盖
-# 0/1/2/3 全部 lane（见下方两条规则），每条只改自己那一段、其余段照抄 src1，
+# 0/1/2/3 全部 lane（见下方规则），每条只改自己那一段、其余段照抄 src1，
 # 因此 4 条执行完每个 128 位段都被显式写入。故无需先清零 ZMM（本 ISA 亦无
 # EVEX 异或/清零指令：`VPXOR` 是 VEX.256 上限）。
-# 32 位 lane（F32=1 / I32=3）：PUNPCKLDQ 交织（{vconst_*} 给 lane0|lane2<<32）。
-[[lower.Vconst]]
-when = { and = [{ eq = ["rd", 512] }, { in = ["elem", [1, 3]] }] }
-insts = [
-  "MOV_REG_IMM64 {g1}, {vconst_lo}",
-  "MOVQ_XMM_R64 {f1}, {g1}",
-  "MOV_REG_IMM64 {g2}, {vconst_hi}",
-  "MOVQ_XMM_R64 {f2}, {g2}",
-  "PUNPCKLDQ {f1}, {f2}",
-  "VINSERTF32X4 {out}, {out}, {f1}, 0",
-  "MOV_REG_IMM64 {g1}, {vconst_lo_hi}",
-  "MOVQ_XMM_R64 {f1}, {g1}",
-  "MOV_REG_IMM64 {g2}, {vconst_hi_hi}",
-  "MOVQ_XMM_R64 {f2}, {g2}",
-  "PUNPCKLDQ {f1}, {f2}",
-  "VINSERTF32X4 {out}, {out}, {f1}, 1",
-  "MOV_REG_IMM64 {g1}, {vconst_lo_h2}",
-  "MOVQ_XMM_R64 {f1}, {g1}",
-  "MOV_REG_IMM64 {g2}, {vconst_hi_h2}",
-  "MOVQ_XMM_R64 {f2}, {g2}",
-  "PUNPCKLDQ {f1}, {f2}",
-  "VINSERTF32X4 {out}, {out}, {f1}, 2",
-  "MOV_REG_IMM64 {g1}, {vconst_lo_h3}",
-  "MOVQ_XMM_R64 {f1}, {g1}",
-  "MOV_REG_IMM64 {g2}, {vconst_hi_h3}",
-  "MOVQ_XMM_R64 {f2}, {g2}",
-  "PUNPCKLDQ {f1}, {f2}",
-  "VINSERTF32X4 {out}, {out}, {f1}, 3",
-]
 
-# 64 位 lane（F64=2 / I64=4）：PUNPCKLQDQ（每 128 位段 = 2 条 64 位 lane）。
+# 按连续对象字节拼接，每片 64 位；字节／整数／浮点元素共用同一条规则。
 [[lower.Vconst]]
 when = { eq = ["rd", 512] }
 insts = [
@@ -4456,38 +4313,6 @@ insts = [
 # 迭代 10（Phase 7 收尾）——缺口补齐
 # ════════════════════════════════════════════════════════════
 
-# ── SsubSat（饱和减：SUB + 溢出方向 clamp；SaddSat 的 SUB 变体）──
-
-[[lower.SsubSat]]
-when = { eq = ["rs1_width", 32] }
-insts = [
-  "mov {out}, {0}",
-  "sub {1}, {out}",
-  "SETCC_FLAG {g1}, 0",
-  "MOV_REG_IMM64 {g2}, 0x7FFFFFFF",
-  "MOV_REG_IMM64 {g3}, 0x80000000",
-  "TEST_RM_R {0}, {0}",
-  "CMOVCC_FLAG {g4}, {g2}, 9",
-  "CMOVCC_FLAG {g4}, {g3}, 8",
-  "TEST_RM_R {g1}, {g1}",
-  "CMOVCC_R_RM {out}, {g4}, 5",
-]
-
-[[lower.SsubSat]]
-when = { eq = ["rs1_width", 64] }
-insts = [
-  "mov {out}, {0}",
-  "sub {1}, {out}",
-  "SETCC_FLAG {g1}, 0",
-  "MOV_REG_IMM64 {g2}, 0x7FFFFFFFFFFFFFFF",
-  "MOV_REG_IMM64 {g3}, 0x8000000000000000",
-  "TEST_RM_R {0}, {0}",
-  "CMOVCC_FLAG {g4}, {g2}, 9",
-  "CMOVCC_FLAG {g4}, {g3}, 8",
-  "TEST_RM_R {g1}, {g1}",
-  "CMOVCC_R_RM {out}, {g4}, 5",
-]
-
 # ── Ptrtoint / Inttoptr：x86 指针 = i64，直拷 ──
 
 [[lower.Undef]]
@@ -4496,8 +4321,35 @@ insts = ["xor {out}, {out}"]
 [[lower.Poison]]
 insts = ["xor {out}, {out}"]
 
+# 模型由 IR 明确选择；这里只声明 ELF LP64，不让窄指针或其他对象格式误选此序列。
+# 辅助调用用实际被调方 SysV64，输入 RDI、输出 RAX；结果搬运留在连续片段外。
+[[lower.TlsAddr]]
+when = { and = [{ eq = ["rd", 64] }, { eq = ["format", "elf"] }, { eq = ["tls_model", "general_dynamic"] }] }
+insts = ['TLS_GD_INDEX RDI, {global}', 'TLS_GD_CALL RDI, RAX, {runtime("__tls_get_addr")}', 'mov {out}, RAX']
+fixed_sequence = { range = [0, 2], call = { abi = "sysv64" } }
+
+[[lower.TlsAddr]]
+when = { and = [{ eq = ["rd", 64] }, { eq = ["format", "elf"] }, { eq = ["tls_model", "local_dynamic"] }] }
+insts = ['TLS_LD_INDEX RDI, {global}', 'TLS_LD_CALL RDI, RAX, {runtime("__tls_get_addr")}', 'TLS_MODULE_OFFSET RAX, {global}', 'mov {out}, RAX']
+fixed_sequence = { range = [0, 3], call = { abi = "sysv64" } }
+
+[[lower.TlsAddr]]
+when = { and = [{ eq = ["rd", 64] }, { eq = ["format", "elf"] }, { eq = ["tls_model", "initial_exec"] }] }
+insts = ['TLS_THREAD_POINTER RAX, 0', 'TLS_ADD_GOT_OFFSET RAX, {global}', 'mov {out}, RAX']
+fixed_sequence = { range = [0, 2] }
+
+[[lower.TlsAddr]]
+when = { and = [{ eq = ["rd", 64] }, { eq = ["format", "elf"] }, { eq = ["tls_model", "local_exec"] }] }
+insts = ['TLS_THREAD_POINTER RAX, 0', 'TLS_THREAD_OFFSET RAX, {global}', 'mov {out}, RAX']
+fixed_sequence = { range = [0, 2] }
+
 [[lower.GlobalAddr]]
+when = { or = [{ eq = ["relocation", "static"] }, { eq = ["format", "coff"] }] }
 insts = ["MOVABS_GLOBAL {out}, {global}"]
+
+[[lower.GlobalAddr]]
+when = { and = [{ eq = ["relocation", "pic"] }, { in = ["format", ["none", "elf"]] }] }
+insts = ["MOV_GOT_ADDR {out}, {global}"]
 
 # ── 原子（Phase 7）：AtomicRmw 的 op 判别值 = immediates[0]（imm0 谓词：
 #    Xchg=0、Add=1、Sub=2；And/Or/Xor/Nand/Max/Min/Umax/Umin/Fadd/Fsub 需
@@ -4507,31 +4359,34 @@ insts = ["MOVABS_GLOBAL {out}, {global}"]
 #    对 i32 原子 8 字节越界，v13 单 static 侥幸）；{out} 是 IR 结果（类型 =
 #    val 类型登记 xreg_types → 回填 gprx 按类型宽度，i32→32 位 xadd/xchg 无
 #    越界）。val 先拷到 out（val 不被覆盖），指令后 out = 旧内存值 = 返回
-#    语义（无需末次 mov）。窄域（1/2 字节）仍走 intrinsics cmpxchg 循环。
+#    语义（无需末次 mov）。规则仅接纳精确的 16/32/64 位整数/指针访问；
+#    当前编译管线统一在 IR 层展开 CAS 循环；这些原生规则保留作目标
+#    指令选择定义，待原子能力选择接入后才恢复快路径，前端不再按宽度分派。
 
 [[lower.AtomicRmw]]
-when = { eq = ["imm0", 0] }
+when = { and = [{ eq = ["imm0", 0] }, { in = ["atomic_width", [16, 32, 64]] }] }
 insts = ["mov {out}, {1}", "XCHG_MEM_R {out}, [{0}]"]
 
 [[lower.AtomicRmw]]
-when = { eq = ["imm0", 1] }
+when = { and = [{ eq = ["imm0", 1] }, { in = ["atomic_width", [16, 32, 64]] }] }
 insts = ["mov {out}, {1}", "xadd {out}, [{0}]"]
 
 [[lower.AtomicRmw]]
-when = { eq = ["imm0", 2] }
+when = { and = [{ eq = ["imm0", 2] }, { in = ["atomic_width", [16, 32, 64]] }] }
 insts = ["mov {out}, {1}", "NEG_RM {out}", "xadd {out}, [{0}]"]
 
 # ── Cmpxchg：RAX = 期望值（隐式累加器）→ LOCK CMPXCHG [ptr], new →
-#    RAX = 旧值（不相等时写回 RAX）。单结果（旧值）；成功标志未展开
-#    （IR 层 struct 展开走 extractvalue，x86 后端暂不支持）。
+#    RAX = 旧值（不相等时写回 RAX）。IR 单结果为旧值；强 CAS 的成功位
+#    可由调用者比较 old == expected 恢复，不存在第二个隐式结果。
 #    v14：16/32/64 数据宽度经 gprx 槽 auto（66/REX.W）；8 位独立 opcode
 #    0F B0（隐式 AL）按 rs2_width==8 分派。
 
 [[lower.Cmpxchg]]
-when = { eq = ["rs2_width", 8] }
+when = { eq = ["atomic_width", 8] }
 insts = ["mov RAX, {1}", "CMPXCHG_MEM_R_8 {2}, {0}", "mov {out}, RAX"]
 
 [[lower.Cmpxchg]]
+when = { in = ["atomic_width", [16, 32, 64]] }
 insts = ["mov RAX, {1}", "CMPXCHG_MEM_R {2}, {0}", "mov {out}, RAX"]
 
 # ── Nop：无操作（GetElementPtr 已在编译期 expand_geps 展开为 Copy+mul+add，
@@ -4540,24 +4395,14 @@ insts = ["mov RAX, {1}", "CMPXCHG_MEM_R {2}, {0}", "mov {out}, RAX"]
 [[lower.Nop]]
 insts = ["NOP"]
 
-# ── Frem（fmod = a - b*trunc(a/b)；ROUNDS{S,D} imm8=3 是向零截断）──
-
-[[lower.Frem]]
-vary = { elem = [1, 2], sfx = ["SS", "SD"] }
-insts = [
-  "MOV{sfx} {f1}, {0}",
-  "DIV{sfx} {f1}, {1}",
-  "ROUND{sfx}_I {f1}, {f1}, 3",
-  "MUL{sfx} {f1}, {1}",
-  "MOV{sfx} {out}, {0}",
-  "SUB{sfx} {out}, {f1}",
-]
-
 # ═══════════════════ 参数化模板（v18 S2c：movzx/movsx 的 R8/R16 对）═══════════════════
 # 4 条指令结构完全相同（同 form、同 fields 形状、同 ops 形状），只差 opcode/prefix/
 # 源槽/助记符；行里的 `ref` 顺带取代原先手写的 movzx/movsx 引用名（同引用名 = 多态）。
 [family.MOVZX_R8_RM_FAM]
-body = { form = "MRR_0F_NOOS", opcode = "{opcode}", match = { prefix = "{pfx}", w = 1 }, asm = "{mn} {dst:gpr:out}, {src:{slot}}" }
+form = "MRR_0F_NOOS"
+opcode = "${opcode}"
+match = { prefix = "${pfx}", w = 1 }
+asm = "${mn} {dst:gpr:out}, {src:${slot}}"
 rows = [
   { inst = "MOVZX_R8_RM", group = "movzx", mn = "movzx", opcode = 0xB6, pfx = 0, slot = "gpr8b" },
   { inst = "MOVZX_R16_RM", group = "movzx", mn = "movzx", opcode = 0xB7, pfx = 0x66, slot = "gpr16" },
@@ -4583,7 +4428,7 @@ asm = "add eax, [eax]"
 bytes = [0x67, 0x03, 0x00]
 
 [[vectors]]
-asm = "add rax, [rbx+eax*4]"
+asm = "add rax, [ebx+eax*4]"
 bytes = [0x67, 0x48, 0x03, 0x04, 0x83]
 
 [[vectors]]
@@ -5176,28 +5021,17 @@ bytes = [0x48, 0x0F, 0xBF, 0x04, 0x8E]
 int_widths = [8, 16, 32, 64]
 # 有原生进位/借位指令（ADC/SBB）⇒ 宽加/宽减优先用进位链。
 multiword_carry = true
-# 「寄存器 ← 寄存器」搬移是哪条指令（块参数拷贝用，v27 M6）。
-# 为什么必须显式声明：生成器要能**造**一条搬移（`MachineInst::make_reg_move`），
-# 而"哪条是搬移"无法从名字可靠推断（前缀启发式早已删除，语义靠 effect 标签）。
-# MOV_R_RM = `mov {dst:gprx:out}, {src:gprx}`（16/32/64 位按类型自动分发）。
-reg_move = "MOV_R_RM"
 # ── 寄存器类指针（v21 W1）：宽度只在 `[reg.<名>]` 表头里，这里只指"哪一组" ──
 gpr = "gpr64"       # 主 GPR 类（名字/索引锚点 + 整数值池）
 fpr = "fpr128"      # 主 FPR 类 = XMM（ABI/SSE 占位基准；ZMM 组不参与）
 addr = "gpr64"      # 地址/指针类
 value_gpr = "gpr64" # 整数值池
-value_fpr = "fpr64" # 浮点值池（f64 视图 = MM 组）
+value_fpr = "fpr64" # XMM 的低 64 位值视图，由 reg.fpr128.views 提供
 # 机器事实（v20 A5）：溢出与栈参数收参用的 scratch（emission 的 spill load/store 也用它）。
-scratch = ["R10", "R11"]
+# 各文件独立声明；XMM4/5 属于平台调用约定的易失区，不借用 R10/11 的同号 XMM。
+scratch = ["R10", "R11", "XMM4", "XMM5"]
 # callee-saved 不再由谱面声明（v21 W9 删除 `callee_saved_gpr`/`callee_save_slots`）：
 # "必须保住哪些"唯一来源 = 约定数据（AbiPlan/绑定）；序言按 plan 的**整张表**推。
-# 帧填充（字节，机器事实，v20 A5-3，原 `[abi].frame_padding`）：8 = align(16)/2。
-# 归机器事实的理由：它由**这台机器的帧机制**决定——入口 rsp ≡ 8 (mod 16)（call 压了
-# 返回地址），x86 的帧件是 `push rbp` + 7 次 callee-saved `push` = 8 次推入（偶数）⇒
-# `sub rsp` 之前仍是 8 ⇒ 必须多减 8 才能在 call 点回到 16 对齐。缺省 0 会让系统 DLL
-# （如 kernel32!ExitProcess 内部的 movdqa）在未对齐栈上崩（0xC0000005）。
-# 约定侧的同名字段在 AbiRules（win64/sysv64 都写 8），进 plan 后由管线优先读。
-padding = 8
 # 位置计数规则（机器事实，v20 A5-3，原 `[abi].arg_slot`）：Windows x64 的 int/float
 # **共享位置游标**——参数 i 用 GPR{i}/XMM{i}（第 2 个参数即使第 1 个是整数也进 XMM1）。
 # 约定侧的正式位置是 AbiRules::position（win64 规则写 by_position，进 plan 后优先）。
@@ -5209,24 +5043,42 @@ byref_bytes = 16
 # 帧形状：栈/帧指针寄存器名 + 帧指针保存槽字节数（x86 用硬件 push 保存 fp，故
 # 布局模式是缺省 fp-outside、alloc 立即数由 SUB 自带减号语义）。
 [machine.frame]
+call_push_bytes = 8 # CALL 压入返回地址；最终帧填充结合实际保存集计算。
 sp = "RSP"
 fp = "RBP"
-fp_push_bytes = 8
+saved = ["RBP"]
 
-# **栈探测**（v27 M6-78）：Windows 上帧超过一页时必须先逐页触摸，否则单条
-# `sub rsp, 帧大小` 会跳过 guard page，首次深访栈就 AV（实测同一二进制随机崩）。
-# `__chkstk` 从 RAX 取分配量、自身**不改 RSP**（调用方随后照常 sub）。
+# DWARF 编号属于此后端；公共层不按目标名称推算。
+[machine.frame.unwind]
+return_register = 16
+return_bytes = 8
+cfa_offset = 8
+return_offset = -8
+[machine.frame.unwind.registers.gpr64]
+columns = { RAX = 0, RCX = 2, RDX = 1, RBX = 3, RSP = 7, RBP = 6, RSI = 4, RDI = 5, R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15, R16 = 130, R17 = 131, R18 = 132, R19 = 133, R20 = 134, R21 = 135, R22 = 136, R23 = 137, R24 = 138, R25 = 139, R26 = 140, R27 = 141, R28 = 142, R29 = 143, R30 = 144, R31 = 145 }
+register_bytes = 8
+[machine.frame.unwind.registers.fpr128]
+columns = { XMM0 = 17, XMM1 = 18, XMM2 = 19, XMM3 = 20, XMM4 = 21, XMM5 = 22, XMM6 = 23, XMM7 = 24, XMM8 = 25, XMM9 = 26, XMM10 = 27, XMM11 = 28, XMM12 = 29, XMM13 = 30, XMM14 = 31, XMM15 = 32 }
+register_bytes = 16
+
+# 帧超过一页时先逐页触及保护页，避免一次减栈跳过未提交的页面。
 [machine.frame.stack_probe]
-symbol = "__chkstk"
 threshold = 4096
-# 绝对地址 thunk（`WA-51`）：先 `mov r11, <__chkstk>`，再装帧大小、`call r11`。
-# 不用 `call rel32`——JIT 代码页与可执行文件可能相距远超 ±2GB。
-sym_inst = "MOVABS_GLOBAL"
-sym_reg = "R11"
-size_inst = "MOV_REG_IMM64"
-size_reg = "RAX"
-call_reg_inst = "CALL_RM"
-call_reg = "R11"
+# 探测保持 SP；完整深度含外置保存。只读取单字节，最后精确触及目标 SP。
+# 内联程序同时用于 JIT 与 AOT；标签属于当前发射事务，不依赖平台辅助符号。
+setup = ["MOV_REG_IMM64 RAX, {size}", "MOV_R_RM R11, RSP"]
+inline = [
+  "next_page:",
+  "CMP_R_IMM32 RAX, 4096",
+  "JCC_REL32 IntCC::Ule, last_page",
+  "SUB_R_IMM32 R11, 4096",
+  "CMP_R_MEM_8 AL, [R11]",
+  "SUB_R_IMM32 RAX, 4096",
+  "JMP_REL32 next_page",
+  "last_page:",
+  "SUB_RM_R R11, RAX",
+  "CMP_R_MEM_8 AL, [R11]",
+]
 
 # v21 W6：终结层谱面——跳转序列（原硬编码在编译器里 ✗）。
 [[lower.Jmp]]
@@ -5240,48 +5092,11 @@ insts = [
   "JMP_REL32 {true}",
 ]
 
-# v21 W6 乙：**整数返回**由谱面接管（`return` 是 IR 语义，汇编侧形态随 ISA 变）。
-# `{ret_src}` = 承载返回值的虚拟寄存器（lowering 把 IR 返回值绑上去），
-# `{ret}` = ABI 返回槽（宿主约定解析成物理寄存器）。`MOV_RM8_R64`（`0x89 /r`）是
-# 生成器旧路径选中的同一条搬移（`ops` 序 = src, dst ⇒ 模板按 (值, 返回槽) 写）。
-[[lower.Ret]]
-when = { bank = "gpr" }
-insts = ["MOV_RM8_R64 {ret_src}, {ret}"]
+# 返回值按 ABI 物理落点使用本谱已有的搬运能力；不另列单值／多值模板。
 
-# 标量浮点返回：f32/f64 是**两条不同指令**（宽度在运行期已知 ⇒ 生成器发宽度分支）。
-[[lower.Ret]]
-when = { bank = "fpr", width = 32 }
-insts = ["MOVSS {retf}, {retf_src}"]
+# 调用序列由目标声明，参数与结果仍消费实际调用点 ABI。
+[[lower.Call]]
+insts = ["CALL_RIP_REL {callee}"]
 
-[[lower.Ret]]
-when = { bank = "fpr", width = 64 }
-insts = ["MOVSD {retf}, {retf_src}"]
-# ≤16B **按值向量**返回：整寄存器槽搬移（128 位 ✗）——必须 `by_ref = false`，否则会连 >16B 的 sret 一起匹配 ✗。
-[[lower.Ret]]
-when = { bank = "vec", by_ref = false }
-insts = ["MOVAPS {retf}, {retf_src}"]
-# >16B 向量**按引用**返回（sret ✗）：store 到布局给的隐藏指针 `{sret}`；存储指令按**精确总位宽**分档 ✗。
-[[lower.Ret]]
-when = { bank = "vec", by_ref = true, width = 256 }
-insts = ["VMOVUPS_MR {retf_src}, {sret}"]
-
-[[lower.Ret]]
-when = { bank = "vec", by_ref = true, width = 512 }
-insts = ["VMOVUPS_ZMM_MR {retf_src}, {sret}"]
-
-# **多值返回**：逐分量搬运模板（`{retN}` = 第 k 个返回槽、`{retN_src}` = 第 k 个结果值）。
-# 整数组件一条（`MOV_RM8_R64` 的 `gprx` 视图天然覆盖宽度）；浮点分量按**分量位宽**分档。
-[[lower.Ret]]
-when = { multi = true }
-insts = []
-move = ["MOV_RM8_R64 {retN_src}, {retN}"]
-
-[[lower.Ret]]
-when = { multi = true, width = 32 }
-insts = []
-movef = ["MOVSS {retN}, {retN_src}"]
-
-[[lower.Ret]]
-when = { multi = true, width = 64 }
-insts = []
-movef = ["MOVSD {retN}, {retN_src}"]
+[[lower.CallIndirect]]
+insts = ["CALL_RM {0}"]

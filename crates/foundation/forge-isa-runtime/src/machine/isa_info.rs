@@ -55,7 +55,7 @@ pub struct RegisterClassInfo {
     pub width: u16,
     pub prefix: &'static str,
     pub reg_class: forge_ir::RegClass,
-    /// 可分配的物理寄存器索引（[reg_classes.X.allocatable]；空 = 该组全部）。
+    /// 可分配的物理寄存器编码号；空表示该类没有可分配资源。
     pub allocatable: Vec<u32>,
 }
 
@@ -74,6 +74,11 @@ pub trait IsaInfo: Send + Sync + 'static {
     }
     fn endianness(&self) -> Endianness {
         Endianness::Little
+    }
+    /// 最小代码入口对齐（字节）；由后端声明，不能由宿主指针或寄存器宽度猜测。
+    /// 手写后端默认无额外要求；有指令地址对齐限制的后端必须覆写。
+    fn code_alignment(&self) -> u32 {
+        1
     }
     fn capabilities(&self) -> IsaCapabilities;
     fn formats(&self) -> &'static [FormatInfo] {

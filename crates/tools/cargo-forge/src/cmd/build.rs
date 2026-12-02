@@ -125,7 +125,6 @@ fn file_mode(
     cmd.arg(&env.toolchain).args(&flags);
     cmd.arg("--edition").arg("2024");
     cmd.arg(file).arg("-o").arg(&out);
-    env.apply_rustup(&mut cmd);
     if verbose {
         eprintln!(
             "单文件编译: rustc {} {} … {} -o {}",
@@ -187,7 +186,6 @@ fn cargo_mode(
         cmd.arg("--").args(&args.trailing);
     }
     cmd.env("RUSTFLAGS", &flags).env("RUSTC_WRAPPER", wrapper);
-    env.apply_rustup(&mut cmd);
 
     if verbose {
         eprintln!(

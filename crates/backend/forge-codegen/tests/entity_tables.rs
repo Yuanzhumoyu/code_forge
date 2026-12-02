@@ -22,6 +22,10 @@
 
 use forge_codegen::prelude::{RegClass, XReg};
 use std::collections::HashMap;
+#[path = "common/dense_maps.rs"]
+mod dense_maps;
+#[path = "common/production_source.rs"]
+mod production_source;
 
 /// **值描述单一来源**（v24 M2）：`LowerCtx` 里"值 → 描述"的表**恰好一张**，
 /// 值类型是 `ValDesc`，且**表本身私有**（对外只给访问器）；旧名在生产代码里零出现。
@@ -71,21 +75,17 @@ fn only_one_value_desc_table() {
 /// 扫描 `xreg_types` / `vreg_classes` / `vreg_types` / `vreg_widths` 的残留（含注释）。
 fn scan_for_old_names(dir: &std::path::Path, root: &std::path::Path, hits: &mut Vec<String>) {
     const OLD: [&str; 4] = ["xreg_types", "vreg_classes", "vreg_types", "vreg_widths"];
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             scan_for_old_names(&p, root, hits);
             continue;
         }
         if p.extension().is_none_or(|x| x != "rs") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&p) else {
-            continue;
-        };
+        let text = forge_test_model::filesystem::read_text(&p);
         let rel = p
             .strip_prefix(root)
             .unwrap_or(&p)
@@ -153,7 +153,7 @@ fn xreg_is_index_plus_class_so_not_dense() {
 /// `Value`/`Block`/`Inst` 为键的 `HashMap`（都是密集句柄，必须用 `SecondaryMap`）。
 ///
 /// `XReg` 是唯一豁免：它的键含 `class`（见上一个用例），按 index 密化会改变语义。
-/// 注释行（`//`）不计——`use_list.rs` 的文档里提到旧实现用了 `HashMap<Value, _>`。
+/// 按生产语法项检查类型，不计注释和测试解释器中的句柄表。
 #[test]
 fn no_dense_handle_hashmaps_repo_wide() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -173,23 +173,17 @@ fn no_dense_handle_hashmaps_repo_wide() {
 }
 
 fn walk_src(dir: &std::path::Path, root: &std::path::Path, hits: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             walk_src(&p, root, hits);
             continue;
         }
         if p.extension().is_none_or(|x| x != "rs") {
             continue;
         }
-        // 只看生产代码（`tests/` 下的夹具不算）
-        if p.components().any(|c| c.as_os_str() == "tests") {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&p) else {
+        let Some(file) = production_source::read(&p) else {
             continue;
         };
         let rel = p
@@ -197,37 +191,8 @@ fn walk_src(dir: &std::path::Path, root: &std::path::Path, hits: &mut Vec<String
             .unwrap_or(&p)
             .to_string_lossy()
             .replace('\\', "/");
-        for (i, line) in text.lines().enumerate() {
-            let t = line.trim_start();
-            if t.starts_with("//") {
-                continue;
-            }
-            if let Some(bad) = dense_handle_hashmap_in(line) {
-                hits.push(format!("{rel}:{}: [{bad}] {}", i + 1, line.trim()));
-            }
+        for key in dense_maps::keys(&file) {
+            hits.push(format!("{rel}: HashMap<{key}, …>"));
         }
     }
-}
-
-/// 行内是否出现"以密集句柄为键的 `HashMap`"（只认**精确**的 `Value`/`Block`/`Inst`，
-/// 不误伤 `BlockId`/`ValueId` 这类别的句柄类型）。
-fn dense_handle_hashmap_in(line: &str) -> Option<&'static str> {
-    const KEYS: [&str; 3] = ["Value", "Block", "Inst"];
-    let mut rest = line;
-    while let Some(pos) = rest.find("HashMap<") {
-        let after = &rest[pos + "HashMap<".len()..];
-        let after = after.trim_start();
-        if let Some(key) = KEYS.iter().find(|k| {
-            after.strip_prefix(**k).is_some_and(|r| {
-                r.starts_with(',')
-                    || r.starts_with('>')
-                    || r.starts_with(" ,")
-                    || r.starts_with(" >")
-            })
-        }) {
-            return Some(key);
-        }
-        rest = after;
-    }
-    None
 }

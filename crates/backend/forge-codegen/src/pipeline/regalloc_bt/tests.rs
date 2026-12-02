@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::machine::inst::DummyInst;
+use crate::pipeline::alloc_config::SpillLayout;
 use forge_ir::entity::*;
 use std::collections::HashMap;
 
@@ -20,6 +21,153 @@ fn make_config(num_gp: u32, num_fp: u32) -> RegAllocConfig {
     // 好让"可改写字段上的 def spill"这类用例走到它本意的那条路（借用 scratch 写回）。
     cfg.scratch_regs = vec![PReg::new(15, RegClass::GPR64)];
     cfg
+}
+
+#[test]
+fn clobber_range_allows_narrow_values_and_rejects_wide_values() {
+    for bits in [8, 16, 32, 64] {
+        let config = make_config(8, 8);
+        let mut state = BtState::new(&config, HashMap::new());
+        let narrow = PReg::new(3, RegClass::GPR(bits));
+        let wide = PReg::new(3, RegClass::GPR(bits * 2));
+        state.current_clobbers.push(RegClobber::Bits {
+            reg: wide,
+            start: bits,
+            end: bits * 2,
+        });
+        assert!(!state.phys_conflicts(narrow));
+        assert!(state.phys_conflicts(wide));
+        assert!(!state.phys_conflicts(PReg::new(3, RegClass::KReg(bits))));
+        // 隐式写／内联汇编的完整破坏不能被窄操作数宽度截断。
+        state.current_clobbers.clear();
+        state.current_clobbers.push(RegClobber::All(narrow));
+        assert!(state.phys_conflicts(wide));
+    }
+}
+
+#[test]
+fn call_spills_only_occupants_intersecting_the_clobber_range() {
+    use crate::pipeline::liverange::{LiveInterval, LiveSegment, ProgPoint};
+    for bits in [8, 16, 32, 64] {
+        for value_bits in [bits, bits * 2] {
+            let mut config = make_config(8, 0);
+            let class = RegClass::GPR(value_bits);
+            config.classes.insert(
+                class,
+                crate::pipeline::alloc_config::ClassConfig {
+                    allocatable: vec![3],
+                    spill: Some(SpillLayout {
+                        size: u32::from(value_bits / 8),
+                        align: 1,
+                    }),
+                },
+            );
+            let value = XReg::new(0, class);
+            let mut interval = LiveInterval::new(value, class);
+            interval
+                .segments
+                .push(LiveSegment::new(ProgPoint::new(0, 0), ProgPoint::new(0, 5)));
+            let mut state = BtState::new(&config, HashMap::from([(value, interval)]));
+            state.starts.clear();
+            let preg = PReg::new(3, class);
+            state.assignments.insert(value, preg);
+            state.active.insert(value, preg);
+            state.set_reg_owner(preg, value);
+            let mut code = crate::VCode::new();
+            let block = code.create_block(Block::new(0));
+            code.switch_to_block(block);
+            code.push_inst(DummyInst { id: 0 });
+            let clobbers = vec![vec![RegClobber::Bits {
+                reg: PReg::new(3, RegClass::GPR(bits * 2)),
+                start: bits,
+                end: bits * 2,
+            }]];
+            state
+                .process_block(0, code.blocks().next().unwrap(), &[], &clobbers, &mut 0)
+                .unwrap();
+            assert_eq!(state.spill_slots.contains_key(&value), value_bits > bits);
+            assert_eq!(state.assignments.contains_key(&value), value_bits <= bits);
+        }
+    }
+}
+
+#[test]
+fn spill_slot_uses_declared_layout_and_rejects_cursor_overflow() {
+    for bytes in [1u8, 2, 4, 8] {
+        let mut cfg = make_config(2, 0);
+        let class = RegClass::GPR(u16::from(bytes) * 8);
+        cfg.classes.insert(
+            class,
+            crate::pipeline::alloc_config::ClassConfig {
+                allocatable: vec![0, 1],
+                spill: Some(SpillLayout {
+                    size: u32::from(bytes),
+                    align: 1,
+                }),
+            },
+        );
+        let mut xa = XRegAllocator::new();
+        let first = xa.alloc_default(class);
+        let second = xa.alloc_default(class);
+        let mut state = super::state::BtState::new(&cfg, HashMap::new());
+        state.spill_vreg(first).unwrap();
+        assert_eq!(state.spill_slots[&first].size, u32::from(bytes));
+        state.next_spill_offset = i32::MAX;
+        assert!(state.spill_vreg(second).is_err());
+        assert!(!state.spill_slots.contains_key(&second));
+        assert_eq!(state.next_spill_offset, i32::MAX);
+    }
+}
+
+#[test]
+fn spill_capacity_and_alignment_are_independent_of_register_width() {
+    for bits in [8, 16, 32] {
+        for layout in [
+            SpillLayout { size: 7, align: 3 },
+            SpillLayout {
+                size: 513,
+                align: 64,
+            },
+        ] {
+            let mut cfg = make_config(2, 0);
+            let class = RegClass::GPR(bits);
+            cfg.classes.insert(
+                class,
+                crate::pipeline::alloc_config::ClassConfig {
+                    allocatable: vec![0, 1],
+                    spill: Some(layout),
+                },
+            );
+            let values = [XReg::new(0, class), XReg::new(1, class)];
+            let mut state = BtState::new(&cfg, HashMap::new());
+            for v in values {
+                state.spill_vreg(v).unwrap();
+            }
+            let first = state.spill_slots[&values[0]];
+            let second = state.spill_slots[&values[1]];
+            assert_eq!(first.size, layout.size);
+            assert_eq!(second.offset as u32 % layout.align, 0);
+            assert!(second.offset as u32 >= first.size);
+            let result = state.build_result().unwrap();
+            assert_eq!(
+                result.frame_info.spill_area_size,
+                second.offset as u32 + layout.size
+            );
+            assert_eq!(result.frame_info.spill_area_align, layout.align);
+        }
+    }
+}
+
+#[test]
+fn forced_stack_parameter_propagates_missing_spill_layout() {
+    let mut cfg = make_config(2, 0);
+    cfg.classes.get_mut(&RegClass::GPR64).unwrap().spill = None;
+    cfg.param_xregs = vec![xgpr(0)];
+    cfg.param_reg_count = 0;
+    let error = BacktrackingAllocator::new()
+        .allocate(&crate::VCode::<DummyInst>::new(), &cfg, &[], &[])
+        .unwrap_err();
+    assert!(error.to_string().contains("no spill layout"));
 }
 
 #[test]
@@ -64,12 +212,13 @@ fn test_phys_conflicts_cross_width_classes() {
     state.set_reg_owner(gpr4, v4);
     // 同编号跨宽度类（GPR(4) vs GPR(8)）冲突
     assert!(state.phys_conflicts(gpr8), "GPR(4) 与 GPR(8) 同编号应冲突");
-    assert_eq!(state.phys_owner(gpr8), Some(v4));
+    assert_eq!(state.phys_owners(gpr8), vec![v4]);
     // 同编号同 class 冲突
     assert!(state.phys_conflicts(gpr4));
     // FPR(8) 的 0（XMM0）与 GPR 的 0（RAX）不冲突
     assert!(!state.phys_conflicts(fpr8), "FPR 与 GPR 同编号不应冲突");
     // 反向：GPR(8) 占用后 GPR(4) 同编号也冲突
+    state.clear_reg_owner(gpr4, v4);
     state.set_reg_owner(gpr8, v8);
     assert!(state.phys_conflicts(gpr4));
 }
@@ -79,9 +228,9 @@ fn test_reg_class_width_from_config() {
     // 验证 DSL 生成的 reg_class_width 通过配置正确传播
     let config = make_config(16, 16);
     let gpr_cfg = config.classes.get(&RegClass::GPR64).unwrap();
-    assert_eq!(gpr_cfg.reg_width, 8);
+    assert_eq!(gpr_cfg.spill.unwrap().size, 8);
     let fpr_cfg = config.classes.get(&RegClass::FPR64).unwrap();
-    assert_eq!(fpr_cfg.reg_width, 8);
+    assert_eq!(fpr_cfg.spill.unwrap().size, 8);
 }
 
 #[test]

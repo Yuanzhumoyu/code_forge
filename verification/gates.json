@@ -1,0 +1,5910 @@
+{
+  "version": 1,
+  "subsets": [
+    "all",
+    "quick",
+    "guards",
+    "linux",
+    "windows",
+    "rustc",
+    "features",
+    "macos",
+    "audit"
+  ],
+  "steps": [
+    {
+      "id": "toolchain",
+      "description": "固定工具链完整身份及已安装组件",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "rustc",
+        "features"
+      ],
+      "kind": "command",
+      "command": [
+        "python",
+        "verification/toolchain.py",
+        "verify"
+      ]
+    },
+    {
+      "id": "toolchain-contract",
+      "description": "工具链核验拒绝错误提交和缺失组件",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_toolchain"]
+    },
+    {
+      "id": "python-gate-contract",
+      "description": "必需 Python 套件的执行数、跳过、提前退出与 CI 归档终态合同",
+      "groups": ["all", "quick", "linux", "windows", "macos", "rustc", "audit"],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_required_unittests", "test_ci_gate_archive", "test_rv32_debug"]
+    },
+    {
+      "id": "stdlib-contract",
+      "description": "生态门禁自测：Cargo 宿主与目标参数、真实优化档位和客体双流",
+      "groups": ["all", "quick", "linux", "windows", "macos", "rustc", "audit"],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_stdlib", "test_program_contract", "test_stdlib_artifacts", "test_stdlib_direct_delivery"]
+    },
+    {
+      "id": "storage-contract",
+      "description": "缓存清理及证据归档恢复、拒绝链接越界、统计硬链接",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_storage"]
+    },
+    {
+      "id": "executor-measurement-contract",
+      "description": "执行器测量拒绝空执行、核对真实进程峰值及超时回收",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_executor_measurement"]
+    },
+    {
+      "id": "guest-sysroot-contract",
+      "description": "Cargo 客体库共享缓存、配置失效及真实32位大小端对象",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "rustc",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "guest_sysroot",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "linux-tests-contract",
+      "description": "Linux 库执行验收拒绝截断、隐藏缺测及不完整的内核限额回收证据",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_linux_tests", "test_hva_source_linux"]
+    },
+    {
+      "id": "elf-contract",
+      "description": "ELF文件编码、入口角色和显式运行库闭包",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_elf"]
+    },
+    {
+      "id": "linux-image-contract",
+      "description": "Linux客体路径归属、字节上限、显式环境、资源策略和newc归档载荷",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_linux_image"]
+    },
+    {
+      "id": "linux-gnu-contract",
+      "description": "GNU客体包路径、Debian容器截断及越界拒绝",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_linux_gnu"]
+    },
+    {
+      "id": "native-tls-contract",
+      "description": "动态TLS验收区分变量描述符与模块基址，拒绝错符号及非零模块偏移",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_native_tls"]
+    },
+    {
+      "id": "native-tls-imports-contract",
+      "description": "原生TLS声明配置与执行验收拒绝空矩阵、跨宿主误调用和残缺内核证据",
+      "groups": ["all", "quick", "linux", "windows", "macos", "rustc"],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_native_tls_imports"]
+    },
+    {
+      "id": "runtime-lib",
+      "description": "运行时完整库测试及代码映射生命周期",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "platforms": [
+        {
+          "os": "linux"
+        },
+        {
+          "os": "windows"
+        },
+        {
+          "os": "macos"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-runtime",
+        "--lib",
+        "--all-features"
+      ]
+    },
+    {
+      "id": "cli-toolchain",
+      "description": "CLI 工具链选择、项目配置及环境检查",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "cargo-forge",
+        "--target-dir",
+        "target/gate-tools",
+        "--bin",
+        "cargo-forge"
+      ]
+    },
+    {
+      "id": "readme",
+      "description": "README 原文中的 x86_64 JIT 示例实际执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        },
+        {
+          "os": "linux",
+          "arch": "x86_64"
+        },
+        {
+          "os": "macos",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "code-forge",
+        "--doc",
+        "--features",
+        "jit"
+      ]
+    },
+    {
+      "id": "codegen-default-build",
+      "description": "独立生成默认特性的代码生成库产物",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "features"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "build",
+        "-p",
+        "forge-codegen",
+        "--lib"
+      ]
+    },
+    {
+      "id": "codegen-no-default-build",
+      "description": "独立生成无默认特性的代码生成库产物",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "features"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "build",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "--no-default-features"
+      ]
+    },
+    {
+      "id": "codegen-jit-build",
+      "description": "独立生成 JIT 特性的代码生成库产物",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "features"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "build",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "--no-default-features",
+        "--features",
+        "jit"
+      ]
+    },
+    {
+      "id": "codegen-rust-abi",
+      "description": "Rust ABI 桥独立启用时包含 JIT 依赖",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "features"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "check",
+        "-p",
+        "forge-codegen",
+        "--all-targets",
+        "--no-default-features",
+        "--features",
+        "jit_rust_abi"
+      ]
+    },
+    {
+      "id": "fmt",
+      "description": "工作区格式",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "rustc",
+        "macos"
+      ],
+      "kind": "command",
+      "command": [
+        "python",
+        "verification/format.py"
+      ]
+    },
+    {
+      "id": "clippy",
+      "description": "工作区完整特性静态检查",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "clippy",
+        "--workspace",
+        "--exclude",
+        "forge-rustc",
+        "--all-targets",
+        "--all-features",
+        "--",
+        "-D",
+        "warnings"
+      ]
+    },
+    {
+      "id": "text-gate",
+      "description": "IR 关闭文本层",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "features",
+        "macos"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "clippy",
+        "-p",
+        "forge-ir",
+        "--no-default-features",
+        "--lib",
+        "--",
+        "-D",
+        "warnings"
+      ]
+    },
+    {
+      "id": "codegen-default",
+      "description": "独立代码生成 crate 默认特性",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "features",
+        "macos"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "check",
+        "-p",
+        "forge-codegen",
+        "--all-targets"
+      ]
+    },
+    {
+      "id": "codegen-no-default",
+      "description": "独立代码生成 crate 无默认特性",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "features",
+        "macos"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "check",
+        "-p",
+        "forge-codegen",
+        "--no-default-features",
+        "--all-targets"
+      ]
+    },
+    {
+      "id": "codegen-jit",
+      "description": "独立代码生成 crate JIT 特性",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "features",
+        "macos"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "check",
+        "-p",
+        "forge-codegen",
+        "--no-default-features",
+        "--features",
+        "jit",
+        "--all-targets"
+      ]
+    },
+    {
+      "id": "codegen-all",
+      "description": "独立代码生成 crate 全特性",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "features",
+        "macos"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "check",
+        "-p",
+        "forge-codegen",
+        "--all-features",
+        "--all-targets"
+      ]
+    },
+    {
+      "id": "workspace-windows",
+      "checked_matrices": [
+        "provenance_matches_the_vendored_corpus",
+        "corpus_parse_counts_match_the_ratchet",
+        "encodings_of_parsable_corpus_lines_match_upstream"
+      ],
+      "description": "Windows 工作区测试",
+      "compiled_matrices": [
+        "a64_encoding_table_matches_clang_oracle",
+        "a64_dit_barriers_and_neon_narrow_match_clang",
+        "a64_neon_encoding_matches_clang_oracle",
+        "a64_neon_vconst_materialization_matches_clang_oracle",
+        "a64_object_matches_compiled_bytes_and_clang_toolchain",
+        "golden_x86",
+        "golden_arm64",
+        "golden_riscv64"
+      ],
+      "matrices": [
+        "prepared_native_aliases_share_cache_and_mutable_data",
+        "prepared_native_resources_live_until_the_last_call",
+        "prepared_native_channels_preserve_bits_and_reject_wrong_requests",
+        "prepared_native_failures_do_not_publish_or_poison_calls",
+        "wide_vector_pointer_on_stack_uses_the_materialized_boundary",
+        "test_jit_v256_slot_roundtrip",
+        "test_jit_v256_high_pressure_spill_evicts_live_values",
+        "test_jit_v512_byref_param",
+        "qemu_exec_const42",
+        "qemu_exec_f64_arg",
+        "qemu_exec_f32_arg",
+        "qemu_exec_add",
+        "qemu_exec_sub_mul",
+        "qemu_exec_module_cross_function",
+        "qemu_aarch64_stack_does_not_overwrite_large_function",
+        "qemu_aarch64_exec_returns_const",
+        "qemu_aarch64_exec_large_const_i32",
+        "qemu_aarch64_exec_large_const_i64_neg",
+        "qemu_aarch64_exec_multi_block_if_else",
+        "qemu_aarch64_exec_direct_call",
+        "qemu_aarch64_exec_call_with_stack_args",
+        "qemu_aarch64_exec_neon_f32x4_splat_arith",
+        "qemu_aarch64_exec_neon_vector_live_range",
+        "qemu_aarch64_exec_neon_vconst"
+      ],
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--exclude",
+        "forge-rustc"
+      ]
+    },
+    {
+      "id": "workspace-linux",
+      "description": "Linux 非宿主执行工作区测试",
+      "groups": [
+        "linux"
+      ],
+      "platforms": [
+        {
+          "os": "linux"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--exclude",
+        "forge-rustc",
+        "--exclude",
+        "forge-codegen",
+        "--exclude",
+        "forge-tests"
+      ]
+    },
+    {
+      "id": "workspace-macos",
+      "checked_matrices": [
+        "provenance_matches_the_vendored_corpus",
+        "corpus_parse_counts_match_the_ratchet",
+        "encodings_of_parsable_corpus_lines_match_upstream"
+      ],
+      "description": "macOS 工作区测试",
+      "compiled_matrices": [
+        "a64_encoding_table_matches_clang_oracle",
+        "a64_dit_barriers_and_neon_narrow_match_clang",
+        "a64_neon_encoding_matches_clang_oracle",
+        "a64_neon_vconst_materialization_matches_clang_oracle",
+        "a64_object_matches_compiled_bytes_and_clang_toolchain",
+        "golden_x86",
+        "golden_arm64",
+        "golden_riscv64"
+      ],
+      "matrices": [
+        "qemu_exec_const42",
+        "qemu_exec_f64_arg",
+        "qemu_exec_f32_arg",
+        "qemu_exec_add",
+        "qemu_exec_sub_mul",
+        "qemu_exec_module_cross_function",
+        "qemu_aarch64_stack_does_not_overwrite_large_function",
+        "qemu_aarch64_exec_returns_const",
+        "qemu_aarch64_exec_large_const_i32",
+        "qemu_aarch64_exec_large_const_i64_neg",
+        "qemu_aarch64_exec_multi_block_if_else",
+        "qemu_aarch64_exec_direct_call",
+        "qemu_aarch64_exec_call_with_stack_args",
+        "qemu_aarch64_exec_neon_f32x4_splat_arith",
+        "qemu_aarch64_exec_neon_vector_live_range",
+        "qemu_aarch64_exec_neon_vconst"
+      ],
+      "groups": [
+        "macos"
+      ],
+      "platforms": [
+        {
+          "os": "macos"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--exclude",
+        "forge-rustc"
+      ]
+    },
+    {
+      "id": "forge-tests-lib",
+      "description": "执行工具库测试",
+      "matrices": [
+        "qemu_exec_const42",
+        "qemu_exec_f64_arg",
+        "qemu_exec_f32_arg",
+        "qemu_exec_add",
+        "qemu_exec_sub_mul",
+        "qemu_exec_module_cross_function",
+        "qemu_aarch64_stack_does_not_overwrite_large_function",
+        "qemu_aarch64_exec_returns_const",
+        "qemu_aarch64_exec_large_const_i32",
+        "qemu_aarch64_exec_large_const_i64_neg",
+        "qemu_aarch64_exec_multi_block_if_else",
+        "qemu_aarch64_exec_direct_call",
+        "qemu_aarch64_exec_call_with_stack_args",
+        "qemu_aarch64_exec_neon_f32x4_splat_arith",
+        "qemu_aarch64_exec_neon_vector_live_range",
+        "qemu_aarch64_exec_neon_vconst"
+      ],
+      "groups": [
+        "all",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--lib"
+      ]
+    },
+    {
+      "id": "codegen-lib",
+      "description": "代码生成单元测试及 JIT",
+      "matrices": [
+        "test_jit_v256_slot_roundtrip",
+        "test_jit_v256_high_pressure_spill_evicts_live_values",
+        "test_jit_v512_byref_param"
+      ],
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "--all-features"
+      ]
+    },
+    {
+      "id": "arm64-oracle",
+      "description": "AArch64 独立 LLVM 编码与对象参照",
+      "compiled_matrices": [
+        "a64_encoding_table_matches_clang_oracle",
+        "a64_dit_barriers_and_neon_narrow_match_clang",
+        "a64_neon_encoding_matches_clang_oracle",
+        "a64_neon_vconst_materialization_matches_clang_oracle",
+        "a64_object_matches_compiled_bytes_and_clang_toolchain"
+      ],
+      "groups": [
+        "all",
+        "windows",
+        "linux",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 5,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "arm64_clang_oracle"
+      ]
+    },
+    {
+      "id": "jit-x86",
+      "matrices": [
+        "x86"
+      ],
+      "description": "x86 宿主执行矩阵",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--lib",
+        "jit_matrix_x86"
+      ]
+    },
+    {
+      "id": "jit-riscv64",
+      "matrices": [
+        "riscv64"
+      ],
+      "description": "RISC-V QEMU 执行矩阵",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--lib",
+        "jit_matrix_riscv64",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "jit-arm64",
+      "matrices": [
+        "arm64"
+      ],
+      "description": "AArch64 QEMU 执行矩阵",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--lib",
+        "jit_matrix_arm64",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "asm-provenance",
+      "description": "真实本地语料与出处表逐项字节、行数和摘要对账",
+      "groups": [
+        "all",
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "checked_matrices": [
+        "provenance_matches_the_vendored_corpus"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "asm_provenance"
+      ]
+    },
+    {
+      "id": "golden-codegen",
+      "description": "已审查标量生成字节基线；更新模式不能当作验证",
+      "groups": [
+        "all",
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "compiled_matrices": [
+        "golden_x86",
+        "golden_arm64",
+        "golden_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "golden_codegen"
+      ]
+    },
+    {
+      "id": "golden-behavior-native",
+      "description": "六个金标的十六次原生行为调用与完整被调方字节",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "golden_x86_behavior"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "golden_behavior",
+        "golden_x86_behavior"
+      ]
+    },
+    {
+      "id": "golden-behavior-qemu",
+      "description": "两客体各十六次金标行为调用与完整被调方字节",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "golden_guest_arm64_behavior",
+        "golden_guest_riscv64_behavior"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "golden_behavior",
+        "golden_guest_"
+      ]
+    },
+    {
+      "id": "golden-contract-native",
+      "description": "独立调用者验证完整 XMM15 和全部 Win64 home 槽",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "golden_x86_preserves_both_halves_of_xmm15",
+        "golden_x86_call_reserves_all_four_home_slots"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "golden_contracts",
+        "golden_x86_"
+      ]
+    },
+    {
+      "id": "golden-contract-qemu",
+      "description": "独立调用者验证 FA0 返回及 LP64D 全部十二个浮点保存值",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "golden_guest_riscv_float_return_uses_fa0",
+        "golden_guest_riscv_preserves_every_fs_register"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "golden_contracts",
+        "golden_guest_"
+      ]
+    },
+    {
+      "id": "scalar-float-native",
+      "description": "标量浮点符号、NaN、平方根与精度转换的 462 次原生执行",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "scalar_float_native"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "scalar_float",
+        "scalar_float_native"
+      ]
+    },
+    {
+      "id": "scalar-float-qemu",
+      "description": "两客体各 462 次标量浮点边界执行，关闭优化与 O2",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "scalar_float_guest_arm64",
+        "scalar_float_guest_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "scalar_float",
+        "scalar_float_guest_"
+      ]
+    },
+    {
+      "id": "scalar-rounding-native",
+      "description": "四种浮点取整的 896 次原生边界执行，关闭优化与 O2",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "scalar_rounding_native"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "scalar_rounding",
+        "scalar_rounding_native"
+      ]
+    },
+    {
+      "id": "scalar-rounding-qemu",
+      "description": "两客体各 896 次浮点取整边界执行，关闭优化与 O2",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "scalar_rounding_guest_arm64",
+        "scalar_rounding_guest_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "scalar_rounding",
+        "scalar_rounding_guest_"
+      ]
+    },
+    {
+      "id": "scalar-rounding-fold",
+      "description": "浮点取整常量折叠的确定模式、负零、无穷和 f128 范围",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-opt",
+        "--test",
+        "float_rounding"
+      ]
+    },
+    {
+      "id": "float-propagation-native",
+      "description": "浮点常量链的逐条精度边界与三个独立优化 pass，50 次原生执行",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "float_propagation_native"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "float_propagation",
+        "float_propagation_native"
+      ]
+    },
+    {
+      "id": "float-propagation-qemu",
+      "description": "浮点常量链的逐条精度边界，两客体各 50 次执行",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "float_propagation_guest_arm64",
+        "float_propagation_guest_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "float_propagation",
+        "float_propagation_guest_"
+      ]
+    },
+    {
+      "id": "float-propagation-model",
+      "description": "三个常量传播 pass 的数值、精度、类型及 Bits 编码契约",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 6,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-opt",
+        "--test",
+        "float_propagation"
+      ]
+    },
+    {
+      "id": "float-remainder-native",
+      "description": "精确浮点取余的 448 次原生边界执行，关闭优化与 O2",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "float_remainder_native"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "float_remainder",
+        "float_remainder_native"
+      ]
+    },
+    {
+      "id": "float-remainder-qemu",
+      "description": "两客体各 448 次精确浮点取余，关闭优化与 O2",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "float_remainder_guest_arm64",
+        "float_remainder_guest_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "float_remainder",
+        "float_remainder_guest_"
+      ]
+    },
+    {
+      "id": "float-remainder-fold",
+      "description": "取余常量折叠的商向零、负零、极大指数差及 f128 次正规余数",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-opt",
+        "--test",
+        "float_remainder"
+      ]
+    },
+    {
+      "id": "float-fma-model",
+      "description": "精确 FMA 与独立无限精度和对照，8/16/32/64 位计算肢、大小端及格式边界",
+      "groups": [
+        "all",
+        "quick",
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "float_fma::tests"
+      ]
+    },
+    {
+      "id": "float-fma-contract",
+      "description": "FMA 原生规则查询、类型与扩展裁决，以及独立 LLVM 汇编字节",
+      "groups": [
+        "all",
+        "quick",
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "fma_lowering"
+      ]
+    },
+    {
+      "id": "float-fma-native",
+      "description": "运行时 FMA 位模式，关闭优化与 O2，软件和硬件融合路径各 104 次原生执行",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "float_fma_native",
+        "float_fma_native_fused"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "float_fma",
+        "float_fma_native"
+      ]
+    },
+    {
+      "id": "float-fma-qemu",
+      "description": "运行时 FMA 单次舍入、抵消、次正规数与特殊值，两客体各 104 次执行",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "float_fma_guest_arm64",
+        "float_fma_guest_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "float_fma",
+        "float_fma_guest_"
+      ]
+    },
+    {
+      "id": "float-arithmetic-native",
+      "description": "精确浮点常量运算与完整位图装载，关闭优化、传播 pass 和 O2 共 252 次原生执行",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "float_arithmetic_native"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "float_arithmetic",
+        "float_arithmetic_native"
+      ]
+    },
+    {
+      "id": "float-arithmetic-qemu",
+      "description": "精确浮点常量运算与完整位图装载，两客体各 252 次执行",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "float_arithmetic_guest_arm64",
+        "float_arithmetic_guest_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "float_arithmetic",
+        "float_arithmetic_guest_"
+      ]
+    },
+    {
+      "id": "float-arithmetic-fold",
+      "description": "四种格式的精确加乘、常量 Fma 单次舍入、指数边界与独立宿主对照",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 5,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-opt",
+        "--test",
+        "float_arithmetic"
+      ]
+    },
+    {
+      "id": "float-encoding",
+      "description": "浮点格式受检布局、自定义格式穷举、负次正规数与长有效数编码",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 5,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "--test",
+        "float_encoding"
+      ]
+    },
+    {
+      "id": "asm-parse",
+      "checked_matrices": [
+        "corpus_parse_counts_match_the_ratchet"
+      ],
+      "description": "汇编语料解析",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "asm_parse"
+      ]
+    },
+    {
+      "id": "asm-encoding",
+      "checked_matrices": [
+        "encodings_of_parsable_corpus_lines_match_upstream"
+      ],
+      "description": "汇编语料编码参照",
+      "groups": [
+        "all",
+        "windows",
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "asm_encoding"
+      ]
+    },
+    {
+      "id": "asm-exec",
+      "description": "汇编语料真实执行",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "matrices": [
+        "asm-x86",
+        "asm-riscv64",
+        "asm-aarch64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "asm_exec"
+      ]
+    },
+    {
+      "id": "asm-exec-qemu",
+      "description": "汇编语料 QEMU 执行",
+      "groups": [
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "asm-riscv64",
+        "asm-aarch64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "asm_exec",
+        "--",
+        "--skip",
+        "x86_programs_execute"
+      ]
+    },
+    {
+      "id": "guest-result-protocol",
+      "description": "客体返回记录及真实子进程生命周期",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--lib",
+        "exec::guest_result::tests"
+      ]
+    },
+    {
+      "id": "qemu-result",
+      "description": "QEMU 整数／浮点返回与参数的完整位模式，含RISC-V八参数寄存器边界",
+      "groups": [
+        "all",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 7,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "qemu_result"
+      ]
+    },
+    {
+      "id": "guest-image-model",
+      "description": "完整产物镜像的符号、布局、重定位及失败边界",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 5,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "guest_module",
+        "--test",
+        "guest_permissions",
+        "image_"
+      ]
+    },
+    {
+      "id": "guest-module-qemu",
+      "description": "两个 QEMU 的完整跨模块产物执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "guest_module",
+        "complete_modules_execute"
+      ]
+    },
+    {
+      "id": "external-callbacks",
+      "description": "完整模块回调、宿主地址空间边界与独立LLVM客体函数地址执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "external_callbacks"
+      ]
+    },
+    {
+      "id": "guest-permissions-qemu",
+      "description": "两个 QEMU 的只读数据硬件拒绝、可写对象与跨模块地址初值",
+      "groups": [
+        "all",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "guest_permissions",
+        "readonly_permissions_"
+      ]
+    },
+    {
+      "id": "memory-effects-qemu",
+      "description": "A01 两个 QEMU 的相离、部分覆盖、未知偏移及可观察内存执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "memory_effects",
+        "memory_effects_guest_"
+      ]
+    },
+    {
+      "id": "audit-memory-native",
+      "description": "A01 原生 O0/O2 的字节覆盖与调用期间内存观察",
+      "groups": [
+        "all",
+        "windows",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "memory_effects",
+        "memory_effects_native"
+      ]
+    },
+    {
+      "id": "low-level-jit-safety",
+      "description": "低层映射的函数指针导出与一次性执行必须显式承担 unsafe 契约",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-runtime",
+        "--doc",
+        "mem::ExecutableMemory"
+      ]
+    },
+    {
+      "id": "atomic-access-riscv64",
+      "description": "RISC-V 原子访问精确宽度、完整排序屏障与不支持的窄 CAS 拒绝",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "atomic_access",
+        "riscv_"
+      ]
+    },
+    {
+      "id": "riscv-cas-contract",
+      "description": "A扩展查询与发射裁决、最终LR/SC编码、强制SC失败重试及独立LLVM顺序位",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "riscv_cas"
+      ]
+    },
+    {
+      "id": "riscv-cas-qemu",
+      "description": "RISC-V客体32/64位强弱CAS与全部整数RMW，运行时输入及对象哨兵60次执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "atomic_cas_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "atomic_cas"
+      ]
+    },
+    {
+      "id": "guest-entry-model",
+      "description": "完整模块入口的源码通道、声明解析及独立启动 ABI 拒绝边界",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "guest_entry",
+        "--",
+        "--skip",
+        "aarch64_",
+        "--skip",
+        "riscv64_"
+      ]
+    },
+    {
+      "id": "guest-entry-qemu",
+      "description": "两个 QEMU 的声明入口扩展与编译产物／汇编双向调用",
+      "groups": [
+        "all",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "guest_entry",
+        "--",
+        "--skip",
+        "module_entries_reject",
+        "--skip",
+        "resolved_module_"
+      ]
+    },
+    {
+      "id": "address-symbols",
+      "description": "生成地址编码器、符号身份与嵌套发射事务",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 11,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "-p",
+        "forge-isa-runtime",
+        "--test",
+        "reloc_patcher_generated",
+        "--test",
+        "emission_transaction"
+      ]
+    },
+    {
+      "id": "guest-module-native",
+      "description": "原生 x86 完整模块的函数地址与跨模块调用",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "guest_module",
+        "native_linked_modules_execute"
+      ]
+    },
+    {
+      "id": "native-module",
+      "description": "原生完整模块的私有／声明入口、精确标量契约与实例能力",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 6,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "native_module"
+      ]
+    },
+    {
+      "id": "native-prepared",
+      "description": "原生准备调用缓存的入口身份、可变数据、实例寿命与失败隔离",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "matrices": [
+        "prepared_native_aliases_share_cache_and_mutable_data",
+        "prepared_native_resources_live_until_the_last_call",
+        "prepared_native_channels_preserve_bits_and_reject_wrong_requests",
+        "prepared_native_failures_do_not_publish_or_poison_calls"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "native_prepared"
+      ]
+    },
+    {
+      "id": "qemu-smoke-riscv64",
+      "description": "RISC-V 冒烟的真实整数、浮点参数、参数化算术与跨函数执行证据",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 6,
+      "matrices": [
+        "qemu_exec_const42",
+        "qemu_exec_f64_arg",
+        "qemu_exec_f32_arg",
+        "qemu_exec_add",
+        "qemu_exec_sub_mul",
+        "qemu_exec_module_cross_function"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--lib",
+        "qemu_exec_"
+      ]
+    },
+    {
+      "id": "qemu-smoke-aarch64",
+      "description": "AArch64 大函数、控制流、栈实参与 NEON 冒烟的真实执行证据",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 10,
+      "matrices": [
+        "qemu_aarch64_stack_does_not_overwrite_large_function",
+        "qemu_aarch64_exec_returns_const",
+        "qemu_aarch64_exec_large_const_i32",
+        "qemu_aarch64_exec_large_const_i64_neg",
+        "qemu_aarch64_exec_multi_block_if_else",
+        "qemu_aarch64_exec_direct_call",
+        "qemu_aarch64_exec_call_with_stack_args",
+        "qemu_aarch64_exec_neon_f32x4_splat_arith",
+        "qemu_aarch64_exec_neon_vector_live_range",
+        "qemu_aarch64_exec_neon_vconst"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--lib",
+        "qemu_aarch64_"
+      ]
+    },
+    {
+      "id": "jit-vector-hardware",
+      "description": "原生向量槽往返、活值驱逐及完整 V512 参数执行证据",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "matrices": [
+        "test_jit_v256_slot_roundtrip",
+        "test_jit_v256_high_pressure_spill_evicts_live_values",
+        "test_jit_v512_byref_param"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--lib",
+        "runtime::jit::tests::hardware::test_jit_"
+      ]
+    },
+    {
+      "id": "abi-signature-execution",
+      "description": "独立 SysV／Win64 签名双向调用与宽向量间接栈参数执行证据",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 13,
+      "matrices": [
+        "wide_vector_pointer_on_stack_uses_the_materialized_boundary"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "abi_signature_execution"
+      ]
+    },
+    {
+      "id": "abi-aapcs64-hva-model",
+      "description": "AAPCS64 同质短向量的独立寄存器序列、返回、嵌套及整组耗尽规划（非机器码执行）",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 7,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-abi",
+        "--test",
+        "aapcs64_hva"
+      ]
+    },
+    {
+      "id": "abi-variadic-model",
+      "description": "变参布局与同质对象规则的独立跨宽度、端序、槽宽及正负游标模型",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 19,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "va_expand"
+      ]
+    },
+    {
+      "id": "abi-default-target",
+      "description": "后端默认 ABI 环境、独立宿主参照与静态／擦除／插件请求一致性",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 6,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "default_abi_target",
+        "--test",
+        "function_target"
+      ]
+    },
+    {
+      "id": "abi-call-registers",
+      "description": "多调用展开的完整物理寄存器保护与缺失目标契约诊断",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "call_regs"
+      ]
+    },
+    {
+      "id": "abi-spill-edits",
+      "description": "任意寄存器文件、非同号存储别名与固定 ABI 搬入的溢出编辑",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 5,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "regalloc_bt::spill"
+      ]
+    },
+    {
+      "id": "scalar-bitcast-pipeline",
+      "description": "标量位重解释的窄目标能力、大小端模型、三后端编译及宿主位模式执行",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "scalar_bitcast"
+      ]
+    },
+    {
+      "id": "scalar-bitcast-boundaries",
+      "description": "AArch64／RISC-V QEMU 的 f32／f64 双向位模式与转换后浮点运算",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "scalar_bitcast_aarch64",
+        "scalar_bitcast_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "scalar_bitcast",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "abi-inreg-model",
+      "description": "InReg 声明分类的浮点池、混合字段、首返回属性、资源条件和快照继承",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 5,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-abi",
+        "--test",
+        "declaration_classification"
+      ]
+    },
+    {
+      "id": "abi-hidden-sret-model",
+      "description": "隐藏结果地址的声明、指针布局、独立回送、别名冲突及快照继承",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 9,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-abi",
+        "--test",
+        "hidden_sret_declarations"
+      ]
+    },
+    {
+      "id": "abi-hidden-sret-pipeline",
+      "description": "隐藏结果地址的任意参数位置、三后端与插件计划、窄地址大小端执行模型",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "hidden_sret_declarations",
+        "--test",
+        "hidden_sret_narrow"
+      ]
+    },
+    {
+      "id": "abi-hidden-sret-boundaries",
+      "description": "AArch64／RISC-V QEMU 的显式 sret 与 InReg 直接及间接调用哨兵验证",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "hidden_sret_aarch64",
+        "hidden_sret_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "hidden_sret_declarations",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "abi-hidden-sret-llvm-guests",
+      "description": "独立 LLVM 与 Forge 的 sret + InReg 首参数双向 AArch64／RISC-V QEMU 执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "llvm_hidden_aarch64",
+        "llvm_hidden_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "llvm_hidden_sret",
+        "llvm_sret_guest_",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "abi-hidden-sret-llvm-host",
+      "description": "独立 LLVM 与 Forge 的 sret + InReg 首参数双向 SysV64／Win64 执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "linux",
+          "arch": "x86_64"
+        },
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "llvm_hidden_sysv64",
+        "llvm_hidden_win64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "llvm_hidden_sret",
+        "llvm_sret_host_",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "abi-source-sret-model",
+      "description": "隐藏地址的实际池游标、源位置、完整指针耗尽、栈落点与独立回送",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 19,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-abi",
+        "--test",
+        "source_order_sret"
+      ]
+    },
+    {
+      "id": "abi-stack-carrier-contract",
+      "description": "精确执行栈上传值、变参游标、间接副本和计划字节的九项具名模型回归；不代替目标机互操作",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 9,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-abi",
+        "--test",
+        "aapcs_alignment",
+        "--test",
+        "object_abi",
+        "--test",
+        "plan_wire",
+        "--",
+        "--exact",
+        "unnamed_u32_and_same_size_composite_after_integer_exhaustion",
+        "mixed_stack_units_follow_linear_va_cursors_without_natural_padding",
+        "varg_repr_declared_object_or_copy",
+        "varg_repr_address_tracks_declared_saved_cursor_and_exhaustion",
+        "inline_hook_contract::inline_integer_cannot_become_an_address_without_copy",
+        "win64_word_sizes_agree_for_named_unnamed_and_returned_records",
+        "caller_copy_alignment_is_independent_of_the_pointer_carrier",
+        "post_hook_validation_rejects_wrong_copy_floor_and_copy_region",
+        "payload_coordinates_follow_the_carrier_and_region"
+      ]
+    },
+    {
+      "id": "abi-source-sret-wire",
+      "description": "FGPLAN10 的独立固定字节参照：寄存器、栈地址、同质聚合变参规则及未命名栈载体",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-abi-model",
+        "--test",
+        "plan_wire_literal"
+      ]
+    },
+    {
+      "id": "abi-source-sret-aarch64-oracle",
+      "description": "既有独立手写 AArch64 sret 入口及调用参照，验证 x8 地址与首个用户参数",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "abi_sret",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "abi-source-sret-stack-pipeline",
+      "description": "三个发行后端的栈结果地址入口、调用与隐式结果物化编译",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "hidden_sret_stack_boundaries",
+        "stack_addresses_compile_through_entry_call_and_implicit_result_materialization"
+      ]
+    },
+    {
+      "id": "abi-source-sret-stack-host",
+      "description": "栈结果地址的直接、间接、隐式和向量调用及跨嵌套调用回送",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "linux",
+          "arch": "x86_64"
+        },
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "hidden_sret_stack_boundaries",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "abi-source-sret-llvm-guests",
+      "description": "LLVM 与 Forge 源顺序结果地址、普通与 InReg、实际池耗尽的双向客体执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "llvm_source_sret_aarch64",
+        "llvm_source_sret_riscv64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "llvm_sret_source_order",
+        "llvm_source_sret_guest_",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "abi-source-sret-llvm-host",
+      "description": "LLVM 与 Forge 源顺序结果地址、普通与 InReg、实际池耗尽的双向原生执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "linux",
+          "arch": "x86_64"
+        },
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "llvm_source_sret_sysv64",
+        "llvm_source_sret_win64"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "llvm_sret_source_order",
+        "llvm_source_sret_host_",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "abi-inreg-pipeline",
+      "description": "自定义 InReg 的三后端入口、直接／间接调用、返回与插件实际计划",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "inreg_declarations"
+      ]
+    },
+    {
+      "id": "clang-darwin-packed-native",
+      "description": "Apple Silicon 系统 SDK 链接 Clang／Forge 双向窄栈参数对象，O0／O2 原生客户端核对完整返回值及最高位拒绝对照",
+      "groups": [
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "darwin_arm64_packed_native_sdk"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "clang_abi",
+        "darwin_packed::sdk_packed_variadic_bidirectional",
+        "--",
+        "--exact",
+        "--test-threads=1"
+      ],
+      "platforms": [
+        {
+          "os": "macos",
+          "arch": "aarch64"
+        }
+      ]
+    },
+    {
+      "id": "clang-darwin-packed-abi",
+      "description": "Darwin ARM64 命名窄栈槽与匿名区：Clang/Mach-O 双向真实链接，O0/O2 在 QEMU 裸机上执行；不替代原生 macOS",
+      "groups": ["all", "linux", "windows", "audit"],
+      "kind": "test", "min_tests": 1, "matrices": ["darwin_arm64_packed_varargs"],
+      "command": ["cargo", "test", "-p", "forge-tests", "--test", "clang_abi", "darwin_packed::clang_darwin_packed_variadic_bidirectional", "--", "--exact", "--test-threads=1"]
+    },
+    {
+      "id": "arm64-platform-register",
+      "description": "AArch64 独立调用者在真实溢出下核对 X18 全宽哨兵及 40 个参数的结果；O0/O2 均经 QEMU 执行",
+      "groups": ["all", "linux", "windows", "audit"],
+      "kind": "test", "min_tests": 1,
+      "command": ["cargo", "test", "-p", "forge-tests", "--test", "abi_aapcs_alignment", "platform_register_survives_spill_pressure", "--", "--exact", "--test-threads=1"]
+    },
+    {
+      "id": "abi-inreg-boundaries",
+      "description": "自定义 InReg 浮点池的 AArch64／RISC-V QEMU 直接和间接调用真执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "inreg_boundaries",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "clang-abi-aapcs64",
+      "description": "独立 Clang 与 Forge 双向 AAPCS64 基础、变参及具名和未命名短向量聚合互操作，QEMU 执行 144 项",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "linux",
+          "arch": "x86_64"
+        },
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "matrices": [
+        "clang_aapcs64_bidirectional",
+        "clang_aapcs64_variadic",
+        "clang_aapcs64_hva",
+        "clang_aapcs64_variadic_hva"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "clang_abi",
+        "clang_aapcs64_",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "clang-abi-lp64d",
+      "description": "独立 Clang 与 Forge 双向 LP64D 基础及变参互操作，正式对象链接后 QEMU 执行 84 项",
+      "groups": ["all", "linux", "windows", "audit"],
+      "platforms": [{ "os": "linux", "arch": "x86_64" }, { "os": "windows", "arch": "x86_64" }],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": ["clang_lp64d_bidirectional", "clang_lp64d_variadic"],
+      "command": ["cargo", "test", "-p", "forge-tests", "--test", "clang_abi", "clang_lp64d_", "--", "--test-threads=1"]
+    },
+    {
+      "id": "riscv-float-predicates",
+      "description": "独立Clang在真实RV32/RV64中验证f32/f64全部16个浮点谓词，O0/O2共8份映像和12800项比较",
+      "groups": ["all", "linux", "windows", "audit"],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": ["float-predicates-rv32", "float-predicates-rv64"],
+      "command": ["cargo", "test", "-p", "forge-tests", "--test", "riscv_float_predicates", "--", "--test-threads=1"]
+    },
+    {
+      "id": "clang-abi-ilp32d",
+      "description": "真实 RV32 正式 ELF32 对象、GNU独立帧消费与LLVM双向ILP32D基础及变参客体执行32项",
+      "groups": ["all", "linux", "windows", "audit"],
+      "platforms": [{"os": "linux", "arch": "x86_64"}, {"os": "windows", "arch": "x86_64"}],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": ["clang-ilp32d", "clang-ilp32d-variadic"],
+      "command": ["cargo", "test", "-p", "forge-tests", "--test", "rv32_native", "--", "--test-threads=1"]
+    },
+    {
+      "id": "clang-abi-sysv64",
+      "description": "独立 Clang 与 Forge 双向 SysV64 基础及变参互操作，原生执行 84 项",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "linux",
+          "arch": "x86_64"
+        },
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "clang_sysv64_bidirectional",
+        "clang_sysv64_variadic"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "clang_abi",
+        "clang_sysv64_",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "win64-adjacent-copy-native",
+      "description": "在 Windows x64 原生执行两个 Win64 间接传值副本经寄存器及栈传递的八项互操作，独立 C 对照区分错位和别名",
+      "groups": [
+        "all",
+        "windows",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "win64_adjacent_indirect_copies"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "win64_adjacent_copy",
+        "--",
+        "--exact",
+        "win64_adjacent_indirect_copies",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "win64-vector-native",
+      "description": "在真实 Win64 PE 上分别以 O0、O2 校验 Forge 与 Clang 双向传递及返回 16 字节向量",
+      "groups": ["all", "windows", "audit"],
+      "platforms": [{"os": "windows", "arch": "x86_64"}],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": ["win64_vector_bidirectional"],
+      "command": ["cargo", "test", "-p", "forge-tests", "--test", "win64_adjacent_copy", "--", "--exact", "vector::win64_vector_bidirectional", "--test-threads=1"]
+    },
+    {
+      "id": "clang-abi-win64",
+      "description": "独立 Clang 与 Forge 双向 Win64 基础及变参互操作，原生执行 84 项",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "linux",
+          "arch": "x86_64"
+        },
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "matrices": [
+        "clang_win64_bidirectional",
+        "clang_win64_variadic"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "clang_abi",
+        "clang_win64_",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "module-clone",
+      "description": "完整编译模块副本保留目标、链接元数据和独立代码",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "session_api",
+        "cloned_modules_"
+      ]
+    },
+    {
+      "id": "call-extension-model",
+      "description": "调用整数扩展保留跨位宽／端序的实际落点与作用域",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "integer_call_extensions_"
+      ]
+    },
+    {
+      "id": "single-artifact-model",
+      "description": "独立产物签名、实例能力及客体地址边界",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "single_artifact",
+        "--",
+        "--skip",
+        "native_",
+        "--skip",
+        "executes_its_relocations"
+      ]
+    },
+    {
+      "id": "single-artifact-qemu",
+      "description": "两个 QEMU 执行单函数编译产物的实例重定位",
+      "groups": [
+        "all",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "single_artifact",
+        "--",
+        "--skip",
+        "native_",
+        "--skip",
+        "single_input",
+        "--skip",
+        "guests_reject",
+        "--skip",
+        "guest_startup"
+      ]
+    },
+    {
+      "id": "single-artifact-native",
+      "description": "本机完整产物、三参数、窄整数、指针、浮点和运行时实例",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "single_artifact",
+        "native_"
+      ]
+    },
+    {
+      "id": "signature-declarations",
+      "description": "精确函数契约恢复声明的类型、属性及目标布局",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "pipeline::signature::contract"
+      ]
+    },
+    {
+      "id": "saturation-model",
+      "description": "饱和算术跨计算肢及端序的独立数学参照",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "saturating_tests"
+      ]
+    },
+    {
+      "id": "scalar-select-model",
+      "description": "整数选择与空指针判断的位宽及端序模型",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "scalar_select::tests"
+      ]
+    },
+    {
+      "id": "vector-shuffle-model",
+      "description": "固定向量混洗形状、结果长度、大小端布局与文本／二进制入口",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 6,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "--test",
+        "vector_shuffle"
+      ]
+    },
+    {
+      "id": "vector-shuffle-exec",
+      "description": "混洗运行时全部字节、尾哨兵及两套 QEMU 定宽与 V256 实际执行；x86 宿主另验 V256",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 5,
+      "matrices": [
+        "aarch64_vector_shuffle",
+        "aarch64_wide_vector_shuffle",
+        "riscv64_vector_shuffle",
+        "riscv64_wide_vector_shuffle"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "vector_shuffle",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "vector-scalarize-model",
+      "description": "向量 lane 表示的目标档位、volatile 拒绝及幂等性",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--lib",
+        "vector_scalarize"
+      ]
+    },
+    {
+      "id": "vector-scalarize-exec",
+      "description": "RISC-V 运行时循环向量 PHI、动态索引、packed 快照、NaN 载荷及常量/访存端序",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "riscv64_vector_scalarize"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "vector_scalarize",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "scalar-select-exec",
+      "description": "三后端运行时整数选择与指针判断",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "scalar_selection"
+      ]
+    },
+    {
+      "id": "scalar-select-qemu",
+      "description": "两个 QEMU 的整数选择与指针判断",
+      "groups": [
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "scalar_selection",
+        "--",
+        "--skip",
+        "native_scalar_selection"
+      ]
+    },
+    {
+      "id": "saturation-exec",
+      "description": "三后端饱和算术完整字节执行",
+      "groups": [
+        "all",
+        "windows"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "saturating_arithmetic"
+      ]
+    },
+    {
+      "id": "saturation-qemu",
+      "description": "两套 QEMU 饱和算术完整字节执行",
+      "groups": [
+        "linux"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "saturating_arithmetic",
+        "--",
+        "--skip",
+        "native_saturating_arithmetic"
+      ]
+    },
+    {
+      "id": "asm-adapter",
+      "description": "汇编适配器独立布局与执行能力契约",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "asm_adapter"
+      ]
+    },
+    {
+      "id": "audit-memory",
+      "description": "A01 字节范围、内存效果与优化请求隔离",
+      "groups": [
+        "all",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 31,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-opt",
+        "--test",
+        "memory_semantics",
+        "--test",
+        "mem2reg_semantics",
+        "--test",
+        "licm_dependencies",
+        "--test",
+        "optimizer_options"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ]
+    },
+    {
+      "id": "audit-jit-safety",
+      "description": "A02–A04 JIT 调用信任边界、借用生命周期与指针表示",
+      "groups": [
+        "all",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 14,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--doc",
+        "runtime::jit::"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ]
+    },
+    {
+      "id": "audit-jit-values",
+      "description": "A03／A04 发行清单的签名与值表示契约，以及宿主未初始化输出的实际调用",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 12,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "jit_values"
+      ],
+      "checked_matrices": [
+        "jit-values-binding_checks_and_calls",
+        "jit-values-wrong_arity_is_rejected",
+        "jit-values-wrong_return_is_rejected",
+        "jit-values-equal_width_float_formats_are_distinct_binding_contracts",
+        "jit-values-variadic_function_requires_a_variadic_signature",
+        "jit-values-pointer_and_integer_are_distinct_contracts",
+        "jit-values-missing_function_is_a_lookup_error",
+        "jit-values-no_write_output_does_not_construct_or_drop_an_uninitialized_value",
+        "jit-values-a_pointer_carrier_does_not_prove_a_wide_integer_parameter_contract",
+        "jit-values-output_with_input_keeps_partial_noncopy_values_uninitialized",
+        "jit-values-raw_pointer_options_keep_none_and_some_null_distinct",
+        "jit-values-counted_variadic_index_refers_to_source_parameters_before_hidden_sret"
+      ],
+      "matrices": [
+        "jit-values-native-binding_checks_and_calls",
+        "jit-values-native-variadic_function_requires_a_variadic_signature",
+        "jit-values-native-no_write_output_does_not_construct_or_drop_an_uninitialized_value",
+        "jit-values-native-output_with_input_keeps_partial_noncopy_values_uninitialized",
+        "jit-values-native-raw_pointer_options_keep_none_and_some_null_distinct"
+      ]
+    },
+    {
+      "id": "jit-link-contracts",
+      "description": "A06／A07 目标派生的跨模块契约、回滚、修订及寄存器与栈参数实际调用",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 8,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "jit_link_contracts"
+      ],
+      "checked_matrices": [
+        "jit-link-incompatible_imports_reject_before_resolving_and_preserve_published_code",
+        "jit-link-function_and_data_names_cannot_be_interchanged",
+        "jit-link-external_declarations_are_consistent_across_transactions_and_rollback",
+        "jit-link-resolver_failure_does_not_commit_a_declaration_contract",
+        "jit-link-separate_type_stores_and_byval_scalar_share_definition_contract",
+        "jit-link-external_backend_same_names_with_different_abi_data_are_not_equivalent",
+        "jit-link-matching_forward_contract_executes_register_and_stack_arguments",
+        "jit-link-revision_mismatch_rejects_before_resolver_and_matching_revision_links"
+      ],
+      "matrices": [
+        "jit-link-native-matching_forward_contract_executes_register_and_stack_arguments"
+      ]
+    },
+    {
+      "id": "jit-link-session",
+      "description": "A06／A07 发行目标链接事务、私有符号隔离与回滚；兼容宿主执行，Windows 另验平台导入",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 8,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "jit_link_session"
+      ],
+      "checked_matrices": [
+        "jit-session-private_zero_ids_are_isolated_and_duplicate_exports_do_not_replace",
+        "jit-session-one_session_links_forward_imports_before_publishing_any_module",
+        "jit-session-failed_or_abandoned_session_publishes_neither_code_nor_data",
+        "jit-session-resolver_is_used_for_function_imports_and_displacement_failure_rolls_back",
+        "jit-session-install_resolves_recursion_before_returning",
+        "jit-session-external_resolution_is_a_transaction_snapshot",
+        "jit-session-duplicate_exports_and_unsupported_selection_abort_the_whole_transaction"
+      ],
+      "matrices": [
+        "jit-session-native-private_zero_ids_are_isolated_and_duplicate_exports_do_not_replace",
+        "jit-session-native-one_session_links_forward_imports_before_publishing_any_module",
+        "jit-session-native-failed_or_abandoned_session_publishes_neither_code_nor_data",
+        "jit-session-native-install_resolves_recursion_before_returning",
+        "jit-session-native-external_resolution_is_a_transaction_snapshot"
+      ]
+    },
+    {
+      "id": "jit-publication",
+      "description": "泛型公开 JIT 安装入口的失败回滚、重试、不可变映射与便捷编号",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "jit_publication"
+      ],
+      "checked_matrices": [
+        "jit-publication-module_entry_points_share_rollback_retry_and_frozen_dependencies",
+        "jit-publication-convenient_functions_commit_numbers_only_after_success",
+        "jit-publication-convenient_link_failure_never_publishes_or_consumes_a_number"
+      ],
+      "matrices": [
+        "jit-publication-native-module_entry_points_share_rollback_retry_and_frozen_dependencies"
+      ]
+    },
+    {
+      "id": "audit-link-target",
+      "description": "A06–A08、A10、A12 链接事务、目标契约、数据与重定位",
+      "groups": [
+        "all",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 36,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "jit_data_relocations",
+        "--test",
+        "jit_reloc_capability",
+        "--test",
+        "reloc_patcher_generated",
+        "--test",
+        "target_abi",
+        "--test",
+        "target_spec",
+        "--test",
+        "jit_host_abi",
+        "--test",
+        "jit_host_environment",
+        "--test",
+        "jit_host_features"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ]
+    },
+    {
+      "id": "global-data-contracts",
+      "description": "A10 发行清单的全局布局、数据链接与真实调用契约",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 12,
+      "checked_matrices": [
+        "global-data-scalable_global_storage_is_a_capability_gap",
+        "global-data-globals_are_target_descriptions_and_declarations_are_not_zero_definitions",
+        "global-data-malformed_initializers_alignment_and_target_extent_fail_before_allocation",
+        "global-data-data_install_resolves_imports_and_publishes_only_after_complete_validation",
+        "global-data-unsupported_global_semantics_cannot_be_published_as_ordinary_bytes",
+        "global-data-evaluated_expression_bytes_are_loadable_and_narrow_import_addresses_are_checked",
+        "global-data-compiled_globals_execute_after_source_and_compiler_are_dropped",
+        "jit-data-contracts-incompatible_data_reject_before_resolver_and_preserve_published_objects",
+        "jit-data-contracts-stronger_definition_alignment_satisfies_all_declarations_in_either_order",
+        "jit-data-contracts-declaration_requirements_accumulate_and_failed_transactions_do_not_commit",
+        "jit-data-contracts-declarations_in_one_transaction_keep_the_maximum_alignment",
+        "jit-data-contracts-independent_type_stores_match_and_private_names_stay_module_local"
+      ],
+      "matrices": [
+        "global-data-native-compiled_globals_execute_after_source_and_compiler_are_dropped"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--all-features",
+        "--test",
+        "global_data",
+        "--test",
+        "jit_data_contracts"
+      ]
+    },
+    {
+      "id": "audit-compile-context",
+      "description": "A09 发行清单遍历的编译入口、ABI 快照与 JIT 实际调用",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 6,
+      "checked_matrices": [
+        "compile-context-module_workers_preserve_optimization_and_input_order",
+        "compile-context-derived_context_and_erased_requests_do_not_change_existing_sessions",
+        "compile-context-module_workers_preserve_explicit_verification",
+        "compile-context-optimizer_pass_selection_survives_module_workers",
+        "jit-context-jit_entrypoints_share_options_budget_and_cancellation",
+        "jit-context-default_loader_captures_the_abi_directory_at_construction"
+      ],
+      "matrices": [
+        "compile-context-native-module_workers_preserve_optimization_and_input_order",
+        "jit-context-native-jit_entrypoints_share_options_budget_and_cancellation"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--all-features",
+        "--test",
+        "compile_context",
+        "--test",
+        "jit_context"
+      ]
+    },
+    {
+      "id": "executor-resource-matrix",
+      "description": "A13 原生宿主按发行目录实测完整资源矩阵，保留每次采样与线程上界",
+      "groups": ["all", "linux", "windows", "macos", "audit"],
+      "kind": "command",
+      "command": ["python", "-B", "verification/executor_measurement.py"]
+    },
+    {
+      "id": "compile-executor",
+      "description": "A13 大模块与直接函数共享预算、错误取消回收及产物确定性",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 8,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--all-features",
+        "--test",
+        "compile_executor"
+      ]
+    },
+    {
+      "id": "audit-plugin",
+      "description": "A05、A11 真实插件所有权、原子注册与单次序列化编译",
+      "groups": [
+        "all",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 15,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-plugin",
+        "--test",
+        "plugin_protocol",
+        "--test",
+        "wire_oracle"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ]
+    },
+    {
+      "id": "plugin-compatibility",
+      "description": "A11 发行清单选择的跨构建插件：目标 ABI、134 次实际调用及可复用编译缓存",
+      "groups": [
+        "all",
+        "windows",
+        "linux",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-plugin",
+        "--test",
+        "cross_build"
+      ],
+      "matrices": [
+        "plugin-compatibility-native"
+      ]
+    },
+    {
+      "id": "plugin-frame-contracts",
+      "description": "A11 产物目标、精确签名、结果能力与实际导出宏的完整帧契约",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 13,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--all-features",
+        "--test",
+        "artifact_target",
+        "--test",
+        "plugin_signature",
+        "--test",
+        "plugin_capability",
+        "--test",
+        "plugin_export"
+      ]
+    },
+    {
+      "id": "plugin-server-contracts",
+      "description": "A11 请求、预算、错误和单次编译结果的服务器契约",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 8,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--all-features",
+        "--lib",
+        "plugin_"
+      ]
+    },
+    {
+      "id": "plugin-independent-library",
+      "description": "独立插件库测试的 JIT 特性、失败回收与执行资源保活",
+      "groups": [
+        "all",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 13,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-plugin",
+        "--lib"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ]
+    },
+    {
+      "id": "plugin-library-lifetime",
+      "description": "A05、A11 操作系统查询真实库最终卸载及初始化期间冲突的原子拒绝",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-plugin",
+        "--test",
+        "library_lifetime"
+      ],
+      "platforms": [
+        {
+          "os": "windows"
+        },
+        {
+          "os": "linux"
+        },
+        {
+          "os": "macos"
+        }
+      ]
+    },
+    {
+      "id": "jit-host-symbols",
+      "description": "宿主动态符号的目标 C 类型、默认搜索及真实系统函数执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--features",
+        "jit",
+        "--test",
+        "host_symbols"
+      ],
+      "platforms": [
+        {
+          "os": "windows"
+        },
+        {
+          "os": "linux"
+        },
+        {
+          "os": "macos"
+        }
+      ]
+    },
+    {
+      "id": "plugin-no-default-library",
+      "description": "插件无默认特性的独立库测试",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-plugin",
+        "--no-default-features",
+        "--lib"
+      ]
+    },
+    {
+      "id": "audit-object-relocs",
+      "description": "A10、A12 对象重定位的独立数学参照",
+      "groups": [
+        "all",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 6,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-object",
+        "--test",
+        "code_relocations"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ]
+    },
+    {
+      "id": "object-dwarf-addresses",
+      "description": "DWARF地址重定位保留跨对象数据声明；独立读取COFF、ELF、Mach-O及不同位宽端序，未登记符号仍拒绝",
+      "groups": ["all", "linux", "windows", "macos", "audit", "rustc"],
+      "kind": "test",
+      "min_tests": 6,
+      "command": ["cargo", "test", "-p", "forge-object", "--test", "dwarf_external_addresses", "--test", "dwarf_relocations"]
+    },
+    {
+      "id": "object-writer-atomicity",
+      "description": "A12 逐项函数与调试段在目标编码器晚期错误后的完整状态保留与同名重试",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-object",
+        "--test",
+        "writer_atomicity"
+      ]
+    },
+    {
+      "id": "object-native-tls",
+      "description": "原生 ELF TLS 初始化、零初值、重定位、对齐、声明及组合后的身份",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-object",
+        "--test",
+        "native_tls"
+      ]
+    },
+    {
+      "id": "object-symbol-linkage",
+      "description": "原生可见性、弱绑定与独立函数 COMDAT，系统链接器核对强定义覆盖",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 6,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-object",
+        "--test",
+        "symbol_visibility",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "object-composition-selection",
+      "description": "COFF/ELF 组成对象的弱定义与 common 选择、COMDAT 组生存期、弱别名及关联段身份",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 13,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-object",
+        "--test",
+        "composition",
+        "--test",
+        "composition_selection",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "object-macho-composition",
+      "description": "Mach-O弱atom与literal选择、展开记录与LSDA及CFI上下文限制、STAB独立调试目录及common整组所有权和header类型引用、链接选项与代码内数据、间接槽及N_INDR别名、32/64位大小端与ARM64_32、独立LLVM链接",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 88,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-object",
+        "--test",
+        "macho_composition",
+        "--test",
+        "macho_composition_validation",
+        "--test",
+        "macho_atom_validation",
+        "--test",
+        "macho_unwind",
+        "--test",
+        "macho_unwind_validation",
+        "--test",
+        "macho_cfi_expressions",
+        "--test",
+        "macho_lsda",
+        "--test",
+        "macho_literals",
+        "--test",
+        "macho_metadata",
+        "--test",
+        "macho_indirect",
+        "--test",
+        "macho_aliases",
+        "--test",
+        "macho_stabs",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "object-elf-groups",
+      "description": "独立 LLVM/LLD 核对 ELF 去重与非去重组、REL/RELA 完整成员、32/64 位及大端段头索引",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-object",
+        "--test",
+        "elf_groups",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "object-elf-attributes",
+      "description": "ELF公开属性的段／定义来源、重建表角色与共享名字表、可选扩展表、ULEB编号增长、32/64位与大小端及独立LLVM/LLD验证",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 16,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-object",
+        "--test",
+        "elf_attributes",
+        "--test",
+        "elf_metadata_attributes",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "object-source-comdat",
+      "description": "源 COMDAT 目录、Mach-O全部规则的独立Clang拒绝边界、ELF完整成员与非去重组、COFF本地key及独立系统链接",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 14,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-object",
+        "--test",
+        "source_comdat",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "ir-rv32-check",
+      "description": "在没有 64 位原子的真实 RV32 Rust 目标上检查完整 forge-ir（非客体执行）",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "forge-ir",
+        "--target",
+        "riscv32gc-unknown-linux-gnu",
+        "-Zbuild-std=std,panic_abort,panic_unwind",
+        "-Zbuild-std-features=panic-unwind"
+      ]
+    },
+    {
+      "id": "ir-long-literals",
+      "description": "长转义初值、Unicode词法边界及畸形字符串在有界线程栈上处理",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "--test",
+        "long_literals"
+      ]
+    },
+    {
+      "id": "ir-source-comdat",
+      "description": "五种源 COMDAT 规则的文本及二进制保真、公共目录身份和未知规则拒绝",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "--test",
+        "comdat_contract"
+      ]
+    },
+    {
+      "id": "codegen-selection-features",
+      "description": "目标声明的扩展选择、规则与模式临时值所有权、16位目标虚拟编号随真实值规模增长",
+      "groups": [
+        "all",
+        "quick",
+        "audit",
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 6,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "selection_features",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "tls-address-contract",
+      "description": "A10/A12 TLS 模型文本及二进制保真、目标指针布局与优化前拒绝契约",
+      "groups": [
+        "all",
+        "quick",
+        "audit",
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 10,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "tls_contract",
+        "--test",
+        "tls_address_contract",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "address-relocation-contract",
+      "description": "普通地址身份、GOT槽、PC／页基准与跨页借位，AArch64 PIC发射及插件和对象传输",
+      "groups": [
+        "all",
+        "quick",
+        "audit",
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 9,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-runtime",
+        "-p",
+        "forge-isa-dsl",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "address_relocations",
+        "--test",
+        "relocation_model",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "tls-relocation-contract",
+      "description": "TLS 位置与寻址基准、无位段符号标记及 ELF 符号身份，普通链接原子拒绝",
+      "groups": [
+        "all",
+        "quick",
+        "audit",
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 8,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-runtime",
+        "-p",
+        "forge-isa-dsl",
+        "-p",
+        "forge-object",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "tls_relocations",
+        "--test",
+        "tls_relocation_emission",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "fixed-sequence-contract",
+      "description": "固定物理序列事务、辅助调用契约、受检局部分支、大端100位及非x86变长编码",
+      "groups": [
+        "all",
+        "quick",
+        "audit",
+        "windows",
+        "linux",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 14,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "fixed_sequences",
+        "--test",
+        "fixed_sequence",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "native-tls-addresses",
+      "description": "x86／AArch64 ELF LP64 四模型取址、连续解析器／描述符调用及独立 LLVM／GNU 汇编和链接",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 19,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "-p",
+        "forge-codegen",
+        "-p",
+        "forge-object",
+        "--test",
+        "symbol_placeholders",
+        "--test",
+        "native_tls",
+        "--test",
+        "native_tls_arm64",
+        "--test",
+        "native_tls_addresses",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "object-linker-oracle",
+      "description": "A12 独立 LLVM 链接器的 ELF／COFF／Mach-O 最终重定位字段",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "compiled_matrices": [
+        "object_link_elf",
+        "object_link_coff",
+        "object_link_macho"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-object",
+        "--test",
+        "linker_oracle",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "call-sequence-contract",
+      "description": "目标调用模板、符号身份、调用点ABI、通用帧地址加减与RV32/RV64连续高低位对象重定位",
+      "groups": ["all", "quick", "linux", "windows", "macos", "audit"],
+      "kind": "test",
+      "min_tests": 36,
+      "command": [
+        "cargo", "test", "-p", "forge-isa-dsl", "-p", "forge-isa-runtime", "-p", "forge-codegen", "-p", "forge-object",
+        "--test", "symbol_placeholders", "--test", "fixed_sequences", "--test", "emission_transaction", "--test", "abi_call_moves", "--test", "module_output", "--test", "frame_address", "--test", "register_topology", "--test", "anchored_relocations",
+        "--", "--test-threads=1"
+      ]
+    },
+    {
+      "id": "relocation-branch-ranges",
+      "description": "A12 正负分支及高低位地址边界、进位、越界原子拒绝及大端宽指令",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 12,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "reloc_patcher_generated"
+      ]
+    },
+    {
+      "id": "rustc-wrapper",
+      "description": "构建 rustc 工作流 wrapper",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "build",
+        "--manifest-path",
+        "tools/forge-rustc-wrapper/Cargo.toml"
+      ]
+    },
+    {
+      "id": "rustc-build",
+      "description": "构建当前 rustc 后端",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "build",
+        "-p",
+        "forge-rustc"
+      ]
+    },
+    {
+      "id": "rustc-float-fma",
+      "description": "Rust 通用 fma/fmuladd intrinsic，LLVM 独立调用者在 O0/O2 各观察40次对象边界结果",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "platforms": [
+        {
+          "os": "windows"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "float_fma"
+      ]
+    },
+    {
+      "id": "rustc-target-features",
+      "description": "显式目标特性、32/64 位请求与 ABI 必需特性诊断的独立 LLVM 对照",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "target_features"
+      ]
+    },
+    {
+      "id": "rustc-check",
+      "description": "rustc_private 接口检查",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "check",
+        "-p",
+        "forge-rustc"
+      ]
+    },
+    {
+      "id": "rustc-static-linkage",
+      "description": "生产 rustc 后端的静态指针图、弱定义强覆盖与重复 ODR 数据的多 CGU 独立链接执行",
+      "groups": [
+        "all",
+        "windows",
+        "rustc",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "static_data",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-native-tls-imports",
+      "description": "独立 LLVM 定义者与 Forge 外部及跨 CGU 原生 TLS 声明、静态身份及线程初值",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "rustc",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "matrices": [
+        "native_tls_imports"
+      ],
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "native_tls_imports",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-external-tls",
+      "description": "独立 LLVM 定义者与 Forge 消费者共享外部 Rust TLS 实例、线程隔离及重新初始化",
+      "groups": [
+        "all",
+        "windows",
+        "rustc",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "windows"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "external_tls",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-clippy",
+      "description": "rustc 后端静态检查",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "clippy",
+        "-p",
+        "forge-rustc",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ]
+    },
+    {
+      "id": "rustc-configuration-model",
+      "description": "rustc 配置解析、捕获目标与响应契约",
+      "groups": [
+        "all",
+        "windows",
+        "rustc",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 9,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--lib",
+        "compile::"
+      ]
+    },
+    {
+      "id": "rustc-fnabi-model",
+      "description": "FnAbi Cast 分组、源偏移、padding 与 ABI 属性模型",
+      "groups": [
+        "all",
+        "windows",
+        "rustc",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 5,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--lib",
+        "abi::params::tests"
+      ]
+    },
+    {
+      "id": "rustc-unsized-boundary",
+      "description": "FnAbi 不定长参数的目标 metadata、投影、转发与独立 LLVM 双向执行",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "rustc",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "unsized_boundary",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-allocator-contract",
+      "description": "实际 no_std arena 夹具的地址对齐、独立分配、扩容、OOM 与并发契约",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows",
+        "macos",
+        "rustc",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 6,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "allocator_contract",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-configuration",
+      "description": "真实 rustc 优化覆盖、配置拒绝与并行快照",
+      "groups": [
+        "all",
+        "windows",
+        "rustc",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 5,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "configuration",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-e2e",
+      "description": "rustc 端到端，包括模板工作流",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "e2e",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-abi-cross",
+      "description": "forge 与 LLVM 双向 C ABI 互操作",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "cross_abi",
+        "--",
+        "--test-threads=2"
+      ]
+    },
+    {
+      "id": "rustc-abi-linux",
+      "description": "Forge与独立Clang在Linux x86_64/AArch64/RV32/AArch64大端内核上双向O0/O2执行112项ABI检查；配置与客体记录缺失均失败",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "rustc",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "linux_abi",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-fnabi-boundary",
+      "description": "FnAbi 定义、直接与间接调用的独立 LLVM 双向边界",
+      "groups": [
+        "all",
+        "windows",
+        "rustc",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 2,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "abi_boundary",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-determinism",
+      "description": "并行、多 CGU 与增量确定性",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "determinism",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-opt-levels",
+      "description": "优化等级行为及确定性",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "opt_levels",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-debug-locations-model",
+      "description": "完整调试类型、物理与内联签名、参数来源、变量、范围及目标布局模型",
+      "groups": [
+        "all",
+        "linux",
+        "windows",
+        "macos",
+        "rustc",
+        "audit"
+      ],
+      "kind": "test",
+      "min_tests": 100,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--lib",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-rv32-debug",
+      "description": "生产 RV32 ELF ABI 标志、O0/O2 源码复合值、指针宽度及 QEMU/GDB 实际 DWARF 调用栈；裸机运行不冒认 Linux 系统 ABI",
+      "groups": [
+        "audit"
+      ],
+      "kind": "command",
+      "command": [
+        "python",
+        "verification/rv32_debug.py"
+      ]
+    },
+    {
+      "id": "rustc-debug-locations-gdb",
+      "description": "独立 GCC/GDB/objdump 的完整签名、闭包/rust-call/函数重化、元组与枚举布局、参数来源、多 CU、七类合法动态对象、源码值与内联作用域验证；非法动态布局消费仍待验收",
+      "groups": [
+        "all",
+        "windows",
+        "rustc",
+        "audit"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 8,
+      "command": [
+        "cargo",
+        "test",
+        "--no-fail-fast",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "dwarf_link",
+        "--test",
+        "dwarf_dynamic",
+        "--test",
+        "dwarf_source_values",
+        "--test",
+        "dwarf_scopes",
+        "--test",
+        "dwarf_acceptance",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-cgu-debug",
+      "description": "多CGU内部同名副本的独立DWARF、共享常量调试声明、OnceLock及系统错误转换经LLVM调用者真实链接执行",
+      "groups": ["all", "windows", "linux", "macos", "rustc"],
+      "kind": "test",
+      "min_tests": 1,
+      "command": ["cargo", "test", "-p", "forge-rustc", "--test", "dwarf_cgu", "--", "--test-threads=1"]
+    },
+    {
+      "id": "rustc-llvm-intrinsics",
+      "description": "真实stdarch字节shuffle、高半乘法、SHA256、128/256/512位无进位乘法、32/64位进位借位、自旋原子操作及fast-fail对象编码，由LLVM调用者在O0/O2链接执行",
+      "groups": ["all", "windows", "linux", "macos", "rustc", "audit"],
+      "platforms": [
+        {"os": "windows", "arch": "x86_64"},
+        {"os": "windows", "arch": "x86"},
+        {"os": "linux", "arch": "x86_64"},
+        {"os": "linux", "arch": "x86"},
+        {"os": "macos", "arch": "x86_64"}
+      ],
+      "kind": "test",
+      "min_tests": 4,
+      "command": ["cargo", "test", "-p", "forge-rustc", "--test", "llvm_intrinsics", "--", "--test-threads=1"]
+    },
+    {
+      "id": "rustc-constant-bottom",
+      "description": "TypeId常量分段、混合数据/函数指针与不可居住枚举判别的O0/O2真实对象和独立LLVM调用者；合法infallible泛型路径实际执行",
+      "groups": ["all", "windows", "linux", "macos", "rustc", "audit"],
+      "kind": "test",
+      "min_tests": 1,
+      "command": ["cargo", "test", "-p", "forge-rustc", "--test", "constant_bottom", "--", "--test-threads=1"]
+    },
+    {
+      "id": "rustc-transmute-values",
+      "description": "完整对象transmute与大对象复制、精确范围、重叠和零尺寸语义，以及TypeId动态取值与指针往返，经独立LLVM调用者在O0/O2实际执行",
+      "groups": ["all", "windows", "linux", "macos", "rustc", "audit"],
+      "kind": "test",
+      "min_tests": 2,
+      "command": ["cargo", "test", "-p", "forge-rustc", "--test", "transmute_values", "--test", "aggregate_copy", "--", "--test-threads=1"]
+    },
+    {
+      "id": "rustc-cpu-queries",
+      "description": "真实stdarch CPUID与XGETBV的O0/O2完整寄存器结果、独立LLVM调用者和机器指令编码；XGETBV执行需OSXSAVE",
+      "groups": ["all", "windows", "rustc", "audit"],
+      "platforms": [{"os": "windows", "arch": "x86_64"}],
+      "kind": "test",
+      "min_tests": 1,
+      "command": ["cargo", "test", "-p", "forge-rustc", "--test", "llvm_intrinsics", "cpu_queries_match_independent_llvm_at_o0_and_o2", "--", "--test-threads=1"]
+    },
+    {
+      "id": "rustc-intrinsic-fallback",
+      "description": "rustc后备MIR的O0/O2独立LLVM调用者验证：浮点数学、完整聚合与零尺寸参数、函数指针身份、强制后备及无函数体内建拒绝",
+      "groups": ["all", "windows", "linux", "macos", "rustc", "audit"],
+      "kind": "test",
+      "min_tests": 1,
+      "command": ["cargo", "test", "-p", "forge-rustc", "--test", "intrinsic_fallback", "--", "--test-threads=1"]
+    },
+    {
+      "id": "rustc-asm-registers",
+      "description": "真实汇编寄存器的O0/O2独立LLVM调用者：字节约束、子寄存器、浮点与SIMD位模式、相邻对象及原位别名",
+      "groups": ["all", "windows", "rustc", "audit"],
+      "platforms": [{"os": "windows", "arch": "x86_64"}],
+      "kind": "test",
+      "min_tests": 2,
+      "command": ["cargo", "test", "-p", "forge-rustc", "--test", "inline_asm", "--", "--test-threads=1"]
+    },
+    {
+      "id": "rustc-simd-values",
+      "description": "SIMD逻辑lane的O0/O2独立LLVM标量参照；整数移位覆盖符号性、全部合法计数、128位及目标指针整数、原位结果与非法浮点lane拒绝",
+      "groups": ["all", "windows", "linux", "macos", "rustc", "audit"],
+      "kind": "test",
+      "min_tests": 1,
+      "command": ["cargo", "test", "-p", "forge-rustc", "--test", "simd_values", "--", "--test-threads=1"]
+    },
+    {
+      "id": "rustc-dwarf",
+      "description": "DWARF 段及行为",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "dwarf_sections",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "arm64-rustc-exec",
+      "description": "rustc AArch64 对象与 QEMU 端到端",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-rustc",
+        "--test",
+        "arm64_exec",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "rustc-std",
+      "description": "固定工具链与共享Cargo缓存构建完整生态示例，O0/O2及溢出检查的Forge/LLVM完整输出对照",
+      "groups": [
+        "all",
+        "windows",
+        "linux",
+        "macos",
+        "rustc"
+      ],
+      "kind": "command",
+      "command": [
+        "python",
+        "verification/stdlib.py"
+      ]
+    },
+    {
+      "id": "cli-tests",
+      "description": "cargo-forge 实际工作流",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 7,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "cargo-forge",
+        "--target-dir",
+        "target/gate-tools",
+        "--test",
+        "cli_tests",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "nightly-tests",
+      "description": "forge-tests rustc_private 集成",
+      "groups": [
+        "all",
+        "windows",
+        "rustc"
+      ],
+      "platforms": [
+        {
+          "os": "windows",
+          "arch": "x86_64"
+        }
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--features",
+        "nightly",
+        "--lib"
+      ]
+    },
+    {
+      "id": "file_size_ratchet",
+      "description": "文件规模棘轮 + 叶子方向 + 契约文档的规模表/目录表",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "file_size_ratchet"
+      ]
+    },
+    {
+      "id": "error_taxonomy",
+      "description": "错误分类学：`[cap:ID]` / `Internal` / `Semantic` + 文档分类表",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "error_taxonomy"
+      ]
+    },
+    {
+      "id": "events_guard",
+      "description": "事件名与事件通道三方双向（`EVENTS`/`CHANNELS`/契约文档）",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "events_guard"
+      ]
+    },
+    {
+      "id": "classification_single_entry",
+      "description": "ABI 落点唯一入口（分类器唯一通道）",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "classification_single_entry"
+      ]
+    },
+    {
+      "id": "capability_gaps",
+      "description": "能力缺口台账与源码缺口集合双向相等",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "capability_gaps"
+      ]
+    },
+    {
+      "id": "abi_target_real",
+      "description": "ABI 落点真机核对（含 v27 M4-T2：抽象 `c` 按目标落 win64/aapcs64）",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "abi_target_real"
+      ]
+    },
+    {
+      "id": "reg_name_table",
+      "description": "目标汇编约束、子寄存器与物理别名目录，SSE2编码由独立LLVM逐字节核对",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "reg_name_table"
+      ]
+    },
+    {
+      "id": "rustc_doc_counts",
+      "description": "forge-rustc 文档计数与 `tests/e2e.rs` 双向相等",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "rustc_doc_counts"
+      ]
+    },
+    {
+      "id": "workarounds_guard",
+      "description": "`[WA-NN]` 编号唯一 + 代码引用可解析",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "workarounds_guard"
+      ]
+    },
+    {
+      "id": "source_guard",
+      "description": "生产源码读取与守卫边界（早期测试项、类型路径、查询和映射）",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 5,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "source_guard"
+      ]
+    },
+    {
+      "id": "trace_knobs",
+      "description": "观测开关三方双向与前端、IR 环境入口守卫",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 3,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "trace_knobs"
+      ]
+    },
+    {
+      "id": "entity_tables",
+      "description": "实体表单一来源（读写路径不各存一份）",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "entity_tables"
+      ]
+    },
+    {
+      "id": "generic_pipeline_is_isa_neutral",
+      "description": "通用管线与具体 ISA 解耦",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "generic_pipeline_is_isa_neutral"
+      ]
+    },
+    {
+      "id": "no_hardcoded_widths",
+      "description": "宽度不写死（白名单带理由且必须被命中）",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "no_hardcoded_widths"
+      ]
+    },
+    {
+      "id": "library_surface",
+      "description": "库本体不含夹具谱（demo 谱只住 tests/）",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "library_surface"
+      ]
+    },
+    {
+      "id": "lowering_read_path",
+      "description": "合法化读路径预算",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "lowering_read_path"
+      ]
+    },
+    {
+      "id": "conv_registry_read_path",
+      "description": "调用约定注册表的读路径",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-codegen",
+        "--test",
+        "conv_registry_read_path"
+      ]
+    },
+    {
+      "id": "read_path_budget",
+      "description": "IR 读路径预算（borrow 计数棘轮）",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "--test",
+        "read_path_budget"
+      ]
+    },
+    {
+      "id": "text_feature_gate",
+      "description": "文本层可关：核心不依赖 `ir_parser`/`display`",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "--test",
+        "text_feature_gate"
+      ]
+    },
+    {
+      "id": "data_layout_single_source",
+      "description": "`DataLayout` 单一来源",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "--test",
+        "data_layout_single_source"
+      ]
+    },
+    {
+      "id": "metadata_single_write",
+      "description": "metadata 单写约定",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "--test",
+        "metadata_single_write"
+      ]
+    },
+    {
+      "id": "entity_privatization",
+      "description": "实体字段私有化",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "--test",
+        "entity_privatization"
+      ]
+    },
+    {
+      "id": "open_set_boundary",
+      "description": "开放集合的边界语义",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-ir",
+        "--test",
+        "open_set_boundary"
+      ]
+    },
+    {
+      "id": "error_codes_match_doc",
+      "description": "错误码台账双向（源码字面量 ↔ 文档 §2 表）",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "--test",
+        "error_codes_match_doc"
+      ]
+    },
+    {
+      "id": "schema_guard",
+      "description": "schema ↔ 模型 ↔ 文档三方针 + 签入的 JSON Schema",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "--test",
+        "schema_guard"
+      ]
+    },
+    {
+      "id": "lint_shipped",
+      "description": "发行谱 lint 零结论（真阳性请修谱）",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows",
+        "rustc"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "--test",
+        "lint_shipped"
+      ]
+    },
+    {
+      "id": "determinism",
+      "description": "生成物确定性",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "--test",
+        "determinism"
+      ]
+    },
+    {
+      "id": "field_names",
+      "description": "字段名 = 操作数声明名",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "--test",
+        "field_names"
+      ]
+    },
+    {
+      "id": "short_form_fold",
+      "description": "短名折叠后无长形残留",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "--test",
+        "short_form_fold"
+      ]
+    },
+    {
+      "id": "machine_shape_table",
+      "description": "形状表与两个访问器覆盖同一批变体",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "--test",
+        "machine_shape_table"
+      ]
+    },
+    {
+      "id": "lowering_attrs_once",
+      "description": "谓词属性源只发射一次",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "--test",
+        "lowering_attrs_once"
+      ]
+    },
+    {
+      "id": "generality_guard",
+      "description": "通用性守卫",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "--test",
+        "generality_guard"
+      ]
+    },
+    {
+      "id": "move_derive",
+      "description": "搬运族按操作数结构派生",
+      "groups": [
+        "all",
+        "quick",
+        "guards",
+        "linux",
+        "windows"
+      ],
+      "kind": "test",
+      "min_tests": 1,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-isa-dsl",
+        "--test",
+        "move_derive"
+      ]
+    },
+    {
+      "id": "rustdoc",
+      "description": "公开 API 文档编译",
+      "groups": [
+        "all",
+        "linux",
+        "windows"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "doc",
+        "--no-deps",
+        "--all-features"
+      ]
+    },
+    {
+      "id": "bench-check",
+      "description": "工作区基准编译",
+      "groups": [
+        "all",
+        "linux",
+        "windows"
+      ],
+      "kind": "command",
+      "command": [
+        "cargo",
+        "bench",
+        "--no-run",
+        "--workspace",
+        "--exclude",
+        "forge-rustc"
+      ]
+    },
+    {
+      "id": "gate-contract",
+      "description": "门禁真实进程、显式构建配置与事件契约",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 22,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "cargo-forge",
+        "--target-dir",
+        "target/gate-tools",
+        "--bin",
+        "cargo-forge",
+        "--test",
+        "gate"
+      ]
+    },
+    {
+      "id": "matrix-evidence",
+      "description": "矩阵生产派发证据",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 10,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-tests",
+        "--test",
+        "matrix_evidence"
+      ]
+    },
+    {
+      "id": "matrix-protocol",
+      "description": "矩阵协议、完整输入读取、环境工具路径及Cargo产物消息校验",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "macos"
+      ],
+      "kind": "test",
+      "min_tests": 9,
+      "command": [
+        "cargo",
+        "test",
+        "-p",
+        "forge-test-model",
+        "--lib"
+      ]
+    },
+    {
+      "id": "docs",
+      "description": "活动文档 lint，包含未跟踪的新文档",
+      "groups": [
+        "all",
+        "quick",
+        "linux",
+        "windows",
+        "rustc",
+        "macos"
+      ],
+      "kind": "docs",
+      "command": [
+        "npx",
+        "--yes",
+        "markdownlint-cli2"
+      ]
+    }
+  ]
+}

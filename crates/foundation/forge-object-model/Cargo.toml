@@ -1,0 +1,11 @@
+[package]
+name = "forge-object-model"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Validated object target contract shared by compilation and object emission"
+
+[dependencies]
+forge-ir = { path = "../forge-ir" }
+object = { workspace = true, features = ["write"] }

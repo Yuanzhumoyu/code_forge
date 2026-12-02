@@ -1,0 +1,72 @@
+# 16 位地址、大端 40 位指令：内联探测不需要平台符号或宿主运行时。
+[meta]
+name = "inline16"
+endian = "big"
+mode = 16
+[encoding]
+kind = "fixed"
+bits = 40
+[reg.gpr16]
+names = ["P0", "P1", "P2", "P3"]
+[operand.r]
+kind = "reg"
+class = "gpr16"
+[operand.address]
+kind = "imm"
+bits = 16
+[form.M]
+fields = ["opcode[39:32]", "rd[31:30]", "imm[23:8]", "tag[7:0]"]
+[inst.SIZE]
+form = "M"
+opcode = 2
+match = { tag = 90 }
+asm = "size {dst:r:out}, {imm:address}"
+[inst.RET]
+form = "M"
+opcode = 4
+match = { rd = 0, imm = 0, tag = 60 }
+asm = "ret"
+roles = ["ret"]
+effect = ["Ret"]
+[machine]
+int_widths = [16]
+gpr = "gpr16"
+addr = "gpr16"
+value_gpr = "gpr16"
+[machine.frame]
+sp = "P3"
+fp = "P2"
+[machine.frame.stack_probe]
+threshold = 32
+setup = ["SIZE P1, {size}", "COPY P0, P3"]
+inline = ["again:", "READ P0", "JUMP end", "JUMP again", "end:", "READ P0"]
+
+[form.RR]
+fields = ["opcode[39:32]", "rd[31:30]", "rs[29:28]", "tag[7:0]"]
+[inst.COPY]
+form = "RR"
+opcode = 5
+match = { tag = 17 }
+effect = ["Move"]
+asm = "copy {dst:r:out}, {src:r}"
+
+[inst.READ]
+form = "M"
+opcode = 6
+match = { imm = 0, tag = 34 }
+effect = ["Read"]
+asm = "read {base:r}"
+
+[operand.branch]
+kind = "label"
+bits = 16
+signed = true
+[asm.reloc.branch]
+semantics = "pc_relative"
+[inst.JUMP]
+form = "M"
+opcode = 7
+match = { rd = 0, tag = 51 }
+effect = ["Jump"]
+reloc = "branch"
+asm = "jump {target:branch@imm}"

@@ -1,6 +1,6 @@
 //! `std` 探测：forge-rustc 后端 + LLVM 预编译的 std（v27 M3-②）。
 //!
-//! 跑法见本目录 README（离线口径见 `run-offline.ps1`）。
+//! 跑法见本目录 README；通用验证入口为 `verification/stdlib.py`。
 //!
 //! 这个程序有两重身份：
 //!
@@ -12,13 +12,14 @@
 //!    任一不符就打印 `MISMATCH` 并以非零码退出——比"看输出对不对"更严；
 //! 3. **第三方 crate 语料**（⑪ 基础批 + ⑫ 进阶批）：`itoa`/`ryu`/`memchr`/`smallvec`/
 //!    `once_cell`/`bitflags` 与 `crc32fast`/`blake3`/`hashbrown`/`base64`/`dashu-int`
-//!    也是由 forge 后端**从源码编译**的（它们不在 wrapper 的系统 crate 名单里）——
+//!    也是由 forge 后端**从源码编译**的（Cargo 的目标依赖统一使用同一后端）——
 //!    于是 unsafe 指针写、f64 位技巧、SIMD intrinsic 分派、泛型 + union、
 //!    `#[target_feature]` 函数、swiss-table 位运算、大整数乘除都进了验证面；
 //! 4. **正则引擎族**（⑬）：`regex`（+ `regex-automata`/`regex-syntax`/`aho-corasick`）
 //!    是生态里泛型/状态机最重的代码之一，同样由 forge 从源码编译；
 //! 5. **proc-macro 线**（⑭）：`serde` 的 `derive` 需要先编出 `serde_derive`
-//!    （proc-macro **dylib**）再由编译器加载 —— 那个 dylib 也是 forge 编的；
+//!    （proc-macro **dylib**）再由编译器加载；Cargo 宿主工具使用固定 LLVM 编译器，
+//!    目标的宏展开结果及 serde/serde_json 由 Forge 编译；
 //! 6. **crypto + CLI 线**（⑮）：`sha2`（`typenum` 泛型 + 位运算）与 `clap(derive)`
 //!    （当前能拉的最大真实依赖图：`clap_derive` 巨量展开 + `windows-sys` FFI +
 //!    `anstream`/`anstyle-wincon` 终端栈）。
@@ -80,6 +81,11 @@ impl Drop for Noisy<'_> {
 }
 
 fn main() {
+    // 子进程共用本次实际产物，直接验证参数、管道与退出码；不依赖cmd或其他系统shell。
+    if std::env::args().nth(1).as_deref() == Some("--stdlib-child") {
+        println!("child-ok");
+        return;
+    }
     let mut failures: Vec<String> = Vec::new();
     let mut check = |name: &str, got: String, want: String| {
         if got != want {
@@ -140,13 +146,21 @@ fn main() {
     // ── ⑧ 自校验折磨段 ──
 
     // a) 泛型单态化：i32 / u64 / f64 三种实例
-    check("generic_i32", sum_all(&[1i32, 2, 3, 4]).to_string(), "10".into());
+    check(
+        "generic_i32",
+        sum_all(&[1i32, 2, 3, 4]).to_string(),
+        "10".into(),
+    );
     check(
         "generic_u64",
         sum_all(&[u64::MAX - 1, 1]).to_string(),
         u64::MAX.to_string(),
     );
-    check("generic_f64", format!("{:.2}", sum_all(&[0.5f64, 0.25, 0.125])), "0.88".into());
+    check(
+        "generic_f64",
+        format!("{:.2}", sum_all(&[0.5f64, 0.25, 0.125])),
+        "0.88".into(),
+    );
 
     // b) trait 对象虚调用（3 个闭包，分别是闭包捕获/常量/函数项）
     let k = 7i64;
@@ -160,17 +174,29 @@ fn main() {
 
     // c) 迭代器链：map/filter/fold/collect + 惰性求值顺序
     let chain: Vec<i64> = (0..20).filter(|x| x % 2 == 0).map(|x| x * 3).collect();
-    check("iter_chain", format!("{chain:?}"), "[0, 6, 12, 18, 24, 30, 36, 42, 48, 54]".into());
+    check(
+        "iter_chain",
+        format!("{chain:?}"),
+        "[0, 6, 12, 18, 24, 30, 36, 42, 48, 54]".into(),
+    );
     let folded = (1..=10u64).fold(0u64, |a, b| a ^ b);
     check("iter_fold_xor", folded.to_string(), "11".into());
 
     // d) 排序闭包（sort_by 走切片排序 + 比较器虚/单态调用）
     let mut words = vec!["pear", "fig", "apple", "kiwi", "banana"];
     words.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
-    check("sort_by", format!("{words:?}"), r#"["fig", "kiwi", "pear", "apple", "banana"]"#.into());
+    check(
+        "sort_by",
+        format!("{words:?}"),
+        r#"["fig", "kiwi", "pear", "apple", "banana"]"#.into(),
+    );
     let mut nums = vec![5i32, 3, 9, 1, 3];
     nums.sort_unstable();
-    check("sort_unstable", format!("{nums:?}"), "[1, 3, 3, 5, 9]".into());
+    check(
+        "sort_unstable",
+        format!("{nums:?}"),
+        "[1, 3, 3, 5, 9]".into(),
+    );
 
     // e) 浮点：sqrt/powi/round/NaN 比较 + 格式化
     let x = 2.0f64;
@@ -195,7 +221,11 @@ fn main() {
         0x1234_5678u32.rotate_left(8).to_string(),
         "878082066".into(),
     );
-    check("bit_wrapping", 250u8.wrapping_add(10).to_string(), "4".into());
+    check(
+        "bit_wrapping",
+        250u8.wrapping_add(10).to_string(),
+        "4".into(),
+    );
     check("bit_clz", 1u32.leading_zeros().to_string(), "31".into());
 
     // h) 字符串解析 + BTreeMap 有序遍历
@@ -256,16 +286,21 @@ fn main() {
         );
     }
 
-    // ── ⑩ 子进程：创建 + 管道读取（std 的 CreateProcess/管道句柄面）──
+    // ── ⑩ 子进程：创建、独立参数、退出码与管道读取，使用标准库跨平台协议。──
     {
-        let out = std::process::Command::new("cmd")
-            .args(["/C", "echo cmd-ok"])
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .arg("--stdlib-child")
             .output()
             .expect("Command::output");
         check(
+            "command_status",
+            out.status.success().to_string(),
+            "true".into(),
+        );
+        check(
             "command",
             String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            "cmd-ok".into(),
+            "child-ok".into(),
         );
     }
 
@@ -273,12 +308,20 @@ fn main() {
     {
         // itoa：unsafe 指针写入 + 整数转十进制的循环
         let mut buf = itoa::Buffer::new();
-        check("itoa", buf.format(1234567890i64).to_string(), "1234567890".into());
+        check(
+            "itoa",
+            buf.format(1234567890i64).to_string(),
+            "1234567890".into(),
+        );
 
         // ryu：f64 的位技巧 + 最短表示
         let mut rbuf = ryu::Buffer::new();
         check("ryu_1_5", rbuf.format(1.5f64).to_string(), "1.5".into());
-        check("ryu_pi", rbuf.format(3.14159265358979f64).to_string(), "3.14159265358979".into());
+        check(
+            "ryu_pi",
+            rbuf.format(3.14159265358979f64).to_string(),
+            "3.14159265358979".into(),
+        );
 
         // memchr：SIMD 分派（cfg 选实现）+ 前向/反向搜索
         let hay = b"the quick brown fox";
@@ -419,7 +462,10 @@ fn main() {
         let greek = Regex::new(r"\p{Greek}+").expect("compile greek");
         check(
             "regex_unicode",
-            greek.find("abcαβγdef").map(|m| m.as_str().to_string()).unwrap_or_default(),
+            greek
+                .find("abcαβγdef")
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default(),
             "αβγ".into(),
         );
 
@@ -439,7 +485,7 @@ fn main() {
         );
     }
 
-    // ── ⑭ proc-macro 线：`serde` derive（`serde_derive` 本身也由 forge 编译成 dylib）──
+    // ── ⑭ proc-macro 线：宿主 LLVM 编译 serde_derive，Forge 编译目标侧宏展开结果 ──
     {
         use serde::{Deserialize, Serialize};
 
@@ -551,9 +597,7 @@ fn main() {
         // 紧循环（整数算术 + 归纳变量）；**用 wrapping 折叠**——50M 个平方和必然溢出，
         // debug 档开着溢出检查（第一版就是在这里 panic 的：`attempt to add with overflow`）。
         let sum = ms("sum_sq", || {
-            (0u64..50_000_000).fold(0u64, |acc, i| {
-                acc.wrapping_add(i.wrapping_mul(i))
-            })
+            (0u64..50_000_000).fold(0u64, |acc, i| acc.wrapping_add(i.wrapping_mul(i)))
         });
         // 内存写 + 分支（筛法）
         let primes = ms("sieve2m", || {
@@ -583,7 +627,9 @@ fn main() {
             let mut xs: Vec<u64> = Vec::with_capacity(200_000);
             let mut s = 0x1234_5678_9abc_def0u64;
             for _ in 0..200_000 {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 xs.push(s);
             }
             xs.sort_unstable();

@@ -1,0 +1,33 @@
+# 32 位大端、链接寄存器调用。探测临时保存与正常固定保存不能共用旧快照。
+include = ["cfi32.toml"]
+[asm.reloc.probe]
+semantics = "absolute"
+operand = "imm"
+[inst.ADDRESS]
+form = "RRI"
+opcode = 5
+match = { rs = 0 }
+asm = "address {dst:r:out}, {imm:imm}"
+reloc = "probe"
+[inst.SIZE]
+form = "RRI"
+opcode = 6
+match = { rs = 0 }
+asm = "size {dst:r:out}, {imm:imm}"
+[inst.CALL]
+form = "RRI"
+opcode = 7
+match = { rs = 0, imm = 0 }
+asm = "call {target:r}"
+effect = ["Call"]
+implicit_regs = ["A2"]
+[machine.frame.stack_probe]
+threshold = 32
+setup = ["ADDRESS A0, {symbol}", "SIZE A1, {size}"]
+[machine.frame.stack_probe.call]
+symbol = "probe32"
+instruction = "CALL A0"
+inputs = ["A1"]
+clobbers = ["A0", "A1", "A2"]
+stack_align = 8
+stack_residue = 4

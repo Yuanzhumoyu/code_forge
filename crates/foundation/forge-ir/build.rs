@@ -99,7 +99,10 @@ struct OpDef {
 /// 类型规则族的封闭词汇表（与 `verify.rs` 的穷举 match 一一对应）。
 const TYPE_RULES: &[&str] = &[
     "none",
+    "int_unary",
+    "byte_reverse",
     "binop_same",
+    "int_shift",
     "binop_ptr_off",
     "same3",
     "cmp_int",
@@ -513,6 +516,12 @@ fn render(defs: &[OpDef]) -> String {
          pub enum TypeRule {\n\
          \x20   /// 该指令没有类型规则（`ops.toml` 注明是\"检查在别处\"还是\"待补\"）。\n\
          \x20   None,\n\
+         \x20   /// 一个整数操作数，结果与源类型相同。\n\
+         \x20   IntUnary,\n\
+         \x20   /// 同 IntUnary，且源位宽必须为 8 的倍数。\n\
+         \x20   ByteReverse,\n\
+         \x20   /// 两个整数操作数，移位量可独立位宽，结果与第一个操作数同型。\n\
+         \x20   IntShift,\n\
          \x20   /// 前两个值操作数同类型，且不是聚合类型。\n\
          \x20   BinopSame,\n\
          \x20   /// 前两个值操作数同类型（非聚合）；**结果为指针时**允许「指针 + 整数」\n\

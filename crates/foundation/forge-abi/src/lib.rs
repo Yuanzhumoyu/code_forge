@@ -47,10 +47,17 @@
 
 pub mod binding;
 pub mod builtin;
+mod carriers;
+mod clobbers;
+mod copies;
+pub mod eightbyte;
 pub mod engine;
 pub mod error;
+mod pointers;
 pub mod registry;
 pub mod rules;
+mod stack;
+mod variadic;
 
 // v23 M2：**产物与视图**统一收在 leaf crate `forge-abi-model`（运行时/生成物也依赖它，
 // 因此不再有手抄镜像）。这里把模块路径与扁平名一并再导出——`forge_abi::plan::RegRef`、
@@ -58,13 +65,18 @@ pub mod rules;
 pub use forge_abi_model::{plan, rules_pod, ty};
 
 pub use binding::{AbiBinding, RegSelector};
-pub use engine::{AbiTarget, Capability, ClassDir, Signature, plan_fn};
+pub use engine::{AbiTarget, ClassDir, Signature, plan_fn};
 pub use error::AbiError;
+pub use forge_abi_model::AbiRevision;
 pub use forge_abi_model::{
-    AbiPlan, ArgLoc, CalleePop, CalleeSaveMechanism, CalleeSavedPlan, DeclAttrs, Extension,
-    HiddenSlots, Placement, PositionRule, Purpose, RegRef, RetLoc, StackLayout, VaArea, VaArgRule,
-    VaArgRules, VaField, VaSaveArea, VaSaveSlot,
+    AbiPlan, ArgLoc, ArgumentCopy, CalleePop, CalleeSavedPlan, Carrier, Clobber, DeclAttrs,
+    Extension, HiddenSlots, Placement, PointerLoc, PositionRule, Purpose, RegRef, RegisterPart,
+    RetLoc, StackLayout, VaArea, VaArgRule, VaArgRules, VaField, VaSaveArea, VaSaveSlot, VaStart,
+    VariadicValue,
 };
-pub use forge_abi_model::{Elem, TyKind, TyView};
+pub use forge_abi_model::{Elem, TyField, TyKind, TyView};
 pub use registry::{AbiHooks, AbiRegistry};
-pub use rules::{AbiRules, ClassAction, ClassRule, IndirectVia, SlotsSpec};
+pub use rules::{
+    AbiRules, AbiRulesDecl, ClassAction, ClassRule, IndirectVia, ObjectMapping, OptionalRule,
+    PoolSlot, SlotAlignment, SlotsSpec, SretFallback, SretInput, SretRule,
+};

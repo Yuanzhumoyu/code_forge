@@ -1,0 +1,26 @@
+name: AArch64 GNU TLS tools
+description: Prepare GNU assembler and linker for traditional AArch64 ELF TLS models
+runs:
+  using: composite
+  steps:
+    - name: Install Linux GNU binutils
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y binutils-aarch64-linux-gnu
+        aarch64-linux-gnu-as --version
+        aarch64-linux-gnu-ld --version
+        # 由 PATH 中的实际汇编器获取目录，适应不同发行版的安装布局。
+        echo "FORGE_AARCH64_GNU_BIN=$(dirname "$(command -v aarch64-linux-gnu-as)")" >> "$GITHUB_ENV"
+        # GNU objdump的DWARF读取器消费目标帧信息，工具入口仍由环境提供。
+        echo "FORGE_OBJDUMP=$(command -v objdump)" >> "$GITHUB_ENV"
+    - uses: actions/setup-python@v5
+      if: runner.os != 'Linux'
+      with:
+        python-version: '3.13'
+    - name: Install pinned Arm GNU release
+      if: runner.os != 'Linux'
+      shell: bash
+      # 官方包的摘要固定在脚本中；传统 GD/LD 不能用 LLD 的 TLSDESC 支持替代。
+      run: python verification/aarch64_gnu.py --output "$RUNNER_TEMP/forge-aarch64-gnu"

@@ -228,6 +228,60 @@ mod tests {
             .unwrap_or_else(|e| panic!("parse failed: {e:?}"))
     }
 
+    /// 七种函数头共享同一组有序尾子句。覆盖每个有无组合，并验证归约后的保留字段。
+    #[test]
+    fn independent_function_clauses_preserve_values_and_order() {
+        let headers = [
+            ("internal fastcc void", ""),
+            ("dso_local fastcc void", ""),
+            ("dso_local void", ""),
+            ("fastcc void", ""),
+            ("internal void", ""),
+            ("void", ""),
+            ("void", " nounwind"),
+        ];
+        let clauses = [
+            " #7",
+            " prefix i32 1",
+            " prologue i32 2",
+            " gc \"collector\"",
+            " personality ptr @handler",
+            " comdat",
+        ];
+        for (head, attrs) in headers {
+            for mask in 0..(1 << clauses.len()) {
+                let mut tail = attrs.to_string();
+                for (bit, clause) in clauses.iter().enumerate() {
+                    if mask & (1 << bit) != 0 {
+                        tail.push_str(clause);
+                    }
+                }
+                let src = format!("define {head} @f(){tail} {{\nentry:\n ret void\n}}\n");
+                let module = parse(&src);
+                let [ParsedItem::Function(f)] = module.items.as_slice() else {
+                    panic!("不是单个函数：{src}");
+                };
+                assert_eq!(f.attrs.iter().any(|a| a == "#7"), mask & 1 != 0);
+                assert_eq!(f.attrs.iter().any(|a| a == "nounwind"), !attrs.is_empty());
+                assert_eq!(
+                    f.personality.as_deref(),
+                    (mask & 16 != 0).then_some("@handler")
+                );
+                assert_eq!(f.comdat.as_deref(), (mask & 32 != 0).then_some(""));
+            }
+        }
+        // 两个独立归约不应放松子句顺序，也不应允许同一子句重复。
+        for tail in ["prologue i32 2 prefix i32 1", "comdat comdat", "#7 #7"] {
+            let src = format!("define void @f() {tail} {{\nentry:\n ret void\n}}\n");
+            assert!(
+                grammar::ModuleParser::new()
+                    .parse(TokenStream::new(&src))
+                    .is_err(),
+                "{src}"
+            );
+        }
+    }
+
     #[test]
     fn parse_empty_module() {
         let m = parse("");

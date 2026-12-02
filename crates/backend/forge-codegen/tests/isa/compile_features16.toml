@@ -1,0 +1,4 @@
+# 尾声 RET 不在普通 VCode 中；完整管线也必须检查它。
+include = ["demo16.toml"]
+[inst.RET]
+requires = ["return16"]

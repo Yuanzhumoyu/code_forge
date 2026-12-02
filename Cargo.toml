@@ -2,6 +2,9 @@
 members = [
     ".",
     "crates/foundation/forge-ir",
+    "crates/foundation/forge-compile-model",
+    "crates/foundation/forge-object-model",
+    "crates/foundation/forge-test-model",
     "crates/foundation/forge-abi-model",
     "crates/foundation/forge-abi",
     "crates/foundation/forge-isa-runtime",
@@ -25,6 +28,10 @@ exclude = ["examples/hir-demo"]
 
 resolver = "3"
 
+[workspace.dependencies]
+# 对象目标公开 object 的类型，模型与写入器必须共享同一版本的类型身份。
+object = "0.41.0"
+
 [package]
 name = "code-forge"
 version = "0.2.0"
@@ -39,7 +46,7 @@ forge-opt = { path = "crates/middle/forge-opt" }
 forge-codegen = { path = "crates/backend/forge-codegen" }
 forge-dsl = { path = "crates/frontend/forge-dsl" }
 forge-grammar = { path = "crates/frontend/forge-grammar" }
-smallvec = "1.16.0"
+smallvec = "1.16.4"
 
 # Optional tools crates
 forge-object = { path = "crates/tools/forge-object", optional = true }
@@ -58,3 +65,14 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 [[bench]]
 name = "compile_bench"
 harness = false
+
+# 日常构建保留文件与行号信息，避免大型生成代码的完整类型调试信息占满磁盘。
+# test 原生继承 dev；关闭增量缓存后 Cargo 仍会复用未变化的包级构建产物。
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+# 调试局部变量、类型或编译器内部状态时显式选择：cargo build --profile dev-full。
+[profile.dev-full]
+inherits = "dev"
+debug = "full"

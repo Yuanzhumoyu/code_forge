@@ -1,5 +1,5 @@
 //! **跨后端 ABI 互操作**（v27 P1 / `WA-52` 的真值门）：forge 编的代码与 LLVM 编的
-//! 代码在**同一条 128 位标量边界**上双向对接。
+//! 代码在 128 位标量和聚合结果缓冲边界上双向对接。
 //!
 //! ## 为什么必须跨后端
 //!
@@ -236,4 +236,146 @@ fn cg_c_wide_int_callee_forge() {
         42,
         "跨后端失败：LLVM 调用方 + forge 被调方的 128 位 C ABI 互操作不正确（1=实参 2=返回 3=两者）"
     );
+}
+
+// 24 字节返回一定走缓冲；f64 用户参数必须处于 XMM1（RCX 已被输出地址占用）。
+// 叶汇编明确清空 RCX/RAX，检验隐藏地址在嵌套调用后的保存，而非寄存器碰巧没变。
+const SRET_CALLEE: &str = r#"
+#[repr(C)]
+pub struct Triple { pub a: u64, pub b: u64, pub c: u64 }
+unsafe extern "C" { fn clear_sret_regs(); }
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn triple_make(value: f64) -> Triple {
+    let n = value as u64;
+    unsafe { clear_sret_regs() };
+    Triple { a: n, b: n + 1, c: n + 2 }
+}
+"#;
+
+const SRET_CALLER: &str = r#"
+#![no_std]
+#![no_main]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Triple { a: u64, b: u64, c: u64 }
+#[repr(C)]
+struct Container { before: u64, value: Triple, after: u64 }
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! { unsafe { ExitProcess(101) } }
+unsafe extern "system" { fn ExitProcess(code: u32) -> !; }
+unsafe extern "C" {
+    fn triple_make(value: f64) -> Triple;
+    fn probe_echo(out: *mut Triple) -> u64;
+}
+trait Make { fn make(&self, n: u64) -> Triple; }
+struct Maker(u64);
+impl Make for Maker {
+    #[inline(never)]
+    fn make(&self, n: u64) -> Triple { Triple { a: self.0, b: n, c: self.0 + n } }
+}
+#[inline(never)]
+fn via_dyn(value: &dyn Make) -> Triple { value.make(72) }
+#[inline(never)]
+unsafe fn into_field(out: *mut Container) { unsafe { (*out).value = triple_make(71.0); } }
+#[unsafe(no_mangle)]
+pub extern "C" fn mainCRTStartup() -> ! {
+    let direct = core::hint::black_box(unsafe { triple_make(core::hint::black_box(71.0)) });
+    let f = core::hint::black_box(triple_make as unsafe extern "C" fn(f64) -> Triple);
+    let indirect = unsafe { f(71.0) };
+    let mut out = Triple { a: 0, b: 0, c: 0 };
+    let echo = unsafe { probe_echo(&mut out) };
+    let maker = Maker(core::hint::black_box(1));
+    let dynamic = via_dyn(core::hint::black_box(&maker as &dyn Make));
+    let mut container = Container { before: 99, value: out, after: 101 };
+    unsafe { into_field(&mut container) };
+    let code = if direct.a != 71 || direct.b != 72 || direct.c != 73 { 1 }
+    else if indirect.c != 73 { 2 }
+    else if echo != 1 || out.a != 71 || out.c != 73 { 3 }
+    else if dynamic.a != 1 || dynamic.b != 72 || dynamic.c != 73 { 4 }
+    else if container.before != 99 || container.value.c != 73 || container.after != 101 { 5 }
+    else { 42 };
+    unsafe { ExitProcess(code) }
+}
+"#;
+
+// 独立 LLVM 汇编对象同时提供破坏寄存器的叶函数和读取返回寄存器的调用者。
+// 不依赖被测后端的 global_asm 对象打包行为，普通 Rust 聚合调用不能证明地址回送。
+const SRET_ASM: &str = r#"
+core::arch::global_asm!(
+    ".globl clear_sret_regs", "clear_sret_regs:",
+    "xor ecx, ecx", "xor eax, eax", "ret",
+    ".globl probe_echo", "probe_echo:",
+    "push rbx", "sub rsp, 32", "mov rbx, rcx",
+    "mov rax, 0x4051c00000000000", "movq xmm1, rax",
+    "call triple_make", "cmp rax, rbx", "sete al", "movzx eax, al",
+    "add rsp, 32", "pop rbx", "ret",
+);
+"#;
+
+/// 两个方向 × 两个优化档：机器码调用者检查回送，Rust 调用者检查直接/间接/虚方法和投影目的地。
+#[test]
+fn sret_cross_backend_with_nested_calls() {
+    let dll = backend_dll();
+    for forge_caller in [false, true] {
+        for level in ["0", "2"] {
+            let dir = case_dir(&format!("sret-caller-{forge_caller}-o{level}"));
+            let callee = dir.join("callee.rs");
+            let caller = dir.join("caller.rs");
+            let obj = dir.join("callee.obj");
+            let asm_src = dir.join("probe.rs");
+            let asm_obj = dir.join("probe.obj");
+            let exe = dir.join("caller.exe");
+            std::fs::write(&callee, SRET_CALLEE).unwrap();
+            std::fs::write(&caller, SRET_CALLER).unwrap();
+            std::fs::write(&asm_src, SRET_ASM).unwrap();
+            run_rustc(&[
+                "--edition=2024",
+                "--crate-type=lib",
+                "--emit=obj",
+                "-C",
+                "panic=abort",
+                asm_src.to_str().unwrap(),
+                "-o",
+                asm_obj.to_str().unwrap(),
+            ]);
+            let backend = format!("-Zcodegen-backend={}", dll.display());
+            let optimization = format!("opt-level={level}");
+            let mut args = vec![
+                "--edition=2024",
+                "--crate-type=lib",
+                "--emit=obj",
+                "-C",
+                "panic=abort",
+                "-C",
+                &optimization,
+            ];
+            if !forge_caller {
+                args.push(&backend);
+            }
+            args.extend([callee.to_str().unwrap(), "-o", obj.to_str().unwrap()]);
+            run_rustc(&args);
+            let obj_arg = format!("link-arg={}", obj.display());
+            let asm_arg = format!("link-arg={}", asm_obj.display());
+            let link = format!("link-args={}", entry_link_args());
+            let mut args = vec![
+                "--edition=2024",
+                "-C",
+                "panic=abort",
+                "-C",
+                &optimization,
+                "-C",
+                &obj_arg,
+                "-C",
+                &link,
+            ];
+            if forge_caller {
+                args.push(&backend);
+            }
+            args.extend(["-C", &asm_arg]);
+            args.extend([caller.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+            run_rustc(&args);
+            assert_eq!(run_exe(&exe), 42, "forge_caller={forge_caller}, O{level}");
+        }
+    }
 }

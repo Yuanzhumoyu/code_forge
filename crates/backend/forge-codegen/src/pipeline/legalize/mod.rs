@@ -1,8 +1,6 @@
 //! **合法化单一驱动**（v23 M6）。
 //!
-//! 以前 Stage 0.5 是"在 `compiler.rs` 里按硬编码次序叫 8 个 `expand_*` 函数"：次序、依赖
-//! （sret 要先立、call 结果拆段要先于参数拆段）与"改了什么"都散在调用点上，加一个 pass
-//! 就得回去读那一段、改那段。这里把三件事收成一处：
+//! 集中管理 pass 次序、共享依赖和变化报告：
 //!
 //! - **定序**：`LegalizeDriver::with_aggregates` 按依赖序持有 pass；
 //! - **变化报告**：每个 pass 返回 [`ChangeSet`]（IR 规模差 + sret 标记），驱动累加；
@@ -14,21 +12,37 @@
 //! `AggParam`（形参 + 大聚合值展开）、`Gep`、`Va`（`va_expand::expand_va` 由外部按
 //! va 上下文调用——它需要 `VaSlots` 与 va 描述，形状与其余四个不同，留给调用点）。
 
+pub(crate) mod abi_projection;
 pub(crate) mod agg_call;
 pub(crate) mod agg_param;
 pub(crate) mod agg_store;
+mod aggregate_flow;
+mod aggregate_snapshot;
+mod asm_operands;
+pub(crate) mod atomic;
+pub(crate) mod carriers;
 pub(crate) mod classify;
 pub(crate) mod common;
+mod emit;
 pub(crate) mod extractvalue;
+mod float_convert;
+mod float_fma;
+mod float_materialize;
+mod float_minmax;
+mod float_remainder;
+mod float_rounding;
 pub(crate) mod gep;
 pub(crate) mod insertvalue;
 pub(crate) mod int_width;
+pub(crate) mod integer_div;
 pub(crate) mod materialize;
-pub(crate) mod narrow_overflow;
+pub(crate) mod object_memory;
 pub(crate) mod plan;
+mod scalar_select;
 /// 合法化批次编排（v30 M2：从 compiler 外提；只搬不改次序）。
 pub(crate) mod schedule;
-pub(crate) mod wide_div;
+pub(crate) mod stack_objects;
+pub(crate) mod vector_scalarize;
 pub(crate) mod wide_split;
 
 use crate::IrError;
@@ -42,23 +56,29 @@ use forge_ir::{Function, Value};
 /// 这几个量在 pass 之间有先后依赖（`sret_ptr` 由 `AggCall` 立起来、`agg_slots` 由多个
 /// pass 陆续填充），以前是调用点上的局部变量、靠调用次序隐式传递；现在显式放进 ctx。
 pub(crate) struct LegalizeCtx<'a, M: TargetMachine> {
+    pub diagnostics: crate::pipeline::trace::FunctionDiagnostics,
     pub machine: &'a M,
+    /// 与入口、调用点相同的请求快照，分类期间不重新读取注册目录。
+    pub registry: &'a forge_abi::AbiRegistry,
     /// 已解析的调用约定名（`conv_registry::resolve` 的产物）。
     pub conv: String,
-    /// 聚合槽表（值 → (缓冲, 类型)）。
+    /// 原始调用签名的变参固定前缀；与编译请求共享，不从调用者签名推断。
+    pub module_sigs: Option<std::sync::Arc<forge_ir::ModuleSigs>>,
+    /// 原生规则查询使用编译请求的扩展快照，不重新探测宿主。
+    pub target_features: forge_isa_runtime::TargetFeatures,
+    pub relocation_model: forge_isa_runtime::RelocationModel,
+    pub object_format: Option<forge_isa_runtime::object::BinaryFormat>,
+    /// 聚合值到对象地址的映射；对象类型保留在值自身，不由 ABI 载体反推。
     pub agg_slots: Places,
+    /// 合流身份先建立，调用结果物化后再完成对象传递。
+    aggregate_flow: aggregate_flow::Flow,
     /// sret 形参（宽聚合返回时由 `AggCall` 立起）。
     pub sret_ptr: Option<Value>,
+    /// 显式地址物化后的 SSA 身份，与隐式新增参数的标志分开保存。
+    pub entry_sret_value: Option<Value>,
     /// **ABI 边界计划**（v24 M1 Phase A 的产物）：由 `PlanPass` 只读地算出，
     /// 供 `MaterializePass` 消费。`None` = 还没跑计划相。
     pub edges: Option<AbiEdges>,
-    /// **重映射后仍代表聚合的值 → 那个聚合的类型**（v24 M1 的事实交接）。
-    ///
-    /// 为什么需要：by-ref 聚合形参会**重建签名**——旧形参值被全局替换成一个 `ptr`
-    /// （`replace_all_uses`），此后"这个 `ptr` 代表 T 型聚合"这条事实**不在 IR 类型里**了
-    /// （`value_type` 只剩 `PTR`），而物化相要按 T 算字段偏移。生产者（`agg-param`）知道这件事，
-    /// 在这里显式交给消费者——**不是**第二份类型表，而是重映射**销毁**的那一点信息。
-    pub shadow_agg: forge_ir::entity::map::SecondaryMap<Value, forge_ir::TypeId>,
     /// **变参展开的输入**：`(va 形状信息, 预先排布的 ABI 槽)`。
     ///
     /// 由编译入口排好（槽深度依赖前端局部槽，只有 lowering 前那次预扫算得出），
@@ -70,20 +90,32 @@ pub(crate) struct LegalizeCtx<'a, M: TargetMachine> {
 }
 
 impl<'a, M: TargetMachine> LegalizeCtx<'a, M> {
-    pub fn new(machine: &'a M, conv: String) -> Self {
+    pub fn new(
+        machine: &'a M,
+        registry: &'a forge_abi::AbiRegistry,
+        conv: String,
+        diagnostics: crate::pipeline::trace::FunctionDiagnostics,
+    ) -> Self {
         Self {
+            diagnostics,
             machine,
+            registry,
             conv,
+            module_sigs: None,
+            target_features: Default::default(),
+            relocation_model: Default::default(),
+            object_format: None,
             agg_slots: Default::default(),
+            aggregate_flow: Default::default(),
             sret_ptr: None,
+            entry_sret_value: None,
             edges: None,
-            shadow_agg: Default::default(),
             va: None,
         }
     }
 }
 
-/// 标量合法化的**按需可变副本**：没有 `func_owned` 且函数里有宽值时建 clone。
+/// 标量合法化的按需可变副本：宽值、算术、选择、转换、位操作或原子 RMW 需要改写时建 clone。
 ///
 /// 抽成函数是为了让调用点只有一行（`compiler/mod.rs` 有文件规模棘轮）。
 pub(crate) fn ensure_scalar_owned<M: TargetMachine>(
@@ -109,62 +141,111 @@ pub(crate) fn wide_shape_unsupported(detail: &str) -> IrError {
 
 /// 该函数是否需要**标量合法化**（整数位宽补位 / 宽值载体化）。
 ///
-/// 触发条件：函数里存在 `bits > int_widths.max()` 的整数值。
+/// 触发条件：需要 ABI 规划的入口、指针转换、非原生整数位宽、检查算术、选择、
+/// 数值转换、位操作及移位，或需要显式重试 CFG 的原子 RMW。
 ///
-/// 为什么需要这个判据：`CompileSession` 只在"变参 / 聚合展开"时才为函数建**可变副本**
-/// （`func_owned`），legalize 整块写在 `if let Some(f) = func_owned.as_mut()` 里 ⇒ 普通函数
-/// **从来不会跑 legalize**（v27 M5 实测：JIT 探针看到的是**未合法化的原始 IR**，
-/// 因此 `wide_mem` 的槽载体从未生效）。
+/// CompileSession 据此创建可变副本，保证普通标量函数也能进入合法化。
 pub(crate) fn needs_scalar_legalize<M: TargetMachine>(machine: &M, func: &Function) -> bool {
-    let Some(&wmax) = machine.int_widths().iter().max() else {
+    // 是否落栈由完整签名和目标 ABI 决定；不能从参数个数或宿主寄存器宽度预判。
+    // 所有非空入口先规划，栈值随后转成显式、有类型的 Load/Fload。
+    if !func.param_types().is_empty() {
         return true;
-    };
-    let wmax = wmax as u32;
+    }
+    if machine.int_widths().is_empty() {
+        return true;
+    }
+    if float_materialize::needed(func, u32::from(machine.reg_info().value_gpr_class().bits())) {
+        return true;
+    }
     let store = func.types.borrow();
-    // 宽值**形参**：isel 没有"一个值占两个寄存器"的表示 ⇒ 也必须走标量合法化
-    //（否则会静默产生垃圾代码——实测 i128 形参的 JIT 返回值是随机数）。
+    if vector_scalarize::needed(machine, func) {
+        return true;
+    }
+    if func.return_types().iter().any(|ty| store.is_vector(*ty)) {
+        return true;
+    }
+    // 宽值块参数也须拆肢，isel 不承载跨多个寄存器的单个 SSA 值。
     for (_, bd) in func.dfg.blocks() {
+        if bd
+            .terminator_opt()
+            .is_some_and(|id| func.dfg.inst_data(id).opcode == forge_ir::Opcode::AsmBr)
+        {
+            return true;
+        }
         for &pv in bd.param_values.iter() {
             let Some(t) = func.dfg.value_type(pv) else {
                 continue;
             };
-            if store.is_int(t) && store.scalar_bits(t).map(|b| b > wmax).unwrap_or(false) {
+            // 向量的间接 ABI 同样需要先显式物化指针，尤其指针本身可能在栈上。
+            // 只有规划后才能区分直接向量寄存器与间接对象，不能按固定 16B 预判。
+            if store.is_vector(t) {
+                return true;
+            }
+            if store.is_int(t)
+                && store.scalar_bits(t).is_some_and(|bits| {
+                    bits > 1 && !machine.int_widths().iter().any(|w| u32::from(*w) == bits)
+                })
+            {
                 return true;
             }
         }
         for &ii in bd.inst_order.iter() {
-            // **窄 `*_overflow` 也要触发标量批**（v27 M6-53）：8/16 位的加/减/乘溢出不
-            // 能靠 x86 的 CF/OF（8 位 reg-reg 算术是另一个 opcode，谱里没有），要由
-            // `narrow_overflow` 改写成"扩宽算 + 比较区间"。而本判据此前只看"**宽于**
-            // int_widths.max()"的值 ⇒ 纯 8 位函数**整批 legalize 都被跳过**，
-            // 新 pass 根本不会跑（实测：JIT 复现里标志仍然恒 0）。
-            if matches!(
-                func.dfg.inst_data(ii).opcode,
-                forge_ir::ir::opcode::Opcode::UaddOverflow
-                    | forge_ir::ir::opcode::Opcode::SaddOverflow
-                    | forge_ir::ir::opcode::Opcode::UsubOverflow
-                    | forge_ir::ir::opcode::Opcode::SsubOverflow
-                    | forge_ir::ir::opcode::Opcode::UmulOverflow
-                    | forge_ir::ir::opcode::Opcode::SmulOverflow
-            ) {
-                let narrow = func
-                    .dfg
-                    .inst_data(ii)
-                    .operands
-                    .first()
-                    .and_then(|v| func.dfg.value_type(*v))
-                    .and_then(|t| store.scalar_bits(t))
-                    .is_some_and(|b| b < 32);
-                if narrow {
-                    return true;
-                }
+            if func.dfg.inst_data(ii).opcode == forge_ir::Opcode::AtomicRmw {
+                return true;
             }
-            for r in func.dfg.inst_data(ii).results.iter() {
+            // 通用标量展开也覆盖无参数、原生位宽函数，不能只凭类型宽度决定是否改写。
+            if wide_split::is_checked(func.dfg.inst_data(ii).opcode)
+                || wide_split::saturating::handles(func.dfg.inst_data(ii).opcode)
+                || integer_div::handles(func.dfg.inst_data(ii).opcode)
+                || float_convert::handles(func.dfg.inst_data(ii).opcode)
+                || func.dfg.inst_data(ii).opcode == forge_ir::Opcode::Fma
+                || float_minmax::handles(func.dfg.inst_data(ii).opcode)
+                || float_remainder::handles(func.dfg.inst_data(ii).opcode)
+                || float_rounding::handles(func.dfg.inst_data(ii).opcode)
+                || scalar_select::handles(func.dfg.inst_data(ii).opcode)
+                || func.dfg.inst_data(ii).opcode == forge_ir::Opcode::ShuffleVector
+                || wide_split::bit_ops::handles(func.dfg.inst_data(ii).opcode)
+                || wide_split::shift::handles(func.dfg.inst_data(ii).opcode)
+            {
+                return true;
+            }
+            let inst = func.dfg.inst_data(ii);
+            if inst.opcode == forge_ir::Opcode::InlineAsm {
+                return true;
+            }
+            if matches!(
+                inst.opcode,
+                forge_ir::Opcode::Inttoptr | forge_ir::Opcode::Ptrtoint
+            ) {
+                // 即使两侧都是原生标量，也要显式处理截断/零扩展；机器直拷只适用于等宽。
+                return true;
+            }
+            if matches!(
+                inst.opcode,
+                forge_ir::Opcode::Call | forge_ir::Opcode::CallIndirect
+            ) {
+                // 栈位置只有整签名规划后才知道。即使全是原生标量，也要进入
+                // 计划/物化阶段，按目标类型宽度生成传出 Store。
+                return true;
+            }
+            for r in inst.results.iter().chain(inst.operands.iter()) {
                 let Some(t) = func.dfg.value_type(*r) else {
                     continue;
                 };
-                // 只认整数标量（向量总位宽也 > 64，但那是向量规则的事）
-                if store.is_int(t) && store.scalar_bits(t).map(|b| b > wmax).unwrap_or(false) {
+                // 非原生窄整数也必须进入 IntWidth，尤其访存不能留给 isel 隐式扩宽。
+                // bool 访存按单字节展开，比较按条件码扩展；向量由向量规则处理。
+                if store.is_int(t)
+                    && store.scalar_bits(t).is_some_and(|bits| {
+                        (bits > 1
+                            || matches!(
+                                inst.opcode,
+                                forge_ir::Opcode::Load
+                                    | forge_ir::Opcode::Store
+                                    | forge_ir::Opcode::Icmp
+                            ))
+                            && !machine.int_widths().iter().any(|w| u32::from(*w) == bits)
+                    })
+                {
                     return true;
                 }
             }
@@ -186,26 +267,23 @@ pub(crate) struct LegalizeDriver<M: TargetMachine> {
 }
 
 impl<M: TargetMachine> LegalizeDriver<M> {
-    /// **标量批**：整数位宽补位（v27 M5 · 任意位宽整数）。
+    /// **标量批**：把原子、数值转换和整数除法表达为通用整数语义。
     ///
-    /// 位置：**最前面**——它只碰标量值的位宽（`i3` → `i8` + 截回），与聚合/ABI 无关，
-    /// 先做可以让后面的 pass 少看见非原生位宽。
+    /// ABI 边界先物化，再处理内部整数语义及精确访存。
     pub fn scalar() -> Self {
         Self {
-            // 顺序：**先**把宽值落到内存载体（isel 没有多寄存器表示），**再**做位宽补位——
-            // 否则 `IntWidth` 的 R3 会试图用 `bitcast [i64;2] ↔ i128` 拼宽值，而那条 lowering
-            // 不存在（实测 `[cap:SPEC_LOWERING_RULE_MISSING]`）。
+            // 本批可产生宽整数；后续宽值批再拆肢并补齐窄整数，访存不随计算升位。
             passes: vec![
-                // 窄整数（8/16 位）与**宽整数**（> 最大原生位宽，如 i128）的
-                // `*_overflow`：改成"算术 + 比较"。
-                // **必须排在 `wide_split` 之前**：`wide_split` 只认 Iadd/Isub/…，
-                // 碰到 `UaddOverflow` 这类会直接 fail-closed ⇒ 根本轮不到本 pass
-                //（实测：128 位加法在 `opt-level=0`（debug-assertions 开）下报
-                // `WIDE_INT_SHAPE: 宽值指令形态 UaddOverflow 未覆盖`）。
-                Box::new(narrow_overflow::NarrowOverflowPass),
-                // **宽值除/余**：分肢长除法（无分支展开，v27 M6-79）。必须排在
-                // `wide_split` **之前**——它产出的是宽值上的算术语义，靠 `wide_split` 落成肢。
-                Box::new(wide_div::WideDivPass),
+                Box::new(asm_operands::AsmOperandsPass),
+                Box::new(atomic::AtomicPass),
+                Box::new(scalar_select::ScalarSelectPass),
+                Box::new(float_minmax::FloatMinMaxPass),
+                Box::new(float_rounding::FloatRoundingPass),
+                Box::new(float_fma::FloatFmaPass),
+                Box::new(float_remainder::FloatRemainderPass),
+                Box::new(float_convert::FloatConvertPass),
+                // 所有整数除法先建循环 CFG，宽值块参数随后由 WideSplit 拆肢。
+                Box::new(integer_div::IntegerDivPass),
             ],
         }
     }
@@ -217,7 +295,7 @@ impl<M: TargetMachine> LegalizeDriver<M> {
     /// `wide_split` 才只面对**函数内部**的宽值。它以前排在标量批里 ⇒ 128 位标量一跨界就
     /// fail-closed（`宽值指令形态 Call`）。
     ///
-    /// 两条顺序仍钉死：`wide_split` 在 `narrow_overflow`/`wide_div` **之后**；
+    /// 检查算术由 `wide_split` 同时产出数值与标志；它在 `integer_div` **之后**；
     /// `int_width` 在 `wide_split` **之后**（否则会试图用不存在的 `bitcast [i64;2] ↔ i128`）。
     pub fn wide() -> Self {
         Self {
@@ -248,15 +326,23 @@ impl<M: TargetMachine> LegalizeDriver<M> {
         }
     }
 
-    /// **收尾批**：物化相 + GEP。放在**最后**跑的理由：`Va` 也会登记位置（它把聚合实参拷进
-    /// 自己的帧槽），所以物化必须等 va 跑完；GEP 与聚合无关，顺手一起收尾。
-    pub fn finalize() -> Self {
+    /// 地址规范化必须在宽值拆分前执行：GEP 的索引可以比目标指针宽，
+    /// 先按目标布局生成截断／符号扩展，再让整数合法化处理实际地址算术。
+    pub fn addresses() -> Self {
         Self {
-            passes: vec![Box::new(MaterializePass), Box::new(GepPass)],
+            passes: vec![Box::new(GepPass)],
         }
     }
 
-    /// **分批**：只有 `Va`（要在 ABI 槽排定之后跑）。
+    /// 物化须等 Va 登记完位置；这里只生成目标指针运算，不再引入 GEP 或宽整数。
+    pub fn finalize() -> Self {
+        Self {
+            passes: vec![Box::new(MaterializePass)],
+        }
+    }
+
+    /// **分批**：初始化 `VaStart`（要在 ABI 槽排定之后跑）。
+    /// `schedule` 已先展开全部 `VaArg`，避免宽标量绕过整数合法化。
     pub fn va_only() -> Self {
         Self {
             passes: vec![Box::new(VaPass)],
@@ -316,7 +402,7 @@ impl<M: TargetMachine> LegalizeDriver<M> {
         func: &mut Function,
         ctx: &mut LegalizeCtx<'_, M>,
     ) -> Result<ChangeSet, IrError> {
-        if crate::pipeline::trace::knob("FORGE_TRACE_AGG") {
+        if ctx.diagnostics.enabled(crate::Trace::Aggregate) {
             eprintln!(
                 "[forge] 合法化驱动：{} 个 pass，次序 {:?}",
                 self.passes.len(),
@@ -334,7 +420,7 @@ impl<M: TargetMachine> LegalizeDriver<M> {
             total.new_values += c.new_values;
             total.new_consts += c.new_consts;
             total.sret |= c.sret;
-            if crate::pipeline::trace::knob("FORGE_TRACE_AGG") {
+            if ctx.diagnostics.enabled(crate::Trace::Aggregate) {
                 eprintln!(
                     "[forge] 合法化 pass {}：+{} 指令 / +{} 值 / +{} 常量 / sret={}",
                     pass.name(),
@@ -376,11 +462,11 @@ impl<M: TargetMachine> LegalizePass<M> for VaPass {
         let before = IrSize::of(func);
         let (n_objs, n_args) =
             crate::pipeline::va_expand::expand_va(func, &va, &slots, &mut ctx.agg_slots)?;
-        if crate::pipeline::trace::knob("FORGE_TRACE_LOWER")
-            || crate::pipeline::trace::knob("FORGE_TRACE_AGG")
+        if ctx.diagnostics.enabled(crate::Trace::Lower)
+            || ctx.diagnostics.enabled(crate::Trace::Aggregate)
         {
             eprintln!(
-                "[forge] 变参展开：物化 {n_objs} 份对象、取值 {n_args} 条\
+                "[forge] 变参初始化：物化 {n_objs} 份对象、剩余取值 {n_args} 条\
                  （形状 {}、保存区深度 {}、对象深度 {}）",
                 va.shape.as_deref().unwrap_or("<explicit>"),
                 slots.save_depth,
@@ -405,10 +491,17 @@ impl<M: TargetMachine> LegalizePass<M> for PlanPass {
     }
     fn run(&self, func: &mut Function, ctx: &mut LegalizeCtx<'_, M>) -> Result<ChangeSet, IrError> {
         let before = IrSize::of(func);
-        let edges = plan::plan_abi_edges(func, ctx.machine, &ctx.conv)?;
+        let edges = plan::plan_abi_edges(
+            func,
+            ctx.machine,
+            ctx.registry,
+            &ctx.conv,
+            ctx.module_sigs.as_deref(),
+        )?;
         // **机读出口**（v25 M3）：计划规模与"问了几次引擎"落成事件（CI 可统计）。
         crate::pipeline::events::emit(
             "LEGALIZE-PLAN",
+            ctx.diagnostics.options(),
             &[
                 (
                     "fn",
@@ -421,7 +514,7 @@ impl<M: TargetMachine> LegalizePass<M> for PlanPass {
                 ("plans", crate::pipeline::events::Field::Usize(edges.plans)),
             ],
         );
-        if crate::pipeline::trace::knob("FORGE_TRACE_AGG") {
+        if ctx.diagnostics.enabled(crate::Trace::Aggregate) {
             eprintln!(
                 "[forge] ABI 计划 {}：{} 条可动边界（{}）",
                 func.name,
@@ -445,12 +538,12 @@ impl<M: TargetMachine> LegalizePass<M> for MaterializePass {
         "materialize"
     }
     fn run(&self, func: &mut Function, ctx: &mut LegalizeCtx<'_, M>) -> Result<ChangeSet, IrError> {
-        let cs = materialize::materialize_memory_uses(func, &mut ctx.agg_slots, &ctx.shadow_agg)?;
+        let cs = materialize::materialize_memory_uses(func, &mut ctx.agg_slots)?;
         Ok(cs)
     }
 }
 
-/// 聚合字面量 store → 打包 i64 常量 store。
+/// 聚合字面量 store → 按目标布局写入精确对象字节，不扩大尾部访问范围。
 struct AggStorePass;
 impl<M: TargetMachine> LegalizePass<M> for AggStorePass {
     fn name(&self) -> &'static str {
@@ -487,18 +580,10 @@ impl<M: TargetMachine> LegalizePass<M> for AggCallPass {
             ctx.sret_ptr = sret;
         }
         agg_call::expand_large_agg_call_results(func, edges, &mut ctx.agg_slots)?;
-        agg_call::expand_agg_call_args(func, edges, &mut ctx.agg_slots, &ctx.shadow_agg)?;
-        let sret_size = match edges.ret {
-            Some(forge_abi::RetLoc::Indirect { size, .. }) => Some(size),
-            _ => None,
-        };
-        agg_call::expand_large_agg_ret(
-            func,
-            &mut ctx.agg_slots,
-            ctx.sret_ptr,
-            sret_size,
-            &ctx.shadow_agg,
-        )?;
+        agg_call::expand_integer_extensions(func, edges)?;
+        agg_call::expand_agg_call_args(func, edges, &mut ctx.agg_slots)?;
+        agg_call::metadata::expand(func, edges)?;
+        agg_call::expand_large_agg_ret(func, edges, &mut ctx.agg_slots, ctx.sret_ptr)?;
         Ok(IrSize::of(func).delta_to(before, !had_sret && ctx.sret_ptr.is_some()))
     }
 }
@@ -515,17 +600,17 @@ impl<M: TargetMachine> LegalizePass<M> for AggParamPass {
             .edges
             .as_ref()
             .ok_or_else(|| IrError::Internal("合法化计划缺失（PlanPass 未跑）".to_string()))?;
-        agg_param::expand_large_agg_params(func, edges, &mut ctx.agg_slots, &mut ctx.shadow_agg)?;
+        ctx.aggregate_flow =
+            aggregate_flow::Flow::prepare(func, ctx.machine.int_widths(), &mut ctx.agg_slots)?;
+        ctx.entry_sret_value = agg_param::expand_large_agg_params(func, edges, &mut ctx.agg_slots)?;
         Ok(IrSize::of(func).delta_to(before, false))
     }
 }
 
-/// 大聚合 **load 值传播**（`%v = load T(>8B)` 按使用处就地展开）。
+/// 物化剩余对象使用，再删除已无人引用的聚合快照描述 load。
 ///
-/// 必须排在 `agg-call` **之后**：它的使用处分派里，`Call`/`Return` 这些"已经由前面
-/// pass 收拾干净"的使用要能被识别成"没剩下"，否则它会对着尚未物化的聚合实参报
-/// `call 聚合实参：值既不在 slot 映射里、也没有段值`（本批把形参提到实参之前时实测撞到，
-/// 因此**一个 pass 拆成两个**：形参早、load 传播晚）。
+/// 必须排在 `agg-call` 之后，确保调用和返回先消费其对象表示；这里若仍有
+/// 聚合使用就明确拒绝。对象大小不参与分派，也不能在使用点重读外部源地址。
 struct AggLeftoverPass;
 impl<M: TargetMachine> LegalizePass<M> for AggLeftoverPass {
     fn name(&self) -> &'static str {
@@ -533,6 +618,7 @@ impl<M: TargetMachine> LegalizePass<M> for AggLeftoverPass {
     }
     fn run(&self, func: &mut Function, ctx: &mut LegalizeCtx<'_, M>) -> Result<ChangeSet, IrError> {
         let before = IrSize::of(func);
+        std::mem::take(&mut ctx.aggregate_flow).finish(func, &mut ctx.agg_slots)?;
         agg_param::expand_large_aggs(func, &mut ctx.agg_slots)?;
         Ok(IrSize::of(func).delta_to(before, false))
     }
@@ -554,99 +640,6 @@ impl<M: TargetMachine> LegalizePass<M> for GepPass {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// pass 清单就是执行序，且**各族一个不少**（Va 由调用点按 va 上下文跑，不在这里）。
-    #[test]
-    fn driver_has_the_documented_pass_order() {
-        let d = LegalizeDriver::<crate::arch::x86::TargetMachine>::with_aggregates();
-        assert_eq!(
-            d.pass_names(),
-            vec![
-                "plan",
-                "va",
-                "agg-param",
-                "agg-store",
-                "agg-call",
-                "agg-leftover",
-                "materialize",
-                "gep"
-            ],
-            "定序是契约：plan（只读计划）→ va → param（槽先立起来）→ store → call → \
-             leftover（load 值传播）→ materialize（单遍物化）→ gep"
-        );
-        // 分批形态：聚合族（不含 va）与 va 单独一份——入口按"聚合族 → 排 ABI 槽 → va"用，
-        // 两边的名字必须与合并清单一致（不然分批就会漏 pass 或次序漂移）。
-        let agg_only =
-            LegalizeDriver::<crate::arch::x86::TargetMachine>::with_aggregates_except_va();
-        assert_eq!(
-            agg_only.pass_names(),
-            vec!["plan", "agg-param", "agg-store", "agg-call", "agg-leftover"],
-            "聚合族（不含 va）的次序是契约：计划相亲居其首"
-        );
-        let va_only = LegalizeDriver::<crate::arch::x86::TargetMachine>::va_only();
-        assert_eq!(va_only.pass_names(), vec!["va"], "va 单独一批");
-        let fin = LegalizeDriver::<crate::arch::x86::TargetMachine>::finalize();
-        assert_eq!(
-            fin.pass_names(),
-            vec!["materialize", "gep"],
-            "收尾批：物化相（等 va 也登记完位置）+ GEP"
-        );
-        // 拼起来（入口的真实分批次序：聚合族 → va → 收尾）必须与合并清单同名同量。
-        let mut merged = agg_only.pass_names();
-        merged.extend_from_slice(&va_only.pass_names());
-        merged.extend_from_slice(&fin.pass_names());
-        let mut expect = d.pass_names();
-        expect.sort_unstable();
-        merged.sort_unstable();
-        assert_eq!(merged, expect, "分批两份拼起来 = 合并清单");
-    }
-
-    /// **合法化幂等**（M6 验收项）：把驱动在同一个函数上跑**第二遍**，合法化过的 IR 不应再
-    /// 产生任何改动 ⇒ `ChangeSet::total() == 0`。
-    ///
-    /// 为什么这条值钱：每个 pass 都是"就地改写 IR"的，改写若不收敛（例如把已展开的值又展开一次、
-    /// 或 store 展开后又被当成未展开），症状是**指令数/bootstrap 膨胀**而不是报错——跑第二遍才知道。
-    #[test]
-    fn legalization_is_idempotent() {
-        use forge_ir::ir::builder::FunctionBuilder;
-        use forge_ir::ir::types::{FunctionSignature, TypeContext};
-        use forge_ir::{Opcode, TypeId};
-
-        // 16 字节聚合形参（win64: >8B ⇒ by-ref）⇒ `AggParam` 必定动手。
-        let ctx = TypeContext::new();
-        let agg = ctx
-            .borrow_mut()
-            .struct_anon(vec![TypeId::I64, TypeId::I64], false);
-        let sig = FunctionSignature::new(&[(agg, "a")], &[TypeId::I64]);
-        let mut b = FunctionBuilder::new("agg_idem", ctx, sig);
-        let (e, params) = b.create_block_with_params(&[(agg, "a")]);
-        b.switch_to_block(e);
-        let f0 = b.extract_value(params[0], 0);
-        let f1 = b.extract_value(params[0], 1);
-        let sum = b.iadd(f0, f1);
-        b.ret(&[sum]);
-        let mut func = b.finish().expect("build agg_idem");
-
-        let machine = crate::arch::x86::TargetMachine::new();
-        let mut ctx = LegalizeCtx::new(&machine, "win64".to_string());
-        let driver = LegalizeDriver::with_aggregates();
-
-        let first = driver
-            .run(&mut func, &mut ctx)
-            .expect("第一遍合法化必须成功");
-        assert!(
-            first.total() > 0,
-            "16 字节聚合形参必须让某个 pass 动手（否则这条幂等判据是空转）：{first:?}"
-        );
-
-        let before: Vec<Opcode> = func.dfg.insts().map(|(_, d)| d.opcode).collect();
-        let second = driver
-            .run(&mut func, &mut ctx)
-            .expect("第二遍合法化必须成功（幂等意味着它什么都改不了）");
-        let after: Vec<Opcode> = func.dfg.insts().map(|(_, d)| d.opcode).collect();
-        assert_eq!(second.total(), 0, "第二遍不应再有改动（幂等）：{second:?}");
-        assert_eq!(before, after, "第二遍不应改变指令序列");
-    }
-}
+mod tests;
+#[cfg(test)]
+mod wide_boundary_tests;

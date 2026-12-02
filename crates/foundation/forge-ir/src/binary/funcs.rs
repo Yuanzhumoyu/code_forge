@@ -221,6 +221,7 @@ fn encode_param_attr_list(out: &mut Vec<u8>, w: &mut Writer, list: &[ParamAttrib
         put_opt_handle(out, a.byval.map(|t| t.0));
         put_opt_handle(out, a.sret.map(|t| t.0));
         put_bool(out, a.inreg);
+        put_bool(out, a.consecutive);
         put_bool(out, a.nocapture);
         put_bool(out, a.nonnull);
         writer::put_varint(out, u64::from(a.align));
@@ -240,6 +241,7 @@ fn encode_source_location(
     put_opt_str(out, w, loc.file.as_ref());
     writer::put_varint(out, u64::from(loc.line.unwrap_or(u32::MAX)));
     writer::put_varint(out, u64::from(loc.column.unwrap_or(u32::MAX)));
+    put_opt_handle(out, loc.scope);
 }
 
 fn encode_dfg(
@@ -322,6 +324,24 @@ fn encode_inst(
     writer::put_varint(out, u64::from(inst.flags.bits()));
     writer::put_varint(out, u64::from(inst.mem_flags.bits()));
     encode_param_attr_list(out, w, &inst.param_attrs);
+    writer::put_option_tag(out, inst.call.is_some());
+    if let Some(call) = &inst.call {
+        writer::put_option_tag(out, call.convention.is_some());
+        if let Some(conv) = &call.convention {
+            encode_call_conv(out, conv, w);
+        }
+        writer::put_option_tag(out, call.signature.is_some());
+        if let Some(sig) = &call.signature {
+            writer::put_varint(out, sig.params.len() as u64);
+            for ty in &sig.params {
+                put_handle(out, ty.0);
+            }
+            put_bool(out, sig.variadic);
+        }
+        encode_param_attr_list(out, w, &call.ret_attrs);
+        put_bool(out, call.forward_varargs);
+        put_bool(out, call.must_tail);
+    }
     writer::put_varint(out, u64::from(inst.fn_attrs.bits()));
     encode_attached(out, w, inst.metadata());
     writer::put_option_tag(out, inst.loc.is_some());
@@ -542,6 +562,7 @@ fn decode_param_attr_list(
         a.byval = read_opt(c, |c| Ok(TypeId(read_u32(c, "byval 类型")?)))?;
         a.sret = read_opt(c, |c| Ok(TypeId(read_u32(c, "sret 类型")?)))?;
         a.inreg = read_bool(c)?;
+        a.consecutive = read_bool(c)?;
         a.nocapture = read_bool(c)?;
         a.nonnull = read_bool(c)?;
         a.align = read_u32(c, "参数对齐")?;
@@ -566,6 +587,7 @@ fn decode_source_location(
     let file = read_opt(c, |c| read_str(c, strings))?;
     let line = read_u32(c, "源位置行号")?;
     let column = read_u32(c, "源位置列号")?;
+    let scope = read_opt(c, |c| read_u32(c, "源作用域身份"))?;
     Ok(crate::analysis::debug_info::SourceLocation {
         file,
         line: if line == u32::MAX { None } else { Some(line) },
@@ -574,6 +596,7 @@ fn decode_source_location(
         } else {
             Some(column)
         },
+        scope,
     })
 }
 
@@ -632,6 +655,23 @@ fn decode_dfg(
     }
     for _ in 0..n {
         let inst = decode_inst(c, strings)?;
+        if let Some(call) = &inst.call {
+            let params = call
+                .signature
+                .as_ref()
+                .into_iter()
+                .flat_map(|s| s.params.iter().copied());
+            let attrs = call
+                .ret_attrs
+                .iter()
+                .flat_map(|a| [a.byval, a.sret].into_iter().flatten());
+            if params.chain(attrs).any(|ty| ty.0 as usize >= type_count) {
+                return err(
+                    c.offset(),
+                    "call metadata references a type outside the type store",
+                );
+            }
+        }
         dfg.push_inst_verbatim(inst);
     }
     // --- blocks ---
@@ -694,6 +734,7 @@ fn decode_inst(c: &mut Cursor<'_>, strings: &[ImmStr]) -> Result<Instruction, Ir
         flags: InstFlags::empty(),
         mem_flags: MemFlags::empty(),
         param_attrs: Default::default(),
+        call: None,
         fn_attrs: FunctionAttributes::NONE,
         metadata: Default::default(),
         loc: None,
@@ -726,12 +767,40 @@ fn decode_inst(c: &mut Cursor<'_>, strings: &[ImmStr]) -> Result<Instruction, Ir
     inst.flags = InstFlags::from_bits_retain(read_u32(c, "指令 flags")?);
     inst.mem_flags = MemFlags::from_bits_retain(read_u16(c, "内存 flags")?);
     inst.param_attrs = decode_param_attr_list(c, strings)?.into();
+    inst.call = read_opt(c, |c| {
+        let convention = read_opt(c, |c| decode_call_conv(c, strings))?;
+        let signature = read_opt(c, |c| {
+            let at = c.offset();
+            let n = c.read_usize()?;
+            if n > c.remaining() {
+                return err(at, "call signature length exceeds remaining bytes");
+            }
+            let params = (0..n)
+                .map(|_| read_u32(c, "call parameter type").map(TypeId))
+                .collect::<Result<_, _>>()?;
+            Ok(crate::ir::call::CallSignature {
+                params,
+                variadic: read_bool(c)?,
+            })
+        })?;
+        Ok(Box::new(crate::ir::call::CallSite {
+            convention,
+            signature,
+            ret_attrs: decode_param_attr_list(c, strings)?,
+            forward_varargs: read_bool(c)?,
+            must_tail: read_bool(c)?,
+        }))
+    })?;
     inst.fn_attrs = FunctionAttributes::from_bits(read_u32(c, "调用点函数属性")?);
     for m in decode_attached(c, strings)? {
         inst.attach_metadata(m);
     }
     inst.loc = read_opt(c, |c| decode_source_location(c, strings))?;
     inst.tombstone = read_bool(c)?;
+    inst.atomic_info().map_err(|msg| IrError::BinaryDecode {
+        offset: op_at,
+        msg: msg.into(),
+    })?;
     Ok(inst)
 }
 
@@ -841,6 +910,18 @@ pub(crate) fn validate_dfg(
     }
     for (inst, data) in dfg.all_insts() {
         let ii = inst.0 as usize;
+        if data.opcode == crate::Opcode::TlsAddr {
+            crate::TlsAddress::decode_inst(data, dfg).map_err(str::to_string)?;
+        }
+        if data.opcode == crate::Opcode::Alloca {
+            crate::AllocaInfo::decode(&data.immediates).map_err(str::to_string)?;
+            if !data.operands.is_empty()
+                || data.results.len() != 1
+                || dfg.value_type(data.results[0]) != Some(TypeId::PTR)
+            {
+                return Err("alloca requires no operands and one PTR result".into());
+            }
+        }
         if data.block.0 as usize >= block_count {
             return Err(format!("指令 {ii} 属于越界块 {}", data.block.0));
         }

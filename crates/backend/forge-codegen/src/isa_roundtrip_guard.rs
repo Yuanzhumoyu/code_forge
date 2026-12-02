@@ -16,7 +16,7 @@
 
 /// 单个 ISA 的往返检查（宏：三个 ISA 的 `Inst`/`encode`/`decode` 是各自生成模块的类型）。
 macro_rules! roundtrip_of {
-    ($isa:literal, $m:path) => {{
+    ($isa:literal, $m:path, $evidence:expr) => {{
         use $m as isa;
         use isa::{decode, encode};
         let all = isa::__spec_tests::all_insts();
@@ -39,6 +39,14 @@ macro_rules! roundtrip_of {
         for (label, inst) in &all {
             let b = encode(inst)
                 .unwrap_or_else(|e| panic!("{} 编码 {label}（{inst:?}）失败：{e}", $isa));
+            if let Some(file) = $evidence.as_mut() {
+                use std::io::Write;
+                write!(file, "{}\t{label}\t", $isa).unwrap();
+                for byte in &b {
+                    write!(file, "{byte:02x}").unwrap();
+                }
+                writeln!(file).unwrap();
+            }
             for chunk in [label.as_bytes(), b.as_slice()] {
                 for &x in chunk {
                     dig ^= x as u64;
@@ -70,9 +78,19 @@ macro_rules! roundtrip_of {
 /// riscv64 139 / arm64 206），枚举器条目只会更多（视图与风味），少于总数就是派生漏了。
 #[test]
 fn derived_insts_roundtrip_byte_stable() {
-    let (x86, dig_x86) = roundtrip_of!("x86", crate::arch::x86::x86);
-    let (riscv, dig_riscv) = roundtrip_of!("riscv64", crate::arch::riscv64::riscv64);
-    let (arm64, dig_arm64) = roundtrip_of!("arm64", crate::arch::arm64::arm64);
+    // 显式导出逐件字节供独立复核；默认不写文件，也不修改快照。已有证据禁止覆盖。
+    let mut evidence = std::env::var_os("FORGE_ENCODING_REPORT").map(|path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .expect("创建全指令编码复核报告")
+    });
+    let (x86, dig_x86) = roundtrip_of!("x86", crate::arch::x86::x86, evidence);
+    let (riscv, dig_riscv) = roundtrip_of!("riscv64", crate::arch::riscv64::riscv64, evidence);
+    let (arm64, dig_arm64) = roundtrip_of!("arm64", crate::arch::arm64::arm64, evidence);
+    println!("roundtrip.derived = {x86},{riscv},{arm64}");
+    println!("encoding.digest = {dig_x86:016x},{dig_riscv:016x},{dig_arm64:016x}");
     assert!(x86 >= 276, "x86 枚举器条目 {x86} < 指令总数 276");
     assert!(riscv >= 139, "riscv64 枚举器条目 {riscv} < 指令总数 139");
     assert!(arm64 >= 206, "arm64 枚举器条目 {arm64} < 指令总数 206");
@@ -135,6 +153,8 @@ fn derived_insts_roundtrip_byte_stable() {
     //   命名表逐个名字采样 + `amt3` 的边界风味，带量/省略量各一套）。
     // 2026-10-07（aarch64 重定位修饰批次）：arm64 1505 → **1577**（12 条：`imm12sym` 的边界风味 +
     //   宽度视图；`require_symbol` 形态跳过文本闭环，只测编解码闭环）。
+    // 2026-11-12：此前 SP/WSP 搬移新增四条 ADD #0 别名，各两个编号视图，
+    // arm64 枚举 2825 → 2833、指令 675 → 679；普通 MOV 的 ORR/ZR 编码保持不变。
     // 值在 `asm/ratchet/pins.txt`（B2 快照）：刷新 = `FORGE_PIN_WRITE=1 cargo test -p forge-codegen --lib`
     // （这处曾被我"盲补"写坏成 `(1542, 622, )`——快照化后源里不再有数字，改哪一处不靠猜）。
     crate::spec_coverage_guard::check_or_write_pin(

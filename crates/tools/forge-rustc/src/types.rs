@@ -1,40 +1,27 @@
 //! rustc 类型 → forge-ir 类型映射。
 //!
-//! 调用方约定：`map_type` 对未知类型返回 `Err`，但多数调用点用
-//! `unwrap_or(TypeId::I32)` 兜底——I32 是 x86-64 最常用寄存器宽度，
-//! 未知类型（如 ZST/自定义类型）按 4 字节寄存器处理可保证大多数
-//! 读写路径正确（栈槽分配另按真实布局大小）。需要精确类型语义的
-//! 路径（sret/参数/返回值）必须检查 `Err` 而非兜底。
+//! 标量和向量形状来自 rustc 的目标布局，在使用它的 TypeContext 内驻留。
+//! 类型编号不能跨上下文解释，也不能靠固定编号目录限制后端可接收的类型。
+//! 聚合对象的地址表示与 FnAbi 载体分开处理；映射失败必须报告，不能猜测位宽。
 
 use crate::prelude::IrError;
 use crate::prelude::*;
+use rustc_abi::{BackendRepr, Primitive};
 
-/// 整数位宽 → IR 整数类型（指针/`usize` 也走这里；8/16 位目标不再回落 I64）。
-pub fn int_ty_for_width(bits: u16) -> TypeId {
-    match bits {
-        0..=8 => TypeId::I8,
-        9..=16 => TypeId::I16,
-        17..=32 => TypeId::I32,
-        _ => TypeId::I64,
-    }
-}
-
-/// 构造目标 IR 数据布局（纯函数，单测可直接用）。
+/// 构造测试用自然布局；生产入口从 rustc 的权威布局逐项复制。
+#[cfg(test)]
 pub fn data_layout_for(
     pointer_bits: u16,
     endianness: Endianness,
     mangling: Mangling,
 ) -> DataLayout {
     let mut dl = DataLayout::default();
-    let bytes = u32::from(pointer_bits.max(8) / 8);
+    assert!(pointer_bits > 0 && pointer_bits.is_multiple_of(8));
+    let bytes = u32::from(pointer_bits / 8);
     dl.endianness = endianness;
     dl.mangling = mangling;
     dl.pointer_layout.insert(0, (bytes, bytes));
-    let max = pointer_bits.max(32);
-    dl.native_integer_widths = [8u32, 16, 32, 64]
-        .into_iter()
-        .filter(|w| *w <= u32::from(max))
-        .collect();
+    dl.native_integer_widths.clear();
     dl
 }
 
@@ -43,180 +30,162 @@ pub fn data_layout_for(
 /// 此前 `forge-rustc` 从不设置 DataLayout，`PTR` 恒为 64 位——32/16 位目标上
 /// 指针/尺寸类型全错。现在每个函数的 `FunctionBuilder` 在发指令前设置它。
 pub fn ir_data_layout(tcx: TyCtxt<'_>) -> DataLayout {
-    let bits = tcx.data_layout.pointer_size().bits() as u16;
-    let endianness = if tcx.data_layout.endian == rustc_abi::Endian::Big {
-        Endianness::Big
-    } else {
-        Endianness::Little
-    };
     let mangling = if tcx.sess.target.is_like_windows {
         Mangling::WindowsCoff
-    } else if matches!(
-        format!("{:?}", tcx.sess.target.os).as_str(),
-        "Macos" | "Ios" | "Tvos" | "Watchos"
-    ) {
+    } else if tcx.sess.target.is_like_darwin {
         Mangling::MachO
     } else {
         Mangling::Elf
     };
-    data_layout_for(bits, endianness, mangling)
+    from_rustc_layout(&tcx.data_layout, mangling)
+}
+
+/// 标量对齐来自目标 ABI：32 位指针可以配 4 字节 i64 对齐，16 位指针也可以配
+/// 8 字节 i64 对齐。不能从指针宽度或宿主推断；此投影不声明 ISA 计算能力。
+fn from_rustc_layout(data: &rustc_abi::TargetDataLayout, mangling: Mangling) -> DataLayout {
+    let mut layout = DataLayout {
+        endianness: if data.endian == rustc_abi::Endian::Big {
+            Endianness::Big
+        } else {
+            Endianness::Little
+        },
+        mangling,
+        pointer_layout: [(
+            0,
+            (
+                data.pointer_size().bytes() as u32,
+                data.pointer_align().bytes() as u32,
+            ),
+        )]
+        .into(),
+        integer_alignments: [
+            (1, data.i1_align.bytes() as u32),
+            (8, data.i8_align.bytes() as u32),
+            (16, data.i16_align.bytes() as u32),
+            (32, data.i32_align.bytes() as u32),
+            (64, data.i64_align.bytes() as u32),
+            (128, data.i128_align.bytes() as u32),
+        ]
+        .into(),
+        float_alignments: [
+            (16, data.f16_align.bytes() as u32),
+            (32, data.f32_align.bytes() as u32),
+            (64, data.f64_align.bytes() as u32),
+            (128, data.f128_align.bytes() as u32),
+        ]
+        .into(),
+        vector_alignments: data
+            .vector_align
+            .iter()
+            .map(|(size, align)| (size.bits() as u32, align.bytes() as u32))
+            .collect(),
+        aggregate_align: data.aggregate_align.bytes() as u32,
+        native_integer_widths: vec![],
+        // rustc TargetDataLayout 不保留栈对齐，后端的 AbiPlan 决定帧契约。
+        stack_align: 0,
+    };
+    // 代码指针地址空间也保留权威布局；数据与代码指针相同仅是常见情况。
+    let code = data.instruction_address_space;
+    layout.pointer_layout.insert(
+        code.0,
+        (
+            data.pointer_size_in(code).bytes() as u32,
+            data.pointer_align_in(code).bytes() as u32,
+        ),
+    );
+    layout
+}
+
+/// 普通值与 FnAbi 共用原语投影；相同总位宽不代表相同浮点格式。
+pub(crate) fn primitive(types: &TypeContext, p: Primitive) -> Result<TypeId, IrError> {
+    Ok(match p {
+        Primitive::Int(i, _) => types.int_ty(i.size().bits() as u32),
+        Primitive::Float(f) => {
+            use rustc_abi::Float;
+            let format = match f {
+                Float::F16 => FloatFmt::F16,
+                Float::F16B => FloatFmt::BF16,
+                Float::F32 => FloatFmt::F32,
+                Float::F64 => FloatFmt::F64,
+                Float::F128 => FloatFmt::F128,
+                // IR 的三段格式使用隐含整数位；不能把显式整数位或双分量格式
+                // 按 80／128 位宽伪装成 IEEE 类型，后续算术会改变值与 ABI。
+                Float::X87F80 | Float::PpcF128 => {
+                    return Err(IrError::Unsupported(format!(
+                        "floating representation {f:?} requires an explicit-integer-bit or multi-component IR format"
+                    )));
+                }
+            };
+            types.float_ty_fmt(format)
+        }
+        Primitive::Pointer(space) => types.pointer_ty(space.0),
+    })
+}
+
+pub(crate) fn scalar_or_vector(types: &TypeContext, repr: BackendRepr) -> Result<TypeId, IrError> {
+    match repr {
+        BackendRepr::Scalar(scalar) => primitive(types, scalar.primitive()),
+        BackendRepr::SimdVector { element, count } => {
+            // 使用逻辑 lane 数；对象大小可能含尾部填充，不能除以元素大小反推。
+            Ok(types.vector_ty(primitive(types, element.primitive())?, count.as_u32()))
+        }
+        _ => Err(IrError::Unsupported(format!(
+            "expected a scalar or fixed vector representation, got {repr:?}"
+        ))),
+    }
 }
 
 pub fn map_type<'tcx>(
     ty: rustc_middle::ty::Ty<'tcx>,
     tcx: TyCtxt<'tcx>,
+    types: &TypeContext,
 ) -> Result<TypeId, IrError> {
     match ty.kind() {
+        // bool 的 SSA 运算使用 i1；FnAbi 按 rustc 给出的存储载体处理边界。
         ty::TyKind::Bool => Ok(TypeId::BOOL),
-        ty::TyKind::Int(ty::IntTy::I8) => Ok(TypeId::I8),
-        ty::TyKind::Int(ty::IntTy::I16) => Ok(TypeId::I16),
-        ty::TyKind::Int(ty::IntTy::I32) => Ok(TypeId::I32),
-        ty::TyKind::Int(ty::IntTy::I64) => Ok(TypeId::I64),
-        ty::TyKind::Int(ty::IntTy::Isize) => Ok(int_ty_for_width(
-            tcx.data_layout.pointer_size().bits() as u16,
-        )),
-        ty::TyKind::Uint(ty::UintTy::U8) => Ok(TypeId::I8),
-        ty::TyKind::Uint(ty::UintTy::U16) => Ok(TypeId::I16),
-        ty::TyKind::Uint(ty::UintTy::U32) => Ok(TypeId::I32),
-        ty::TyKind::Uint(ty::UintTy::U64) => Ok(TypeId::I64),
-        ty::TyKind::Uint(ty::UintTy::Usize) => Ok(int_ty_for_width(
-            tcx.data_layout.pointer_size().bits() as u16,
-        )),
-        // **128 位整数仍 fail-closed**（v27 M5 · M-F P3 暂缓）：`wide_split` 的**常量/算术**
-        // 路径已 JIT 验证（11 条），但"从内存 `load i128` 再运算"这条链路在 e2e 上仍不正确
-        //（4 条用例：`u128_shift`/`u128_shift_var`/`u128_not`/`u128_neg`）⇒ 先回退，等
-        // `load/store` 路径补上 JIT 覆盖再切。绝不静默错值。
-        // **128 位整数（v27 M5 · M-F P3）**：映射到真正的 `i128` IR 类型。
-        // 合法化由 `legalize::wide_split` 负责：宽值在 IR 内被拆成 **n 个原生宽 SSA 值**，
-        // 因此 isel 永远看不到 16 字节标量。未覆盖形态（宽值块参数 phi、除/余）
-        // ⇒ 明确 `[cap:WIDE_INT_SHAPE]`，不静默错值。
-        ty::TyKind::Int(ty::IntTy::I128) | ty::TyKind::Uint(ty::UintTy::U128) => Ok(TypeId::I128),
-        ty::TyKind::Float(ty::FloatTy::F32) => Ok(TypeId::F32),
-        ty::TyKind::Float(ty::FloatTy::F64) => Ok(TypeId::F64),
-        ty::TyKind::Char => Ok(TypeId::I32),
-        ty::TyKind::Ref(..) | ty::TyKind::RawPtr(..) => Ok(TypeId::PTR),
-        ty::TyKind::FnDef(..) | ty::TyKind::FnPtr(..) => Ok(TypeId::PTR),
-        // SIMD 向量（B1/WA-37）：`#[repr(simd)]` 结构体在 rustc 中是 Adt 且
-        // `ty.is_simd()` 为真。仅支持内置 f32×2/4/8 → V64/V128/V256——
-        // 这些是 TypeStore 预填充的固定索引（TypeId 13/14/15），跨
-        // TypeContext 一致（每函数一个 TypeContext，动态 intern 的向量
-        // TypeId 会随函数不同而错位——ABI 跨函数传参会读到错误类型）。
-        // 其余 SIMD 形态（i32×4 等）编译期 Unsupported（失败即报错）。
-        _ if ty.is_simd() => {
-            // Adt 的 SIMD：`#[repr(simd)]` 结构体只有一个字段 [T; N]。
-            // 元素类型 = 该字段的数组元素类型（字段本身是 [T; N] Array，
-            // 需解包取 T）；长度 = size / elem_size。
-            let elem = match ty.kind() {
-                rustc_middle::ty::TyKind::Adt(def, substs) => {
-                    let variant = def.non_enum_variant();
-                    if variant.fields.is_empty() {
-                        return Err(IrError::Unsupported(format!(
-                            "SIMD type {ty}: no fields (repr(simd) requires [T; N])"
-                        )));
-                    }
-                    let f_ty = variant.fields.raw[0].ty(tcx, substs).skip_normalization();
-                    // [T; N] → T
-                    if let rustc_middle::ty::TyKind::Array(elem, _) = f_ty.kind() {
-                        *elem
-                    } else {
-                        f_ty
-                    }
-                }
-                _ => {
-                    return Err(IrError::Unsupported(format!("SIMD type {ty}: not an Adt")));
-                }
-            };
-            let elem_ty = map_type(elem, tcx)?;
-            let total = tcx
+        ty::TyKind::Pat(base, _) => map_type(*base, tcx, types),
+        ty::TyKind::Int(_)
+        | ty::TyKind::Uint(_)
+        | ty::TyKind::Float(_)
+        | ty::TyKind::Char
+        | ty::TyKind::FnPtr(..) => {
+            let layout = tcx
                 .layout_of(ty::PseudoCanonicalInput {
                     typing_env: ty::TypingEnv::fully_monomorphized(),
                     value: ty,
                 })
-                .map(|l| l.layout.size().bytes() as u32)
-                .unwrap_or(0);
-            let elem_sz = crate::layout::layout_bytes(tcx, elem);
-            if elem_sz == 0 {
-                return Err(IrError::Unsupported(format!(
-                    "SIMD type {ty}: zero-sized element"
-                )));
-            }
-            let n = total / elem_sz;
-            match (elem_ty, n) {
-                (TypeId::F32, 2) => Ok(TypeId::V64),
-                (TypeId::F32, 4) => Ok(TypeId::V128),
-                (TypeId::F32, 8) => Ok(TypeId::V256),
-                // v27 M6-144：整数/双精度 SIMD 用**固定的跨函数 TypeId**（forge-ir
-                // 预注册，所有函数同一 id），才能参与形参/返回/调用 ABI。
-                (TypeId::F64, 1) => Ok(TypeId::V64_F64),
-                (TypeId::F64, 2) => Ok(TypeId::V128_F64),
-                (TypeId::F64, 4) => Ok(TypeId::V256_F64),
-                (TypeId::I8, 8) => Ok(TypeId::V64_I8),
-                (TypeId::I8, 16) => Ok(TypeId::V128_I8),
-                (TypeId::I16, 4) => Ok(TypeId::V64_I16),
-                (TypeId::I16, 8) => Ok(TypeId::V128_I16),
-                (TypeId::I32, 2) => Ok(TypeId::V64_I32),
-                (TypeId::I32, 4) => Ok(TypeId::V128_I32),
-                (TypeId::I32, 8) => Ok(TypeId::V256_I32),
-                (TypeId::I64, 1) => Ok(TypeId::V64_I64),
-                (TypeId::I64, 2) => Ok(TypeId::V128_I64),
-                (TypeId::I64, 4) => Ok(TypeId::V256_I64),
-                _ => Err(IrError::Unsupported(format!(
-                    "SIMD type <{n} x {elem}> (elem_ty={elem_ty:?}): unsupported shape \
-                     (supported: f32×2/4/8, f64×1/2/4, i8×8/16, i16×4/8, i32×2/4/8, i64×1/2/4)"
-                ))),
-            }
+                .map_err(|e| IrError::Unsupported(format!("type layout for {ty}: {e:?}")))?;
+            scalar_or_vector(types, layout.backend_repr)
+        }
+        _ if ty.is_simd() => {
+            let layout = tcx
+                .layout_of(ty::PseudoCanonicalInput {
+                    typing_env: ty::TypingEnv::fully_monomorphized(),
+                    value: ty,
+                })
+                .map_err(|e| IrError::Unsupported(format!("SIMD layout for {ty}: {e:?}")))?;
+            scalar_or_vector(types, layout.backend_repr)
         }
         ty::TyKind::Tuple(tys) if tys.is_empty() => Ok(TypeId::VOID),
         ty::TyKind::Never => Ok(TypeId::VOID),
-        // 零大小类型用 I8 占位（不占栈空间，仅用于类型系统）
-        _ => {
-            // v27 M5 审计（`u128` 事件的精确防线）：兜底**可以**接聚合/闭包/分配器形态
-            // （它们按指针形状表示，实测有 12+ 条用例依赖），但**标量**落到这里就是
-            // "静默变成指针"——`u128`/`i128` 当年正是这样被当成 64 位、整条算术链算错。
-            // 所以这里只钉标量：debug 构建（e2e 就是）一违反就炸，release 不受影响。
-            debug_assert!(
-                !matches!(
-                    ty.kind(),
-                    ty::TyKind::Int(_)
-                        | ty::TyKind::Uint(_)
-                        | ty::TyKind::Float(_)
-                        | ty::TyKind::Bool
-                        | ty::TyKind::Char
-                ),
-                "标量类型 `{ty}` 落到了 `map_type` 的兜底分支（会被静默当成指针）"
-            );
-            if ty.is_unit() {
-                Ok(TypeId::VOID)
-            } else {
-                Ok(TypeId::PTR)
-            }
-        }
-    }
-}
-
-/// debug-only 类型兼容自检（P2.5）。
-///
-/// 断言 `actual` 与 `expected` 在 ABI 宽度语义上兼容。x86-64 下 I32/I64、
-/// BOOL/I32、PTR/I64 可安全混用（寄存器宽度/零扩展），F32/F64 与整数
-/// 混用是真实 bug（浮点走 XMM、整数走 GPR，错位读到垃圾）。仅
-/// `debug_assertions` 构建启用；release 构建为空操作。
-#[cfg(debug_assertions)]
-pub(crate) fn assert_assignable(actual: TypeId, expected: TypeId, ctx: &str) {
-    let compatible = actual == expected
-        || matches!(
-            (actual, expected),
-            (TypeId::I32, TypeId::I64) | (TypeId::I64, TypeId::I32)
-        )
-        || matches!(
-            (actual, expected),
-            (TypeId::BOOL, TypeId::I32) | (TypeId::I32, TypeId::BOOL)
-        )
-        || matches!(
-            (actual, expected),
-            (TypeId::PTR, TypeId::I64) | (TypeId::I64, TypeId::PTR)
-        );
-    if !compatible {
-        panic!("[forge] type mismatch in {ctx}: {actual:?} vs {expected:?}");
+        // 指针值的 metadata 由 pointer 模块保留；聚合值在 MIR 内用对象地址表示。
+        // 这不是 ABI 分类，不能据此推断整个对象只占一个指针或一个寄存器。
+        ty::TyKind::Ref(..)
+        | ty::TyKind::RawPtr(..)
+        | ty::TyKind::FnDef(..)
+        | ty::TyKind::Adt(..)
+        | ty::TyKind::Array(..)
+        | ty::TyKind::Slice(..)
+        | ty::TyKind::Str
+        | ty::TyKind::Tuple(..)
+        | ty::TyKind::Closure(..)
+        | ty::TyKind::CoroutineClosure(..)
+        | ty::TyKind::Coroutine(..)
+        | ty::TyKind::Dynamic(..)
+        | ty::TyKind::Foreign(..) => Ok(TypeId::PTR),
+        _ => Err(IrError::Unsupported(format!(
+            "type {ty} has no MIR value representation"
+        ))),
     }
 }
 
@@ -229,11 +198,111 @@ mod width_tests {
     use super::*;
 
     #[test]
-    fn int_ty_covers_8_16_32_64() {
-        assert_eq!(int_ty_for_width(8), TypeId::I8);
-        assert_eq!(int_ty_for_width(16), TypeId::I16);
-        assert_eq!(int_ty_for_width(32), TypeId::I32);
-        assert_eq!(int_ty_for_width(64), TypeId::I64);
+    fn rustc_layout_projection_preserves_scalar_and_pointer_alignment() {
+        for pointer_bits in [8, 16, 32, 64, 128] {
+            for int_align in [8, 16, 32, 64] {
+                for endian in ["e", "E"] {
+                    let text = format!(
+                        "{endian}-p:{pointer_bits}:8-p1:32:16-P1-i64:{int_align}-i128:128-f64:32-v256:256-a:0:64"
+                    );
+                    let target = rustc_abi::TargetDataLayout::parse_from_llvm_datalayout_string(
+                        &text,
+                        rustc_abi::AddressSpace::ZERO,
+                    )
+                    .unwrap_or_else(|_| panic!("invalid layout {text}"));
+                    let layout = from_rustc_layout(&target, Mangling::Elf);
+                    assert_eq!(layout.pointer_layout[&0], (pointer_bits / 8, 1));
+                    assert_eq!(layout.pointer_layout[&1], (4, 2));
+                    assert_eq!(layout.integer_align(64), int_align / 8);
+                    assert_eq!(layout.integer_align(128), 16);
+                    assert_eq!(layout.float_align(64), 4);
+                    assert_eq!(layout.vector_align(256), 32);
+                    assert!(layout.native_integer_widths.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_projection_preserves_rustc_primitives() {
+        use rustc_abi::{AddressSpace, Float, Integer};
+        let types = TypeContext::new();
+        for integer in [
+            Integer::I8,
+            Integer::I16,
+            Integer::I32,
+            Integer::I64,
+            Integer::I128,
+        ] {
+            for signed in [false, true] {
+                let mapped = primitive(&types, Primitive::Int(integer, signed)).unwrap();
+                assert!(types.is_int(mapped));
+                assert_eq!(
+                    types.scalar_bits(mapped),
+                    Some(integer.size().bits() as u32)
+                );
+            }
+        }
+        for float in [Float::F16, Float::F16B, Float::F32, Float::F64, Float::F128] {
+            let mapped = primitive(&types, Primitive::Float(float)).unwrap();
+            assert!(types.is_float(mapped));
+            assert_eq!(types.scalar_bits(mapped), Some(float.size().bits() as u32));
+        }
+        let half = primitive(&types, Primitive::Float(Float::F16)).unwrap();
+        let brain = primitive(&types, Primitive::Float(Float::F16B)).unwrap();
+        assert_ne!(half, brain);
+        assert_eq!(
+            types.borrow().get(brain),
+            &TypeEntry::Float {
+                fmt: FloatFmt::BF16
+            }
+        );
+        for float in [Float::X87F80, Float::PpcF128] {
+            assert!(primitive(&types, Primitive::Float(float)).is_err());
+        }
+        let mapped = primitive(&types, Primitive::Pointer(AddressSpace(7))).unwrap();
+        assert_eq!(
+            types.borrow().get(mapped),
+            &TypeEntry::Pointer { addr_space: 7 }
+        );
+    }
+
+    /// 不同上下文先驻留不同类型，确保逻辑形状正确并不依赖编号一致。
+    #[test]
+    fn vectors_use_the_owning_context_and_logical_lane_count() {
+        use rustc_abi::{BackendLaneCount, Integer, Scalar};
+        let a = TypeContext::new();
+        let b = TypeContext::new();
+        b.int_ty(37);
+        b.vector_ty(TypeId::I16, 19);
+        for lanes in [3, 7, 32] {
+            let repr = BackendRepr::SimdVector {
+                element: Scalar::Union {
+                    value: Primitive::Int(Integer::I8, false),
+                },
+                count: BackendLaneCount::new::<()>(lanes).unwrap(),
+            };
+            let va = scalar_or_vector(&a, repr).unwrap();
+            let vb = scalar_or_vector(&b, repr).unwrap();
+            assert_ne!(va, vb);
+            for (types, vector) in [(&a, va), (&b, vb)] {
+                assert_eq!(types.borrow().vector_len(vector), Some(lanes as u32));
+                assert_eq!(types.borrow().element_type(vector), Some(TypeId::I8));
+                let mut builder = FunctionBuilder::new(
+                    "vector_identity",
+                    types.clone(),
+                    FunctionSignature::new(&[(vector, "value")], &[vector]),
+                );
+                let (entry, values) = builder.create_entry_block();
+                builder.switch_to_block(entry);
+                builder.ret(&values);
+                let function = builder.finish().unwrap();
+                Verifier::with_ctx(function.types.clone())
+                    .verify(&function)
+                    .unwrap();
+            }
+        }
+        assert!(scalar_or_vector(&a, BackendRepr::Memory { sized: true }).is_err());
     }
 
     #[test]
@@ -242,14 +311,8 @@ mod width_tests {
             let dl = data_layout_for(bits, Endianness::Little, Mangling::Elf);
             assert_eq!(dl.pointer_layout.get(&0), Some(&(bytes, bytes)));
             assert!(
-                dl.native_integer_widths
-                    .iter()
-                    .all(|w| *w <= u32::from(bits.max(32))),
-                "{bits} 位布局含超宽整数"
-            );
-            assert!(
-                dl.native_integer_widths.contains(&(u32::from(bits))),
-                "{bits} 位布局应含本位宽"
+                dl.native_integer_widths.is_empty(),
+                "指针宽度不能推断计算能力"
             );
         }
     }

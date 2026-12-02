@@ -1,159 +1,79 @@
-//! 插件 ABI 的**可序列化编译产物**（v28 M3+）。
+//! 插件协议：版本由 PLUGIN_ABI_VERSION 统一定义，跨库只传 C 整数、字节指针和整数句柄。
 //!
-//! 机器码本身用原始字节传；重定位含 `ImmStr`，不能直接跨 dylib 返回 Rust 容器。
-//! 这里给插件/宿主共用一套紧凑的、与架构无关的编码：
+//! 每个请求创建一个不可变结果，长度查询和复制不重新编译。结果内存由插件
+//! 分配并释放，宿主只能复制字节。句柄在一次库装载内永不复用；释放后读取
+//! 或重复释放返回错误。宿主必须持有 Library，直到全部请求和结果已结束。
 //!
-//! ```text
-//! u32 count
-//! 每项：
-//!   u64 offset
-//!   u32 kind_tag (0=Absolute, 1=Relative)
-//!   u32 width_bytes
-//!   i32 adjustment
-//!   u64 addend
-//!   u32 reloc_len + bytes
-//!   u32 symbol_len + bytes
-//! ```
-//!
-//! 版本变化必须同时升 [`crate::PLUGIN_ABI_VERSION`]；加载器只接受精确相等。
+//! 请求与产物均带精确协议版本；IR 使用 forge-ir 二进制格式并单独校验版本。
+//! Rust 类型布局、分配器、TypeId 和 trait 对象不会跨 ABI。原生库仍是受信任
+//! 的进程内代码，协议校验不能隔离恶意指针、进程终止或 panic=abort。
 
-use crate::{CompiledFunction, RelocKind, Relocation};
-use forge_ir::ImmStr;
+mod cancellation;
+pub(crate) mod codec;
+mod diagnostics;
+mod export;
+mod object_link;
+mod object_target;
+mod relocation;
+mod request;
+mod runtime;
+mod server;
+mod signature;
+pub(crate) mod target;
+mod wire;
 
-fn put_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn put_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn put_str(out: &mut Vec<u8>, s: &str) {
-    put_u32(out, s.len() as u32);
-    out.extend_from_slice(s.as_bytes());
-}
+pub use cancellation::{PluginCancellation, RequestCancellation};
+pub use relocation::encode_relocation_request;
+pub use request::{CompileRequest, decode_request, encode_function_request, encode_request};
+pub use runtime::{decode_runtime_address, encode_runtime_request};
+pub use server::{PluginOutput, PluginServer, compile, initialize};
+pub use signature::{decode_signature, encode_signature};
+pub use wire::{PluginMetadata, decode_code, decode_metadata, encode_code, encode_metadata};
+mod artifact;
+pub use artifact::{decode_compiled, encode_compiled};
 
-/// 编码一个函数的全部重定位（不含 line/CFI；它们不是链接正确性前提）。
-pub fn encode_relocations(cf: &CompiledFunction) -> Vec<u8> {
-    let mut out = Vec::new();
-    put_u32(&mut out, cf.relocations.len() as u32);
-    for r in &cf.relocations {
-        put_u64(&mut out, r.offset as u64);
-        match r.kind {
-            RelocKind::Absolute(w) => {
-                put_u32(&mut out, 0);
-                put_u32(&mut out, w);
-                put_u32(&mut out, 0);
-            }
-            RelocKind::Relative(w, adj) => {
-                put_u32(&mut out, 1);
-                put_u32(&mut out, w);
-                put_u32(&mut out, (adj as i32) as u32);
-            }
-        }
-        put_u64(&mut out, r.addend as u64);
-        put_str(&mut out, r.reloc.as_str());
-        put_str(&mut out, r.symbol.as_str());
-    }
-    out
-}
+/// 操作号；未知值返回 STATUS_ERROR 的结果对象。
+pub const OP_METADATA: u32 = 1;
+pub const OP_INITIALIZE: u32 = 2;
+pub const OP_COMPILE: u32 = 3;
+/// 以仍存活的编译结果句柄调用该次实例的字段编码器。
+pub const OP_ENCODE_RELOCATION: u32 = 4;
+pub const OP_RESOLVE_RUNTIME: u32 = 5;
 
-struct Reader<'a> {
-    b: &'a [u8],
-    p: usize,
-}
+/// 结果状态，保存在结果对象内，不与传输层返回码混用。
+pub const STATUS_OK: u32 = 0;
+pub const STATUS_ERROR: u32 = 1;
+pub const STATUS_PANIC: u32 = 2;
 
-impl<'a> Reader<'a> {
-    fn u32(&mut self) -> Result<u32, String> {
-        let s = self
-            .b
-            .get(self.p..self.p + 4)
-            .ok_or_else(|| "重定位流截断（u32）".to_string())?;
-        self.p += 4;
-        Ok(u32::from_le_bytes(s.try_into().unwrap()))
-    }
-    fn u64(&mut self) -> Result<u64, String> {
-        let s = self
-            .b
-            .get(self.p..self.p + 8)
-            .ok_or_else(|| "重定位流截断（u64）".to_string())?;
-        self.p += 8;
-        Ok(u64::from_le_bytes(s.try_into().unwrap()))
-    }
-    fn string(&mut self) -> Result<String, String> {
-        let n = self.u32()? as usize;
-        let s = self
-            .b
-            .get(self.p..self.p + n)
-            .ok_or_else(|| "重定位流截断（string）".to_string())?;
-        self.p += n;
-        String::from_utf8(s.to_vec()).map_err(|e| format!("重定位字符串非 UTF-8：{e}"))
-    }
-}
+/// 传输层返回码。BUFFER_TOO_SMALL 会填写长度和结果状态，不写 payload。
+pub const TRANSPORT_OK: u32 = 0;
+pub const BUFFER_TOO_SMALL: u32 = 1;
+pub const INVALID_HANDLE: u32 = 2;
+pub const INVALID_BUFFER: u32 = 3;
+pub const TRANSPORT_PANIC: u32 = 4;
 
-/// 解码插件回传的重定位流。
-pub fn decode_relocations(bytes: &[u8]) -> Result<Vec<Relocation>, String> {
-    let mut r = Reader { b: bytes, p: 0 };
-    let n = r.u32()? as usize;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let offset = r.u64()? as usize;
-        let tag = r.u32()?;
-        let width = r.u32()?;
-        let adj = r.u32()? as i32 as i8;
-        let addend = r.u64()? as i64;
-        let reloc = r.string()?;
-        let symbol = r.string()?;
-        let kind = match tag {
-            0 => RelocKind::Absolute(width),
-            1 => RelocKind::Relative(width, adj),
-            _ => return Err(format!("未知 RelocKind tag {tag}")),
-        };
-        out.push(Relocation {
-            offset,
-            kind,
-            reloc: ImmStr::from(reloc),
-            symbol: ImmStr::from(symbol),
-            addend,
-        });
-    }
-    if r.p != bytes.len() {
-        return Err(format!("重定位流尾部多出 {} 字节", bytes.len() - r.p));
-    }
-    Ok(out)
+/// 资源上限独立于宿主地址宽度；超限返回错误，不依赖截断转换。
+pub const MAX_REQUEST_BYTES: usize = 64 << 20;
+pub const MAX_RESULT_BYTES: usize = 128 << 20;
+pub const MAX_LIVE_RESULTS: usize = 1024;
+
+/// request 返回非零句柄；0 表示没有创建结果（非法缓冲区或结果额度耗尽）。
+/// 非空输入必须指向 len 字节可读内存；调用返回后插件不再借用输入。
+/// cancellation 必须指向有效的 C 描述；插件独立 retain，不能借用宿主调用栈。
+pub type RequestFn = unsafe extern "C" fn(u32, *const u8, usize, *const PluginCancellation) -> u64;
+/// 查询/复制同一结果。len/status 必须有效、独占且彼此不重叠；输出缓冲区
+/// 必须可写且不与这两个字段重叠。out=null 且 cap=0 是合法长度查询。
+pub type ReadFn = unsafe extern "C" fn(u64, *mut u8, usize, *mut usize, *mut u32) -> u32;
+/// 释放句柄。调用期间库必须存活；整数句柄不允许在不同库实例之间交换。
+pub type ReleaseFn = unsafe extern "C" fn(u64) -> u32;
+
+/// 宿主复制的 C 函数表；拥有者必须同时持有加载它的动态库。
+#[derive(Clone, Copy)]
+pub struct PluginApi {
+    pub request: RequestFn,
+    pub read: ReadFn,
+    pub release: ReleaseFn,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrip_relocations() {
-        let cf = CompiledFunction {
-            code: vec![0; 8],
-            relocations: vec![
-                Relocation {
-                    offset: 4,
-                    kind: RelocKind::Relative(4, -4),
-                    reloc: ImmStr::from("call32"),
-                    symbol: ImmStr::from("foo"),
-                    addend: -4,
-                },
-                Relocation {
-                    offset: 0,
-                    kind: RelocKind::Absolute(8),
-                    reloc: ImmStr::from(""),
-                    symbol: ImmStr::from("bar"),
-                    addend: 0,
-                },
-            ],
-            code_size: 8,
-            line_entries: Vec::new(),
-            cfi: None,
-        };
-        let bytes = encode_relocations(&cf);
-        let back = decode_relocations(&bytes).expect("decode");
-        assert_eq!(back.len(), 2);
-        assert_eq!(back[0].kind, cf.relocations[0].kind);
-        assert_eq!(back[0].symbol.as_str(), "foo");
-        assert_eq!(back[1].kind, cf.relocations[1].kind);
-    }
-}
+mod tests;

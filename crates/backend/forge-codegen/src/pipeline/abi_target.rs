@@ -9,15 +9,15 @@
 //!                        AbiRegistry::plan() → AbiPlan
 //! ```
 //!
-//! 索引空间沿用 `forge-isa-runtime` 的口径：`0..n_gp` = GPR 区，`n_gp..n_gp+n_fp` = FP 区
-//! （与 `forge-isa abi check` 的静态视图同序，因此绑定文件里的名字/整数选择子两边都认）。
+//! ABI 下标取后端声明的具名视图目录；编码号和类直接读取条目，不能从下标推算。
+//! CLI 与 DSL 生成器共用该目录投影；掩码、宽视图及稀疏编号无需在核心追加分支。
 //!
-//! **本片只算不算用**：`plan_for_function` 产出 `AbiPlan` 供校验与诊断；按 plan 发射
-//! 调用点/入口/序尾声是 A3b（验收：x86 生成物逐字节不变）。
+//! 入口、调用点及合法化使用同一请求的机器与 ABI 数据，均由本适配层调用引擎。
+//! 调用点的闭包拥有 Arc，不读取全局目录或保留进程生命周期的机器。
 
-use forge_abi::{AbiError, AbiPlan, AbiRegistry, AbiTarget, Capability, Signature};
+use forge_abi::{AbiError, AbiPlan, AbiRegistry, AbiTarget, Signature};
+use forge_ir::RegClass;
 use forge_ir::ir::function::Function;
-use forge_ir::{PhysReg, RegClass};
 use forge_isa_runtime::machine::call_layout::{VaInfo, VaInit, VaInitVal};
 use forge_isa_runtime::machine::call_plan::{CallPlanError, CallRequest};
 use forge_isa_runtime::machine::target::TargetMachine;
@@ -25,130 +25,94 @@ use forge_isa_runtime::machine::target::TargetMachine;
 /// `TargetMachine` 上的 `AbiTarget` 视图。
 pub struct MachineAbiTarget<'a, M: TargetMachine> {
     machine: &'a M,
-    n_gp: u32,
-    n_fp: u32,
-    gpr_class: RegClass,
-    fpr_class: RegClass,
-    alloc_gp: Vec<u32>,
-    alloc_fp: Vec<u32>,
-    scratch: Vec<u32>,
+    views: Vec<forge_isa_runtime::machine::reg_info::RegisterView>,
+    topology: forge_ir::RegTopology,
+    pointer: forge_abi::TyView,
 }
 
 impl<'a, M: TargetMachine> MachineAbiTarget<'a, M> {
-    pub fn new(machine: &'a M) -> Self {
-        let ri = machine.reg_info();
-        let n_gp = ri.num_gp_regs();
-        let n_fp = ri.num_fp_regs();
+    pub fn new(machine: &'a M, pointer: forge_abi::TyView) -> Self {
         Self {
             machine,
-            n_gp,
-            n_fp,
-            gpr_class: ri.addr_class(),
-            fpr_class: ri.default_fpr_class(),
-            alloc_gp: ri.allocatable_gp_order(),
-            alloc_fp: ri.allocatable_fp_order(),
-            scratch: ri.scratch_regs(),
+            views: machine.reg_info().register_views(),
+            topology: machine.reg_info().register_topology(),
+            pointer,
         }
     }
 
-    fn reg_at(&self, index: u32) -> Option<M::Reg> {
-        if index < self.n_gp {
-            Some(M::Reg::from_index(index, self.gpr_class))
-        } else if index < self.n_gp + self.n_fp {
-            Some(M::Reg::from_index(index - self.n_gp, self.fpr_class))
-        } else {
-            None
-        }
-    }
-
-    /// 物理寄存器名（诊断/快照用）：DSL 生成的 `Reg` 枚举变体名就是 ISA 谱里的名字。
-    fn name_of(&self, index: u32) -> Option<String> {
-        self.reg_at(index).map(|r| format!("{r:?}"))
-    }
-
-    fn is_fp(&self, index: u32) -> bool {
-        index >= self.n_gp
+    fn physical_index(&self, physical: forge_ir::PReg) -> Option<u32> {
+        self.views
+            .iter()
+            .position(|v| v.physical == physical)
+            .map(|i| i as u32)
     }
 }
 
 impl<M: TargetMachine> AbiTarget for MachineAbiTarget<'_, M> {
+    fn register_topology(&self) -> forge_ir::RegTopology {
+        self.topology.clone()
+    }
+    fn pointer_layout(&self) -> forge_abi::TyView {
+        self.pointer.clone()
+    }
     fn isa_name(&self) -> &str {
         self.machine.isa_info().name()
     }
-
     fn reg_count(&self) -> u32 {
-        self.n_gp + self.n_fp
+        self.views.len() as u32
     }
-
     fn reg_name(&self, index: u32) -> Option<String> {
-        self.name_of(index)
+        self.views.get(index as usize).map(|v| v.name.into())
     }
-
-    /// 寄存器类：整数区用地址类、浮点区用主 FPR 类（`n_gp` 是两者的分界）。
     fn reg_class(&self, index: u32) -> RegClass {
-        if self.is_fp(index) {
-            self.fpr_class
-        } else {
-            self.gpr_class
-        }
+        self.views[index as usize].physical.class
     }
-
-    /// 类内号：整数类 = ABI 空间号；浮点类 = 减去整数区宽度。
     fn reg_slot(&self, index: u32) -> u32 {
-        if self.is_fp(index) {
-            index.saturating_sub(self.n_gp)
-        } else {
-            index
-        }
+        self.views[index as usize].physical.num
     }
-
-    /// 名字 → 索引（反向扫一遍；绑定里的 `"RCX"`/`"X10"` 就这样解析）。
     fn reg_index(&self, name: &str) -> Option<u32> {
-        (0..self.reg_count()).find(|i| self.name_of(*i).as_deref() == Some(name))
+        self.views
+            .iter()
+            .position(|v| v.name == name || v.aliases.contains(&name))
+            .map(|i| i as u32)
     }
-
-    fn reg_width(&self, index: u32) -> u8 {
-        self.reg_at(index)
-            .map(|r| (r.width() / 8).max(1) as u8)
-            .unwrap_or_else(|| {
-                self.machine
-                    .reg_info()
-                    .reg_class_width(if self.is_fp(index) {
-                        self.fpr_class
-                    } else {
-                        self.gpr_class
-                    })
-                    .max(1)
-            })
-    }
-
-    /// 固定用途 = **不在可分配表**里（sp/fp/zero/platform/链接寄存器都由生成器排除）。
     fn pinned(&self, index: u32) -> bool {
-        if self.is_fp(index) {
-            !self.alloc_fp.contains(&(index - self.n_gp))
-        } else {
-            !self.alloc_gp.contains(&index)
-        }
+        self.views.get(index as usize).is_none_or(|v| v.pinned)
     }
-
     fn allocatable(&self) -> Vec<u32> {
-        let mut out: Vec<u32> = self.alloc_gp.clone();
-        out.extend(self.alloc_fp.iter().map(|i| i + self.n_gp));
-        out
+        self.views
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.allocatable)
+            .map(|(i, _)| i as u32)
+            .collect()
     }
-
     fn spill_scratch(&self) -> Vec<u32> {
-        self.scratch.clone()
+        self.machine
+            .reg_info()
+            .scratch_regs()
+            .into_iter()
+            .filter_map(|r| self.physical_index(r))
+            .collect()
     }
-
-    /// 链接寄存器：`TargetRegInfo`/`TargetABI` 目前都没暴露 ra/lr（A5 随 `[machine]` 补）。
+    fn allocatable_views(&self) -> Vec<forge_ir::PReg> {
+        // 值类可以没有独立编码名（例如窄值借用宽寄存器）；破坏集仍取完整分配类表。
+        self.machine
+            .reg_info()
+            .register_classes()
+            .into_iter()
+            .flat_map(|info| {
+                info.allocatable
+                    .into_iter()
+                    .map(move |slot| forge_ir::PReg::new(slot, info.reg_class))
+            })
+            .collect()
+    }
     fn link_reg(&self) -> Option<u32> {
-        None
-    }
-
-    /// 能力来自 **ISA 自己的申报**（`TargetMachine::role_bits`，由 DSL 从 `roles` 生成）。
-    fn cap(&self, cap: Capability) -> Option<u16> {
-        self.machine.role_bits(cap.name())
+        self.machine
+            .reg_info()
+            .link_register()
+            .and_then(|r| self.physical_index(r))
     }
 }
 
@@ -159,7 +123,8 @@ pub fn plan_for_function<M: TargetMachine>(
     conv: &str,
     func: &Function,
 ) -> Result<AbiPlan, AbiError> {
-    let target = MachineAbiTarget::new(machine);
+    let pointer = forge_abi::TyView::from_ir_type(&func.types.borrow(), forge_ir::TypeId::PTR);
+    let target = MachineAbiTarget::new(machine, pointer);
     let sig =
         crate::pipeline::sig_view::signature_view(func).map_err(|e| AbiError::Unsupported {
             conv: conv.to_string(),
@@ -174,8 +139,9 @@ pub fn plan_for_signature<M: TargetMachine>(
     registry: &AbiRegistry,
     conv: &str,
     sig: &Signature,
+    pointer: forge_abi::TyView,
 ) -> Result<AbiPlan, AbiError> {
-    let target = MachineAbiTarget::new(machine);
+    let target = MachineAbiTarget::new(machine, pointer);
     registry.plan(&target, conv, sig)
 }
 
@@ -199,87 +165,34 @@ pub fn plan_for_shapes<M: TargetMachine>(
         .enumerate()
         .map(|(i, s)| (format!("a{i}"), s.clone()))
         .collect();
-    let mut sig = Signature::with_rets(params, req.rets.clone());
+    let mut sig = Signature::with_rets(params, req.rets.clone()).with_attrs(req.attrs.clone());
     // 被调方是变参 ⇒ 告诉引擎"前 `fixed` 个是命名的"，其余走 `variadic_stack_only` 的规则。
     if let Some((true, fixed)) = req.variadic {
         sig = sig.variadic(fixed as usize);
     }
-    let mut plan = plan_for_signature(machine, registry, &req.conv, &sig)?;
-    // Win64 未命名浮点变参：caller 的共享 position 从 XMM1 开始（fmt 占 position 0），
-    // 而 callee 的 `va_list.fp_offset` 从 XMM0 起（host C 变参实测）。把未命名浮点
-    // 实参的 XMM 序号回退“固定参数里非浮点个数”，让 caller/callee 对齐。
-    if cfg!(windows)
-        && let Some((true, fixed)) = req.variadic
-    {
-        let fixed = (fixed as usize).min(plan.args.len());
-        let used_fp = plan.args[..fixed]
-            .iter()
-            .filter(|a| {
-                matches!(&a.place, forge_abi::Placement::Reg { reg, .. }
-                    if matches!(reg.class, forge_ir::RegClass::FPR(_)))
-            })
-            .count() as u32;
-        // 第一个未命名浮点当前落在共享 position 的 XMM 槽；callee 的 fp 起点是
-        // 保存区里的 `used_fp`。把整段回退到该起点。
-        let first_fp = plan.args.iter().skip(fixed).find_map(|a| match &a.place {
-            forge_abi::Placement::Reg { reg, .. }
-                if matches!(reg.class, forge_ir::RegClass::FPR(_)) =>
-            {
-                Some(reg.slot)
-            }
-            _ => None,
-        });
-        if let Some(first) = first_fp {
-            let shift = first.saturating_sub(used_fp);
-            for a in plan.args.iter_mut().skip(fixed) {
-                if let forge_abi::Placement::Reg { reg, .. } = &mut a.place
-                    && matches!(reg.class, forge_ir::RegClass::FPR(_))
-                    && reg.index >= shift
-                {
-                    reg.index -= shift;
-                    reg.slot = reg.slot.saturating_sub(shift);
-                }
-            }
-        }
-    }
-    Ok(plan)
+    // 宿主操作系统不参与目标 ABI；位置计数和命名参数边界均由引擎决定。
+    plan_for_signature(machine, registry, &req.conv, &sig, req.pointer.clone())
 }
 
-/// **给一台具体机器装调用点布局钩子**（`Box::leak` 到进程生命周期；每个 ISA 一次）。
-///
-/// 生成物在 lowering 时按 `(ISA, CallRequest)` 查它拿**被调方**的落点；未注册 ⇒
-/// `plan_call` 返回 [`CallPlanError::NoPlanner`]，调用点 **fail-closed**（不按谱面顺序猜）。
-/// 失败时把引擎的原文**原样带出去**（[`CallPlanError::Failed`]）——用户据此能定位到
-/// "池不够 / 缺绑定 / 能力缺口"，而不是只看到一句"不可得"。
-pub fn register_isa_call_planner<M: TargetMachine + 'static>(isa: &str, machine: M) {
-    let tm: &'static M = Box::leak(Box::new(machine));
-    forge_isa_runtime::machine::call_plan::register_call_planner(
-        isa,
-        std::sync::Arc::new(move |req: &CallRequest| -> Result<AbiPlan, CallPlanError> {
-            let reg = crate::pipeline::conv_registry::registry()
-                .read()
-                .map_err(|_| CallPlanError::Failed {
-                    conv: req.conv.clone(),
-                    why: "约定注册表被投毒（持锁线程 panic）".into(),
-                })?;
-            match plan_for_shapes(tm, &reg, req) {
-                Ok(plan) => Ok(plan),
-                Err(e) => Err(CallPlanError::Failed {
-                    conv: req.conv.clone(),
-                    why: e.to_string(),
-                }),
-            }
-        }),
-    );
+/// 请求拥有的调用点规划器。机器及规则随 Arc 保活，释放最后一个请求后即可释放，
+/// 不泄漏机器，也不在调用点重新获取可能已被修改的全局规则。
+pub fn call_planner<M: TargetMachine>(
+    machine: std::sync::Arc<M>,
+    registry: std::sync::Arc<AbiRegistry>,
+) -> std::sync::Arc<dyn forge_isa_runtime::machine::call_plan::CallPlanner> {
+    std::sync::Arc::new(move |req: &CallRequest| {
+        plan_for_shapes(machine.as_ref(), &registry, req).map_err(|e| CallPlanError::Failed {
+            conv: req.conv.clone(),
+            why: e.to_string(),
+        })
+    })
 }
 
 /// `AbiPlan` → **宿主侧的变参外壳**（v23 M2）。
 ///
 /// 发射端现在**直接读 `AbiPlan`**（plan 就是运行时与生成物共用的那份数据），这里只补
-/// 生成物算不出来的东西：`va_list` 对象的**字段初值**（"已用掉几个参数寄存器 / 溢出区
-/// 从哪开始"只有编译入口知道）。此前这里是整个 `AbiPlan → CallLayout` 的翻译（~260 行），
-/// 现在只剩这一件事。
-pub fn va_info<M: TargetMachine>(plan: &AbiPlan, machine: &M) -> Option<VaInfo> {
+/// `va_list` 字段初值由引擎记录的命名参数边界转换得到，不重新推导参数分配。
+pub fn va_info(plan: &AbiPlan) -> Option<VaInfo> {
     let area = plan.va_area.as_ref()?;
     Some(VaInfo {
         shape: area.shape.clone(),
@@ -289,8 +202,8 @@ pub fn va_info<M: TargetMachine>(plan: &AbiPlan, machine: &M) -> Option<VaInfo> 
         save_contiguous: area.save_contiguous,
         fields: area.fields.clone(),
         save: area.save.clone(),
-        init: va_init(plan, machine, area),
-        arg_rules: area.arg_rules,
+        init: va_init(plan, area),
+        arg_rules: area.arg_rules.clone(),
     })
 }
 
@@ -300,49 +213,16 @@ pub fn va_info<M: TargetMachine>(plan: &AbiPlan, machine: &M) -> Option<VaInfo> 
 ///
 /// **不给任何约定开分支**：每个字段的值由它在规则里的**角色**决定——
 ///
-/// - **游标**（`int.cursor`/`float.cursor`）：规则有基址（计数式）⇒ 初值 = 零点 ± 步长 ×
-///   已用槽数（"从区域顶端往下数"的形态用负值）；没有基址（地址式）⇒ 初值 = 未命名实参区地址；
+/// - **游标**（`int.cursor`/`float.cursor`）：计数式为区域起点加已用字节；
+///   顶端相对式为剩余字节的负值；地址式为首个可用保存槽或命名栈参数末尾；
 /// - **基址**（`base`）：保存区基址 + （往下数式 ⇒ 本类区域字节数；否则 0）；
 /// - **溢出区**（`overflow`）：未命名实参区地址；
 /// - 其余字段（该约定没用到）：写 0。
 ///
-/// 未命名实参区起点（被调方视角、相对帧基址）：**有命名栈实参 ⇒ 最后一个栈槽之后**
-/// （该 `offset` 已含 shadow，见 `forge_abi::engine::stack_place`）；**没有 ⇒
-/// `first_arg_offset + shadow_bytes`——两个都要加**（少加 shadow 会读到 shadow 区里的垃圾）。
-pub fn va_init<M: TargetMachine>(
-    plan: &AbiPlan,
-    machine: &M,
-    area: &forge_abi::plan::VaArea,
-) -> Option<VaInit> {
-    let t = MachineAbiTarget::new(machine);
-    let unnamed_off = plan
-        .args
-        .iter()
-        .filter_map(|a| match &a.place {
-            forge_abi::Placement::Stack { offset, size, .. } => {
-                Some(i64::from(*offset) + i64::from(*size))
-            }
-            _ => None,
-        })
-        .max()
-        .unwrap_or_else(|| {
-            i64::from(plan.stack.first_arg_offset) + i64::from(plan.stack.shadow_bytes)
-        });
-    // 命名实参里**走寄存器**的个数（按类分）——计数式游标的初值要用。
-    let (mut used_int, mut used_fp) = (0u64, 0u64);
-    for a in &plan.args {
-        if let forge_abi::Placement::Reg { reg: r, .. } = &a.place {
-            let is_fp = t
-                .reg_index(&r.name)
-                .map(|i| t.is_fp(i))
-                .unwrap_or(r.index >= t.n_gp);
-            if is_fp {
-                used_fp += 1;
-            } else {
-                used_int += 1;
-            }
-        }
-    }
+/// 未命名栈实参起点 = `first_arg_offset + area.start.stack_bytes`（相对被调方帧基址）。
+/// 参数区包含 shadow、按值对象、间接指针及对齐填充；副本临时区不属于参数区。
+pub fn va_init(plan: &AbiPlan, area: &forge_abi::plan::VaArea) -> Option<VaInit> {
+    let unnamed_off = i64::from(plan.stack.first_arg_offset) + i64::from(area.start.stack_bytes);
     // 保存区里**整数类的字节数**（= 浮点区起点）：槽表由引擎按"整数池在前"排，
     // 所以前导同类槽的长度就是它（不写死槽数/槽宽）。
     let int_region_end: u32 = area
@@ -351,24 +231,33 @@ pub fn va_init<M: TargetMachine>(
         .map(|s| {
             s.slots
                 .iter()
-                .take_while(|sl| {
-                    !t.reg_index(&sl.reg.name)
-                        .map(|i| t.is_fp(i))
-                        .unwrap_or(false)
-                })
+                .take_while(|sl| !sl.reg.class.is_fp())
                 .map(|sl| sl.size)
                 .sum()
         })
         .unwrap_or(0);
     let save_end = area.save.as_ref().map(|s| s.size).unwrap_or(0);
     let r = &area.arg_rules;
-    // 计数式游标的初值：`零点 ± 步长 × 已用槽数`（往下数式 = 负值，补码写进字段宽度）。
-    let cursor_init = |rule: &forge_abi::plan::VaArgRule, used: u64| -> i64 {
-        let span = i64::from(rule.step) * used as i64;
+    // 保存槽宽来自目标约定，与宿主 usize、目标指针宽及物理寄存器宽分别独立。
+    // 已耗尽的池钳制到区域末尾；共享位置可能大于某个池的容量。
+    let cursor_init = |rule: &forge_abi::plan::VaArgRule, used: u32, bytes: u32| -> i64 {
+        let span = (u64::from(rule.step) * u64::from(used)).min(u64::from(bytes));
         if rule.cursor_counts_down {
-            -span
+            span as i64 - i64::from(bytes)
         } else {
-            i64::from(rule.cursor_origin) + span
+            i64::from(rule.cursor_origin) + span as i64
+        }
+    };
+    let linear_init = || {
+        let used = u64::from(area.start.int_slots) * u64::from(r.int.step);
+        let home = area.save.as_ref().and_then(|s| s.frame_offset);
+        if let Some(home) = home.filter(|_| used < u64::from(int_region_end)) {
+            VaInitVal::FrameOff(i64::from(home) + used as i64)
+        } else if area.save_contiguous && used < u64::from(int_region_end) {
+            VaInitVal::SaveOff(used as u32)
+        } else {
+            // 保存区耗尽后必须越过命名栈参数；SaveOff(save.size) 只到入口 SP。
+            VaInitVal::FrameOff(unnamed_off)
         }
     };
     let mut fields = Vec::with_capacity(area.fields.len());
@@ -377,25 +266,19 @@ pub fn va_init<M: TargetMachine>(
         let is_fp_cursor = i == r.float.cursor;
         let val = if is_int_cursor {
             if r.int.base.is_some() {
-                VaInitVal::Imm(cursor_init(&r.int, used_int) as u64)
-            } else if area.save_contiguous {
-                // **地址式游标 + 要求连续**（v20 V7，RISC-V）：`va_list` 指向"第一个还没被
-                // 命名形参用掉的整数参数寄存器"在保存区里的位置——保存区是"全 8 个寄存器"
-                // 的连续一份（`[入口 sp - save_size, 入口 sp)`），于是游标从保存区起点偏移
-                // `已用整数寄存器数 × 槽宽`，走到末尾正好接上调用方写在栈上的实参。
-                VaInitVal::SaveOff(used_int.saturating_mul(u64::from(r.int.step)) as u32)
+                VaInitVal::Imm(cursor_init(&r.int, area.start.int_slots, int_region_end) as u64)
             } else {
-                VaInitVal::FrameOff(unnamed_off)
+                linear_init()
             }
         } else if is_fp_cursor {
             if r.float.base.is_some() {
-                VaInitVal::Imm(cursor_init(&r.float, used_fp) as u64)
-            } else if area.save_contiguous {
-                // 连续的形态里浮点游标与整数游标是**同一条**（变参按整数约定传）：偏移按
-                // 整数侧算（`step` 与整数侧相同，这里仍用 `used_int`）。
-                VaInitVal::SaveOff(used_int.saturating_mul(u64::from(r.int.step)) as u32)
+                VaInitVal::Imm(cursor_init(
+                    &r.float,
+                    area.start.float_slots,
+                    save_end - int_region_end,
+                ) as u64)
             } else {
-                VaInitVal::FrameOff(unnamed_off)
+                linear_init()
             }
         } else if Some(i) == r.int.base {
             VaInitVal::SaveOff(if r.int.cursor_counts_down {

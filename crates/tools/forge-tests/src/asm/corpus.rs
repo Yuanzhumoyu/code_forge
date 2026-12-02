@@ -279,27 +279,35 @@ pub fn extract(suite: &Suite, file: &str, src: &str) -> Extracted {
 /// 上游语料体积大、且"留哪些文件"是**算出来的**（`fetch.mjs` 取舍），把它签进仓库
 /// 只会带来 600 文件级别的 churn 与"裁回没跑成"这类错值。
 ///
-/// 判据 = `asm/parse` 下至少有一个 `.s`。**缺失时三档套件显式跳过**（打
-/// `ASM-CORPUS-MISSING`），既不在干净克隆上假红，也不假装跑过——棘轮与 PROVENANCE 的
-/// 比对必须建立在真语料之上。
-pub fn corpus_present() -> bool {
-    fn any_s(dir: &Path) -> bool {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return false;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if any_s(&p) {
-                    return true;
-                }
-            } else if p.extension().is_some_and(|x| x == "s") {
-                return true;
+/// 判据 = `asm/parse` 下至少有一个 `.s`。这只是预检，调用方还须逐套读取；
+/// 必需语料缺失时解析与编码测试失败。执行档使用独立的 exec 语料目录。
+pub fn corpus_present() -> Result<bool, String> {
+    fn any_s(dir: &Path) -> Result<bool, String> {
+        let rd = std::fs::read_dir(dir)
+            .map_err(|error| format!("读取语料目录 {} 失败：{error}", dir.display()))?;
+        let mut present = false;
+        for entry in rd {
+            let entry = entry.map_err(|error| format!("读取语料目录项失败：{error}"))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|error| format!("读取语料类型 {} 失败：{error}", path.display()))?;
+            if kind.is_dir() {
+                present |= any_s(&path)?;
+            } else if kind.is_file() {
+                present |= path.extension().is_some_and(|ext| ext == "s");
+            } else {
+                return Err(format!("语料 {} 不是普通文件或目录", path.display()));
             }
         }
-        false
+        Ok(present)
     }
-    any_s(&corpus_root().join("parse"))
+    let parse = corpus_root().join("parse");
+    match std::fs::metadata(&parse) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("读取语料目录 {} 失败：{error}", parse.display())),
+        Ok(_) => any_s(&parse),
+    }
 }
 
 /// 读一套语料的全部文件（递归；按路径排序保证 deterministic）。
@@ -310,6 +318,9 @@ pub fn read_suite(suite: &Suite) -> Result<Vec<(String, String)>, String> {
     }
     let mut files = Vec::new();
     collect(&dir, &dir, &mut files)?;
+    if files.is_empty() {
+        return Err(format!("语料目录为空：{}", dir.display()));
+    }
     files.sort();
     Ok(files)
 }

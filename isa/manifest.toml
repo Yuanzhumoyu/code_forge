@@ -1,13 +1,18 @@
 # 发行后端清单（v28 M2）
 #
 # 新增 ISA：把谱放进 isa/，在下面加一条 [[isa]]；不要改 arch/*.rs、
-# pipeline_hooks.rs、compile.rs。字段：
-#   name        = ISA 注册名（必须等于谱的 [meta].name）
+# 编译器适配器或 compile.rs。字段：
+#   name        = 后端注册名；实际 ISA 身份取谱的 [meta].name，两者可以不同
 #   module      = Rust 模块名（生成 arch::<module>::<module>）
 #   spec        = 谱路径（相对 workspace 根）
 #   parts       = 可选部件（encode/decode/asm/tm；省略 = 全开）
 #   targets     = rustc 目标三元组**前缀**（`x86_64-pc-windows-msvc` 命中 `x86_64`）
 #   alloc_shim  = 是否允许 rustc 后端注入 alloc/mem shim（Windows x64 运行时）
+#   host_abi    = 本后端的宿主 C ABI 参照：Rust cfg 平台条件 + 约定名；随 TargetMachine 提供
+#                 可选 rules/bindings 为独立参照的数据文件列表，路径相对 workspace 根
+#                 可选 features 为 CPU 探测 Rust 文件（detect() 工厂）；未提供只承认基线
+#                 可选 environment 为环境策略 Rust 文件（environment() 工厂）；缺省仅接受精确构建目标或无环境 IR
+#   runtime     = 可选 Rust 实现文件（相对 workspace 根），提供 symbols() 工厂；自行按平台选择实现
 
 [[isa]]
 name = "x86_64"
@@ -15,15 +20,34 @@ module = "x86"
 spec = "isa/x86.toml"
 targets = ["x86_64", "amd64"]
 alloc_shim = true
+host_abi = [
+  { when = 'all(target_arch = "x86_64", target_pointer_width = "64", target_os = "windows", any(target_env = "msvc", target_env = "gnu"))', convention = "win64", features = "isa/x86-features.rs" },
+  { when = 'all(target_arch = "x86_64", target_pointer_width = "64", any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly", target_os = "android"))', convention = "sysv64", features = "isa/x86-features.rs" },
+]
 
 [[isa]]
 name = "arm64"
 module = "arm64"
 spec = "isa/arm64.toml"
 targets = ["aarch64", "arm64"]
+host_abi = [
+  { when = 'all(target_arch = "aarch64", target_pointer_width = "64", any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "android"))', convention = "aapcs64", features = "isa/arm64-features.rs" },
+]
 
 [[isa]]
 name = "riscv64"
 module = "riscv64"
 spec = "isa/riscv64.toml"
 targets = ["riscv64"]
+host_abi = [
+  { when = 'all(target_arch = "riscv64", target_pointer_width = "64", target_feature = "d", target_os = "linux", any(target_env = "gnu", target_env = "musl"))', convention = "lp64d" },
+]
+
+[[isa]]
+name = "riscv32"
+module = "riscv32"
+spec = "isa/riscv32.toml"
+targets = ["riscv32"]
+host_abi = [
+  { when = 'all(target_arch = "riscv32", target_pointer_width = "32", target_feature = "d", target_os = "linux", any(target_env = "gnu", target_env = "musl"))', convention = "ilp32d" },
+]

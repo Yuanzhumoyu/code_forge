@@ -15,6 +15,9 @@ pub struct SourceLocation {
     pub line: Option<u32>,
     /// 列号 (1-based)。
     pub column: Option<u32>,
+    /// Identity in the producing function's owned source-scope graph.
+    /// Coordinates are presentation; they never determine lexical ownership.
+    pub scope: Option<u32>,
 }
 
 impl SourceLocation {
@@ -24,6 +27,7 @@ impl SourceLocation {
             file: Some(ImmStr::from(file)),
             line: Some(line),
             column: Some(column),
+            scope: None,
         }
     }
 
@@ -33,6 +37,7 @@ impl SourceLocation {
             file: None,
             line: Some(line),
             column: None,
+            scope: None,
         }
     }
 }

@@ -84,6 +84,7 @@ fn mixed_capabilities_report_width_range() {
     use forge_codegen::machine::target::TargetMachine as _;
     let tm = common::demo_mixed16_32::TargetMachine::new();
     let caps = tm.isa_info().capabilities();
+    assert_eq!(tm.isa_info().code_alignment(), 2);
     assert!(caps.variable_length, "混合字长属于变长编码");
     assert_eq!(caps.fixed_inst_size, 0, "没有单一字长");
     assert_eq!(caps.min_inst_len, 2);

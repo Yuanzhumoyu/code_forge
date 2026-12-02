@@ -1,13 +1,5 @@
-//! 执行档：把**真语法汇编小程序**汇编成字节、装进 [`CompiledFunction`]，交给本 crate
-//! 现有的执行器**真跑**（x86 原生 / riscv64 与 aarch64 走 QEMU system+semihosting）。
-//!
-//! 小程序约定（各机 ABI 的**叶子函数**，不碰栈）：
-//!
-//! | ISA | 参数 | 返回值 | 结束 |
-//! | --- | --- | --- | --- |
-//! | x86 | `RCX`/`RDX`/`R8`/`R9`（Windows x64；仅在 windows-x86_64 宿主可跑） | `RAX` | `ret` |
-//! | riscv64 | `a0`…（LP64D） | `a0` | `ret` |
-//! | aarch64 | `x0`…（AAPCS64） | `x0` | `ret` |
+//! 执行档接收调用方交付的汇编适配器与执行通道。目录名只归属语料和报告，
+//! 不能决定目标布局、机器实现或执行方式；具体 ABI 约束由测试夹具负责。
 //!
 //! `asm/exec/<isa>/<名>.s` 是源码；同名 `.expect` 给期望：`args = 40 2` / `ret = 42`。
 //!
@@ -15,9 +7,9 @@
 
 use std::path::Path;
 
-use code_forge::backend::CompiledFunction;
-
-use crate::exec::executor::ExecArch;
+use super::targets::AssemblyTarget;
+use crate::exec::executor::Executor;
+use forge_test_model::{CaseResult, MatrixReport, Outcome};
 
 /// 一条汇编小程序。
 #[derive(Debug, Clone)]
@@ -32,16 +24,14 @@ pub struct AsmProgram {
     pub ret: u64,
 }
 
-/// 读一套执行档小程序（`asm/exec/<isa>/`）。目录不存在 ⇒ 空（该档 skip）。
-pub fn load_programs(isa: &str) -> Result<Vec<AsmProgram>, String> {
-    let dir = super::corpus_root().join("exec").join(isa);
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
+/// 读取调用方提供的语料目录；缺目录、目录项读取失败和空目录都不能算执行覆盖。
+pub fn load_programs(dir: &Path) -> Result<Vec<AsmProgram>, String> {
     let mut out = Vec::new();
-    let mut entries: Vec<_> = std::fs::read_dir(&dir)
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
         .map_err(|e| format!("读 {} 失败：{e}", dir.display()))?
-        .filter_map(|e| e.ok())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("枚举 {} 失败：{e}", dir.display()))?
+        .into_iter()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("s"))
         .collect();
@@ -63,6 +53,9 @@ pub fn load_programs(isa: &str) -> Result<Vec<AsmProgram>, String> {
             ret,
         });
     }
+    if out.is_empty() {
+        return Err(format!("{} 没有汇编小程序", dir.display()));
+    }
     Ok(out)
 }
 
@@ -75,6 +68,7 @@ fn parse_expect(path: &Path) -> Result<(Vec<u64>, u64), String> {
     let mut args = Vec::new();
     let mut ret = 0u64;
     let mut saw_ret = false;
+    let mut saw_args = false;
     for line in text.lines() {
         let l = line.trim();
         if l.is_empty() || l.starts_with('#') {
@@ -85,6 +79,10 @@ fn parse_expect(path: &Path) -> Result<(Vec<u64>, u64), String> {
         };
         match k.trim() {
             "args" => {
+                if saw_args {
+                    return Err(format!("{}: 重复 args", path.display()));
+                }
+                saw_args = true;
                 args = v
                     .split_whitespace()
                     .map(|n| {
@@ -94,6 +92,9 @@ fn parse_expect(path: &Path) -> Result<(Vec<u64>, u64), String> {
                     .collect::<Result<Vec<_>, _>>()?
             }
             "ret" => {
+                if saw_ret {
+                    return Err(format!("{}: 重复 ret", path.display()));
+                }
                 ret = v
                     .trim()
                     .parse::<u64>()
@@ -109,53 +110,84 @@ fn parse_expect(path: &Path) -> Result<(Vec<u64>, u64), String> {
     Ok((args, ret))
 }
 
-/// 汇编 → [`CompiledFunction`]（无重定位：小程序自包含）。
-pub fn compile_program(isa: &str, p: &AsmProgram) -> Result<CompiledFunction, String> {
-    let code = super::targets::assemble_to_bytes(isa, &p.src)?;
-    let n = code.len();
-    Ok(CompiledFunction {
-        code,
-        relocations: Vec::new(),
-        code_size: n,
-        line_entries: Vec::new(),
-        cfi: None,
-    })
+/// 执行能力与汇编能力独立；没有执行工具仍要检查汇编，不能退回本机。
+pub enum Channel<'a> {
+    Available(&'a dyn Executor),
+    Unavailable(&'a str),
 }
 
-/// ISA 名 → 执行架构（跑真执行要用）。
-pub fn run_arch_for(isa: &str) -> Result<ExecArch, String> {
-    match isa {
-        "x86" => Ok(ExecArch::X86_64),
-        "riscv64" => Ok(ExecArch::Riscv64),
-        "aarch64" => Ok(ExecArch::AArch64),
-        other => Err(format!("未知 ISA `{other}`")),
+pub fn run_program(target: &dyn AssemblyTarget, channel: &Channel<'_>, p: &AsmProgram) -> Outcome {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_impl(target, channel, p)
+    })) {
+        Ok(outcome) => outcome,
+        Err(payload) => Outcome::Failed {
+            reason: payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).into()))
+                .unwrap_or_else(|| "汇编或执行器 panic".into()),
+        },
     }
 }
 
-/// 真跑一条小程序，返回执行器的返回值。
-pub fn run_program(isa: &str, p: &AsmProgram) -> Result<u64, String> {
-    let arch = run_arch_for(isa)?;
-    let cf = compile_program(isa, p)?;
-    Ok(crate::exec::executor::run(arch, &cf, &p.args))
-}
-
-/// 该 ISA 现在能不能真跑（缺 QEMU / 非 Windows-x64 宿主时给出**原因**）。
-pub fn unavailable_reason(isa: &str) -> Option<String> {
-    match isa {
-        "x86" => {
-            if !(cfg!(windows) && cfg!(target_arch = "x86_64")) {
-                return Some(
-                    "x86 原生执行只支持 windows-x86_64 宿主（代码按 Windows x64 ABI 生成）".into(),
-                );
-            }
-            None
+fn run_impl(target: &dyn AssemblyTarget, channel: &Channel<'_>, p: &AsmProgram) -> Outcome {
+    let compiled = match target.assemble(&p.src) {
+        Ok(compiled) => compiled,
+        Err(reason) => return Outcome::Failed { reason },
+    };
+    let executor = match channel {
+        Channel::Available(executor) => executor,
+        Channel::Unavailable(reason) => {
+            return Outcome::Unavailable {
+                reason: format!("已汇编，未执行：{reason}"),
+            };
         }
-        "riscv64" => crate::exec::qemu::qemu_riscv64_path()
-            .is_none()
-            .then(|| "未找到 qemu-system-riscv64（`$env:QEMU_RISCV64` 或默认安装路径）".into()),
-        "aarch64" => crate::exec::qemu_aarch64::qemu_aarch64_path()
-            .is_none()
-            .then(|| "未找到 qemu-system-aarch64（`$env:QEMU_AARCH64` 或默认安装路径）".into()),
-        other => Some(format!("未知 ISA `{other}`")),
+    };
+    // args/ret 的 u64 是测试通道位模式；范围由实际执行器声明，不代表客体布局。
+    if !executor.integer_result_range().contains(&(p.ret as i64)) {
+        return Outcome::Unsupported {
+            reason: format!("{} 返回通道不能表示 {}", executor.name(), p.ret as i64),
+        };
     }
+    let got = match executor.exec_code(&compiled, &p.args) {
+        Ok(got) => got,
+        Err(reason) => return Outcome::Failed { reason },
+    };
+    if got != p.ret {
+        return Outcome::Failed {
+            reason: format!("期望 {}，得到 {got}", p.ret),
+        };
+    }
+    Outcome::Executed
+}
+
+/// 名称仅归属报告，实际行为完全来自传入的适配器和通道实例。
+pub fn run_suite(
+    matrix: &str,
+    target: &dyn AssemblyTarget,
+    channel: &Channel<'_>,
+    programs: &[AsmProgram],
+) -> Result<MatrixReport, String> {
+    // 在执行前校验身份，重复名称或空清单不能产生不可归属的执行副作用。
+    let pending = programs
+        .iter()
+        .map(|p| CaseResult {
+            name: p.name.clone(),
+            outcome: Outcome::Unavailable {
+                reason: "尚未执行".into(),
+            },
+        })
+        .collect();
+    MatrixReport::new(matrix, pending)?;
+    MatrixReport::new(
+        matrix,
+        programs
+            .iter()
+            .map(|p| CaseResult {
+                name: p.name.clone(),
+                outcome: run_program(target, channel, p),
+            })
+            .collect(),
+    )
 }

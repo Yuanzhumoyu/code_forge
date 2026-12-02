@@ -11,6 +11,11 @@
 [`backend-gaps.md`](backend-gaps.md)；forge-rustc 的临时绕法在
 `crates/tools/forge-rustc/WORKAROUNDS.md`。
 
+项目级 A01–A14 的原条件、当前证据与未完成项统一记录在
+[项目审查计划的逐项验收](../plans/project-audit-redesign-2026-11.md#当前逐项验收状态)，
+不从本页历史“已修”文字推导整份重构完成。正式矩阵会保留并阻止缺测通过；
+当前 V512 硬件执行及跨平台 ABI 仍须按计划继续验收；客体数据权限证据见同表 A10。
+
 ## 汇总
 
 | 编号 | 症状 | 位置 | 门禁可见性 |

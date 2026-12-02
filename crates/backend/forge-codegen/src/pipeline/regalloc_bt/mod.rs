@@ -13,23 +13,12 @@
 //!    - 处理固定寄存器约束和 reuse 约束
 //! 3. 生成 AllocResult
 //!
-//! ## Spill 启发式（**与实现一致**，v23 M5 校正）
+//! ## 溢出选择
 //!
-//! 无空闲寄存器时按 `next_use_after` 做 Belady 选择，但**只驱逐"死值"**
-//! （`next_use == ProgPoint::MAX`，即没有未来使用）：
-//!
-//! - 有死值 ⇒ 取 `(next_use, vreg index)` 最大的那个驱逐（确定性 tie-breaker）；
-//! - 无死值且当前 vreg 是本指令的 **def** ⇒ spill 当前 vreg（emission 会把 def 结果
-//!   store 回槽，安全）；
-//! - 无死值且当前 vreg 是 **use** ⇒ **明确报错**（`IrError::RegAlloc`），不猜。
-//!
-//! **为什么不驱逐活跃值**：`spill_vreg` 只分配槽并释放寄存器，**不把寄存器当前值写进槽**
-//! （emission 的 load/store 只围绕当前指令的操作数）。驱逐带活值的 victim 会让它下次
-//! use 时从空槽读垃圾。要真正做到"取最远的下一次使用"（完整 Belady）并让 spill cost
-//! （`LiveInterval::weight`——v23 M5 已删，见 `liverange.rs` 的说明）参与决策，
-//! 必须先有 **`SpillEdit`**：分配器产出"把活跃值 store 回槽"的显式编辑序列，
-//! 由 emission 按序发射（M5 的下一批）。在那之前，"Belady + 循环加权 spill cost"
-//! 只是文档里的说法——本段即为校正后的实情。
+//! 空闲选择与驱逐都从后端声明的候选出发，并按物理拓扑避开保留资源。
+//! 候选影响多个子视图时须同时溢出所有占用者，按其中最近的下一次使用评分；
+//! 当前指令的输入和输出不参与驱逐。没有候选的 def 写入溢出槽，use 则返回错误。
+//! 最终拥有溢出槽的值统一由 def 写槽、use 重装，驱逐点不把陈旧寄存器副本写回。
 
 use self::spill::build_spill_edits;
 use crate::IrError;
@@ -56,7 +45,7 @@ impl BacktrackingAllocator {
         vcode: &crate::VCode<I>,
         config: &RegAllocConfig,
         inst_ops: &[smallvec::SmallVec<[crate::machine::lowering::OperandBind; 2]>],
-        clobber_map: &[Vec<(u32, crate::prelude::RegClass)>],
+        clobber_map: &[Vec<forge_ir::RegClobber>],
     ) -> Result<AllocResult, IrError> {
         self.allocate_named("", vcode, config, inst_ops, clobber_map)
     }
@@ -64,20 +53,25 @@ impl BacktrackingAllocator {
     /// 同 [`Self::allocate`]，但带**函数名**——只服务诊断
     /// （`FORGE_DUMP_ALLOC` 的分段标题与过滤）。名字不参与任何分配决策。
     ///
-    /// 为什么单独一个入口而不是加参数：分配器是**编译器共享字段**（`&self` 跨函数复用、
-    /// 并行编译时还被多线程同时借用），把名字塞进 `self` 会造成数据竞争；而给
-    /// `allocate` 加必填参数会逼所有测试调用点跟着改。
+    /// 分配器可跨函数共享；名字来自调用参数，诊断来自 config 的函数快照，
+    /// 两者不写入分配器本身，也不读取进程默认配置。
     pub fn allocate_named<I: MachineInst>(
         &self,
         func_name: &str,
         vcode: &crate::VCode<I>,
         config: &RegAllocConfig,
         inst_ops: &[smallvec::SmallVec<[crate::machine::lowering::OperandBind; 2]>],
-        clobber_map: &[Vec<(u32, crate::prelude::RegClass)>],
+        clobber_map: &[Vec<forge_ir::RegClobber>],
     ) -> Result<AllocResult, IrError> {
         // 1. 计算 LiveInterval（XReg → 微指令字段映射驱动）
-        let intervals =
-            liverange::compute_live_intervals(vcode, inst_ops, &config.param_xregs, func_name);
+        contract::validate(vcode, config, clobber_map)?;
+        let intervals = liverange::compute_live_intervals(
+            vcode,
+            inst_ops,
+            &config.param_xregs,
+            func_name,
+            &config.diagnostics,
+        );
 
         // 2. 构建状态
         let mut state = BtState::new(config, intervals);
@@ -101,7 +95,7 @@ impl BacktrackingAllocator {
             if pi >= config.param_reg_count {
                 // 栈参数：强制 spill（分配槽 + 不占寄存器）
                 if !state.spill_slots.contains_key(&vreg) {
-                    let _ = state.spill_vreg(vreg);
+                    state.spill_vreg(vreg)?;
                 }
                 continue;
             }
@@ -121,11 +115,7 @@ impl BacktrackingAllocator {
                 // 副本，入口写槽由 `move_args` 的 spilled-slot 初始化负责（M1）；
                 // 绝不能退回"随便挑一个号"——那正好会踩掉后面形参还没收的源寄存器。
                 //
-                // **不在这里筛类**：把整张入口源表交给 `pop_free_avoiding`，由它用
-                // `RegClass::overlaps` 逐个候选判定（同号 = 同一物理寄存器文件）。
-                // 这里按 `is_fp()` 预过滤是错的：GPR/FPR/KReg 是三个文件，而
-                // GPR(4)/GPR(8)、FPR(32)/VEC(128) 各自同文件——筛错会漏掉该回避的号
-                // （踩掉入口源）或多回避无关号（压力上升）。
+                // 整张入口源表交给拓扑判断，类别和编码号都不决定共享存储关系。
                 let preg = match state.pop_free_avoiding(class, &config.entry_arg_srcs) {
                     Some(p) => {
                         state.assignments.insert(vreg, p);
@@ -138,6 +128,7 @@ impl BacktrackingAllocator {
                         // 能力缺口，但用户应该能看见"我的函数为什么全是 ld/st"。
                         crate::pipeline::events::emit(
                             "PARAM-SPILLED",
+                            config.diagnostics.options(),
                             &[
                                 ("fn", crate::pipeline::events::Field::Str(func_name)),
                                 ("param", crate::pipeline::events::Field::Usize(pi)),
@@ -153,7 +144,7 @@ impl BacktrackingAllocator {
                 };
                 state.active.insert(vreg, preg); // 将预分配的参数 XReg 添加到 active 列表中
                 state.peak_active = state.peak_active.max(state.active.len());
-                if crate::pipeline::trace::knob("FORGE_TRACE_REGALLOC") {
+                if config.diagnostics.enabled(crate::Trace::RegAlloc) {
                     eprintln!("[pre] v{} class={class:?} -> {preg:?}", vreg.index());
                 }
             }
@@ -168,17 +159,23 @@ impl BacktrackingAllocator {
 
         // 5. 构建 AllocResult，并补上**逐指令溢出编辑**（决策在分配器里做）
         //
-        // 自检（常开；成本 O(区间数²) 仅在 debug 下做，release 只做快速版本）：
+        // 自检（最坏 O(区间数²)，由请求 verify_registers 策略决定）：
         // **同一物理寄存器上不得出现重叠的活区间**。分配器一旦把两个同时活着的值分到
         // 同一寄存器，机器码就会出现"store 的地址寄存器 == 上一条 load 的目标"这类形态
         // （v27 M6 实测：LICM 外提 `StackAddr` 触发），结果只有错值/AV 两种。
         // 有 spill 槽的 vreg 不参与（它没有物理寄存器）。
-        // debug 构建常开；release 只在显式开关下做（O(段数²) 的自检不该进生产热路径）。
-        if cfg!(debug_assertions) || std::env::var_os("FORGE_VERIFY_REGALLOC").is_some() {
-            verify::verify_no_overlap(&state.assignments, &state.spill_slots, &state.intervals)?;
+        // 仅 Auto 按构建模式取默认值，显式 On/Off 均不受 debug_assertions 门控。
+        if config.diagnostics.options().verify_registers().enabled() {
+            verify::verify_no_overlap(
+                &state.assignments,
+                &state.spill_slots,
+                &state.intervals,
+                &config.diagnostics,
+                &config.topology,
+            )?;
         }
-        // 取证视图（`FORGE_DUMP_ALLOC=1`，可用 `FORGE_DUMP_ALLOC_FILTER=<名子串>` 过滤）。
-        if std::env::var_os("FORGE_DUMP_ALLOC").is_some() {
+        // 取证视图服从请求的统一函数过滤器。
+        if config.diagnostics.enabled(crate::Trace::AllocDump) {
             dump::dump_alloc(func_name, vcode, inst_ops, &state);
         }
         let mut result = state.build_result()?;
@@ -203,6 +200,7 @@ impl Default for BacktrackingAllocator {
 // 测试
 // ============================================================
 
+mod contract;
 mod dump;
 mod freepool;
 mod reload;
@@ -217,3 +215,5 @@ use state::BtState;
 mod clobber_map_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod topology_tests;

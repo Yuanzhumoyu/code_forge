@@ -23,7 +23,7 @@ count = 8
 kind = "imm"
 bits = 4
 [form.F]
-fields = ["u4[15:12]:opcode", "u4[3:0]:imm4"]
+fields = ["opcode[15:12]", "imm4[3:0]"]
 [inst.A]
 {line}
 opcode = 1
@@ -68,7 +68,7 @@ count = 8
 kind = "imm"
 bits = 4
 [form.F]
-fieldz = ["u4[15:12]:opcode"]
+fieldz = ["opcode[15:12]"]
 [inst.A]
 form = "F"
 opcode = 1

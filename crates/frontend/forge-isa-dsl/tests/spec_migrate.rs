@@ -1,5 +1,5 @@
 //! **谱写法迁移硬门**：把三份发行谱从旧写法（`ops` + `bind` + `{名字}` 引用）迁成
-//! 内联声明（`{名字:槽[:角色]}` / `{@字段:槽[:角色]}`），并要求
+//! 内联声明（`{名字:槽[:角色]}` / `{名字:槽[:角色]@字段}`），并要求
 //!
 //! - **展开结果逐字节相同**（`expand_file` 的扁平 token 串）——"迁移只改写法"由此被证明；
 //! - 迁移后的文本里 `[inst.*]` 块内**不再有** `ops`/`bind` 键；
@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use forge_isa_dsl::{ExpandOptions, Parts, expand_file, report, spec_migrate};
+mod common;
 
 fn opts() -> ExpandOptions {
     ExpandOptions {
@@ -52,25 +53,17 @@ fn write_temp(name: &str, text: &str) -> PathBuf {
     p
 }
 
-/// 把生成物里 `include_bytes!("…")` 的实参换成占位符：它按定义与**源文件位置**绑定，
-/// 不归一化就会把"临时目录/相对路径不同"误判成语义差异（这是路径，不是语义）。
+/// 排除匿名源码依赖跟踪常量；路径与数量都取决于 include 拓扑，不影响生成语义。
+/// 只匹配这种无引用的常量，指令、文档、普通常量及全部方法仍参加逐字比较。
 fn strip_source_path(flat: &str) -> String {
-    const OPEN: &str = "include_bytes!(\"";
+    const OPEN: &str = "const_:&[u8]=include_bytes!(\"";
     let mut out = String::with_capacity(flat.len());
     let mut rest = flat;
     while let Some(i) = rest.find(OPEN) {
-        let (head, tail) = rest.split_at(i + OPEN.len());
-        out.push_str(head);
-        match tail.find("\")") {
-            Some(j) => {
-                out.push_str("__SPEC__");
-                rest = &tail[j..];
-            }
-            None => {
-                out.push_str(tail);
-                rest = "";
-            }
-        }
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + OPEN.len()..];
+        let end = tail.find("\");").expect("源码依赖常量必须完整");
+        rest = &tail[end + 3..];
     }
     out.push_str(rest);
     out
@@ -97,80 +90,18 @@ fn inst_blocks_have_legacy_keys(text: &str) -> Vec<String> {
     bad
 }
 
-/// 把 `#[doc="…"]` 的**内容**换成占位符，返回（归一化文本, doc 内容列表）。
-///
-/// 迁移只改写法、不改代码与数据；唯一的例外是 `#[doc]` 里的**散文**——族的 doc 模板常写
-/// "操作数 `{ops}`"，而 `ops` 键消失后展开器对 `{ops}` 的渲染变成另一种（`src,mem` 而不是
-/// `["src:gprx","mem:mem"]`）。所以门禁按"**除 doc 内容外逐字节相同**"判，并把 doc 列表
-/// 单独取出来核对条数（防漏比）。
-fn strip_doc_bodies(flat: &str) -> (String, Vec<String>) {
-    const OPEN: &str = "#[doc=\"";
-    let mut out = String::with_capacity(flat.len());
-    let mut docs = Vec::new();
-    let mut rest = flat;
-    while let Some(i) = rest.find(OPEN) {
-        let (head, tail) = rest.split_at(i + OPEN.len());
-        out.push_str(head);
-        // doc 字符串里的引号是转义过的（`\"`），找到未转义的收尾引号。
-        let mut end = None;
-        let bytes = tail.as_bytes();
-        let mut j = 0usize;
-        while j < bytes.len() {
-            if bytes[j] == b'\\' {
-                j += 2;
-                continue;
-            }
-            if bytes[j] == b'"' {
-                end = Some(j);
-                break;
-            }
-            j += 1;
-        }
-        match end {
-            Some(j) => {
-                docs.push(tail[..j].to_string());
-                out.push_str("__DOC__");
-                rest = &tail[j..];
-            }
-            None => {
-                out.push_str(tail);
-                rest = "";
-            }
-        }
-    }
-    out.push_str(rest);
-    (out, docs)
-}
-
-/// **family 行内表**迁移的等价性证明（v22 续）：`[family.<名>]` 的 `body`/`rows` 里写的
-/// `ops`/`bind` 就地写进该行的 `asm` 之后，展开结果必须**逐字节相同**。
-///
-/// 为拿到这条，修掉的三处（都是实测踩出来的）：
-/// ① `referenced_keys` 收不了**嵌套占位符**——内联声明形如 `… {src:{slot}}`，旧实现取第一个
-///    `}` ⇒ 漏掉 `slot` ⇒ 行键 `slot = "r8"` 被当成指令字段报 `unknown field`；
-/// ② 族的行键插值放行**排在声明之前**——操作数名会与**编码键同名**（x86 的 `imm = 8` 与
-///    操作数 `imm:imm8`）⇒ `{imm}` 被当参数放过、声明丢失 ⇒ 必须是**声明优先**；
-/// ③ 行自带 `ops` 时 **body 的 `bind` 仍生效**（族的表按 key 合并）——x86 `CMP_MR` 自带
-///    跨行 `ops` 而无 `bind`，丢了 body 的 `rm = "[mem]"` 就报"rm 指向 mem 槽——非内存形式"。
-///
-/// 口径：**除 `#[doc]` 内容外**逐字节相同（doc 是散文；族的 doc 模板里 `{ops}` 的渲染随
-/// `ops` 键消失而变，条数由 `strip_doc_bodies` 单独核对）。
+/// 全部发行谱迁移前后的完整生成结果必须相同，只归一化源文件路径，不排除文档。
 #[test]
 fn family_tables_migrate_with_byte_identical_expansion() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for isa in ["x86.toml", "riscv64.toml", "arm64.toml"] {
-        let p = root.join("isa").join(isa);
-        let src = std::fs::read_to_string(&p).expect("读谱");
+    for (p, spec) in common::shipped_specs() {
+        let isa = p.file_name().unwrap().to_str().unwrap();
+        // 临时目录使用完整组合文本，既检查共享声明，也不要求复制 include 文件树。
+        let src = spec.text;
         let migrated = spec_migrate::migrate_spec_text(&src)
             .unwrap_or_else(|e| panic!("{isa} family 迁移失败：{e}"));
-        let (before, before_docs) = strip_doc_bodies(&strip_source_path(&flatten_file(&p)));
+        let before = strip_source_path(&flatten_file(&p));
         let tmp = write_temp(isa, &migrated);
-        let (after, after_docs) = strip_doc_bodies(&strip_source_path(&flatten_file(&tmp)));
-        assert_eq!(
-            before_docs.len(),
-            after_docs.len(),
-            "{isa} doc 条数变了（说明差别不止在散文里）"
-        );
+        let after = strip_source_path(&flatten_file(&tmp));
         if before != after {
             let at = before
                 .bytes()
@@ -196,10 +127,9 @@ fn family_tables_migrate_with_byte_identical_expansion() {
 /// 迁移器对已迁完的谱**幂等**，且展开照旧。
 #[test]
 fn shipped_specs_are_already_inline() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for isa in ["x86.toml", "riscv64.toml", "arm64.toml"] {
-        let p = root.join("isa").join(isa);
-        let src = std::fs::read_to_string(&p).expect("读谱");
+    for (p, spec) in common::shipped_specs() {
+        let isa = p.file_name().unwrap().to_str().unwrap();
+        let src = spec.text;
         // 迁移器**幂等**：`[inst.*]` 与 `[family.*]` 都已迁净 ⇒ 再跑一次应当一字不改。
         let migrated = spec_migrate::migrate_spec_text(&src)
             .unwrap_or_else(|e| panic!("{isa} 应已迁完（迁移器不该再报错）：{e}"));
@@ -242,10 +172,7 @@ fn shipped_specs_are_already_inline() {
 /// 它们跟着发行谱一起迁，一旦语义漂移就会在那些守卫上先炸。
 #[test]
 fn fixture_specs_are_already_inline() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../forge-codegen/tests/isa");
-    if !dir.is_dir() {
-        return; // 夹具不在预期位置时跳过（目标谱已在上面断言）
-    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../backend/forge-codegen/tests/isa");
     let mut checked = 0usize;
     for entry in std::fs::read_dir(&dir).expect("读夹具目录") {
         let p = entry.expect("目录项").path();
@@ -269,7 +196,7 @@ fn fixture_specs_are_already_inline() {
 }
 
 /// 旧 `bind` 值里的 `[名字]` 是**内存形态**标记（不能由槽 kind 推出：reg 槽也会这么用）
-/// ⇒ 迁移必须保形为 `{@[字段]:槽}`，不能只剩 `{@字段:槽}`。
+/// ⇒ 迁移必须保形为 `{名字:槽@[字段]}`，不能只剩 `{名字:槽@字段}`。
 #[test]
 fn memory_form_marker_is_preserved() {
     let src = r#"[meta]
@@ -280,7 +207,7 @@ kind = "prefix_scan"
 max_len = 8
 
 [form.M]
-fields = ["u8[7:0]:opcode"]
+fields = ["opcode[7:0]"]
 
 [inst.LD]
 form = "M"
@@ -291,14 +218,14 @@ asm = "ld {dst}, {mem}"
 "#;
     let out = spec_migrate::migrate_spec_text(src).expect("迁移");
     assert!(
-        out.contains("{@[rm]:mem}{mem:mem}"),
+        out.contains("{mem:mem@[rm]}"),
         "内存形态应写成 `@[字段]:槽`：\n{out}"
     );
     assert!(!out.contains("bind ="), "旧 bind 键应被删掉");
     assert!(!out.contains("ops ="), "旧 ops 键应被删掉");
 }
 
-/// 迁移器对**已经迁净**的输入是**幂等**的：内联写法（`{名字:槽}` / `{@字段:槽}`）原样放行，
+/// 迁移器对**已经迁净**的输入是**幂等**的：内联写法（`{名字:槽}` / `{名字:槽@字段}`）原样放行，
 /// 因此"再跑一次"必须一字不改（`[inst.*]` 与 `[family.*]` 都算）。
 ///
 /// （旧版这里断言的是"报错"，与幂等性要求矛盾——已迁净的谱跑第二遍是常态。）
@@ -319,12 +246,12 @@ kind = "reg"
 class = "g"
 
 [form.F]
-fields = ["u4[15:12]:opcode", "u3[11:8]:rd"]
+fields = ["opcode[15:12]", "rd:u3[11:8]"]
 
 [inst.A]
 form = "F"
 opcode = 1
-asm = "a {@reg:g:out}{dst:g:out}"
+asm = "a {dst:g:out@reg}"
 "#;
     let out = spec_migrate::migrate_spec_text(src).expect("已迁净的输入不该报错");
     assert_eq!(src, out, "迁移器必须是幂等的");

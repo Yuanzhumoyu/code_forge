@@ -29,6 +29,7 @@ pub(crate) fn verify_field_bindings<I: MachineInst>(
     vcode: &crate::VCode<I>,
     inst_ops: &[smallvec::SmallVec<[crate::machine::lowering::OperandBind; 2]>],
     alloc: &AllocResult,
+    topology: &forge_ir::RegTopology,
 ) -> Result<(), IrError> {
     let mut gi = 0usize;
     for block in vcode.blocks() {
@@ -46,11 +47,20 @@ pub(crate) fn verify_field_bindings<I: MachineInst>(
                 if !inst.is_reg_field_settable(usize::from(b.field)) {
                     continue; // 固定物理字段：不由分配器写
                 }
-                let Some(actual) = op.slot else {
+                if op.slot.is_none() {
                     continue; // 无寄存器槽（内存字段等）
-                };
-                // 合法来源 ①：分配结果
-                let from_alloc = alloc.preg(b.vreg).map(|p| p.num) == Some(actual);
+                }
+                let actual = inst.reg_field_physical(usize::from(b.field));
+                // 合法来源 ①：同一物理资源与值起点。别名的编码号可以不同，
+                // 独立文件也可以重用同号；两者均必须查目标拓扑。
+                let from_alloc = alloc
+                    .preg(b.vreg)
+                    .and_then(|p| topology.get(p))
+                    .zip(actual.and_then(|p| topology.get(p)))
+                    .is_some_and(|(allocated, field)| {
+                        allocated.value.resource == field.value.resource
+                            && allocated.value.start == field.value.start
+                    });
                 // 合法来源 ②：本指令有溢出编辑**要绑这个字段**（scratch 号在发射时才写进
                 // 字段，所以这里只判"有没有这条编辑"，不比较号）。
                 let from_edit = alloc
@@ -65,7 +75,7 @@ pub(crate) fn verify_field_bindings<I: MachineInst>(
                     .unwrap_or(false);
                 if !from_alloc && !from_edit {
                     return Err(IrError::Internal(format!(
-                        "'{fname}' 第 {gi} 条指令（{:?}）的字段 {}（{:?}）里是寄存器 {actual}，\
+                        "'{fname}' 第 {gi} 条指令（{:?}）的字段 {}（{:?}）里是寄存器 {actual:?}，\
                          但它既不是值 v{} 的分配结果（{:?}），也不是本指令溢出编辑给的 scratch\
                          ——字段停在 lowering 期的占位寄存器上，机器码会读到没人写过的寄存器\
                          （该值有溢出槽：{}；本指令的编辑：{:?}）",

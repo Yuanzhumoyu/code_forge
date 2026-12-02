@@ -43,6 +43,21 @@ pub const PRED_ATTRS: &[&str] = &[
     // `iconst`：当前指令常量池解析的真值（signed i64）。Iconst 的
     // `imm0` 是 ConstId 池索引（正数），判符号/大小必须用此池解析值。
     "iconst",
+    // 精确的原子整数/指针访问位宽，与地址寄存器宽度无关；浮点/向量为 None。
+    "atomic_width",
+    "atomic_order",
+    // Cmpxchg 失败读取的内存序与成功路径独立，不能按枚举大小推断。
+    "atomic_failure_order",
+    // 合并成功与失败读取要求，供任意目标声明顺序位；seq_cst 可保守加强成功写入。
+    "atomic_acquire",
+    "atomic_release",
+    "atomic_seq_cst",
+    "atomic_scope",
+    // 链接请求使用具名值，例如 eq = ["relocation", "pic"]、["format", "elf"]。
+    "relocation",
+    "format",
+    // 访问模型采用具名值；编号从共享模型读取，不能在目标规则里手填魔数。
+    "tls_model",
 ];
 
 /// 收集谓词里出现的全部属性名（校验用）。
@@ -134,10 +149,7 @@ fn parse_in(v: &toml::Value) -> Result<Pred, String> {
     }
     let mut out = Vec::with_capacity(vals.len());
     for v in vals {
-        out.push(
-            v.as_integer()
-                .ok_or_else(|| format!("`in` value must be an integer, got {v:?}"))?,
-        );
+        out.push(parse_value(attr, v)?);
     }
     Ok(Pred::In(attr.to_string(), out))
 }
@@ -162,10 +174,42 @@ fn parse_cmp(op: CmpOp, v: &toml::Value) -> Result<Pred, String> {
     let attr = arr[0]
         .as_str()
         .ok_or_else(|| format!("comparison attr must be a string, got {:?}", arr[0]))?;
-    let val = arr[1]
-        .as_integer()
-        .ok_or_else(|| format!("comparison value must be an integer, got {:?}", arr[1]))?;
+    let val = parse_value(attr, &arr[1])?;
     Ok(Pred::Cmp(op, attr.to_string(), val))
+}
+
+/// 具名枚举只在解析期转换，运行时仍使用同一比较树和按需属性缓存。
+fn parse_value(attr: &str, value: &toml::Value) -> Result<i64, String> {
+    if let Some(number) = value.as_integer() {
+        if attr == "tls_model" {
+            return Err("TLS 模型谓词必须使用具名模型，不能填入局部数字编号".into());
+        }
+        return Ok(number);
+    }
+    let name = value
+        .as_str()
+        .ok_or_else(|| format!("invalid {attr} predicate value: {value:?}"))?;
+    match attr {
+        "tls_model" => forge_ir::TlsModel::from_name(name)
+            .map(|model| i64::from(model.wire_tag()))
+            .ok_or_else(|| format!("unknown TLS model {name}")),
+        "relocation" => forge_compile_model::RelocationModel::from_name(name)
+            .map(|model| model as i64)
+            .ok_or_else(|| format!("unknown relocation model {name}; expected static/pic")),
+        "format" => {
+            use forge_compile_model::object::BinaryFormat;
+            let format = match name {
+                "none" => return Ok(-1),
+                "elf" => BinaryFormat::Elf,
+                "coff" => BinaryFormat::Coff,
+                "macho" => BinaryFormat::MachO,
+                "xcoff" => BinaryFormat::Xcoff,
+                _ => return Err(format!("unknown object format {name}")),
+            };
+            Ok(format as i64)
+        }
+        _ => Err(format!("predicate {attr} requires an integer value")),
+    }
 }
 
 /// 求值：`attrs(attr) -> Option<i64>`；未知属性/缺属性 → false。
@@ -415,5 +459,47 @@ mod tests {
         assert!(parse_str(r#"eq = ["a"]"#).is_err());
         assert!(parse_str(r#"eq = ["a", "b"]"#).is_err());
         assert!(parse_str(r#"x = 42"#).is_err());
+    }
+
+    #[test]
+    fn relocation_model_names_reject_typos_and_share_comparison_and_set_semantics() {
+        let context = |attr: &str| match attr {
+            "relocation" => Some(forge_compile_model::RelocationModel::Pic as i64),
+            "format" => Some(forge_compile_model::object::BinaryFormat::Elf as i64),
+            _ => None,
+        };
+        for text in [
+            r#"eq = ["relocation", "pic"]"#,
+            r#"in = ["relocation", ["static", "pic"]]"#,
+            r#"eq = ["format", "elf"]"#,
+        ] {
+            assert!(eval(&parse_str(text).unwrap(), &context));
+        }
+        for text in [
+            r#"eq = ["relocation", "poc"]"#,
+            r#"in = ["format", ["elf", "elff"]]"#,
+            r#"eq = ["rd", "pic"]"#,
+        ] {
+            assert!(parse_str(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn tls_model_predicates_keep_shared_identity_and_reject_unknown_names() {
+        // 目标规则用名称表达加载契约，不能依赖 IR 立即数字段的位置和局部编号。
+        for model in [
+            forge_ir::TlsModel::GeneralDynamic,
+            forge_ir::TlsModel::LocalDynamic,
+            forge_ir::TlsModel::InitialExec,
+            forge_ir::TlsModel::LocalExec,
+        ] {
+            let context = |attr: &str| (attr == "tls_model").then_some(i64::from(model.wire_tag()));
+            let pred = parse_str(&format!("eq = [\"tls_model\", \"{}\"]", model.name())).unwrap();
+            assert!(eval(&pred, &context));
+            assert!(!eval(&pred, &|_| None));
+        }
+        assert!(parse_str(r#"eq = ["tls_model", "unknown"]"#).is_err());
+        assert!(parse_str(r#"eq = ["tls_model", 256]"#).is_err());
+        assert!(parse_str(r#"in = ["tls_model", ["local_exec", "unknown"]]"#).is_err());
     }
 }

@@ -7,6 +7,14 @@ use forge_ir::*;
 
 /// 原地展开函数里所有 `insertvalue`，成功返回改写数量。
 pub(crate) fn expand_insertvalues(func: &mut Function) -> Result<usize, IrError> {
+    // 每个批次都会进入本处理器；没有构造指令时不读取或保活类型快照。
+    if !func
+        .dfg
+        .insts()
+        .any(|(_, inst)| inst.opcode == Opcode::InsertValue)
+    {
+        return Ok(0);
+    }
     let store = func.types.borrow();
     let mut count = 0usize;
     let blocks: Vec<Block> = func.dfg.blocks().map(|(b, _)| b).collect();
@@ -47,52 +55,40 @@ pub(crate) fn expand_insertvalues(func: &mut Function) -> Result<usize, IrError>
                 .iter()
                 .position(|&x| x == ii)
                 .unwrap_or(tail);
-            let (_alloca, slot) =
-                crate::pipeline::legalize::common::place_addr_of_slot(func, block, size);
-            // 先清零，保证 undef 基值的未插入字节是确定的。
-            let mut off = 0usize;
-            while off < size {
-                let addr = add_const(func, block, slot, off as u32);
-                let zero = const_i64(func, block, 0);
+            let (_alloca, slot) = crate::pipeline::legalize::common::place_addr_of_slot(
+                func,
+                block,
+                size,
+                store.alignment(agg_ty),
+            );
+            // 构造对象只写其精确字节范围，保留基值快照及未修改字段。
+            let unspecified = matches!(func.dfg.value_data(base).def, ValueDef::Inst(id, _)
+                if matches!(func.dfg.inst_data(id).opcode, Opcode::Undef | Opcode::Poison));
+            if !unspecified {
                 func.make_inst(
                     Opcode::Store,
                     block,
-                    smallvec::smallvec![zero, addr],
+                    smallvec::smallvec![base, slot],
                     smallvec::smallvec![],
                     &[],
                     InstFlags::SIDE_EFFECT,
                 );
-                off += 8;
-            }
-            // 基值住在内存里（load/已被改写的 insertvalue）时先搬字节。
-            if let ValueDef::Inst(base_ii, 0) = func.dfg.value_data(base).def
-                && func.dfg.inst_data(base_ii).opcode == Opcode::Load
-                && let Some(&src) = func.dfg.inst_data(base_ii).operands.first()
-            {
-                copy_bytes(func, block, src, slot, size);
-            }
-            let addr = add_const(func, block, slot, foff);
-            let sv = if store.is_float(fty) {
-                let bc = func.make_inst(
-                    Opcode::Bitcast,
-                    block,
-                    smallvec::smallvec![elem],
-                    smallvec::smallvec![],
-                    &[TypeId::I64],
-                    InstFlags::NONE,
-                );
-                func.dfg.inst_data(bc).results[0]
             } else {
-                elem
-            };
-            func.make_inst(
-                Opcode::Store,
-                block,
-                smallvec::smallvec![sv, addr],
-                smallvec::smallvec![],
-                &[],
-                InstFlags::SIDE_EFFECT,
-            );
+                super::object_memory::write_bytes(func, block, slot, &vec![0; size], None);
+            }
+            let addr = super::object_memory::offset(func, block, slot, foff as usize);
+            if store.is_aggregate(fty) {
+                func.make_inst(
+                    Opcode::Store,
+                    block,
+                    smallvec::smallvec![elem, addr],
+                    smallvec::smallvec![],
+                    &[],
+                    InstFlags::SIDE_EFFECT,
+                );
+            } else {
+                super::object_memory::store_scalar(func, block, addr, elem);
+            }
             let ld = func.make_inst(
                 Opcode::Load,
                 block,
@@ -115,59 +111,4 @@ pub(crate) fn expand_insertvalues(func: &mut Function) -> Result<usize, IrError>
         }
     }
     Ok(count)
-}
-
-fn copy_bytes(func: &mut Function, block: Block, src: Value, dst: Value, size: usize) {
-    let mut off = 0usize;
-    while off < size {
-        let saddr = add_const(func, block, src, off as u32);
-        let daddr = add_const(func, block, dst, off as u32);
-        let ld = func.make_inst(
-            Opcode::Load,
-            block,
-            smallvec::smallvec![saddr],
-            smallvec::smallvec![],
-            &[TypeId::I64],
-            InstFlags::NONE,
-        );
-        let v = func.dfg.inst_data(ld).results[0];
-        func.make_inst(
-            Opcode::Store,
-            block,
-            smallvec::smallvec![v, daddr],
-            smallvec::smallvec![],
-            &[],
-            InstFlags::SIDE_EFFECT,
-        );
-        off += 8;
-    }
-}
-
-fn const_i64(func: &mut Function, block: Block, v: i64) -> Value {
-    let cid = func.constants.intern_int(v as i128, 64);
-    let ii = func.make_inst(
-        Opcode::Iconst,
-        block,
-        smallvec::smallvec![],
-        smallvec::smallvec![Immediate::Const(cid)],
-        &[TypeId::I64],
-        InstFlags::NONE,
-    );
-    func.dfg.inst_data(ii).results[0]
-}
-
-fn add_const(func: &mut Function, block: Block, addr: Value, k: u32) -> Value {
-    if k == 0 {
-        return addr;
-    }
-    let c = const_i64(func, block, k as i64);
-    let ii = func.make_inst(
-        Opcode::Iadd,
-        block,
-        smallvec::smallvec![addr, c],
-        smallvec::smallvec![],
-        &[TypeId::PTR],
-        InstFlags::NONE,
-    );
-    func.dfg.inst_data(ii).results[0]
 }

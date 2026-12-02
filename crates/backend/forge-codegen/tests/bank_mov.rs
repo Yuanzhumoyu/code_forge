@@ -92,7 +92,8 @@ fn float_value_into_an_int_place_uses_the_cross_bank_move() {
 
     let cf = CompileSession::new(TargetMachine::new())
         .compile(&f64_param_ret_i64(CallConvId::named("zfinx_like")))
-        .expect("整数约定收浮点应当能编");
+        .expect("整数约定收浮点应当能编")
+        .function;
     assert!(
         has_fmv_d_x(&cf.code),
         "落点整数 + 值浮点 ⇒ 必须发类间位搬移 `fmv.d.x`（旧实现把 FPR 的号当 GPR 号用）：{:02x?}",
@@ -106,7 +107,8 @@ fn float_value_into_an_int_place_uses_the_cross_bank_move() {
 fn float_value_into_an_fpr_place_stays_a_same_bank_move() {
     let cf = CompileSession::new(TargetMachine::new())
         .compile(&f64_param_ret_i64(CallConvId::builtin(ConvName::Lp64d)))
-        .expect("lp64d 下浮点参数照常收参");
+        .expect("lp64d 下浮点参数照常收参")
+        .function;
     assert!(
         has_fsgnj_d(&cf.code),
         "落点 FPR + 值浮点 ⇒ 同类搬移 `fsgnj.d`：{:02x?}",
@@ -132,7 +134,8 @@ fn call_site_float_arg_into_an_int_place_uses_the_cross_bank_move() {
 
     let mut m = Module::new();
     // callee: (f64) -> i64 —— 只作为调用目标（本用例只编 caller）。
-    let sig_c = FunctionSignature::new(&[(TypeId::F64, "x")], &[TypeId::I64]);
+    let sig_c = FunctionSignature::new(&[(TypeId::F64, "x")], &[TypeId::I64])
+        .with_calling_convention(CallConvId::named("zfinx_like"));
     let mut bc = FunctionBuilder::new("callee", TypeContext::new(), sig_c);
     let (blk, p) = bc.create_block_with_params(&[(TypeId::F64, "x")]);
     bc.switch_to_block(blk);
@@ -140,7 +143,7 @@ fn call_site_float_arg_into_an_int_place_uses_the_cross_bank_move() {
     bc.ret(&[v]);
     let callee = m.add_function(bc.finish().expect("callee"));
 
-    // caller: () -> i64 { callee(1.5) }，**自己**用 zfinx_like（调用点的落点按本函数的约定算）。
+    // 调用点继承 caller 的约定，必须与 callee 声明一致，才能检验浮点位模式进入整数落点。
     let sig_m = FunctionSignature::new(&[], &[TypeId::I64])
         .with_calling_convention(CallConvId::named("zfinx_like"));
     let mut bm = FunctionBuilder::new("caller", TypeContext::new(), sig_m);
@@ -152,8 +155,10 @@ fn call_site_float_arg_into_an_int_place_uses_the_cross_bank_move() {
     let caller = m.add_function(bm.finish().expect("caller"));
 
     let cf = CompileSession::for_module(TargetMachine::new(), &m)
+        .unwrap()
         .compile(m.get_function(caller))
-        .expect("整数约定下的调用点应当能编");
+        .expect("整数约定下的调用点应当能编")
+        .function;
     assert!(
         has_fmv_x_d(&cf.code),
         "调用点：落点整数 + 值浮点 ⇒ 必须发 `fmv.x.d`（位模式进参数寄存器）：{:02x?}",

@@ -306,9 +306,9 @@ fn unary_plus_is_identity() {
 fn address_size_override_prefix() {
     assert_eq!(x86_bytes("add eax, [eax]\n"), vec![0x67, 0x03, 0x00]);
     assert_eq!(x86_bytes("mov rax, [eax]\n"), vec![0x67, 0x48, 0x8b, 0x00]);
-    // SIB 索引也参与地址尺寸（`[rbx+eax*4]`）
+    // 基址与 SIB 索引共同声明同一地址尺寸，不能混用 RBX 与 EAX。
     assert_eq!(
-        x86_bytes("add rax, [rbx+eax*4]\n"),
+        x86_bytes("add rax, [ebx+eax*4]\n"),
         vec![0x67, 0x48, 0x03, 0x04, 0x83]
     );
     // 上游 llvm-mc 用例的期望字节：`.set FOO, 2` + `cmp eax, FOO[eax]`
@@ -331,7 +331,7 @@ fn address_size_override_round_trips() {
     use forge_codegen::x86::{decode, disassemble, encode};
     for (asm, want) in [
         ("add eax, [eax]", vec![0x67, 0x03, 0x00]),
-        ("add rax, [rbx+eax*4]", vec![0x67, 0x48, 0x03, 0x04, 0x83]),
+        ("add rax, [ebx+eax*4]", vec![0x67, 0x48, 0x03, 0x04, 0x83]),
     ] {
         let inst = forge_codegen::x86::assemble(asm).unwrap_or_else(|e| panic!("{asm}: {e}"));
         assert_eq!(encode(&inst).unwrap(), want, "{asm}");
@@ -347,7 +347,13 @@ fn address_size_override_round_trips() {
 #[test]
 fn non_address_class_base_is_rejected() {
     let asm = forge_codegen::x86::Assembler;
-    for src in ["mov rax, [al]", "add eax, [xmm0]", "add rax, [rbx+xmm1*4]"] {
+    for src in [
+        "mov rax, [al]",
+        "add eax, [xmm0]",
+        "add rax, [rbx+xmm1*4]",
+        "add rax, [rbx+eax*4]",
+        "add rax, [ebx+rax*4]",
+    ] {
         assert!(asm.parse_insts(src).is_err(), "`{src}` 应当被拒");
     }
 }

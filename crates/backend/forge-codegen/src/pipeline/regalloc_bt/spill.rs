@@ -14,8 +14,8 @@ use forge_ir::*;
 /// **分配期** fail-closed；② `settable` 预检也在这里（指令在手）；③ 将来要驱逐**活跃值**，
 /// 只需多产出一条 `Store`。
 ///
-/// 口径与旧发射实现逐条对齐（**输出等价**）：scratch 的**号**取自 `config.scratch_regs`、
-/// **类**取值的类；每条指令的编辑顺序是 `Reload`（全部被溢出的值）→ `Bind`（每个被溢出的
+/// scratch 只取目标声明的同文件物理寄存器，按值宽使用它的别名视图；不能把 GPR 编号
+/// 当作 FPR 编号。每条指令的编辑顺序是 `Reload`（全部被溢出的值）→ `Bind`（每个被溢出的
 /// 绑定）→ `Store`（被溢出的 def）。没被溢出的绑定**不**产生编辑：它的字段已由管线在发射
 /// 前按 `inst_ops` 统一回写过（旧发射实现里那次重写是冗余的）。
 pub(super) fn build_spill_edits<I: crate::machine::inst::MachineInst>(
@@ -56,32 +56,36 @@ pub(super) fn build_spill_edits<I: crate::machine::inst::MachineInst>(
                 if !spilled.is_empty() {
                     // ── scratch 规划 ──
                     //
-                    // 规则：**同一个 vreg** 的 use 与 def 共用一个 scratch（指令先读后写，
-                    // 安全）；**不同 vreg 绝不共用**。
-                    //
-                    // 为什么不能跨 vreg 共用（2026-11-02 回退，实测 `dyn`/KD-11）：
-                    // x86 的两地址形式 `addss dst, src` 里 `dst` 是**读改写**——把 def
-                    // （dst 的值）与 use（src 的值）塞进同一个 scratch，指令就变成
-                    // `addss s, s`（= src+src），静默算错。判据"同字段是否也有非 Def 项"
-                    // 看不出来：dst/src 是两个不同字段，但 ISA 语义仍要读 dst。
-                    // 症状：`float_param_live_across_call` 期望 10.0 得到 9.0。
-                    //
-                    // 代价：一条指令同时活跃 N 个溢出操作数就要 N 个 scratch；超出谱声明
-                    // 时**明确失败**（绝不偷偷共用）。
+                    // Use 在起点、Def 在终点：纯写结果可复用读完的输入暂存。
+                    // 必须查完整机器操作数表，不能只查 binds：两地址指令的
+                    // dst 即使只登记 Def，机器仍要读其旧值，复用会变成 src+src。
+                    // 有固定/绑定约束、不同寄存器类或多个输出时保守保留独立槽。
+                    let operands = inst.operands();
+                    let needs_old = |v: XReg| {
+                        binds.iter().any(|b| {
+                            b.vreg == v
+                                && (b.role == OperandRole::Use
+                                    || operands
+                                        .iter()
+                                        .any(|o| o.field == b.field && o.role == OperandRole::Use))
+                        })
+                    };
+                    let unconstrained = |v: XReg| {
+                        binds.iter().filter(|b| b.vreg == v).all(|b| {
+                            operands.iter().filter(|o| o.field == b.field).all(|o| {
+                                o.constraint == crate::machine::inst::OperandConstraint::Any
+                            })
+                        })
+                    };
                     let mut slot_of_v: HashMap<XReg, usize> = HashMap::new();
                     let mut next_slot = 0usize;
-                    // ① 非 Def 的各占一个槽（它们的值必须同时在寄存器里）。
-                    for b in binds
-                        .iter()
-                        .filter(|b| b.role != crate::machine::inst::OperandRole::Def)
-                    {
-                        if slot_of(b.vreg).is_none() || slot_of_v.contains_key(&b.vreg) {
-                            continue;
-                        }
-                        slot_of_v.insert(b.vreg, next_slot);
+                    // ① 所有实际被读取的值同时占槽，包括绑定表省略 Use 的读改写。
+                    for &v in spilled.iter().filter(|&&v| needs_old(v)) {
+                        slot_of_v.insert(v, next_slot);
                         next_slot += 1;
                     }
-                    // ② Def：同一个 vreg 已经占过槽（它就是本指令的 use）⇒ 沿用；否则新占。
+                    let mut reused = std::collections::HashSet::new();
+                    // ② 只有源和目标都无特殊约束、源不是另一个输出，才允许复用。
                     for b in binds
                         .iter()
                         .filter(|b| b.role == crate::machine::inst::OperandRole::Def)
@@ -89,21 +93,105 @@ pub(super) fn build_spill_edits<I: crate::machine::inst::MachineInst>(
                         if slot_of(b.vreg).is_none() || slot_of_v.contains_key(&b.vreg) {
                             continue;
                         }
-                        slot_of_v.insert(b.vreg, next_slot);
-                        next_slot += 1;
+                        let reuse = spilled.iter().copied().find(|&v| {
+                            v.class() == b.vreg.class()
+                                && needs_old(v)
+                                && unconstrained(v)
+                                && unconstrained(b.vreg)
+                                && !reused.contains(&v)
+                                && !binds.iter().any(|x| {
+                                    x.vreg == v
+                                        && (x.role == OperandRole::Def
+                                            || operands.iter().any(|o| {
+                                                o.field == x.field && o.role == OperandRole::Def
+                                            }))
+                                })
+                        });
+                        let slot = if let Some(v) = reuse {
+                            reused.insert(v);
+                            slot_of_v[&v]
+                        } else {
+                            let slot = next_slot;
+                            next_slot += 1;
+                            slot
+                        };
+                        slot_of_v.insert(b.vreg, slot);
                     }
-                    if next_slot > config.scratch_regs.len() {
+                    // 槽可由同类的 use/def 复用；按真实值类检查别名，不能只比较号，
+                    // 也不能假定 GPR 永远是 64 位或与指针同宽。
+                    let mut scratch_for_slot: Vec<PReg> = Vec::with_capacity(next_slot);
+                    for index in 0..next_slot {
+                        let class = slot_of_v
+                            .iter()
+                            .find(|(_, slot)| **slot == index)
+                            .expect("every spill slot has a value")
+                            .0
+                            .class();
+                        // 单源纯搬入可以直接 reload 到固定目的视图；ABI 参数
+                        // 池占满专用 scratch 后，仍无需破坏已准备好的参数。
+                        let fixed_destination = if inst.is_move().is_some()
+                            && next_slot == 1
+                            && spilled.len() == 1
+                            && needs_old(spilled[0])
+                            && binds.iter().all(|bind| bind.role == OperandRole::Use)
+                            && operands
+                                .iter()
+                                .filter(|operand| operand.role == OperandRole::Def)
+                                .count()
+                                == 1
+                            && operands
+                                .iter()
+                                .filter(|operand| operand.role == OperandRole::Use)
+                                .all(|operand| {
+                                    binds.iter().any(|bind| {
+                                        bind.field == operand.field && bind.vreg == spilled[0]
+                                    })
+                                }) {
+                            operands
+                                .iter()
+                                .find(|operand| {
+                                    operand.role == OperandRole::Def
+                                        && !binds.iter().any(|bind| bind.field == operand.field)
+                                })
+                                .and_then(|operand| {
+                                    inst.reg_field_physical(usize::from(operand.field))
+                                })
+                        } else {
+                            None
+                        };
+                        let selected = fixed_destination
+                            .iter()
+                            .chain(config.scratch_regs.iter())
+                            .filter_map(|candidate| config.topology.view_as(*candidate, class))
+                            .find(|candidate| {
+                                !scratch_for_slot
+                                    .iter()
+                                    .any(|used| config.topology.conflicts(*used, *candidate))
+                                    && !config.protected_regs.get(&gi).is_some_and(|reserved| {
+                                        reserved
+                                            .iter()
+                                            .any(|p| config.topology.conflicts(*p, *candidate))
+                                    })
+                            });
+                        let Some(selected) = selected else {
+                            break;
+                        };
+                        scratch_for_slot.push(selected);
+                    }
+                    if scratch_for_slot.len() != next_slot {
                         return Err(IrError::RegAlloc(format!(
                             "第 {gi} 条指令需要 {next_slot} 个 scratch 寄存器搬溢出值，\
-                             但本 ISA 只声明了 {} 个（def 已尽量与 use 共用槽；还不够说明\
-                             这条指令的**同时**活跃溢出操作数过多）",
-                            config.scratch_regs.len()
+                             但本 ISA 只有 {} 个可用且不覆盖固定活值（纯写 def 已尽量与 use 共用槽；还不够说明\
+                             这条指令的**同时**活跃溢出操作数过多）：{inst:?}，绑定={binds:?}",
+                            scratch_for_slot.len()
                         )));
                     }
-                    // scratch 绑定：号来自 scratch 池，**类取值的类**（与旧发射口径一致）。
-                    let scratch_of =
-                        |v: XReg, i: usize| PReg::new(config.scratch_regs[i].num, v.class());
-                    for &v in spilled.iter() {
+                    let scratch_of = |v: XReg, i: usize| {
+                        debug_assert_eq!(scratch_for_slot[i].class, v.class());
+                        scratch_for_slot[i]
+                    };
+                    // 纯写输出没有旧值，不能 Reload；否则会覆盖复用槽内的输入。
+                    for &v in spilled.iter().filter(|&&v| needs_old(v)) {
                         let slot = slot_of(v).expect("上面刚判过该 vreg 有溢出槽");
                         let i = slot_of_v[&v];
                         e.push(SpillEdit::Reload {
@@ -155,6 +243,7 @@ pub(super) fn build_spill_edits<I: crate::machine::inst::MachineInst>(
 
 #[cfg(test)]
 mod tests {
+    mod fixed_move;
     use super::*;
     use crate::machine::inst::{InstOperand, MachineInst, OperandConstraint, OperandRole};
     use crate::machine::lowering::OperandBind;
@@ -207,10 +296,63 @@ mod tests {
         c
     }
 
-    /// 一条指令的 3 个操作数**全部**溢出 ⇒ 需要 3 个 scratch（不同值不能共用：两地址
-    /// ISA 的 `add dst, src` 里 dst 是读改写，共用会算成 `add s, s`）；不足必须 fail-closed。
+    /// 同号不同文件可同时装值；只声明整数 scratch 时，浮点溢出必须拒绝。
     #[test]
-    fn three_spilled_operands_need_three_scratch_slots() {
+    fn scratch_selection_preserves_register_files() {
+        let mut vcode: crate::VCode<ThreeOp> = crate::VCode::new();
+        let block = vcode.create_block(Block::new(0));
+        vcode.switch_to_block(block);
+        vcode.push_inst(ThreeOp);
+        for bits in [8, 16, 32, 64] {
+            let integer = RegClass::GPR(bits);
+            let float = RegClass::FPR(32);
+            let binds = vec![smallvec::smallvec![
+                OperandBind {
+                    vreg: XReg::new(0, integer),
+                    field: 1,
+                    role: OperandRole::Use,
+                    class: Some(integer)
+                },
+                OperandBind {
+                    vreg: XReg::new(1, float),
+                    field: 2,
+                    role: OperandRole::Use,
+                    class: Some(float)
+                },
+            ]];
+            let slots = [
+                Some(SpillSlot {
+                    offset: 0,
+                    size: u32::from(bits / 8),
+                }),
+                Some(SpillSlot { offset: 8, size: 4 }),
+            ];
+            let mut config = cfg(1);
+            assert!(build_spill_edits(&vcode, &binds, &[], &slots, &config).is_err());
+            config.scratch_regs.push(PReg::new(9, RegClass::FPR(64)));
+            let edits = build_spill_edits(&vcode, &binds, &[], &slots, &config).unwrap();
+            let reloads: Vec<_> = edits[0]
+                .iter()
+                .filter_map(|edit| {
+                    if let SpillEdit::Reload { scratch, .. } = edit {
+                        Some(*scratch)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(reloads, vec![PReg::new(9, integer), PReg::new(9, float)]);
+            // 浮点固定活值不能被整数同号声明掩盖。
+            config
+                .protected_regs
+                .insert(0, vec![PReg::new(9, RegClass::FPR(128))]);
+            assert!(build_spill_edits(&vcode, &binds, &[], &slots, &config).is_err());
+        }
+    }
+
+    /// 三地址加法只需同时装入两个源，纯写结果可复用其中一个寄存器。
+    #[test]
+    fn three_spilled_operands_reuse_a_dead_input_scratch() {
         let mut vcode: crate::VCode<ThreeOp> = crate::VCode::new();
         let b = vcode.create_block(Block::new(0));
         vcode.switch_to_block(b);
@@ -237,9 +379,9 @@ mod tests {
             })
             .collect();
 
-        // 3 个 scratch ⇒ 每个绑定各占一个，互不共用。
+        // 只给两个 scratch：执行编辑序列并模拟 dst = lhs + rhs。
         let edits =
-            build_spill_edits(&vcode, &inst_ops, &[], &slots, &cfg(3)).expect("3 个 scratch 够");
+            build_spill_edits(&vcode, &inst_ops, &[], &slots, &cfg(2)).expect("2 个 scratch 够");
         let mut used: Vec<u32> = edits[0]
             .iter()
             .filter_map(|e| match e {
@@ -249,17 +391,74 @@ mod tests {
             .collect();
         used.sort_unstable();
         used.dedup();
-        assert_eq!(used.len(), 3, "三个不同的值必须各占一个 scratch：{used:?}");
+        assert_eq!(used.len(), 2);
+        let mut regs = HashMap::new();
+        let mut fields = [0; 3];
+        let mut memory = [999, 17, 25];
+        for edit in &edits[0] {
+            match edit {
+                SpillEdit::Reload { slot, scratch, .. } => {
+                    assert_ne!(slot.offset, 0, "纯写结果不能读取旧值");
+                    regs.insert(scratch.num, memory[(slot.offset / 8) as usize]);
+                }
+                SpillEdit::Bind { field, scratch, .. } => fields[*field as usize] = scratch.num,
+                _ => {}
+            }
+        }
+        regs.insert(fields[0], regs[&fields[1]] + regs[&fields[2]]);
+        for edit in &edits[0] {
+            if let SpillEdit::Store { slot, scratch, .. } = edit {
+                memory[(slot.offset / 8) as usize] = regs[&scratch.num];
+            }
+        }
+        assert_eq!(memory, [42, 17, 25]);
 
-        // 只给 1/2 个 ⇒ 必须 fail-closed，且错误信息点明需要几个、声明了几个。
-        for n in [1usize, 2] {
-            let err = build_spill_edits(&vcode, &inst_ops, &[], &slots, &cfg(n))
-                .expect_err("不同值的溢出操作数不能共用 scratch");
-            let msg = format!("{err}");
-            assert!(
-                msg.contains("scratch") && msg.contains('3'),
-                "错误信息应点明需要 3 个 scratch：{msg}"
-            );
+        // 一个 scratch 无法同时装入两个不同源。
+        let err = build_spill_edits(&vcode, &inst_ops, &[], &slots, &cfg(1))
+            .expect_err("两个不同的输入必须同时在寄存器中");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("scratch") && msg.contains('2'),
+            "错误信息应点明需要 2 个 scratch：{msg}"
+        );
+    }
+
+    #[test]
+    fn protected_physical_values_exclude_aliases_on_all_integer_widths() {
+        let mut vcode: crate::VCode<ThreeOp> = crate::VCode::new();
+        let block = vcode.create_block(Block::new(0));
+        vcode.switch_to_block(block);
+        vcode.push_inst(ThreeOp);
+        for width in [8, 16, 32, 64] {
+            let class = RegClass::GPR(width);
+            let inst_ops = vec![smallvec::smallvec![OperandBind {
+                vreg: XReg::new(0, class),
+                field: 0,
+                role: OperandRole::Def,
+                class: Some(class),
+            }]];
+            let slots = [Some(SpillSlot {
+                offset: 0,
+                size: u32::from(width / 8),
+            })];
+            for reserved in [RegClass::GPR(8), RegClass::GPR(64), RegClass::FPR(64)] {
+                let mut config = cfg(2);
+                config
+                    .protected_regs
+                    .insert(0, vec![PReg::new(9, reserved)]);
+                let edits = build_spill_edits(&vcode, &inst_ops, &[], &slots, &config).unwrap();
+                let register = edits[0]
+                    .iter()
+                    .find_map(|e| match e {
+                        SpillEdit::Bind { scratch, .. } => Some(*scratch),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    register,
+                    PReg::new(if reserved.is_int() { 10 } else { 9 }, class)
+                );
+            }
         }
     }
 
@@ -335,9 +534,23 @@ mod tests {
         let err = build_spill_edits(&vcode, &inst_ops, &[], &slots, &cfg(1))
             .expect_err("in-place 的 dst 不能与 src 共用槽");
         assert!(format!("{err}").contains("scratch"), "{err}");
-        assert!(
-            build_spill_edits(&vcode, &inst_ops, &[], &slots, &cfg(2)).is_ok(),
-            "2 个 scratch 应足够（dst 一个、src 一个）"
-        );
+        for omit_dst_use in [false, true] {
+            let mut binds = inst_ops.clone();
+            if omit_dst_use {
+                // 真实 x86 模板可能只绑定 dst 的 Def，完整机器表仍有 Use。
+                binds[0].remove(0);
+            }
+            let edits = build_spill_edits(&vcode, &binds, &[], &slots, &cfg(2)).unwrap();
+            let reloads: Vec<_> = edits[0]
+                .iter()
+                .filter_map(|e| match e {
+                    SpillEdit::Reload { scratch, .. } => Some(scratch.num),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reloads.len(), 2);
+            assert_ne!(reloads[0], reloads[1], "旧 dst 和 src 必须同时保留");
+            assert!(build_spill_edits(&vcode, &binds, &[], &slots, &cfg(1)).is_err());
+        }
     }
 }

@@ -1,4 +1,11 @@
-# Increase stack size on Windows to prevent overflow in JIT tests.
-# Default 1MB stack is insufficient for the lowering + regalloc + emit pipeline.
+[build]
+# 多架构生成代码单次 rustc 的内存较大；默认限制包级并发，避免 IDE 检查挤满提交内存。
+# 资源充足时用 CARGO_BUILD_JOBS 或 --jobs 显式覆盖，不依赖机器路径或目标 ISA。
+jobs = 1
+# Cargo 原生分离中间缓存与最终产物，清理 target/build 不影响 DLL、工具和验证证据。
+# 相对路径以仓库配置目录的父目录为基准，不依赖机器路径或宿主架构。
+build-dir = "target/build"
+
+# Windows 默认 1 MiB 栈不足以容纳 lowering、寄存器分配和指令发射管线。
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "link-arg=/STACK:8388608"]

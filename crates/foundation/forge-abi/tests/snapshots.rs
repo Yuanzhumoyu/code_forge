@@ -16,10 +16,10 @@ use forge_abi::{AbiError, AbiRegistry};
 /// 直接按变体名分类（快照要稳定，所以不把中文错误消息写进黄金文本）。
 fn err_label(e: &AbiError) -> String {
     match e {
+        AbiError::StackLayout { .. } => "StackLayout".into(),
         AbiError::MissingPool { .. } => "MissingPool".into(),
         AbiError::UnresolvedReg { .. } => "UnresolvedReg".into(),
         AbiError::PoolExhausted { .. } => "PoolExhausted".into(),
-        AbiError::CapabilityGap { .. } => "CapabilityGap".into(),
         AbiError::Unsupported { .. } => "Unsupported".into(),
         AbiError::BadRules { .. } => "BadRules".into(),
         AbiError::Parse(_) => "Parse".into(),
@@ -66,4 +66,30 @@ fn plan_text_is_deterministic() {
     for (conv, isa) in COMBOS {
         assert_eq!(render(&reg, isa, conv), render(&reg, isa, conv));
     }
+}
+
+/// 参数与返回不能共用同一向量规则：中间的副本指针只占一个位置槽。
+#[test]
+fn win64_vector_copy_between_integers_returns_in_xmm0() {
+    use forge_abi::{Placement, PointerLoc, Signature};
+
+    let sig = Signature::new(
+        vec![
+            ("head".into(), i64_()),
+            ("v".into(), v128()),
+            ("tail".into(), i64_()),
+        ],
+        Some(v128()),
+    );
+    let reg = forge_abi::builtin::registry().unwrap();
+    let plan = reg.plan(&x86_64(), "win64", &sig).unwrap();
+    assert_eq!(plan.args[0].place.as_reg().unwrap().name, "RCX");
+    assert!(matches!(
+        &plan.args[1].place,
+        Placement::Indirect { pointer: PointerLoc::Reg(r), copy_offset: Some(0) } if r.name == "RDX"
+    ));
+    assert_eq!(plan.args[2].place.as_reg().unwrap().name, "R8");
+    assert_eq!(plan.stack.byval_area_bytes, 16);
+    assert_eq!(plan.stack.caller_copy_min_align, 16);
+    assert_eq!(plan.ret.as_reg().unwrap().name, "XMM0");
 }

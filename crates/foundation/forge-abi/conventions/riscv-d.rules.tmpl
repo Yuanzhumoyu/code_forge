@@ -1,0 +1,49 @@
+# RISC-V psABI：共同 D 浮点规则，XLEN 阈值和槽宽由发行约定显式实例化。
+
+name = "$NAME"
+revision = "forge-$NAME-4"
+parent = "c"
+stack = { slot_bytes = $SLOT, first_offset_slots = 0 }
+aliases = ["c"]  # 每份发行绑定的完整 C 约定，槽宽随其 XLEN 实例化。
+classify = [
+  { when = { kind = "float", size_le = 8 }, requires_registers = true, do = { direct = { pool = "float" } } },
+  { when = { fields = [{ kind = "float", size_le = 8 }] }, requires_registers = true, do = { direct = { pool = "float", mapping = "fields" } } },
+  { when = { fields = [{ kind = "float", size_le = 8 }, { kind = "float", size_le = 8 }] }, requires_registers = true, do = { direct = { pool = "float", slots = 2, mapping = "fields" } } },
+  { when = { fields = [{ kind = "float", size_le = 8 }, { kind = "int", size_le = $SLOT }] }, requires_registers = true, do = { pair = { lo = "float", hi = "int", mapping = "fields" } } },
+  { when = { fields = [{ kind = "int", size_le = $SLOT }, { kind = "float", size_le = 8 }] }, requires_registers = true, do = { pair = { lo = "int", hi = "float", mapping = "fields" } } },
+  { when = { kind = "aggregate", size_le = $PAIR }, do = { direct = { pool = "int", slots = "register", on_exhaustion = { split = { stack_align = $SLOT } } } } },
+  { when = { kind = "aggregate", size_gt = $PAIR }, do = { indirect = { via = "caller_stack_copy" } } },
+  { when = { kind = "int", size_le = $PAIR }, do = { direct = { pool = "int", slots = "register", on_exhaustion = { split = { stack_align = $SLOT } } } } },
+  { when = { kind = "int", size_gt = $PAIR }, do = { indirect = { via = "caller_stack_copy" } } },
+  { when = { kind = "float", size_le = $PAIR }, do = { direct = { pool = "int", slots = "register", on_exhaustion = { split = { stack_align = $SLOT } } } } },
+  { when = { kind = "scalar" },                  do = { direct = { pool = "int" } } },
+]
+ret_classify = [
+  { when = { kind = "float", size_le = 8 },      do = { direct = { pool = "ret_float" } } },
+  { when = { fields = [{ kind = "float", size_le = 8 }] }, do = { direct = { pool = "ret_float", mapping = "fields" } } },
+  { when = { fields = [{ kind = "float", size_le = 8 }, { kind = "float", size_le = 8 }] }, do = { direct = { pool = "ret_float", slots = 2, mapping = "fields" } } },
+  { when = { fields = [{ kind = "float", size_le = 8 }, { kind = "int", size_le = $SLOT }] }, do = { pair = { lo = "ret_float", hi = "ret_int", mapping = "fields" } } },
+  { when = { fields = [{ kind = "int", size_le = $SLOT }, { kind = "float", size_le = 8 }] }, do = { pair = { lo = "ret_int", hi = "ret_float", mapping = "fields" } } },
+  { when = { kind = "aggregate", size_le = $PAIR }, do = { direct = { pool = "ret_int", slots = "register" } } },
+  { when = { kind = "aggregate", size_gt = $PAIR }, do = { indirect = { via = "hidden_sret" } } },
+  { when = { kind = "vector", size_gt = $PAIR },    do = { indirect = { via = "hidden_sret" } } },
+  { when = { kind = "int", size_le = $PAIR }, do = { direct = { pool = "ret_int", slots = "register" } } },
+  { when = { kind = "int", size_gt = $PAIR }, do = { indirect = { via = "hidden_sret" } } },
+  { when = { kind = "scalar" },                  do = { direct = { pool = "ret_int" } } },
+]
+hidden = { sret = [{ input = { kind = "source_parameter", pool = "int" } }], va_list = "$VA" }
+callee_saved = { pools = ["cs_gpr", "cs_fpr"], includes_link = true }
+variadic_stack_only = false
+variadic_classify = [
+  { when = { kind = "aggregate", size_le = $PAIR, align_gt = $SLOT }, do = { direct = { pool = "int", slots = "register", start_align = { slots = 2 }, on_exhaustion = "exhaust" } } },
+  { when = { kind = "aggregate", size_le = $PAIR }, do = { direct = { pool = "int", slots = "register", on_exhaustion = { split = { stack_align = $SLOT } } } } },
+  { when = { kind = "aggregate", size_gt = $PAIR }, do = { indirect = { via = "caller_stack_copy" } } },
+  { when = { kind = "int", size_le = $PAIR, align_gt = $SLOT }, do = { direct = { pool = "int", slots = "register", start_align = { slots = 2 }, on_exhaustion = "exhaust" } } },
+  { when = { kind = "int", size_le = $PAIR }, do = { direct = { pool = "int", slots = "register", on_exhaustion = { split = { stack_align = $SLOT } } } } },
+  { when = { kind = "int", size_gt = $PAIR }, do = { indirect = { via = "caller_stack_copy" } } },
+  { when = { kind = "float", size_le = $PAIR, align_gt = $SLOT }, do = { direct = { pool = "int", slots = "register", start_align = { slots = 2 }, on_exhaustion = "exhaust" } } },
+  { when = { kind = "float", size_le = $PAIR }, do = { direct = { pool = "int", slots = "register", on_exhaustion = { split = { stack_align = $SLOT } } } } },
+  { when = { kind = "scalar" },                  do = { direct = { pool = "int" } } },
+]
+tail_calls = { allowed = true, must_match_stack = true }
+note = "浮点与混合字段按资源条件分类，池不足回退整数规则；整数支持寄存器／栈拆分；变参读取按实际传递的对象或指针推进"

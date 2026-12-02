@@ -1,0 +1,128 @@
+# 16 位外部目标：值集合、基址集合与字段编号均由谱声明。
+[meta]
+name = "frame_operands"
+mode = 16
+endian = "big"
+[reg.gpr16]
+names = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7"]
+aliases = { Frame = 6, Address = 3 }
+[encoding]
+kind = "fixed"
+bits = 32
+[operand.r]
+kind = "reg"
+class = "gpr16"
+[operand.low]
+kind = "reg"
+class = "gpr16"
+registers = { A0 = 0, A1 = 1, A4 = 4 }
+[operand.high]
+kind = "reg"
+class = "gpr16"
+registers = { A2 = 2, A5 = 5, A6 = 6 }
+[operand.saved]
+kind = "reg"
+class = "gpr16"
+registers = { A6 = 6 }
+[operand.address]
+kind = "reg"
+class = "gpr16"
+registers = { Address = 3 }
+[operand.source]
+kind = "reg"
+class = "gpr16"
+registers = { Address = 3, Frame = 6 }
+[operand.stack]
+kind = "reg"
+class = "gpr16"
+registers = { A7 = 7 }
+[operand.imm]
+kind = "imm"
+bits = 8
+signed = true
+[operand.disp]
+kind = "imm"
+bits = 8
+unit = 2
+[form.RRI]
+fields = ["opcode[7:0]", "rd[10:8]", "rs[13:11]", "imm[23:16]"]
+[form.W]
+fields = ["opcode[31:0]"]
+[inst.RET]
+form = "W"
+opcode = 0
+roles = ["ret"]
+effect = ["Ret"]
+asm = "ret"
+[inst.ADDI]
+form = "RRI"
+opcode = 1
+roles = ["frame_alloc", "frame_free", "frame_set"]
+asm = "addi {dst:r:out}, {src:r}, {imm:imm}"
+[inst.ADDADDR]
+form = "RRI"
+opcode = 2
+asm = "addr {dst:address:out}, {src:source}, {imm:imm}"
+[inst.LDL]
+form = "RRI"
+opcode = 3
+effect = ["Read"]
+asm = "ldl {dst:low:out}, {base:address}, {imm:disp}"
+[inst.STL]
+form = "RRI"
+opcode = 4
+effect = ["Write"]
+asm = "stl {src:low}, {base:address}, {imm:disp}"
+[inst.LDH]
+form = "RRI"
+opcode = 5
+effect = ["Read"]
+asm = "ldh {dst:high:out}, {base:address}, {imm:disp}"
+[inst.STH]
+form = "RRI"
+opcode = 6
+effect = ["Write"]
+asm = "sth {src:high}, {base:address}, {imm:disp}"
+[inst.LDS]
+form = "RRI"
+opcode = 7
+effect = ["Read"]
+asm = "lds {dst:saved:out}, {base:stack}, {imm:disp}"
+[inst.STS]
+form = "RRI"
+opcode = 8
+effect = ["Write"]
+asm = "sts {src:saved}, {base:stack}, {imm:disp}"
+[machine]
+int_widths = [16]
+gpr = "gpr16"
+addr = "gpr16"
+value_gpr = "gpr16"
+scratch = ["A4", "A5"]
+fixed = ["A3"]
+[machine.frame]
+sp = "A7"
+fp = "A6"
+saved = ["A6"]
+layout = "fp-inside"
+alloc_neg = true
+address_scratch = "Address"
+address_add = "ADDADDR"
+[machine.spill.a_low]
+class = "gpr16"
+base = "Frame"
+load = "LDL {0}, A6, {1}"
+store = "STL {0}, Frame, {1}"
+[machine.spill.b_high]
+class = "gpr16"
+align = 2
+base = "A6"
+load = "LDH {0}, A6, {1}"
+store = "STH {0}, A6, {1}"
+[machine.spill.c_stack]
+class = "gpr16"
+align = 8
+base = "A7"
+offset_base = "sp"
+load = "LDS {0}, A7, {1}"
+store = "STS {0}, A7, {1}"

@@ -34,16 +34,26 @@ impl FloatFormat {
         1 + self.exp_bits + self.sig_bits
     }
 
-    /// IEEE-754 三段布局：`(指数位数, 尾数位数, 偏置)`。
-    pub const fn layout(&self) -> (u32, u32, i64) {
-        match *self {
-            FloatFormat::F16 => (5, 10, 15),
-            FloatFormat::F32 => (8, 23, 127),
-            FloatFormat::F64 => (11, 52, 1023),
-            FloatFormat::F128 => (15, 112, 16383),
-            // 动态构造的 FloatFormat（非四预设）：按 f64 布局兜底
-            _ => (11, 52, 1023),
+    /// 受检二进制布局：`(指数位数, 小数位数, 偏置)`。
+    ///
+    /// 位模式接口使用 u128，dashu 的指数使用 isize；超出任一表示范围便拒绝。
+    /// 自定义格式直接按字段计算，不能静默解释成某种内建格式。
+    pub const fn layout(&self) -> Option<(u32, u32, i64)> {
+        let Some(fields) = self.exp_bits.checked_add(self.sig_bits) else {
+            return None;
+        };
+        if self.exp_bits < 2
+            || self.exp_bits >= isize::BITS
+            || self.sig_bits == 0
+            || fields >= u128::BITS
+        {
+            return None;
         }
+        Some((
+            self.exp_bits,
+            self.sig_bits,
+            (1i64 << (self.exp_bits - 1)) - 1,
+        ))
     }
 }
 
@@ -72,49 +82,8 @@ impl Big {
 
 impl Big {
     pub fn from_f64(value: f64) -> Option<Self> {
-        // 处理特殊值
-        if value.is_nan() {
-            return None;
-        }
-        if value.is_infinite() {
-            return Some(Big::Float(if value.is_sign_positive() {
-                Real::INFINITY
-            } else {
-                Real::NEG_INFINITY
-            }));
-        }
-        if value == 0.0 {
-            return Some(Big::Float(if value.is_sign_positive() {
-                Real::ZERO
-            } else {
-                -Real::ZERO
-            }));
-        }
-
-        // 将 f64 分解为有效数和指数，通过 from_parts 构造 Real
-        let bits = value.to_bits();
-        let raw_exp = ((bits >> 52) & 0x7FF) as i32;
-        let raw_sig = bits & ((1u64 << 52) - 1);
-
-        if raw_exp == 0 {
-            // 次正规数: value = sig × 2^(-1022-52)
-            if raw_sig == 0 {
-                return Some(Big::F_ZERO);
-            }
-            let sig = Integer::from(raw_sig);
-            let exp: isize = -1074;
-            Some(Big::Float(Real::from_parts(sig, exp)))
-        } else {
-            // 正规数: value = (1 + sig/2^52) × 2^(exp-1023)
-            let sig = Integer::from(raw_sig | (1u64 << 52));
-            let exp: isize = (raw_exp as isize) - 1075; // -1023 - 52 = -1075
-            let result = if value.is_sign_positive() {
-                Real::from_parts(sig, exp)
-            } else {
-                Real::from_parts(-sig, exp)
-            };
-            Some(Big::Float(result))
-        }
+        // 复用位模式入口，使正规数、次正规数和零应用同一套符号规则。
+        Self::from_float_bits(u128::from(value.to_bits()), FloatFormat::F64)
     }
     /// 判断是否为零。
     pub const fn is_zero(&self) -> bool {
@@ -125,14 +94,28 @@ impl Big {
         }
     }
 
-    /// 以**至少** `bits` 位有效数字表示（就近偶数舍入）。
+    /// 将有限计算精度提高到至少 `bits` 位，保留已有有效位与无限精度。
     ///
-    /// 折叠层用它做"中间态"：目标格式 p 位时先提升到 `p + 8` 守卫位，运算后再按
-    /// 目标格式一次舍入 —— RNE 下 ≥2 位守卫即不会产生双重舍入误差。整型变体原样
-    /// 返回（整数本身就是精确值）。
+    /// Real 的有限精度运算默认向零舍入；增加固定守卫位并不能保证后续目标
+    /// 格式的就近偶数舍入正确。整数变体本身精确，保持原值。
     pub fn with_precision_at_least(&self, bits: u32) -> Self {
         match self {
-            Big::Float(f) => Big::Float(f.clone().with_precision(bits.max(2) as usize).value()),
+            Big::Float(f) if f.precision() != 0 => Big::Float(
+                f.clone()
+                    .with_precision(f.precision().max(bits.max(2) as usize))
+                    .value(),
+            ),
+            _ => self.clone(),
+        }
+    }
+
+    /// 保留完整二进制有效数，使有限加、减、乘及融合运算内部不提前舍入。
+    ///
+    /// 这里的零精度表示无限精度；它不适用于一般除法、开方等可能没有有限
+    /// 二进制表示的运算。目标格式的舍入由调用方在指令出口单独完成。
+    pub fn with_unlimited_precision(&self) -> Self {
+        match self {
+            Big::Float(f) => Big::Float(f.clone().with_precision(0).value()),
             _ => self.clone(),
         }
     }
@@ -633,7 +616,7 @@ impl Big {
     // NaN 返回 `None`（调用方 fail-closed、不折叠）；`to_float_bits` 按 IEEE-754
     // "就近、偶数舍入"精确编码（f128 也是真 128 位，不截成 f64/f64 位模式）。
     pub fn from_float_bits(bits: u128, fmt: FloatFormat) -> Option<Self> {
-        let (exp_bits, sig_bits, bias) = fmt.layout();
+        let (exp_bits, sig_bits, bias) = fmt.layout()?;
         let total = 1 + exp_bits + sig_bits;
         let neg = ((bits >> (total - 1)) & 1) != 0;
         let exp_mask = (1u128 << exp_bits) - 1;
@@ -665,15 +648,15 @@ impl Big {
         Some(Big::Float(Real::from_parts(m, exp as isize)))
     }
 
-    /// `Big` → IEEE-754 位模式：`f16/f32/f64/f128` 各自按**就近偶数**精确舍入
-    /// （整数变体按精确有理值编码）。`None` = 值无法表示（NaN）。
+    /// `Big` → 二进制浮点位模式：按给定格式的就近偶数规则精确舍入。
+    /// 整数变体按精确值编码；格式超出位模式或指数表示范围时返回 `None`。
     ///
     /// 全程用 dashu 的原生整数/实数运算：`split_bits` 做"除 2^k 取商/余"、
     /// `bit_len`/`bit` 探位（不经过 `f64`，也没有手写循环定位位长）。
     pub fn to_float_bits(&self, fmt: FloatFormat) -> Option<u128> {
         use dashu::base::BitTest;
 
-        let (exp_bits, sig_bits, bias) = fmt.layout();
+        let (exp_bits, sig_bits, bias) = fmt.layout()?;
         let total = 1 + exp_bits + sig_bits;
         let sign_mask = 1u128 << (total - 1);
         let exp_mask = (1u128 << exp_bits) - 1;
@@ -708,16 +691,17 @@ impl Big {
         if mag.is_zero() {
             return Some(sign_bits);
         }
-        if e > 20_000 {
-            return Some(sign_bits | (exp_mask << sig_bits));
-        }
-        if e < -(20_000 + i128::from(sig_bits)) {
-            return Some(sign_bits);
-        }
         let msb = i128::from(mag.bit_len() as u64);
         let mut ee = e + msb - 1; // value = 1.xxx × 2^ee
-        if ee > emax + 8 {
+        // e 是最低有效位的指数。精确抵消或 Fma 可能留下很长的有效数，
+        // 必须合并其位长才知道整个值的数量级，不能按固定指数阈值截成零。
+        if ee > emax {
             return Some(sign_bits | (exp_mask << sig_bits));
+        }
+        if ee < emin - i128::from(sig_bits) - 1 {
+            // 严格小于半个最小次正规单位才可提前归零；中点仍由余数判偶。
+            // 同时避免对远小于目标范围的值分配与指数差一样大的移位结果。
+            return Some(sign_bits);
         }
         if ee >= emin {
             // 正规数：凑 p 位有效数字；右移用 `split_bits` 取商与余数，就近偶数舍入。
@@ -1039,7 +1023,7 @@ mod tests {
             FloatFormat::F64,
             FloatFormat::F128,
         ] {
-            let (exp_bits, sig_bits, _) = fmt.layout();
+            let (exp_bits, sig_bits, _) = fmt.layout().unwrap();
             let inf = (1u128 << (exp_bits + sig_bits)) - (1u128 << sig_bits);
             let neg_inf = inf | (1u128 << (exp_bits + sig_bits));
             assert_eq!(

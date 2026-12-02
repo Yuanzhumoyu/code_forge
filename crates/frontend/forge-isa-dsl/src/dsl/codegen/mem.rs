@@ -395,9 +395,7 @@ pub(crate) fn gen_render_mem(items: &[Item], kws: &[String]) -> TokenStream {
                 }
                 // `base: None` = 无基址写法（本模板没写 `{base}`，走不到这里）。
                 stmts.push(quote! {
-                    if let Some(b) = m.base {
-                        s.push_str(<&'static str as From<Reg>>::from(b));
-                    }
+                    m.base.iter().for_each(|base| s.push_str(<&'static str as From<Reg>>::from(*base)));
                 });
             }
             Comp::Index if hard => stmts.push(quote! {

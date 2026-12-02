@@ -35,9 +35,9 @@ kind = "reg"
 class = "gpr32"
 [form.RR]
 fields = [
-  "u4[15:12]:opcode",
-  "u4[11:8]:f0",
-  "u4[7:4]:f1",
+  "opcode[15:12]",
+  "f0[11:8]",
+  "f1[7:4]",
 ]
 [inst.ADD]
 form = "RR"
@@ -87,6 +87,9 @@ fn vlen_isa_fields_use_declared_names() {
         name: None,
         parts: Parts::all(),
         params: Default::default(),
+        host_abi: None,
+        default_abi_target: None,
+        runtime_symbols: None,
     };
     let t = flat(&expand_file("isa/x86.toml", &opts).expect("展开 x86"));
     assert!(

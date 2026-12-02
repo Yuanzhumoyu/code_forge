@@ -1,0 +1,8 @@
+# 16 位地址、大端 32 位指令；FP 访存有扩展要求，SP 访存是基线候选。
+include = ["frame_coordinates.toml"]
+[inst.ADDI]
+requires = ["addr16"]
+[inst.LD]
+requires = ["transfer24"]
+[inst.ST]
+requires = ["transfer24"]

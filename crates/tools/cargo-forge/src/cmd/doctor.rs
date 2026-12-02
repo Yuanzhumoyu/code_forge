@@ -2,7 +2,7 @@
 //! 全 PASS → exit 0；任一 FAIL → exit 1。每项附修复建议。
 //!
 //! 检查项（规格 a–e）：
-//! (a) toolchain rustc 可用；      (b) rustc-dev / rust-src 组件（务实判据）；
+//! (a) toolchain rustc 可用；      (b) sysroot 中实际存在 rustc-dev / rust-src；
 //! (c) backend dll 存在（§env 定位）； (d) wrapper exe 存在； (e) host 目标提示。
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,13 +38,15 @@ pub fn run(env: &Env) -> anyhow::Result<i32> {
         ok: a_ok,
         detail: a_detail,
         advice: vec![
-            "安装: rustup toolchain install nightly --profile minimal --component rustc-dev,rust-src".to_string(),
-            format!("或用 --toolchain 指定已装渠道（当前: {}）", env.toolchain_hint()),
+            "仓库环境准备: python verification/toolchain.py install".to_string(),
+            format!(
+                "或用 --toolchain 指定已装渠道（当前: {}）",
+                env.toolchain_hint()
+            ),
         ],
     }];
 
-    // (b) rustc-dev / rust-src 组件（务实判据：backend dll 已存在即视为
-    // forge-rustc 可用——组件只影响 build-std 的 core/alloc 源码重编）
+    // (b) 实际 sysroot 中的组件；已有 DLL 不能证明当前编译器具备构建依赖。
     let sysroot = probe_rustc_print(env, "--print", "sysroot").map(PathBuf::from);
     let host = probe_rustc_print(env, "--print", "host-tuple");
     let (b_ok, b_detail, b_advice) = check_components(env, sysroot.as_deref(), host.as_deref());
@@ -161,7 +163,6 @@ pub fn run(env: &Env) -> anyhow::Result<i32> {
 fn probe_rustc_version(env: &Env) -> Option<String> {
     let mut cmd = Command::new("rustc");
     cmd.arg(&env.toolchain).arg("--version");
-    env.apply_rustup(&mut cmd);
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
@@ -173,7 +174,6 @@ fn probe_rustc_version(env: &Env) -> Option<String> {
 fn probe_rustc_print(env: &Env, flag: &str, what: &str) -> Option<String> {
     let mut cmd = Command::new("rustc");
     cmd.arg(&env.toolchain).arg(flag).arg(what);
-    env.apply_rustup(&mut cmd);
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
@@ -186,12 +186,6 @@ fn check_components(
     sysroot: Option<&Path>,
     host: Option<&str>,
 ) -> (bool, String, Vec<String>) {
-    let dll_ok = env
-        .backend_dll
-        .as_ref()
-        .map(|p| p.is_file())
-        .unwrap_or(false);
-
     // sysroot 探测成功才谈得上"组件缺失"；探测失败视为无法判断
     let mut missing: Vec<String> = Vec::new();
     let sysroot_ok = sysroot.is_some();
@@ -210,7 +204,7 @@ fn check_components(
                     .map(|rd| {
                         rd.filter_map(|e| e.ok()).any(|e| {
                             let name = e.file_name().to_string_lossy().into_owned();
-                            name.starts_with("rustc_driver")
+                            name.starts_with("rustc_driver") || name.starts_with("librustc_driver")
                         })
                     })
                     .unwrap_or(false)
@@ -233,23 +227,6 @@ fn check_components(
             ),
             vec![],
         )
-    } else if dll_ok {
-        // 务实判据：backend dll 已存在 = forge-rustc 可用（规格 §doctor.b）；
-        // 组件缺失只影响 cargo build-std 的 core/alloc 源码重编，仍给建议
-        let detail = format!(
-            "务实判据: backend dll 已存在视为可用（rust-src/rustc-dev 探测: {}）",
-            if missing.is_empty() {
-                "无法探测（rustc --print sysroot 失败）".to_string()
-            } else {
-                format!("缺失 {}", missing.join(", "))
-            }
-        );
-        let advice = if missing.is_empty() {
-            vec!["(a) 项 rustc 可用后重跑 doctor 可精确探测组件".to_string()]
-        } else {
-            component_advice(env, &missing)
-        };
-        (true, detail, advice)
     } else if missing.is_empty() {
         (
             false,
@@ -284,4 +261,22 @@ fn component_advice(env: &Env, missing: &[String]) -> Vec<String> {
 
 fn file_len(p: &Path) -> Option<u64> {
     std::fs::metadata(p).ok().map(|m| m.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_existing_dll_does_not_satisfy_missing_compiler_components() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../target/tmp/doctor-components")
+            .join(std::process::id().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let dll = dir.join("existing.dll");
+        std::fs::write(&dll, b"fixture").unwrap();
+        let env = Env::resolve(Some(&dll), crate::toolchain::resolve(None).unwrap());
+        assert!(!check_components(&env, Some(&dir), Some("test-host")).0);
+        assert!(!check_components(&env, None, None).0);
+    }
 }

@@ -8,6 +8,49 @@
 
 ## 条目
 
+- **外部工具路径**：LLVM测试优先使用`FORGE_LLVM_BIN`指定的目录，未配置时搜索`PATH`。
+  QEMU执行器使用`QEMU_AARCH64`／`QEMU_RISCV64`指定的文件路径或命令名，其次搜索`PATH`。
+  测试不扫描固定盘符、系统安装目录或当前目录之外的隐式位置；显式配置错误不会回退到另一套工具。
+  路径支持空格和非ASCII名称，Windows可执行后缀统一处理。工具缺失仍按原门禁契约记录失败或未执行。
+- **原生 TLS 对照**：`native-tls-addresses` 门禁覆盖 x86／AArch64 ELF LP64 四模型。
+  LLVM 工具目录可通过 `FORGE_LLVM_BIN` 配置；AArch64 的传统 GD／LD 需要 GNU binutils，
+  用 `FORGE_AARCH64_GNU_BIN` 指向工具目录，接受 `aarch64-linux-gnu-*` 或 `aarch64-none-elf-*`。
+  GNU 原生类型号与指令字节分别对照，LD 索引低字段只放一个重定位，高12位 ADD 显式使用
+  `lsl #12`。LE 只交付主程序，不能因 GNU 接受共享链接就声明共享库可用。
+  传统 GD 固定序列包含第四条 NOP，结果搬运位于片段外；LD 索引引用目标声明的
+  `_TLS_MODULE_BASE_`，与变量的 GD 索引保持不同身份。共享 IE 消费者独立链接，
+  防止 GNU 把同一符号的 GD 全部松弛为 IE。Arm none-elf 工具用于 Linux 时显式选择
+  `aarch64linux` emulation，主程序须映射 ELF 头供 musl 读取 `AT_PHDR`。
+  Linux 消费夹具共用同一份源码；前置8 KiB初始化 TLS 数据覆盖非零高位偏移，同线程共享身份、
+  并发线程隔离和后续线程初值必须实际执行。对象测试本身不计系统执行。
+  CI 的 `aarch64-gnu` 本地 action 在 Linux 安装带目标前缀的 binutils，Windows／macOS
+  使用固定摘要的 Arm 官方包；本机可用 `--archive` 复用归档，仍须验证摘要。
+  rustc 夹具默认保留64／65536字节的高对齐；`forge_tls_regular_alignment` 显式选择16字节
+  常规布局，两个矩阵的结果分别记录。GNU AArch64 LD→LE 松弛及共享 TLS 的高对齐失败
+  已有纯 LLVM 对照，不能降低默认对齐或改用另一模型来冒充该边界通过。
+- **定义的链接属性**：rustc 的 CGU 分区拥有真实链接与可见性决定，函数及静态出口必须继承。
+  按需补编实例使用隐藏弱 ODR 定义；COFF 没有 ELF 动态可见性字段，采用默认可见性。
+  `object-symbol-linkage` 门禁比较 ELF／Mach-O 弱绑定与 COFF 独立函数 COMDAT，
+  独立链接器还核对强定义覆盖 WeakAny、前向调用及重复 ODR 合并的最终机器码。
+  WeakAny 的强覆盖与 ODR 的同定义合并采用不同协议。`object-composition-selection` 检查
+  COFF／ELF 组选择、嵌套关联、weak/common 解析及回退链；独立链接器比较组成对象和分离输入，
+  单独组合的弱定义仍允许后续强覆盖。32位和大端样本只证明对象组合契约，不算完整后端执行。
+  `ir-source-comdat` 保留五种源选择规则及公共目录身份；`object-source-comdat` 统一发射
+  函数、可写数据、只读重定位数据与 BSS，COFF 先建 key 主段再建关联段。WeakAny 数据
+  使用原生回退，ODR／linkonce 数据使用独立组；`rustc-static-linkage` 实际执行 O0／O2、
+  1／4 CGU 的静态图、强覆盖和重复 ODR 合并。ELF 目前支持 any，nodeduplicate 的零组标志
+  尚无原始 writer 支持，明确拒绝；Mach-O 显式源组和对象组合仍未支持。
+  原生整组对照采用单公共 key 引用私有函数、只读指针及零数据的模式；两份纯 LLVM
+  对象的同名公共关联成员在当前 MSVC／LLD 也报重复定义。主仓库组合出口先选择整组，
+  该组合契约与系统链接器的直接多输入边界分别记录。
+  WeakAny 验证一次弱定义的回退和后续强覆盖；重复 ODR 定义另行验证组去重。
+  两个不同文件路径的纯 LLVM WeakAny 对象也会因重复公共回退实体而被 MSVC／LLD 拒绝，
+  不能用两次传递同一路径的链接成功来声称该边界通过，因为链接器会去重输入路径。
+- **原生静态导入**：函数任务保留静态 DefId，数据图按当前对象登记声明；外部初值不求值或
+  复制，同对象声明可升级定义。crate 级分配名缓存命中时仍须补足另一 CGU 的静态声明。
+  `rustc-native-tls-imports` 在 Linux 原生执行，独立 LLVM 定义者与观察者覆盖 O0／O2、
+  1／4 CGU 的外部 TLS、普通静态及本地 TLS 身份；静态链接显式配置，普通数据 PIC 另行验收。
+  跨目标驱动复用同一夹具，在 x86_64／AArch64 Linux 分别执行；传统 AArch64 TLS 仍使用 GNU。
 - Integration tests in `tests/` import ISA types from `code_forge::backend::<isa_module>::*`
 - **黄金/快照文件必须先归一化换行再比**（v20 A1 实测）：Windows 上 git 按 CRLF 检出签入的
   LF 文件（CI 的 `Test (Windows)` 就这么红过一次，本地因"测试自己写过一遍"而全绿）。
@@ -31,23 +74,15 @@
   实测改完后 `rustc-e2e` 与全套门禁恢复全绿；该现象会以"随机红"出现，先查
   `$env:TEMP` 是否还指向会话目录，再怀疑代码。
 - **JIT 集成矩阵**（`forge-tests/src/jit_matrix.rs`）：架构无关、一次编写——
-  用例**零 ISA 引用**，ISA 只存在于薄 runner（`isa/<name>/` 绑定机器 +
-  能力集 `Capabilities`，riscv64 未来接入复用）。当前 **x86 197 passed /
-  3 skipped**（本机 2026-10-01 实测 `cargo test -p forge-tests --lib
-  jit_matrix_x86 -- --nocapture`）、**riscv64 136 passed /
-  64 skipped，0 failed**（QEMU 通道；2026-10-01 本机实测
-  `cargo test -p forge-tests --lib jit_matrix_riscv64 -- --test-threads=1
-  --nocapture`，**需 `--nocapture` 才看得到计数**；浮点参数真执行靠
-  `Executor::exec_f64_args` + crt0 的 `fmv.d.x/fmv.w.x` 装载）：整数/浮点/调用/
-  向量/饱和/指针转换/undef/poison/GlobalAddr/原子（AtomicRmw/Cmpxchg）/GEP/Nop/
-  混宽整数算术与比较；V256 用例在无 AVX 机器
-  自动 Skip（**哪些用例 Skip 及原因**经 `FORGE_JIT_EVENTS` 的
-  `MATRIX-SKIP`/`MATRIX-FAIL`/`MATRIX-SUMMARY` 事件可核对——libtest 吞掉通过
-  测试的输出，否则 CI 上不可见）。`CaseKind::{I32/I64/F64/Bool/Block/Args/
-  F64Args/Module/CompileOnly}`；`ops` 未覆盖 → Skip（不失败，实现后自动转绿）。
-  **两条矩阵是两套能力集，改类表/值池/ABI 必须都跑**（2026-09-13 实测：x86 全绿
-  而 riscv 的 7 个 fcmp 错值，正是 riscv 通道抓到的）。
-  测试入口：`cargo test -p forge-tests jit_matrix_x86`。
+  用例复用同一份 IR，薄 runner 注入机器、编译选项与执行器。2026-11-11 已删除
+  Capabilities、用例 ops 与 runner 的额外操作名单，由实际编译结果报告支持。
+  编译器明确的 Unsupported、工具缺失、其他失败和真实执行分别保留；宿主地址、
+  CPU 扩展及返回通道单独检查，CompileOnly 不计执行。
+  三套矩阵无条件输出 `FORGE-TEST-EVENT` 逐项 JSON；本机直接运行可加
+  `--nocapture` 查看，正式 gate 通过 libtest JSON 收集成功测试的输出。
+  修改类型、值池或 ABI 后需运行三套矩阵，不能用一套的成功推断另一套支持。
+  测试入口：`cargo test -p forge-tests --lib jit_matrix_ -- --nocapture`。
+  当前状态、必需矩阵的缺测规则与 CPU 条件见[验证指南](verification.md)。
 - **真实汇编语料测试台**（`crates/tools/forge-tests/asm/`，v20 V9）：三档测试二进制
   `--test asm_parse`（上游语料逐行喂 `parse_insts`）/`--test asm_encoding`（上游注释里的
   `encoding: [0x…]` 与我们 `encode()` 的字节逐条对拍）/`--test asm_exec`（`asm/exec/**`
@@ -75,14 +110,14 @@
   被判 `Invalid escape`"这一类已修项）。一切以 rustc 与门禁为准。
 - **生成物落盘（v18 S10d）**：`isa_from_file!` 展开成
   `include!(concat!(env!("OUT_DIR"), "/forge_gen_<模块名>_<参数哈希>.rs"))`；文件由
-  `forge_isa_dsl::pregenerate_host()`（宿主 build script，扫 `src/ tests/ benches/
-  examples/` 里每一处调用）写。三条不变量：① 文件名**只由参数**决定（改谱后路径不变，
+  `forge_isa_dsl::pregenerate_host(&["tests/isa/declarations"])`（宿主 build script，
+  只扫描独立声明目录，普通测试通过 `include!` 引入）写。三条不变量：① 文件名**只由参数**决定（改谱后路径不变，
   同一份谱的不同变体落到不同文件）；② 文件里带 `#[allow(warnings, clippy::all)]`
   （生成物不再享受"宏展开不 lint"的豁免，否则 `-D warnings` 门禁多 223 条风格警告）；
   ③ **单一写者**（只有 build script 写，宏侧只发 `include!`，文件缺失 fail-closed 报
   接入两步）。`forge_isa_dsl::expand_file` 仍返回**完整 token 流**，CLI 与各生成物守卫
-  测试继续用它；守卫 = `gen_file` 的 4 条单测（展开形状、文件名只由参数决定、落盘件是
-  合法 Rust 文件、宿主扫描能找到调用）。
+  测试继续用它；`gen_file` 单测验证展开形状、稳定文件名、规范化正文与不重复写入、
+  声明增删发现、参数错误以及写入失败。构建速度另用真实 Cargo artifact fresh 状态测量。
 - **谱内测试向量（`[[vectors]]`，v19 V3）**：五种形态——`{asm, bytes}` 正向（`assemble → encode`
   逐字节相等 + `decode` 吃满再编码一致）、`{asm, error = "<子串>"}` 汇编/编码负向、
   `{bytes, error = "DECODE"[, partial = N]}` 解码负向（`partial` 钉 `decode_partial` 的消费量，
@@ -239,18 +274,18 @@
   `fpr_to_gpr_mov`/`gpr_to_fpr_mov`/`wide_vec_load`/`wide_vec_store` 九个角色与
   `RoleDecl.bits` **已整条删除**。ISA 只在指令上写 `data_width = <位>`（**数据宽度**，
   与 `width` = 指令字长是两件事），其余全部由操作数结构派生：
-  ① 方向 = 槽角色（`out`/`inout` = 目的、`in` = 来源）；② 寄存器族 = 槽的
-  `class`（`RegClass` 自带 `GPR`/`FPR`/`VEC`/`KReg`）；③ 立即数/寄存器/内存 =
-  槽的 `kind`。选指令 = 按 **(目的形状 × 来源形状 × 位宽)** 查表（`dsl/codegen/moves.rs`
-  的 `MoveTable`，**唯一实现**，生成器四处发射点与 `abi_view`/生成物 `role_bits` 同源）：
-  寄存器/立即数来源取**最窄覆盖者**（整寄存器搬移对更窄的值同样正确），涉及内存取**精确**
-  宽度；同形状同宽度多条候选 ⇒ **生成期报错并列出候选**（不设"钉选"注解）；一条都没有 ⇒
-  生成物里 fail-closed。三操作数形态（riscv `fsgnj.d rd, rs, rs`）的**第三槽自动填成源**，
-  store（目的在内存，`mem:mem:out`）同样成立。**为什么宽度仍要人写**：`MOVSS`/`MOVSD`
+  ① 方向来自槽角色；② 寄存器约束来自槽的类、显式成员与目标物理拓扑；
+  ③ 立即数／寄存器／内存由槽的 `kind` 区分。`MoveTable` 收集候选并检查声明，
+  实际寄存器搬运按源／目的物理视图、对象宽度与请求扩展查询，内存操作要求精确宽度。
+  ABI 规划不消费类别最大位宽摘要；`abi_view.instructions` 保留逐指令事实，
+  声明存在不等于真实操作数组合可编码。三操作数形态（riscv `fsgnj.d rd, rs, rs`）
+  根据来源字段逐项回填。同宽纯搬运允许接受域互补或重叠的多个编码实现，
+  按稳定顺序检查实际操作数并试编码；跨文件联合槽不再因无法归为一个类别而拒绝。
+  **为什么宽度仍要人写**：`MOVSS`/`MOVSD`
   共用 `fpr16` 槽、`FSGNJ_S`/`FSGNJ_D` 共用 `fpr4` 槽——槽分不出 32/64，宽度不在结构里。
   **为什么 `stack_arg_*`/`callee_save|load` 仍是角色**：它们与彼此形状一模一样，只有用途
   不同（用途不在操作数结构里）。守卫 `crates/frontend/forge-isa-dsl/tests/move_derive.rs`
-  （位宽是数据 / 第三槽 / 缺搬运 fail-closed / 歧义报错 / 坏形状报错 / 发行谱零搬运角色）与
+  （位宽是数据 / 第三槽 / 缺搬运 fail-closed / 候选保留 / 坏形状报错 / 发行谱零搬运角色）与
   `crates/backend/forge-codegen/tests/bank_mov.rs`（合成约定"浮点判给 int 池"走真实管线）；
   规范见 `docs/reference/isa-dsl.md` 的「`roles` 语义角色」。
 - **谓词属性：按需 + 无名字分派（v18 S8b-1 / S8d）**：`gen_lowering_attrs` 生成的属性源
@@ -297,8 +332,8 @@
 - **forge-rustc e2e 环境开关**（`crates/tools/forge-rustc/tests/e2e.rs`）：
   `FORGE_E2E_ONLY=<case>` 只跑单用例、`FORGE_E2E_KEEP=1` 失败轮保留工作目录
   （证据在 `%TEMP%\forge_rustc_e2e_<pid>\`，**该目录随会话轮换被清理**，须当场复制）、
-  `FORGE_E2E_TRACE=1` 打印 `FORGE_TRACE_*` stderr、`FORGE_E2E_NIGHTLY` 覆盖本机
-  工具链（如 `nightly`）、`FORGE_E2E_TIMEOUT_SECS` 覆盖产物运行超时（默认 15 s）、
+  `FORGE_E2E_TRACE=1` 打印 `FORGE_TRACE_*` stderr；工具链直接读取根配置，
+  `FORGE_E2E_TIMEOUT_SECS` 覆盖产物运行超时（默认 15 s）、
   `FORGE_E2E_STRICT_FLAKY=1` 让 FLAKY 用例**只容忍超时与 CI 环境 AV 签名（0xC0000005）、
   其余错码硬失败**（默认关闭，用于评估 5 例正确性是否已可进门禁，见计划 §9.5）、
   `FORGE_E2E_EVENTS=<路径>` 把关键事件（`RETRY`/`KNOWN-*`/`CI-ENV-AV`/`FAIL` +

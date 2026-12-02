@@ -481,6 +481,11 @@ impl XRegAllocator {
     }
 }
 
+mod clobber;
+pub use clobber::RegClobber;
+mod reg_topology;
+pub use reg_topology::{RegRegion, RegStorage, RegTopology};
+
 /// 物理寄存器。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PReg {
@@ -604,26 +609,6 @@ impl RegClass {
     /// 是否为掩码寄存器类（KReg 族）。
     pub fn is_mask(self) -> bool {
         matches!(self, Self::KReg(_))
-    }
-
-    /// 两个类是否有重叠的物理寄存器（决定 interference）。
-    /// - GPR 族内始终重叠（共享 GPR 寄存器文件，如 RAX=EAX=AX=AL 同编号）
-    /// - FPR/VEC 之间始终重叠（共享向量寄存器文件，如 x86 XMM）
-    /// - KReg 族内始终重叠（共享掩码寄存器文件，如 x86 k0-k7）
-    pub fn overlaps(self, other: RegClass) -> bool {
-        if self == other {
-            return true;
-        }
-        if self.is_int() && other.is_int() {
-            return true;
-        }
-        if self.is_fp() && other.is_fp() {
-            return true;
-        }
-        if self.is_mask() && other.is_mask() {
-            return true;
-        }
-        false
     }
 
     /// 从 TypeId 推导寄存器类（统一处理，消除多处硬编码）。
@@ -1067,28 +1052,6 @@ mod tests {
         assert!(!RegClass::GPR64.is_mask());
         assert_eq!(RegClass::KREG64.bits(), 64);
         assert_eq!(RegClass::KREG64.bytes(), 8);
-    }
-
-    #[test]
-    fn reg_class_overlaps() {
-        // 同类的重叠
-        assert!(RegClass::GPR64.overlaps(RegClass::GPR64));
-        // GPR 子类之间重叠
-        assert!(RegClass::GPR64.overlaps(RegClass::GPR8));
-        assert!(RegClass::GPR32.overlaps(RegClass::GPR16));
-        assert!(RegClass::GPR8.overlaps(RegClass::GPR32));
-        // FPR/VEC 之间重叠
-        assert!(RegClass::FPR64.overlaps(RegClass::VEC128));
-        assert!(RegClass::VEC128.overlaps(RegClass::VEC256));
-        // Int 与 Float 不重叠
-        assert!(!RegClass::GPR64.overlaps(RegClass::FPR64));
-        assert!(!RegClass::GPR8.overlaps(RegClass::VEC128));
-        assert!(!RegClass::GPR32.overlaps(RegClass::VEC256));
-        // KReg 族内重叠、与其他类不重叠
-        assert!(RegClass::KREG64.overlaps(RegClass::KReg(4)));
-        assert!(RegClass::KReg(4).overlaps(RegClass::KREG64));
-        assert!(!RegClass::KREG64.overlaps(RegClass::GPR64));
-        assert!(!RegClass::KREG64.overlaps(RegClass::VEC128));
     }
 
     #[test]

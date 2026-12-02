@@ -25,12 +25,17 @@ use crate::ir::opcode::AtomicRmwOp;
 use crate::ir::opcode::Opcode;
 use crate::ir::opcode::Ordering;
 use crate::ir::types::{FloatFmt, FunctionSignature, TypeContext, TypeEntry, TypeStore};
+use crate::util::big::Big;
 use crate::util::imm_str::ImmStr;
 
 use super::ast_items::*;
 use super::lexer::TokenStream;
 use super::llvm_mapping;
 use crate::error::IrError;
+
+mod const_gep;
+mod global_init;
+mod named_types;
 
 /// 解析 LLVM IR module（多函数 + target）。
 pub fn parse_module(source: &str) -> Result<Module, IrError> {
@@ -223,6 +228,8 @@ fn count_term_uses(t: &crate::text::parser::ast_items::ParsedTerminator, name: &
         ParsedTerminator::Branch(cond, _, _, _) => cond.iter().map(hit).sum(),
         ParsedTerminator::Switch(d, _, _, _) => hit(d),
         ParsedTerminator::Invoke { args, .. } => args.iter().map(hit).sum(),
+        ParsedTerminator::AsmBr { inputs, .. } => inputs.iter().map(hit).sum(),
+        ParsedTerminator::Unsupported(_) => 0,
         ParsedTerminator::Resume(v, _) => hit(v),
         ParsedTerminator::Unreachable => 0,
     }
@@ -262,19 +269,36 @@ fn collect_uses(ast: &ParsedModule) -> std::collections::HashMap<String, u32> {
             _ => {}
         }
     }
+    fn walk_operand(value: &ParsedOperand, counts: &mut HashMap<String, u32>) {
+        match &value.op {
+            Operand::ConstExpr(expr) => walk_expr(expr, counts),
+            Operand::Global(name) => bump(counts, name),
+            Operand::Agg(values) => {
+                for value in values {
+                    walk_operand(value, counts);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_init(value: &GlobalInitVal, counts: &mut HashMap<String, u32>) {
+        match value {
+            GlobalInitVal::Expr(expr) => walk_expr(expr, counts),
+            GlobalInitVal::Typed(value) => walk_operand(value, counts),
+            GlobalInitVal::Agg(values) => {
+                for value in values {
+                    walk_init(value, counts);
+                }
+            }
+            _ => {}
+        }
+    }
     for item in &ast.items {
         match item {
             ParsedItem::Alias(a) => walk_expr(&a.aliasee.1, &mut counts),
             ParsedItem::Global(g) => {
-                if let Some(GlobalInitVal::Expr(e)) = &g.init {
-                    walk_expr(e, &mut counts);
-                }
-                if let Some(GlobalInitVal::Agg(vals)) = &g.init {
-                    for v in vals {
-                        if let GlobalInitVal::Expr(e) = v {
-                            walk_expr(e, &mut counts);
-                        }
-                    }
+                if let Some(value) = &g.init {
+                    walk_init(value, &mut counts);
                 }
             }
             ParsedItem::Function(f) => {
@@ -498,10 +522,22 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
             ParsedItem::ModuleAsm(s) => {
                 module.module_asm.push(crate::ImmStr::from(s.as_str()));
             }
-            ParsedItem::ComdatDecl(c) => {
-                // `$c = comdat any` 声明（重复声明报错——LLVM 符号表）
+            ParsedItem::ComdatDecl(c, kind) => {
+                use crate::ir::symbol::ComdatKind;
+                let kind = match kind.as_str() {
+                    "any" => ComdatKind::Any,
+                    "exactmatch" => ComdatKind::ExactMatch,
+                    "largest" => ComdatKind::Largest,
+                    "nodeduplicate" => ComdatKind::NoDeduplicate,
+                    "samesize" => ComdatKind::SameSize,
+                    _ => {
+                        return Err(IrError::Semantic(format!(
+                            "unknown comdat selection kind: {kind}"
+                        )));
+                    }
+                };
                 module
-                    .add_comdat(c, crate::ir::symbol::ComdatKind::Any)
+                    .add_comdat(c, kind)
                     .map_err(|e| IrError::Semantic(format!("comdat '{c}': {e}")))?;
             }
             _ => {}
@@ -513,136 +549,14 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
     // 必须在 set_data_layout 之后 clone（重建会更换 pool）。
     let ctx = module.types.clone();
 
-    // LLVM 类型定义：`%struct.X = type {...}`——两遍处理（第十二轮）：
-    // 第一遍注册全部名字（空占位——支持前向引用 `%struct.A = type { %struct.anon }`，
-    // LLVM 两遍解析）；第二遍按定义填充（struct_named 按名去重）。
-    for item in &ast.items {
-        if let ParsedItem::TypeDef(name, ParsedType::Struct(_) | ParsedType::StructPacked(_)) = item
-        {
-            let name = name.trim_start_matches('%');
-            let packed = matches!(item, ParsedItem::TypeDef(_, ParsedType::StructPacked(_)));
-            let id = ctx.borrow_mut().struct_anon(vec![], packed);
-            ctx.borrow_mut().define_named(name, id);
-        }
-    }
-    // 递归类型检测（mutually-recursive-types / unsized-recursive-type）：
-    // 命名结构的**直接**引用环（不含指针间接——经 ptr 的递归合法）拒绝。
-    // ParsedType 层依赖图 DFS（第一遍占位后、第二遍填充前）。
-    {
-        fn collect_direct_named(t: &ParsedType, out: &mut Vec<String>) {
-            match t {
-                ParsedType::Named(n) => out.push(n.trim_start_matches('%').to_string()),
-                // 指针间接（含 addrspace）终止——`%list = type { %list* }` 合法
-                ParsedType::Ptr | ParsedType::PtrAddrSpace(_) => {}
-                ParsedType::Struct(tys) | ParsedType::StructPacked(tys) => {
-                    for f in tys {
-                        collect_direct_named(f, out);
-                    }
-                }
-                ParsedType::Array(_, e) => collect_direct_named(e, out),
-                _ => {}
-            }
-        }
-        let mut deps: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        for item in &ast.items {
-            if let ParsedItem::TypeDef(
-                name,
-                ParsedType::Struct(tys) | ParsedType::StructPacked(tys),
-            ) = item
-            {
-                let mut d = vec![];
-                for f in tys {
-                    collect_direct_named(f, &mut d);
-                }
-                deps.insert(name.trim_start_matches('%').to_string(), d);
-            }
-        }
-        fn has_cycle(
-            name: &str,
-            deps: &std::collections::HashMap<String, Vec<String>>,
-            visiting: &mut std::collections::HashSet<String>,
-            done: &mut std::collections::HashSet<String>,
-        ) -> Option<String> {
-            if done.contains(name) {
-                return None;
-            }
-            if !visiting.insert(name.to_string()) {
-                return Some(name.to_string());
-            }
-            if let Some(nexts) = deps.get(name) {
-                for n in nexts {
-                    if let Some(c) = has_cycle(n, deps, visiting, done) {
-                        return Some(c);
-                    }
-                }
-            }
-            visiting.remove(name);
-            done.insert(name.to_string());
-            None
-        }
-        let mut visiting = std::collections::HashSet::new();
-        let mut done = std::collections::HashSet::new();
-        for name in deps.keys() {
-            if let Some(c) = has_cycle(name, &deps, &mut visiting, &mut done) {
-                return Err(IrError::Semantic(format!(
-                    "identified structure type '{c}' is recursive"
-                )));
-            }
-        }
-    }
-    for item in &ast.items {
-        if let ParsedItem::TypeDef(name, ParsedType::Struct(tys) | ParsedType::StructPacked(tys)) =
-            item
-        {
-            let packed = matches!(item, ParsedItem::TypeDef(_, ParsedType::StructPacked(_)));
-            let name = name.trim_start_matches('%');
-            let field_tys: Vec<TypeId> = tys
-                .iter()
-                .map(|t| to_type_result(t, &ctx))
-                .collect::<Result<_, _>>()?;
-            let id = ctx.borrow_mut().struct_named(
-                name,
-                field_tys
-                    .iter()
-                    .map(|&t| crate::ir::types::TypeField::new(t))
-                    .collect(),
-                packed,
-            );
-            ctx.borrow_mut().define_named(name, id);
-        }
-    }
-    // 第三遍（第十四轮，独立循环——依赖全部完整后重填）：前向引用占位升级
-    // ——%0 引用 %1 时第二遍 struct_named 的字段还是 %1 的占位；第三遍
-    // struct_named 对旧占位字段原位升级（types.rs 升级分支）。
-    for item in &ast.items {
-        if let ParsedItem::TypeDef(name, ParsedType::Struct(tys) | ParsedType::StructPacked(tys)) =
-            item
-        {
-            let packed = matches!(item, ParsedItem::TypeDef(_, ParsedType::StructPacked(_)));
-            let name = name.trim_start_matches('%');
-            let field_tys: Vec<TypeId> = tys
-                .iter()
-                .map(|t| to_type_result(t, &ctx))
-                .collect::<Result<_, _>>()?;
-            let id = ctx.borrow_mut().struct_named(
-                name,
-                field_tys
-                    .iter()
-                    .map(|&t| crate::ir::types::TypeField::new(t))
-                    .collect(),
-                packed,
-            );
-            ctx.borrow_mut().define_named(name, id);
-        }
-    }
+    named_types::define(&ast.items, &ctx)?;
 
     // 第一遍：注册全局变量（@g = global/constant <ty> <init>）——函数体内的
     // global_addr 引用需要先解析到 GlobalId。
     let mut global_refs: HashMap<String, GlobalId> = HashMap::new();
     for item in &ast.items {
         if let ParsedItem::Alias(a) = item {
-            let ty = to_type(&a.ty, &ctx);
+            let ty = to_type_result(&a.ty, &ctx)?;
             // 可见性冲突（LLVM：internal 与 hidden/protected 互斥）
             if a.linkage.as_deref() == Some("internal") && a.visibility.is_some() {
                 return Err(IrError::Semantic(format!(
@@ -719,31 +633,11 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
         }
         if let ParsedItem::Global(g) = item {
             let ty = to_type_result(&g.ty, &ctx)?;
-            let init = match &g.init {
-                Some(GlobalInitVal::Int(n)) => Some(int_init_bytes(ty, *n, &ctx)),
-                Some(GlobalInitVal::UInt(n)) => Some(int_init_bytes(ty, *n as i64, &ctx)),
-                Some(GlobalInitVal::Float(f)) => Some(float_init_bytes(ty, *f, &ctx)),
-                // LLVM 字符串常量：字节直接作 init（类型应为 [N x i8]）
-                Some(GlobalInitVal::Str(bytes)) => Some(bytes.clone()),
-                // zeroinitializer：按类型大小填零
-                Some(GlobalInitVal::ZeroInit) => Some(vec![0u8; ctx.size_bytes(ty) as usize]),
-                // 聚合常量：按元素/字段类型打包字节（struct 含 padding 布局）
-                Some(GlobalInitVal::Agg(vals)) => Some(pack_agg_init(&ctx, ty, vals)?),
-                // 向量字面量：按元素类型逐 lane LE 打包（lane 数/类别必须与类型相符）
-                Some(GlobalInitVal::Vector(lanes)) => Some(vec_init_bytes(&ctx, &g.ty, lanes)?),
-                // 常量表达式：求字节（全局地址占位 0——链接期重定位，P1 文本层占位）。
-                // `splat (T v)` 走**逐 lane 广播**（v3 S7）：此前落 `const_expr_bytes` 的
-                // 宽松 0，向量初值的值全丢。只在**全局初值**这条路径广播——动
-                // `const_expr_bytes` 会让指令级常量池变序（见 §6 的 splat 切片记录）。
-                Some(GlobalInitVal::Expr(e)) => Some(match e.as_ref() {
-                    ConstExpr::Splat(elem_text, inner) => {
-                        splat_init_bytes(&ctx, ty, elem_text, inner)?
-                    }
-                    _ => const_expr_bytes(&ctx, e, ctx.size_bytes(ty) as u64)?,
-                }),
-                Some(GlobalInitVal::Null) => None,
-                None => None,
-            };
+            let init = g
+                .init
+                .as_ref()
+                .map(|value| global_init::describe(&ctx, ty, value))
+                .transpose()?;
             let name = g.name.trim_start_matches('@');
             let mut gv = if g.is_constant {
                 GlobalVariable::constant(name, ty)
@@ -763,16 +657,15 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
                     crate::util::imm_str::ImmStr::from(r.trim_start_matches('@').to_string())
                 });
             }
-            // 表达式 init 保留**文本**（display 原样输出；v3 S7：核心只存文本载荷）
-            if let Some(GlobalInitVal::Expr(e)) = &g.init {
-                gv.init_expr_text = Some(crate::ImmStr::from(e.to_llvm_string()));
-            }
-            // 向量字面量 init 同样只存文本（元素前缀取自全局的向量类型）
-            if let Some(GlobalInitVal::Vector(lanes)) = &g.init {
-                gv.init_expr_text = Some(crate::ImmStr::from(vector_lanes_text(&g.ty, lanes)));
-            }
-            if let Some(data) = init {
+            if let Some((data, expression)) = init {
                 gv = gv.with_init(data);
+                gv.init_expression = expression;
+            }
+            // 无符号向量文本只影响打印，不能被装载器误当作待链接初值。
+            if let Some(GlobalInitVal::Vector(lanes)) = &g.init {
+                gv.init_expression = Some(crate::ir::function::GlobalInitExpression::Evaluated(
+                    vector_lanes_text(&g.ty, lanes).into(),
+                ));
             }
             if g.align != 0 {
                 check_align_value(g.align)?;
@@ -785,24 +678,12 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
             pending_global_metas.push((gname, g.metadata.clone()));
             // linkage（`private`/`internal`/`external`/weak 族）→ SymbolInfo
             if let Some(link) = &g.linkage {
-                let lk = match link.as_str() {
-                    "private" => crate::ir::symbol::Linkage::Private,
-                    "internal" => crate::ir::symbol::Linkage::Internal,
-                    "external" => crate::ir::symbol::Linkage::External,
-                    "weak" => crate::ir::symbol::Linkage::WeakAny,
-                    "weak_odr" => crate::ir::symbol::Linkage::WeakODR,
-                    "linkonce" => crate::ir::symbol::Linkage::LinkOnceAny,
-                    "linkonce_odr" => crate::ir::symbol::Linkage::LinkOnceODR,
-                    "appending" => crate::ir::symbol::Linkage::Appending,
-                    "available_externally" => crate::ir::symbol::Linkage::AvailableExternally,
-                    "common" => crate::ir::symbol::Linkage::Common,
-                    "extern_weak" => crate::ir::symbol::Linkage::ExternalWeak,
-                    // externally_initialized 是 global 修饰符（非 linkage）——
-                    // 宽松映射 External（display 还原为 external——见 §7）
-                    "externally_initialized" => crate::ir::symbol::Linkage::External,
-                    other => return Err(IrError::Semantic(format!("unknown linkage {other}"))),
+                // externally_initialized 是全局修饰符，不是函数 linkage。
+                gv.symbol.linkage = if link == "externally_initialized" {
+                    crate::ir::symbol::Linkage::External
+                } else {
+                    parse_linkage(link)?
                 };
-                gv.symbol.linkage = lk;
             }
             // dll storage（`dllimport`/`dllexport`）
             if let Some(dll) = &g.dll_storage {
@@ -824,8 +705,11 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
             if g.addr_space != 0 {
                 gv.addr_space = g.addr_space;
             }
-            if g.thread_local {
-                gv.symbol.tls_model = Some(crate::ir::symbol::TlsModel::GeneralDynamic);
+            if let Some(name) = &g.tls_model {
+                gv.symbol.tls_model = Some(
+                    crate::TlsModel::from_name(name)
+                        .ok_or_else(|| IrError::Semantic(format!("unknown TLS model {name}")))?,
+                );
             }
             if let Some(v) = &g.visibility {
                 // 可见性冲突（LLVM：internal 与 hidden/protected 互斥）
@@ -882,17 +766,23 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
     let mut func_refs: HashMap<String, FuncRef> = HashMap::new();
     for item in &ast.items {
         if let ParsedItem::Function(f) = item {
-            let sig = signature_of(f, &ctx);
+            let sig = signature_of(f, &ctx)?;
             let sig_ref = ctx.register_signature(sig.clone());
             let mut placeholder = Function::new(
                 f.name.trim_start_matches('@'),
                 ctx.clone(),
                 sig_ref,
-                CallConvId::default(),
+                f.call_conv
+                    .as_deref()
+                    .map(CallConvId::from_text)
+                    .transpose()
+                    .map_err(|e| IrError::Semantic(e.to_string()))?
+                    .unwrap_or_default(),
             );
             if f.dso_local {
                 placeholder.symbol.dso_local = true;
             }
+            apply_signature_attrs(&mut placeholder, f, &ctx)?;
             // declare 函数属性（`declare i32 @printf(...) nounwind`；define 在
             // build_function 内设置）。`#N` 已在预处理阶段展开为具体属性名。
             for attr in &f.attrs {
@@ -938,6 +828,34 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
             let fr = func_refs[&f.name];
             let func = build_function(f, &func_refs, &global_refs, &ctx)?;
             *module.get_function_mut(fr) = func;
+        }
+    }
+    // 替换函数体后统一应用声明和定义的符号语义，避免占位符属性丢失。
+    // comdat 必须传到产物，使装载器能拒绝尚未实现的选择语义。
+    for item in &ast.items {
+        if let ParsedItem::Function(f) = item {
+            let comdat = f
+                .comdat
+                .as_ref()
+                .map(|name| {
+                    let name = if name.is_empty() {
+                        format!("${}", f.name.trim_start_matches('@'))
+                    } else {
+                        name.clone()
+                    };
+                    module.find_comdat(&name).ok_or_else(|| {
+                        IrError::Semantic(format!("comdat '{name}' is not declared"))
+                    })
+                })
+                .transpose()?;
+            let symbol = &mut module.get_function_mut(func_refs[&f.name]).symbol;
+            symbol.linkage = f
+                .linkage
+                .as_deref()
+                .map(parse_linkage)
+                .transpose()?
+                .unwrap_or_default();
+            symbol.comdat = comdat;
         }
     }
     // personality 函数引用解析（`personality ptr @__gxx_personality_v0`）
@@ -1009,6 +927,44 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
     }
     // 3.4 metadata kind×形状校验（!dbg → DILocation；其余 kind 宽松）
     validate_metadata_shapes(&module)?;
+    // LLVM 文本用 ptr @tls 隐式表达当前线程取址；进入 Forge 后必须显式携带模型。
+    // 全局表先完整建立，因此前向定义也能使用符号自己的模型而非默认值。
+    let tls_models: HashMap<_, _> = module
+        .iter_globals()
+        .filter_map(|(global, data)| data.symbol.tls_model.map(|model| (global, model)))
+        .collect();
+    for function in module.iter_functions_mut() {
+        let addresses: Vec<_> = function
+            .dfg
+            .insts()
+            .filter_map(|(inst, data)| {
+                if data.opcode != Opcode::GlobalAddr {
+                    return None;
+                }
+                let [Immediate::Global(global)] = data.immediates.as_slice() else {
+                    return None;
+                };
+                tls_models.get(global).map(|model| {
+                    (
+                        inst,
+                        crate::TlsAddress {
+                            global: *global,
+                            model: *model,
+                        },
+                    )
+                })
+            })
+            .collect();
+        for (inst, address) in addresses {
+            let data = function.dfg.inst_mut(inst);
+            data.opcode = Opcode::TlsAddr;
+            data.immediates = address.immediates().into_iter().collect();
+        }
+    }
+    module.validate_tls_addresses()?;
+    for function in module.iter_functions() {
+        function.validate_vector_shuffles()?;
+    }
     Ok(module)
 }
 
@@ -1082,40 +1038,6 @@ fn metadata_node_of(
             id.0
         ))
     })
-}
-
-/// 常量表达式求值为初始字节（全局地址占位 0——真实地址为链接期重定位，
-/// P1 文本层 round-trip 优先；未知操作名报语义错误）。
-fn const_expr_bytes(ctx: &TypeContext, e: &ConstExpr, size: u64) -> Result<Vec<u8>, IrError> {
-    let val: i128 = const_expr_value(ctx, e)?;
-    let mut out = Vec::with_capacity(size as usize);
-    for i in 0..size as usize {
-        // i128 只有 16 字节——超出部分补 0（防移位溢出；第十一轮）
-        let byte = if i < 16 {
-            ((val >> (i * 8)) & 0xFF) as u8
-        } else {
-            0
-        };
-        out.push(byte);
-    }
-    Ok(out)
-}
-
-/// 递归求值为整数（全局地址占位 0；float 按位模式）。
-/// ParsedType 的字节大小（常量 GEP 字节偏移折叠用——第三十一轮）。
-/// Named/Void/Metadata/Opaque/Token 无确定大小 → 0（宽松,parse 通过优先）。
-pub fn size_of_parsed_type(t: &ParsedType) -> u64 {
-    match t {
-        ParsedType::Int(bits) => *bits as u64 / 8,
-        ParsedType::Float(fmt) => fmt.total_bits() as u64 / 8,
-        ParsedType::Ptr | ParsedType::PtrAddrSpace(_) => 8,
-        ParsedType::Vec(_, e) | ParsedType::VecScalable(_, e) => size_of_parsed_type(e),
-        ParsedType::Array(n, e) => n * size_of_parsed_type(e),
-        ParsedType::Struct(fields) | ParsedType::StructPacked(fields) => {
-            fields.iter().map(size_of_parsed_type).sum()
-        }
-        _ => 0,
-    }
 }
 
 /// 递归求值为整数（全局地址占位 0；float 按位模式）。
@@ -1214,35 +1136,13 @@ fn const_expr_value(_ctx: &TypeContext, e: &ConstExpr) -> Result<i128, IrError> 
                     }
                 }
             }
-            let mut addr = const_expr_value(_ctx, ptr)?;
-            // 字节偏移折叠（第三十一轮补全）:数组/向量索引 × 元素大小,
-            // 结构索引按字段偏移累积(原仅值级相加——[4 x i32] 索引 1 误加 1
-            // 字节而非 4)
-            let mut cur = indexed_ty.clone();
-            for (_, idx) in indices {
-                let iv = const_expr_value(_ctx, idx)?;
-                match &cur {
-                    ParsedType::Array(_, t) | ParsedType::Vec(_, t) => {
-                        addr += iv * (size_of_parsed_type(t) as i128);
-                        cur = (**t).clone();
-                    }
-                    ParsedType::Struct(fields) | ParsedType::StructPacked(fields) => {
-                        let i = iv as usize;
-                        let off: u64 = fields[..i.min(fields.len())]
-                            .iter()
-                            .map(size_of_parsed_type)
-                            .sum();
-                        addr += off as i128;
-                        if i < fields.len() {
-                            cur = fields[i].clone();
-                        }
-                    }
-                    _ => {
-                        addr += iv;
-                    }
-                }
-            }
-            addr
+            const_gep::evaluate(
+                _ctx,
+                indexed_ty,
+                const_gep::result_type(op_ty, ptr),
+                const_expr_value(_ctx, ptr)?,
+                indices,
+            )?
         }
         ConstExpr::Binary { op, lhs, rhs, .. } => {
             let l = const_expr_value(_ctx, lhs)?;
@@ -1251,45 +1151,12 @@ fn const_expr_value(_ctx: &TypeContext, e: &ConstExpr) -> Result<i128, IrError> 
         }
         // 向量常量：标量折叠无法表达——宽松返回 0（parse 通过优先）
         ConstExpr::Vector(..) => 0,
-        // ptrauth（AArch64 指针认证常量）：LLVM 值级规则——base 必须指针类、
-        // key 必须 i32 常量、int_disc 必须 i64 常量、addr_disc 必须指针类
-        // （invalid-ptrauth-const1~4）；校验通过宽松求值 0
+        // 语法合法不代表可以求值；缺少目标提供者时禁止把认证指针折成零。
         ConstExpr::Ptrauth(args) => {
-            let is_ptr_ty =
-                |t: &ParsedType| matches!(t, ParsedType::Ptr | ParsedType::PtrAddrSpace(_));
-            let (base_ty, _) = &args[0];
-            if !is_ptr_ty(base_ty) {
-                return Err(IrError::Semantic(
-                    "constant ptrauth base pointer must be a pointer".to_string(),
-                ));
-            }
-            let (key_ty, key) = &args[1];
-            if !matches!(
-                (key_ty, key),
-                (ParsedType::Int(32), ConstExpr::Int(_) | ConstExpr::UInt(_))
-            ) {
-                return Err(IrError::Semantic(
-                    "constant ptrauth key must be i32 constant".to_string(),
-                ));
-            }
-            if let Some((disc_ty, disc)) = args.get(2)
-                && !matches!(
-                    (disc_ty, disc),
-                    (ParsedType::Int(64), ConstExpr::Int(_) | ConstExpr::UInt(_))
-                )
-            {
-                return Err(IrError::Semantic(
-                    "constant ptrauth integer discriminator must be i64 constant".to_string(),
-                ));
-            }
-            if let Some((addr_ty, _)) = args.get(3)
-                && !is_ptr_ty(addr_ty)
-            {
-                return Err(IrError::Semantic(
-                    "constant ptrauth address discriminator must be a pointer".to_string(),
-                ));
-            }
-            0
+            global_init::validate_ptrauth(args)?;
+            return Err(IrError::Unsupported(
+                "pointer authentication requires a target provider".into(),
+            ));
         }
         // 转换折叠：trunc 按目标位宽截断；zext/sext 按源位宽扩展
         ConstExpr::Cast {
@@ -1389,286 +1256,7 @@ fn eval_binary_const(op: &str, l: i128, r: i128) -> Result<i128, IrError> {
     })
 }
 
-/// 按整数类型把字面量编码为小端字节（global 初始值）。
-/// 聚合常量 → 字节：数组逐个元素、结构体按字段（非 packed 含对齐 padding）。
-fn pack_agg_init(
-    ctx: &TypeContext,
-    ty: TypeId,
-    vals: &[GlobalInitVal],
-) -> Result<Vec<u8>, IrError> {
-    // 取一次读锁（v3 S3 读路径纪律）：本函数只读类型，内部不再逐次取锁。
-    let store = ctx.borrow();
-    let mut out = Vec::with_capacity(ctx.size_bytes(ty) as usize);
-    let store = &store;
-    let entry = store.get(ty);
-    match entry {
-        crate::ir::types::TypeEntry::Array { elem, len } => {
-            if vals.len() as u64 != *len {
-                return Err(IrError::Semantic(format!(
-                    "array init has {} elements, expected {len}",
-                    vals.len()
-                )));
-            }
-            for v in vals {
-                // 嵌套聚合元素（`[[i32 1, i32 2], ...]`）递归打包
-                if let GlobalInitVal::Agg(sub) = v {
-                    out.extend(pack_agg_init(ctx, *elem, sub)?);
-                } else {
-                    out.extend(pack_scalar_init(ctx, *elem, v)?);
-                }
-            }
-        }
-        crate::ir::types::TypeEntry::Struct {
-            fields, is_packed, ..
-        } => {
-            if vals.len() != fields.len() {
-                return Err(IrError::Semantic(format!(
-                    "struct init has {} fields, expected {}",
-                    vals.len(),
-                    fields.len()
-                )));
-            }
-            let mut offset = 0u32;
-            for (i, (f, v)) in fields.iter().zip(vals).enumerate() {
-                if !*is_packed && i > 0 {
-                    let align = ctx.alignment(f.ty);
-                    let pad = (align - (offset % align)) % align;
-                    out.extend(std::iter::repeat_n(0u8, pad as usize));
-                    offset += pad;
-                }
-                if let GlobalInitVal::Agg(sub) = v {
-                    out.extend(pack_agg_init(ctx, f.ty, sub)?);
-                } else {
-                    out.extend(pack_scalar_init(ctx, f.ty, v)?);
-                }
-                offset += ctx.size_bytes(f.ty);
-            }
-        }
-        _ => {
-            return Err(IrError::Semantic(format!(
-                "aggregate init for non-aggregate type {}",
-                store.fmt_type(ty)
-            )));
-        }
-    }
-    Ok(out)
-}
-
-/// 标量值 → 元素类型字节（int/float/pointer；值类型不匹配报错）。
-fn pack_scalar_init(ctx: &TypeContext, ty: TypeId, v: &GlobalInitVal) -> Result<Vec<u8>, IrError> {
-    // 取一次读锁（v3 S3 读路径纪律）：本函数只读类型，内部不再逐次取锁。
-    let store = ctx.borrow();
-    let bytes = match (v, store.get(ty)) {
-        // 常量表达式元素（聚合内 `ptr @f` 等）：求字节（全局地址占位 0）
-        (GlobalInitVal::Expr(e), _) => const_expr_bytes(ctx, e, ctx.size_bytes(ty) as u64)?,
-        (GlobalInitVal::Int(n), crate::ir::types::TypeEntry::Int { bits: 8 }) => vec![*n as u8],
-        (GlobalInitVal::Int(n), crate::ir::types::TypeEntry::Int { bits: 16 }) => {
-            (*n as i16).to_le_bytes().to_vec()
-        }
-        (GlobalInitVal::Int(n), crate::ir::types::TypeEntry::Int { bits: 32 }) => {
-            (*n as i32).to_le_bytes().to_vec()
-        }
-        (GlobalInitVal::Int(n), crate::ir::types::TypeEntry::Int { bits: 64 }) => {
-            { *n }.to_le_bytes().to_vec()
-        }
-        // 非 8/16/32/64 位宽整数（i1 等）：按 ceil(bits/8) 字节低位存储
-        (GlobalInitVal::Int(n), crate::ir::types::TypeEntry::Int { bits }) => {
-            let size = std::cmp::max(1u32, (*bits).div_ceil(8)) as usize;
-            let mut b = vec![0u8; size];
-            let le = { *n }.to_le_bytes();
-            for (i, slot) in b.iter_mut().enumerate() {
-                *slot = le[i.min(le.len() - 1)];
-            }
-            b
-        }
-        (GlobalInitVal::UInt(n), crate::ir::types::TypeEntry::Int { bits }) => {
-            let size = std::cmp::max(1u32, (*bits).div_ceil(8)) as usize;
-            (*n).to_le_bytes()[..size].to_vec()
-        }
-        (GlobalInitVal::Float(f), crate::ir::types::TypeEntry::Float { fmt: FloatFmt::F32 }) => {
-            (*f as f32).to_le_bytes().to_vec()
-        }
-        (GlobalInitVal::Float(f), crate::ir::types::TypeEntry::Float { fmt: FloatFmt::F64 }) => {
-            { *f }.to_le_bytes().to_vec()
-        }
-        (GlobalInitVal::Null, crate::ir::types::TypeEntry::Pointer { .. }) => {
-            vec![0u8; ctx.size_bytes(ty) as usize]
-        }
-        (GlobalInitVal::Int(n), crate::ir::types::TypeEntry::Pointer { .. }) => {
-            vec![0u8; ctx.size_bytes(ty) as usize] // 整型指针常量按零处理（简化）
-                .into_iter()
-                .map(|_| 0u8)
-                .collect::<Vec<u8>>()
-                .into_iter()
-                .enumerate()
-                .map(|(i, _)| (*n >> (i * 8)) as u8)
-                .collect()
-        }
-        _ => {
-            return Err(IrError::Semantic(format!(
-                "aggregate init value incompatible with type {}",
-                store.fmt_type(ty)
-            )));
-        }
-    };
-    Ok(bytes)
-}
-
-/// 向量字面量初值 → 字节（v3 S7：此前 `<4 x i32> <i32 3, …>` 这种全局初值
-/// **根本解析不了**——lexer 把整段当一个 `VecConstLit` token，而 `TypeAndInit`
-/// 只拆了 `ZeroInitLit`/`VecZeroInitLit`）。
-///
-/// 语义：按**元素类型**逐 lane 低位优先写入；元素类型取自向量类型文本（`ty_text`）。
-/// lane 数必须与向量长度相符，lane 的值类别（整数/浮点）必须与元素类别一致——
-/// 两者不符都**报错**，不静默补零（静默补零正是 S7 修掉的那类"值悄悄丢"缺陷）。
-fn vec_init_bytes(
-    ctx: &TypeContext,
-    ty_text: &ParsedType,
-    lanes: &[VecLane],
-) -> Result<Vec<u8>, IrError> {
-    let (len, elem_text) = match ty_text {
-        ParsedType::Vec(len, elem) => (*len, (**elem).clone()),
-        _ => {
-            return Err(IrError::Semantic(format!(
-                "向量初值用在非向量类型 `{}` 上",
-                fmt_parsed_type(ty_text)
-            )));
-        }
-    };
-    if lanes.len() as u32 != len {
-        return Err(IrError::Semantic(format!(
-            "向量初值 lane 数 {} 与类型 `{}` 不符",
-            lanes.len(),
-            fmt_parsed_type(ty_text)
-        )));
-    }
-    let elem = to_type_result(&elem_text, ctx)?;
-    let elem_size = (ctx.size_bytes(elem) as usize).max(1);
-    let is_int = ctx.is_int(elem);
-    let is_float = ctx.is_float(elem);
-    let mut out = Vec::with_capacity(len as usize * elem_size);
-    for (i, lane) in lanes.iter().enumerate() {
-        let bytes = match lane {
-            VecLane::Int(v) if is_int => int_init_bytes(elem, *v, ctx),
-            VecLane::UInt(v) if is_int => int_init_bytes(elem, *v as i64, ctx),
-            VecLane::Float(v) if is_float => float_init_bytes(elem, *v, ctx),
-            _ => {
-                return Err(IrError::Semantic(format!(
-                    "向量初值 lane {i} 的值类别与元素类型 `{}` 不符",
-                    fmt_parsed_type(&elem_text)
-                )));
-            }
-        };
-        // lane 字节按元素宽度截断/补零（非 8/16/32/64 位宽元素的实际字节数）
-        let n = bytes.len().min(elem_size);
-        out.extend_from_slice(&bytes[..n]);
-        out.resize(out.len() + (elem_size - n), 0);
-    }
-    Ok(out)
-}
-
-/// `splat (T v)` 全局初值 → 字节（v3 S7）：把标量 `v` 按向量**元素类型**逐 lane 重复，
-/// 填满整个向量（`@v = global <4 x i32> splat (i32 7)` ⇒ 4 个 lane 都是 7）。
-///
-/// 只在全局初值这条路径做广播：`const_expr_bytes` 是指令级常量池共享的求值口，
-/// 在那里"取内层值"会让常量池变序（见 §6 splat 切片记录），故保持宽松。
-/// 内层类型必须与向量元素类型一致，否则报错（fail-closed）。
-fn splat_init_bytes(
-    ctx: &TypeContext,
-    ty: TypeId,
-    elem_text: &ParsedType,
-    inner: &ConstExpr,
-) -> Result<Vec<u8>, IrError> {
-    let size = ctx.size_bytes(ty) as usize;
-    let vec_elem = ctx.element_type(ty).ok_or_else(|| {
-        IrError::Semantic(format!(
-            "splat 初值用在非向量类型 `{}` 上",
-            ctx.fmt_type(ty)
-        ))
-    })?;
-    let elem = to_type_result(elem_text, ctx)?;
-    if elem != vec_elem {
-        return Err(IrError::Semantic(format!(
-            "splat 内层类型 `{}` 与向量元素类型 `{}` 不符",
-            fmt_parsed_type(elem_text),
-            ctx.fmt_type(vec_elem)
-        )));
-    }
-    let elem_size = (ctx.size_bytes(elem) as usize).max(1);
-    if size == 0 || !size.is_multiple_of(elem_size) {
-        return Err(IrError::Semantic(format!(
-            "splat 初值大小 {size} 不是元素大小 {elem_size} 的整数倍"
-        )));
-    }
-    let lane = match inner {
-        ConstExpr::Int(n) => int_init_bytes(elem, *n, ctx),
-        ConstExpr::UInt(n) => int_init_bytes(elem, *n as i64, ctx),
-        ConstExpr::Float(f) => float_init_bytes(elem, *f, ctx),
-        // `null`/`undef`/`poison` 广播为零（与其它位置的宽松口径一致）；
-        // 含全局地址的表达式（`splat (ptr @g)`）同样是**占位零**——真实地址是链接期
-        // 重定位，P1 只做文本保真（与 `const_expr_bytes` 的占位策略同源）。
-        _ => vec![0u8; elem_size],
-    };
-    let mut out = Vec::with_capacity(size);
-    let n = lane.len().min(elem_size);
-    for _ in 0..size / elem_size {
-        out.extend_from_slice(&lane[..n]);
-        out.resize(out.len() + (elem_size - n), 0);
-    }
-    Ok(out)
-}
-
-fn int_init_bytes(ty: TypeId, n: i64, ctx: &TypeContext) -> Vec<u8> {
-    // 取一次读锁（v3 S3 读路径纪律）：本函数只读类型，内部不再逐次取锁。
-    let store = ctx.borrow();
-    let v = n as u64;
-    match store.entry_opt(ty) {
-        Some(TypeEntry::Int { bits }) => match *bits {
-            8 => vec![v as u8],
-            16 => (v as u16).to_le_bytes().to_vec(),
-            32 => (v as u32).to_le_bytes().to_vec(),
-            64 => v.to_le_bytes().to_vec(),
-            // 非字节位宽（i1/i5/i24/i128…）：低 `ceil(bits/8)` 字节（i64 字面量上限 8 字节）。
-            // 此前落 `_ => 32 位` ⇒ i5 存成 4 字节，打印/回读往返不稳定。
-            bits => {
-                let size = (bits as usize).div_ceil(8).clamp(1, 8);
-                v.to_le_bytes()[..size].to_vec()
-            }
-        },
-        // 浮点类型上的整数字面量 = 位模式**按总位宽**（LLVM：`global double
-        // 0x7FF0000000000000` 是 +inf）。此前落 `_ => 32 位` ⇒ 低 32 位为 0 时静默
-        // 变成 0.0（实测：0x7FF0000000000000 → 0x00000000、0x7FEFFFFFFFFFFFFF →
-        // 0xffffffff）。格式（f16/bf16/自定义三段）不影响"位模式占几个字节"。
-        Some(TypeEntry::Float { fmt }) => match fmt.total_bits() {
-            16 => (v as u16).to_le_bytes().to_vec(),
-            32 => (v as u32).to_le_bytes().to_vec(),
-            64 => v.to_le_bytes().to_vec(),
-            // 更宽浮点（f128/x86_fp80…）的十六进制字面量走各自的专用通道
-            // （0xL…/0xK…），i64 字面量放不下，这里保持旧的 4 字节行为
-            _ => (v as u32).to_le_bytes().to_vec(),
-        },
-        _ => (v as u32).to_le_bytes().to_vec(),
-    }
-}
-
-/// 按浮点类型把字面量编码为小端字节（global 初始值）。
-fn float_init_bytes(ty: TypeId, f: f64, ctx: &TypeContext) -> Vec<u8> {
-    // 取一次读锁（v3 S3 读路径纪律）：本函数只读类型，内部不再逐次取锁。
-    let store = ctx.borrow();
-    match store.get(ty) {
-        TypeEntry::Float { fmt: FloatFmt::F32 } => (f as f32).to_le_bytes().to_vec(),
-        TypeEntry::Float { fmt: FloatFmt::F64 } => f.to_le_bytes().to_vec(),
-        // f16/bf16：**真正的 16 位模式**（此前落 _ => (f as f32) 存 4 字节，
-        // global half -qnan 被打印成 0x7fc00000、回读按整数截成 0x0000）
-        TypeEntry::Float { fmt: FloatFmt::F16 } => f32_to_f16_bits(f as f32).to_le_bytes().to_vec(),
-        TypeEntry::Float {
-            fmt: FloatFmt::BF16,
-        } => f32_to_bf16_bits(f as f32).to_le_bytes().to_vec(),
-        _ => (f as f32).to_le_bytes().to_vec(),
-    }
-}
-
-/// 32 → IEEE binary16 位模式（round-to-nearest-even；含 denormal/Inf/NaN）。
+/// f32 转 binary16：最近偶数舍入，含非规格化数、无穷和 NaN。
 fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -1729,61 +1317,45 @@ fn f32_to_bf16_bits(v: f32) -> u16 {
     ((bits >> 16) + u32::from(round)) as u16
 }
 
-fn signature_of(f: &ParsedFunction, ctx: &TypeContext) -> FunctionSignature {
+fn signature_of(f: &ParsedFunction, ctx: &TypeContext) -> Result<FunctionSignature, IrError> {
     let params: Vec<(TypeId, &str)> = f
         .params
         .iter()
         // 过滤 varargs 哨兵参数（`...`；变长信息在 variadic 字段）
         .filter(|(_, name)| name != "...")
-        .map(|(pt, name)| (to_type(pt, ctx), name.trim_start_matches('%')))
-        .collect();
-    let ret_ty = to_type(&f.ret_ty, ctx);
+        .map(|(pt, name)| Ok((to_type_result(pt, ctx)?, name.trim_start_matches('%'))))
+        .collect::<Result<_, IrError>>()?;
+    let ret_ty = to_type_result(&f.ret_ty, ctx)?;
     // void 返回 → 空 returns（LLVM 语义；verify 的 Return 数量检查依赖）
     let rets = if ret_ty == TypeId::VOID {
         vec![]
     } else {
         vec![ret_ty]
     };
-    FunctionSignature::new(&params, &rets).with_variadic(f.varargs)
+    Ok(FunctionSignature::new(&params, &rets).with_variadic(f.varargs))
 }
 
-fn to_type(pt: &ParsedType, ctx: &TypeContext) -> TypeId {
-    match pt {
-        ParsedType::Int(bits) => ctx.int_ty(*bits),
-        ParsedType::Float(fmt) => ctx.float_ty_fmt(*fmt),
-        ParsedType::Ptr => ctx.ptr_ty(),
-        ParsedType::PtrAddrSpace(n) => ctx.pointer_ty(*n),
-        ParsedType::Vec(n, e) => ctx.vector_ty(to_type(e, ctx), *n),
-        ParsedType::Array(n, e) => ctx.array_ty(to_type(e, ctx), *n),
-        ParsedType::Struct(tys) => {
-            let field_tys: Vec<TypeId> = tys.iter().map(|t| to_type(t, ctx)).collect();
-            ctx.borrow_mut().struct_anon(field_tys, false)
-        }
-        ParsedType::StructPacked(tys) => {
-            let field_tys: Vec<TypeId> = tys.iter().map(|t| to_type(t, ctx)).collect();
-            ctx.borrow_mut().struct_anon(field_tys, true)
-        }
-        ParsedType::Named(name) => ctx
-            .borrow()
-            .lookup_named(name.trim_start_matches('%'))
-            .unwrap_or_else(|| ctx.void_ty()),
-        ParsedType::Void => ctx.void_ty(),
-        // metadata 类型(第二十九轮重建:原降级 void 致 display 输出 void 参数)
-        ParsedType::Metadata => ctx.borrow_mut().metadata_ty(),
-        ParsedType::Opaque => ctx.borrow_mut().opaque_ty(),
-        ParsedType::Token => ctx.borrow_mut().token_ty(),
-        ParsedType::VecScalable(n, e) => {
-            // 注意：接收者 borrow_mut() 先于参数求值（Rust 方法调用求值顺序）——
-            // 参数内 to_type 会再次取锁 → 重入死锁（第十一轮实测，先求值参数）
-            let inner = to_type(e, ctx);
-            ctx.borrow_mut().scalable_vector_ty(inner, *n)
-        }
-    }
-}
-
-/// to_type 的严格版（TypeDef 解析用）：命名类型引用未定义 → 报错。
+/// 类型在进入 builder 或分配初值字节前校验；不能把未知名称变成 void。
 fn to_type_result(pt: &ParsedType, ctx: &TypeContext) -> Result<TypeId, IrError> {
-    match pt {
+    let ty = intern_type_result(pt, ctx)?;
+    // DataLayout 已在模块入口校验；标量范围由 intern_type_result 检查。
+    if matches!(
+        pt,
+        ParsedType::Vec(..)
+            | ParsedType::VecScalable(..)
+            | ParsedType::Array(..)
+            | ParsedType::Struct(..)
+            | ParsedType::StructPacked(..)
+            | ParsedType::Named(..)
+    ) {
+        ctx.layout(ty)?;
+    }
+    Ok(ty)
+}
+
+/// 只驻留类型；调用者必须随后校验布局。操作数路径在已有的类型快照中完成校验。
+fn intern_type_result(pt: &ParsedType, ctx: &TypeContext) -> Result<TypeId, IrError> {
+    let ty = match pt {
         // 位宽值域（LLVM：整数位宽 ≤ 2^23；i0 由 IntTy 正则排除，
         // lexer 溢出返回 0 亦在此拒绝）
         ParsedType::Int(bits) => {
@@ -1794,7 +1366,14 @@ fn to_type_result(pt: &ParsedType, ctx: &TypeContext) -> Result<TypeId, IrError>
             }
             Ok(ctx.int_ty(*bits))
         }
-        ParsedType::Float(fmt) => Ok(ctx.float_ty_fmt(*fmt)),
+        ParsedType::Float(fmt) => {
+            if 1u32 + u32::from(fmt.exp_bits) + u32::from(fmt.mant_bits) > u32::from(u16::MAX) {
+                return Err(IrError::Semantic(
+                    "invalid type layout: float width exceeds u16".into(),
+                ));
+            }
+            Ok(ctx.float_ty_fmt(*fmt))
+        }
         ParsedType::Ptr => Ok(ctx.ptr_ty()),
         // 地址空间值域（LLVM：addrspace < 2^24）
         ParsedType::PtrAddrSpace(n) => {
@@ -1836,13 +1415,33 @@ fn to_type_result(pt: &ParsedType, ctx: &TypeContext) -> Result<TypeId, IrError>
         // 注意：接收者 `borrow_mut()` 必须先于参数求值（Rust 方法调用
         // 求值顺序）——参数内 to_type 会再次取锁 → 重入死锁（第十一轮实测）
         ParsedType::VecScalable(n, e) => {
-            let inner = to_type(e, ctx);
+            let inner = to_type_result(e, ctx)?;
             Ok(ctx.borrow_mut().scalable_vector_ty(inner, *n))
         }
-    }
+    }?;
+    Ok(ty)
 }
 
 // ── 函数构建 ──
+
+/// 函数和全局使用同一套文本拼写，未知 linkage 不能退化为 external。
+fn parse_linkage(text: &str) -> Result<crate::ir::symbol::Linkage, IrError> {
+    use crate::ir::symbol::Linkage;
+    Ok(match text {
+        "external" => Linkage::External,
+        "private" => Linkage::Private,
+        "internal" => Linkage::Internal,
+        "weak" => Linkage::WeakAny,
+        "weak_odr" => Linkage::WeakODR,
+        "linkonce" => Linkage::LinkOnceAny,
+        "linkonce_odr" => Linkage::LinkOnceODR,
+        "appending" => Linkage::Appending,
+        "available_externally" => Linkage::AvailableExternally,
+        "common" => Linkage::Common,
+        "extern_weak" => Linkage::ExternalWeak,
+        other => return Err(IrError::Semantic(format!("unknown linkage {other}"))),
+    })
+}
 
 fn build_function<'a>(
     f: &'a ParsedFunction,
@@ -1850,7 +1449,17 @@ fn build_function<'a>(
     global_refs: &HashMap<String, GlobalId>,
     ctx: &TypeContext,
 ) -> Result<crate::ir::function::Function, IrError> {
-    let sig = signature_of(f, ctx);
+    // use-list 指令属于整个函数的尾部；允许块间出现会误接受非法 LLVM IR。
+    if f.blocks
+        .iter()
+        .take(f.blocks.len().saturating_sub(1))
+        .any(|block| !block.uselistorders.is_empty())
+    {
+        return Err(IrError::Semantic(
+            "uselistorder directives must follow the final function block".into(),
+        ));
+    }
+    let sig = signature_of(f, ctx)?;
     // 短函数名内联零分配；长名单次 Arc 分配（不再 to_string + 二次拷贝）。
     let name = ImmStr::from(f.name.trim_start_matches('@'));
     let mut fb = FunctionBuilder::new(name, ctx.clone(), sig);
@@ -1950,8 +1559,8 @@ fn build_function<'a>(
     } else {
         let params: Vec<(TypeId, &str)> = real_params
             .iter()
-            .map(|(pt, name)| (to_type(pt, ctx), name.trim_start_matches('%')))
-            .collect();
+            .map(|(pt, name)| Ok((to_type_result(pt, ctx)?, name.trim_start_matches('%'))))
+            .collect::<Result<_, IrError>>()?;
         let (b, vals) = fb.create_block_with_params(&params);
         fb.bind_block_name(b, f.blocks[0].label.trim_start_matches('%'));
         (b, vals)
@@ -1973,11 +1582,11 @@ fn build_function<'a>(
             let tys: Vec<(TypeId, &str)> = phis
                 .iter()
                 .map(|p| {
-                    let ty = to_type(&p.args[0].ty, ctx);
+                    let ty = to_type_result(&p.args[0].ty, ctx)?;
                     let name = p.result.as_deref().unwrap_or("p");
-                    (ty, name)
+                    Ok((ty, name))
                 })
-                .collect();
+                .collect::<Result<_, IrError>>()?;
             fb.create_block_with_params(&tys).0
         };
         fb.bind_block_name(blk, b.label.trim_start_matches('%'));
@@ -1999,7 +1608,7 @@ fn build_function<'a>(
                 .copied()
                 .and_then(|v| fb.value_type(v));
             if let Some(ty) = defined_ty {
-                let want = to_type(sty, ctx);
+                let want = to_type_result(sty, ctx)?;
                 if ty != want {
                     return Err(IrError::Semantic(format!(
                         "'{name}' defined with type '{}' but expected '{}'",
@@ -2066,6 +1675,7 @@ fn build_function<'a>(
                     file: None,
                     line: Some(line),
                     column: Some(column),
+                    scope: None,
                 },
             ));
             build_inst(
@@ -2134,15 +1744,7 @@ fn build_function<'a>(
     }
 
     // 参数属性（`i32 signext %a`）+ 返回属性（`define signext i8`）→ ParamAttributes
-    let mut param_attrs: Vec<crate::ir::function::ParamAttributes> =
-        Vec::with_capacity(f.param_attrs.len());
-    for attrs in &f.param_attrs {
-        param_attrs.push(parse_param_attrs(attrs, ctx)?);
-    }
-    fb.func.param_attrs = param_attrs;
-    if !f.ret_attrs.is_empty() {
-        fb.func.ret_attrs = vec![parse_param_attrs(&f.ret_attrs, ctx)?];
-    }
+    apply_signature_attrs(&mut fb.func, f, ctx)?;
     // declare/define dso_local → SymbolInfo
     if f.dso_local {
         fb.func.symbol.dso_local = true;
@@ -2198,6 +1800,35 @@ fn finalize_phis<'a>(
         for pred in preds {
             let mut idxs = per_pred.remove(pred).unwrap();
             idxs.sort_by_key(|(i, _)| *i);
+            let count = fb.func.dfg.edge_args_to(pred, target).len();
+            if count > 1 || fb.func.dfg.term_kind(pred) == Some(crate::TermKind::AsmBr) {
+                // 每个参数的重复前驱项依次对应真实边，不能遗漏或广播不同边的值。
+                if count == 0
+                    || idxs.len() != n_params * count
+                    || idxs
+                        .chunks_exact(count)
+                        .enumerate()
+                        .any(|(parameter, group)| {
+                            group.iter().any(|(index, _)| *index != parameter)
+                        })
+                {
+                    return Err(IrError::Semantic(
+                        "phi must provide one value per matching edge and parameter".into(),
+                    ));
+                }
+                let mut edge_index = 0;
+                fb.func.map_edge_args(pred, |destination, args| {
+                    if destination != target {
+                        return args.to_vec();
+                    }
+                    let values = (0..n_params)
+                        .map(|p| idxs[p * count + edge_index].1)
+                        .collect();
+                    edge_index += 1;
+                    values
+                });
+                continue;
+            }
             // 去重校验（同一前驱重复入边 → 参数位重复）
             for w in idxs.windows(2) {
                 if w[0].0 == w[1].0 {
@@ -2279,6 +1910,7 @@ fn build_inst<'a>(
                 block,
             )?;
             let v = fb.atomic_rmw(op, ptr, val, ord);
+            attach_atomic_properties(fb, inst, block)?;
             if let Some(r) = inst.result.as_ref() {
                 bind_result(r, Some(v), fb, value_map)?;
                 attach_inst_metadata(fb, value_map, inst)?;
@@ -2321,6 +1953,7 @@ fn build_inst<'a>(
                 block,
             )?;
             let v = fb.cmpxchg(ptr, cmp, new, succ, fail, weak);
+            attach_atomic_properties(fb, inst, block)?;
             if let Some(r) = inst.result.as_ref() {
                 bind_result(r, Some(v), fb, value_map)?;
                 attach_inst_metadata(fb, value_map, inst)?;
@@ -2329,26 +1962,58 @@ fn build_inst<'a>(
         }
         "fence" => {
             let ord = parse_ordering(&inst.flags[0])?;
-            fb.fence(ord);
+            fb.fence_in_scope(ord, parse_atomic_scope(inst.cond.as_deref())?);
             return Ok(());
         }
         "extractelement" | "insertelement" | "shufflevector" => {
             if op_name == "shufflevector" {
                 // mask 从 flags[0] 解析（`<i32 0, i32 1, ...>`）
                 let mask_s = inst.flags.first().cloned().unwrap_or_default();
-                let mask: Vec<u32> = mask_s
-                    .trim_start_matches('<')
-                    .trim_end_matches('>')
+                // 词法器可能把 `<M x i32> <...>` 合成一个 token；类型前缀和
+                // lane 列表分别核对，不让声明长度或元素类型从文本中丢失。
+                let (declared_len, list) = if let Some((prefix, list)) = mask_s.split_once("> <") {
+                    let words: Vec<_> = prefix.trim_start_matches('<').split_whitespace().collect();
+                    let [len, "x", "i32"] = words.as_slice() else {
+                        return Err(IrError::Semantic(
+                            "shuffle mask must be an i32 vector".into(),
+                        ));
+                    };
+                    let len = len
+                        .parse::<usize>()
+                        .map_err(|_| IrError::Semantic("invalid shuffle mask length".into()))?;
+                    (Some(len), list.trim_end_matches('>'))
+                } else {
+                    (None, mask_s.trim_start_matches('<').trim_end_matches('>'))
+                };
+                let mask: Vec<Immediate> = list
                     .split(',')
-                    .filter_map(|tok| {
-                        let t = tok.trim();
-                        let num = t.split_whitespace().last()?;
-                        num.parse::<u32>().ok()
+                    .map(|tok| {
+                        let words: Vec<_> = tok.split_whitespace().collect();
+                        let ["i32", lane] = words.as_slice() else {
+                            return Err(IrError::Semantic(
+                                "shuffle mask lanes must have i32 type".into(),
+                            ));
+                        };
+                        // poison／历史 undef 保留 lane 位置，解析失败不能把这一项删掉。
+                        match *lane {
+                            "poison" | "undef" => Ok(Immediate::Int(-1)),
+                            index => index
+                                .parse::<u32>()
+                                .map(|index| Immediate::Uint(u64::from(index)))
+                                .map_err(|_| {
+                                    IrError::Semantic("invalid shufflevector mask lane".into())
+                                }),
+                        }
                     })
-                    .collect();
+                    .collect::<Result<_, _>>()?;
                 if mask.is_empty() {
                     return Err(IrError::Semantic(
                         "shufflevector mask must be a non-empty lane list".into(),
+                    ));
+                }
+                if declared_len.is_some_and(|len| len != mask.len()) {
+                    return Err(IrError::Semantic(
+                        "shuffle mask declaration length differs from lane list".into(),
                     ));
                 }
                 let a = operand_to_value(
@@ -2369,7 +2034,22 @@ fn build_inst<'a>(
                     fb,
                     block,
                 )?;
-                let v = fb.shuffle_vector(a, b, &mask);
+                let source = fb
+                    .value_type(a)
+                    .ok_or_else(|| IrError::Semantic("untyped shuffle input".into()))?;
+                let element = ctx
+                    .element_type(source)
+                    .ok_or_else(|| IrError::Semantic("shuffle requires vector inputs".into()))?;
+                let len = u32::try_from(mask.len())
+                    .map_err(|_| IrError::Semantic("shuffle mask length exceeds u32".into()))?;
+                let result_ty = ctx.vector_ty(element, len);
+                let v = fb.emit1(
+                    Opcode::ShuffleVector,
+                    vec![a, b],
+                    mask,
+                    result_ty,
+                    InstFlags::NONE,
+                );
                 if let Some(r) = inst.result.as_ref() {
                     bind_result(r, Some(v), fb, value_map)?;
                     attach_inst_metadata(fb, value_map, inst)?;
@@ -2420,7 +2100,7 @@ fn build_inst<'a>(
         }
         "extractvalue" | "insertvalue" => {
             // LLVM：extractvalue <aggty> <agg>, <idx>
-            let agg_ty = to_type(&inst.args[0].ty, ctx);
+            let agg_ty = to_type_result(&inst.args[0].ty, ctx)?;
             let idx_pos = if op_name == "extractvalue" { 1 } else { 2 };
             let mut idxs: Vec<u32> = Vec::new();
             for a in &inst.args[idx_pos..] {
@@ -2592,7 +2272,7 @@ fn build_inst<'a>(
                 fb,
                 block,
             )?;
-            let ty = to_type(&inst.args[1].ty, ctx);
+            let ty = to_type_result(&inst.args[1].ty, ctx)?;
             let v = fb.emit1(Opcode::VaArg, vec![ap], vec![], ty, InstFlags::SIDE_EFFECT);
             if let Some(r) = inst.result.as_ref() {
                 bind_result(r, Some(v), fb, value_map)?;
@@ -2603,7 +2283,7 @@ fn build_inst<'a>(
         "call" => {
             // args[0] = (ret_ty, callee)；其余为实参
             let (ret_ty_pt, callee) = (&inst.args[0].ty, &inst.args[0].op);
-            let ret_ty = to_type(ret_ty_pt, ctx);
+            let ret_ty = to_type_result(ret_ty_pt, ctx)?;
             let ret_ty2 = ret_ty_pt.clone();
             // 实参属性（LLVM：`call i32 @f(i32 signext %a, ...)`）
             let arg_attrs: Vec<crate::ir::function::ParamAttributes> = inst.arg_attrs[1..]
@@ -2621,10 +2301,6 @@ fn build_inst<'a>(
                         && matches!(a.op, Operand::Undef)
                 })
                 .unwrap_or(false);
-            let mut arg_flags: Vec<String> = inst.flags.clone();
-            if ellipsis {
-                arg_flags.push("ellipsis".to_string());
-            }
             let end = inst.args.len().saturating_sub(ellipsis as usize);
             let call_args: Vec<Value> = inst.args[1.min(end)..end]
                 .iter()
@@ -2673,89 +2349,90 @@ fn build_inst<'a>(
                 }
                 return Ok(());
             }
+            let mut call_flags = InstFlags::NONE;
+            let mut convention = None;
+            for flag in &inst.flags {
+                match flag.as_str() {
+                    "tail" | "musttail" => call_flags |= InstFlags::TAIL_CALL,
+                    other if other.starts_with("call-conv:") => {
+                        if convention.is_some() {
+                            return Err(IrError::Semantic("multiple call conventions".into()));
+                        }
+                        convention = Some(
+                            CallConvId::from_text(
+                                other.strip_prefix("call-conv:").expect("prefix checked"),
+                            )
+                            .map_err(IrError::Semantic)?,
+                        );
+                    }
+                    "fast" | "nnan" | "ninf" | "nsz" | "arcp" | "contract" | "afn" | "reassoc" => {}
+                    o if o.contains('(') || o.starts_with("call-addrspace:") => {}
+                    "dso_local_equivalent" | "ellipsis" | "elementtype" => {}
+                    other => {
+                        return Err(IrError::Semantic(format!(
+                            "unsupported call attribute {other}"
+                        )));
+                    }
+                }
+            }
+            let signature = inst
+                .call_signature
+                .as_ref()
+                .map(|params| {
+                    let variadic = params.last().is_some_and(|(_, name, _)| name == "...");
+                    let params = params
+                        .iter()
+                        .filter(|(_, name, _)| name != "...")
+                        .map(|(ty, _, _)| to_type_result(ty, ctx))
+                        .collect::<Result<_, _>>()?;
+                    Ok::<_, IrError>(crate::ir::call::CallSignature { params, variadic })
+                })
+                .transpose()?;
+            let ret_attrs = inst
+                .arg_attrs
+                .first()
+                .filter(|a| !a.is_empty())
+                .map(|a| parse_param_attrs(a, ctx))
+                .transpose()?
+                .into_iter()
+                .collect();
+            let site = crate::ir::call::CallSite {
+                convention,
+                signature,
+                ret_attrs,
+                forward_varargs: ellipsis,
+                must_tail: inst.flags.iter().any(|f| f == "musttail"),
+            };
+            let ret_types = if ret_ty == TypeId::VOID {
+                &[][..]
+            } else {
+                std::slice::from_ref(&ret_ty)
+            };
+            let arg_attrs = &arg_attrs[..arg_attrs.len().min(call_args.len())];
             let vals = match callee {
                 Operand::Global(name) => {
                     let fr = func_refs
                         .get(name)
                         .ok_or_else(|| IrError::Semantic(format!("undefined function {name}")))?;
-                    fb.call(*fr, &call_args, &[ret_ty])
+                    fb.call_with_site(*fr, &call_args, ret_types, arg_attrs, site)
                 }
                 _ => {
                     let po = ParsedOperand {
-                        ty: ret_ty2.clone(),
+                        ty: ret_ty2,
                         op: callee.clone(),
                     };
                     let ptr =
                         operand_to_value(&po, ctx, value_map, func_refs, global_refs, fb, block)?;
-                    fb.call_indirect(ptr, &call_args, &[ret_ty])
+                    fb.call_indirect_with_site(ptr, &call_args, ret_types, arg_attrs, site)
                 }
             };
             if let Some(r) = inst.result.as_ref() {
                 bind_result(r, vals.first().copied(), fb, value_map)?;
             }
-            let mut call_flags = InstFlags::NONE;
-            let mut cc_extra: Option<u64> = None;
-            let mut cc_imm = None;
-            for f in &inst.flags {
-                match f.as_str() {
-                    "tail" => call_flags |= InstFlags::TAIL_CALL,
-                    "fastcc" => cc_imm = Some(Immediate::Int(1)),
-                    // fast-math 族（call 的 `call fast` 修饰——宽松忽略）
-                    "fast" | "nnan" | "ninf" | "nsz" | "arcp" | "contract" | "afn" | "reassoc" => {}
-                    // nofpclass(...)/range(...) 等 call 前缀开放属性——宽松忽略
-                    o if o.contains('(') => {}
-                    // call addrspace 前缀编码（call-nonzero-program-addrspace
-                    // 校验已在前置分支消费）——宽松忽略
-                    o if o.starts_with("call-addrspace:") => {}
-                    // dso_local_equivalent/musttail（call 修饰——宽松忽略；第十五轮）
-                    "dso_local_equivalent" | "musttail" => {}
-                    // inline asm 标记（第二十九轮重建）
-                    "asm" => {}
-                    o if o.starts_with("asm:") || o.starts_with("asmc:") => {}
-                    "ellipsis" => {}
-                    other => {
-                        // `cc N` 数值约定 → Immediate::Int(2) 编码（值在第二 immediate）
-                        if let Some(n) = other.strip_prefix("cc ") {
-                            let n: u32 = n.parse().map_err(|_| {
-                                IrError::Semantic(format!("invalid call convention {other}"))
-                            })?;
-                            cc_imm = Some(Immediate::Int(2));
-                            cc_extra = Some(n as u64);
-                        } else {
-                            return Err(IrError::Semantic(format!(
-                                "unsupported call attribute {other}"
-                            )));
-                        }
-                    }
-                }
-            }
-            if let Some(first) = vals.first().copied()
-                && let Some(crate::ValueDef::Inst(ci, _)) = fb.func.dfg.value_def(first).copied()
-            {
+            // 零结果调用也有指令身份；元数据不能依赖一个虚构的 void SSA 值。
+            if let Some(ci) = fb.func.dfg.block(block).inst_order.last().copied() {
                 let inst_data = fb.func.dfg.inst_mut(ci);
                 inst_data.flags |= call_flags;
-                if let Some(cc) = cc_imm {
-                    inst_data.immediates.push(cc);
-                }
-                if let Some(n) = cc_extra {
-                    inst_data.immediates.push(Immediate::Int(n as i64));
-                    // inline asm 串/约束（第二十九轮重建:Immediate::String 透传）
-                    for f in &inst.flags {
-                        if let Some(s) = f.strip_prefix("asm:") {
-                            let sid = ctx.borrow_mut().strings.intern(s);
-                            inst_data.immediates.push(Immediate::String(sid));
-                        } else if let Some(s) = f.strip_prefix("asmc:") {
-                            let sid = ctx.borrow_mut().strings.intern(s);
-                            inst_data.immediates.push(Immediate::String(sid));
-                        }
-                    }
-                    // 可变参数 `...` 标记（第二十九轮重建:Int(3) 编码,display 还原）
-                    if inst.flags.iter().any(|f| f == "ellipsis") {
-                        inst_data.immediates.push(Immediate::Int(3));
-                    }
-                }
-                // 实参属性（与 operands[1..] 对齐）
-                inst_data.param_attrs = arg_attrs.into_iter().collect();
                 // call-site 函数属性（`call ... nounwind`）
                 for a in &inst.call_fn_attrs {
                     if let Some(flag) = parse_fn_attr(a) {
@@ -2766,9 +2443,9 @@ fn build_inst<'a>(
             }
             return Ok(());
         }
-        "load" => {
+        "load" | "atomic_load" => {
             // args[0] = (val_ty, undef)；args[1] = (addr_ty, addr)
-            let val_ty = to_type(&inst.args[0].ty, ctx);
+            let val_ty = to_type_result(&inst.args[0].ty, ctx)?;
             let addr = operand_to_value(
                 &inst.args[1],
                 ctx,
@@ -2778,12 +2455,24 @@ fn build_inst<'a>(
                 fb,
                 block,
             )?;
-            let v = if inst.volatile {
-                fb.load_with_flags(addr, val_ty, MemFlags::VOLATILE)
+            let atomic = op_name == "atomic_load";
+            let v = if atomic {
+                let access = parse_atomic_access(inst, ctx.size_bytes(val_ty))?;
+                fb.atomic_load(addr, val_ty, access)
             } else {
-                fb.load(addr, val_ty)
+                let flags = if inst.volatile {
+                    MemFlags::VOLATILE
+                } else {
+                    MemFlags::NONE
+                };
+                // LLVM 共用 load 拼写；IR 按值类别区分浮点寄存器读写，不能只看字节宽度。
+                if ctx.is_float(val_ty) {
+                    fb.fload_with_flags(addr, val_ty, flags)
+                } else {
+                    fb.load_with_flags(addr, val_ty, flags)
+                }
             };
-            if inst.align > 0 {
+            if !atomic && inst.align > 0 {
                 check_align_value(inst.align)?;
                 attach_align(fb, v, inst.align);
             }
@@ -2793,7 +2482,7 @@ fn build_inst<'a>(
             }
             return Ok(());
         }
-        "store" => {
+        "store" | "atomic_store" => {
             let val = operand_to_value(
                 &inst.args[0],
                 ctx,
@@ -2812,12 +2501,30 @@ fn build_inst<'a>(
                 fb,
                 block,
             )?;
-            if inst.volatile {
-                fb.store_with_flags(val, addr, MemFlags::VOLATILE);
+            let atomic = op_name == "atomic_store";
+            let value_ty = fb
+                .value_type(val)
+                .ok_or_else(|| IrError::Semantic("store without a value type".into()))?;
+            if atomic {
+                fb.atomic_store(
+                    val,
+                    addr,
+                    parse_atomic_access(inst, ctx.size_bytes(value_ty))?,
+                );
             } else {
-                fb.store(val, addr);
+                let flags = if inst.volatile {
+                    MemFlags::VOLATILE
+                } else {
+                    MemFlags::NONE
+                };
+                // Fstore 与 Fload 成对选择，保留 volatile/align 的独立内存语义。
+                if ctx.is_float(value_ty) {
+                    fb.fstore_with_flags(val, addr, flags);
+                } else {
+                    fb.store_with_flags(val, addr, flags);
+                }
             }
-            if inst.align > 0 {
+            if !atomic && inst.align > 0 {
                 check_align_value(inst.align)?;
                 // store 无结果值——通过 dfg 末尾指令定位
                 if let Some(last) = fb.func.dfg.block(block).inst_order.last().copied() {
@@ -2831,17 +2538,35 @@ fn build_inst<'a>(
             return Ok(());
         }
         "alloca" => {
-            // args[0] = (elem_ty, null)；args[1] = (i32, count) 可选（默认 1）
-            let ty = to_type(&inst.args[0].ty, ctx);
-            let count = inst
-                .args
-                .get(1)
-                .and_then(|a| match a.op {
-                    Operand::Int(n) => Some(n.max(1) as u32),
-                    _ => None,
-                })
-                .unwrap_or(1);
-            let v = fb.alloca(ty, count);
+            // args[0] = (elem_ty, null)；args[1] 为可选的整数常量数量（默认 1）。
+            // 数量独立于目标指针宽度；保留零和大数，实际帧范围由目标后端检查。
+            let ty = to_type_result(&inst.args[0].ty, ctx)?;
+            if inst.args.len() > 2
+                || inst
+                    .args
+                    .get(1)
+                    .is_some_and(|a| !matches!(a.ty, ParsedType::Int(_)))
+            {
+                return Err(IrError::Semantic(
+                    "alloca requires at most one integer count".into(),
+                ));
+            }
+            let count = match inst.args.get(1) {
+                None => 1,
+                Some(a) => match a.op {
+                    Operand::UInt(n) => n,
+                    Operand::Int(n) => u64::try_from(n)
+                        .map_err(|_| IrError::Semantic("alloca count must fit u64".into()))?,
+                    _ => {
+                        return Err(IrError::Semantic(
+                            "dynamic alloca count is not supported".into(),
+                        ));
+                    }
+                },
+            };
+            let align = u32::try_from(inst.align)
+                .map_err(|_| IrError::Semantic("alloca alignment exceeds u32".into()))?;
+            let v = fb.alloca_aligned(ty, count, align);
             if inst.flags.iter().any(|f| f == "inalloca")
                 && let Some(crate::ValueDef::Inst(i, _)) = fb.func.dfg.value_def(v).copied()
             {
@@ -2850,10 +2575,7 @@ fn build_inst<'a>(
             if inst.align > 0 {
                 check_align_value(inst.align)?;
             }
-            // 规范化 immediates 布局 [Type, count, align, addrspace]——align
-            // 总是占位(0=无),display 零值省略(第二十九轮重建:
-            // 原只 push 非零值致无 align 时 addrspace 挤占位置 2)
-            attach_align(fb, v, inst.align);
+            // builder 已生成四个固定字段，align=0 表示目标自然对齐。
             // LLVM 参数顺序违规：addrspace 之后出现 align（官方负向用例
             // alloca-addrspace-parse-error-1——`alloca i32, addrspace(1), align 4`）
             if inst.flags.iter().any(|f| f == "addrspace-order-error") {
@@ -2861,9 +2583,7 @@ fn build_inst<'a>(
                     "alloca addrspace must be the last parameter (after align)".into(),
                 ));
             }
-            // addrspace(N)：immediates 位置 3（规范化顺序 [Type, count?, align?, addrspace?]）；
-            // addrspace(N):immediates 位置 3(规范化 [Type, count, align, addrspace]);
-            // 值域检查(addrspace < 2^24);无 addrspace 时 push 0 占位(第二十九轮重建)
+            // addrspace 写固定位置 3；文本语法限制为 24 位，无声明时保持零。
             let mut as_val: u64 = 0;
             for f in &inst.flags {
                 if let Some(n) = f.strip_prefix("addrspace:")
@@ -2880,12 +2600,47 @@ fn build_inst<'a>(
             if let Some(crate::ValueDef::Inst(inst, _)) = fb.func.dfg.value_def(v).copied()
                 && let Some(id) = fb.func.dfg.inst_mut_opt(inst)
             {
-                id.immediates.push(Immediate::Uint(as_val));
+                id.immediates[3] = Immediate::Uint(as_val);
             }
             if let Some(r) = inst.result.as_ref() {
                 bind_result(r, Some(v), fb, value_map)?;
                 attach_inst_metadata(fb, value_map, inst)?;
             }
+            return Ok(());
+        }
+        "tls_addr" => {
+            let [address, model] = inst.args.as_slice() else {
+                return Err(IrError::Semantic(
+                    "tls_addr requires a symbol and model".into(),
+                ));
+            };
+            let Operand::Global(name) = &address.op else {
+                return Err(IrError::Semantic(
+                    "tls_addr requires a global symbol".into(),
+                ));
+            };
+            if address.ty != ParsedType::Ptr {
+                return Err(IrError::Semantic("tls_addr requires a PTR result".into()));
+            }
+            let Operand::UInt(tag) = model.op else {
+                return Err(IrError::Semantic(
+                    "tls_addr requires an explicit TLS model".into(),
+                ));
+            };
+            let model = crate::TlsModel::from_wire_tag(tag)
+                .ok_or_else(|| IrError::Semantic("unknown TLS address model".into()))?;
+            // TLS 指令不允许把未注册符号替换为编号 0，否则会误访问另一个对象。
+            let global = global_refs
+                .get(name)
+                .copied()
+                .ok_or_else(|| IrError::Semantic(format!("unknown TLS symbol {name}")))?;
+            let value = fb.tls_addr(global, model);
+            let result = inst
+                .result
+                .as_ref()
+                .ok_or_else(|| IrError::Semantic("tls_addr requires a result".into()))?;
+            bind_result(result, Some(value), fb, value_map)?;
+            attach_inst_metadata(fb, value_map, inst)?;
             return Ok(());
         }
         "global_addr" => {
@@ -2912,7 +2667,7 @@ fn build_inst<'a>(
         }
         "getelementptr" => {
             // args[0] = (base_ty, undef)；args[1] = (ptr_ty, ptr)；args[2..] = indices
-            let base_ty = to_type(&inst.args[0].ty, ctx);
+            let base_ty = to_type_result(&inst.args[0].ty, ctx)?;
             // 可伸缩向量 GEP 拒绝（LLVM：scalable 类型禁止 GEP——第十三轮
             // constant-getelementptr-scalable_pointee 负向）
             if ctx.borrow().is_scalable_vector(base_ty) {
@@ -2953,6 +2708,28 @@ fn build_inst<'a>(
             }
             return Ok(());
         }
+        "asm_result" => {
+            let [arg] = inst.args.as_slice() else {
+                return Err(IrError::Semantic(
+                    "asm_result requires a type and output ordinal".into(),
+                ));
+            };
+            let Operand::Int(index) = arg.op else {
+                return Err(IrError::Semantic(
+                    "asm_result ordinal must be an integer".into(),
+                ));
+            };
+            let index = u32::try_from(index)
+                .map_err(|_| IrError::Semantic("asm_result ordinal out of range".into()))?;
+            let v = fb.asm_result(index, to_type_result(&arg.ty, ctx)?);
+            let r = inst
+                .result
+                .as_ref()
+                .ok_or_else(|| IrError::Semantic("asm_result requires an SSA result".into()))?;
+            bind_result(r, Some(v), fb, value_map)?;
+            attach_inst_metadata(fb, value_map, inst)?;
+            return Ok(());
+        }
         "stack_addr" => {
             let offset = match inst.args.first().map(|a| &a.op) {
                 Some(Operand::Int(n)) => *n as i32,
@@ -2974,7 +2751,8 @@ fn build_inst<'a>(
         let result_ty = inst
             .args
             .first()
-            .map(|a| to_type(&a.ty, ctx))
+            .map(|a| to_type_result(&a.ty, ctx))
+            .transpose()?
             .unwrap_or_else(|| ctx.i32_ty());
         let mut imm: Vec<Immediate> = Vec::new();
         let mut arg_idx = 1usize; // args[0] = 结果类型占位；catch/filter 操作数从 1 起顺序取
@@ -2986,7 +2764,7 @@ fn build_inst<'a>(
                         IrError::Semantic(format!("landingpad {c} clause missing operand"))
                     })?;
                     arg_idx += 1;
-                    let ty = to_type(&op.ty, ctx);
+                    let ty = to_type_result(&op.ty, ctx)?;
                     let fr = match &op.op {
                         Operand::Global(n) => func_refs.get(n).copied().ok_or_else(|| {
                             IrError::Semantic(format!("undefined function {n} in landingpad {c}"))
@@ -3028,7 +2806,8 @@ fn build_inst<'a>(
         let ty = inst
             .args
             .first()
-            .map(|a| to_type(&a.ty, ctx))
+            .map(|a| to_type_result(&a.ty, ctx))
+            .transpose()?
             .unwrap_or_else(|| ctx.i32_ty());
         let op = llvm_mapping::opcode(op_name).map_err(|e| IrError::Semantic(e.to_string()))?;
         let v = fb.emit1(op, vec![], vec![], ty, InstFlags::NONE);
@@ -3045,7 +2824,8 @@ fn build_inst<'a>(
         let ty = inst
             .args
             .first()
-            .map(|a| to_type(&a.ty, ctx))
+            .map(|a| to_type_result(&a.ty, ctx))
+            .transpose()?
             .unwrap_or_else(|| ctx.vector_ty(ctx.f32_ty(), 4));
         let (elem, ty_bytes) = {
             // 一次读快照取两个事实（v3 S3 余项②：同一读段不重复取锁）
@@ -3066,11 +2846,12 @@ fn build_inst<'a>(
                 .map(|l| match &l.op {
                     Operand::Int(n) => VecLane::Int(*n),
                     Operand::UInt(n) => VecLane::UInt(*n),
+                    Operand::Wide(n) => VecLane::Wide(n.clone()),
                     Operand::Float(f) => VecLane::Float(*f),
                     _ => VecLane::Int(0),
                 })
                 .collect();
-            encode_lanes_to_bytes(ctx, elem, &vl, inst.endian)?
+            encode_lanes_to_bytes(&ctx.borrow(), elem, &vl, inst.endian)?
         };
         let cid = if inst.endian {
             fb.func.constants.intern_vector(&lane_data, Endianness::Big)
@@ -3093,23 +2874,8 @@ fn build_inst<'a>(
     }
 
     // 通用路径：operands → Value（转换指令的 args[1] 是 to <dst> 类型占位，跳过）
-    let is_conv = matches!(
-        op_name,
-        "sext"
-            | "zext"
-            | "trunc"
-            | "fptrunc"
-            | "fpext"
-            | "fptosi"
-            | "sitofp"
-            | "fptoui"
-            | "uitofp"
-            | "ptrtoint"
-            | "ptrtoaddr"
-            | "inttoptr"
-            | "bitcast"
-            | "addrspacecast"
-    );
+    // 转换族直接消费操作码事实；新增转换不能再漏进另一份文本名字目录。
+    let is_conv = Opcode::from_llvm_name(op_name).is_some_and(|op| op.info().convert.is_some());
     let operands: Vec<Value> = inst
         .args
         .iter()
@@ -3117,12 +2883,29 @@ fn build_inst<'a>(
         .map(|a| operand_to_value(a, ctx, value_map, func_refs, global_refs, fb, block))
         .collect::<Result<_, _>>()?;
 
-    // 结果类型：转换指令用 `to <dst>` 目标类型；单结果指令从第一个操作数
-    // 类型推导；显式类型（undef/poison 等）用 args[0].ty
-    let result_ty = if is_conv {
+    // 比较返回同形状 i1；转换使用 `to <dst>`，select 使用分支类型。
+    // 其余单结果指令从首操作数或显式类型（undef/poison 等）推导。
+    let result_ty = if matches!(op_name, "icmp" | "fcmp") {
+        let types = operands
+            .iter()
+            .map(|value| fb.func.dfg.value_type(*value))
+            .collect::<Vec<_>>();
+        let [Some(lhs), Some(rhs)] = types.as_slice() else {
+            return Err(IrError::Semantic(
+                "comparison requires two typed operands".into(),
+            ));
+        };
+        let opcode = if op_name == "icmp" {
+            Opcode::Icmp
+        } else {
+            Opcode::Fcmp
+        };
+        crate::ir::comparison::result_type(ctx, opcode, *lhs, *rhs)?
+    } else if is_conv {
         inst.args
             .get(1)
-            .map(|a| to_type(&a.ty, ctx))
+            .map(|a| to_type_result(&a.ty, ctx))
+            .transpose()?
             .unwrap_or_else(|| ctx.i32_ty())
     } else if op_name == "select" {
         // select 结果类型 = 真值分支类型（operands[1]），非 cond
@@ -3133,7 +2916,8 @@ fn build_inst<'a>(
     } else if operands.is_empty() {
         inst.args
             .first()
-            .map(|a| to_type(&a.ty, ctx))
+            .map(|a| to_type_result(&a.ty, ctx))
+            .transpose()?
             .unwrap_or_else(|| ctx.i32_ty())
     } else {
         fb.func
@@ -3171,25 +2955,12 @@ fn build_inst<'a>(
         op
     };
     // 转换指令的目标类型立即数
-    let mut immediates: Vec<Immediate> = if matches!(
-        op,
-        Opcode::Uextend
-            | Opcode::Sextend
-            | Opcode::Ireduce
-            | Opcode::Fptrunc
-            | Opcode::Fpext
-            | Opcode::Fptosi
-            | Opcode::Sitofp
-            | Opcode::Fptoui
-            | Opcode::Uitofp
-            | Opcode::Ptrtoint
-            | Opcode::Inttoptr
-            | Opcode::Bitcast
-    ) {
+    let mut immediates: Vec<Immediate> = if op.info().convert.is_some() {
         vec![Immediate::Type(
             inst.args
                 .get(1)
-                .map(|a| to_type(&a.ty, ctx))
+                .map(|a| to_type_result(&a.ty, ctx))
+                .transpose()?
                 .unwrap_or_else(|| ctx.i32_ty()),
         )]
     } else {
@@ -3284,6 +3055,64 @@ fn attach_align(fb: &mut FunctionBuilder, v: Value, align: u64) {
     }
 }
 
+fn parse_atomic_scope(scope: Option<&str>) -> Result<crate::SynchronizationScope, IrError> {
+    match scope {
+        None | Some("") => Ok(crate::SynchronizationScope::CrossThread),
+        Some("singlethread") => Ok(crate::SynchronizationScope::SingleThread),
+        Some(other) => Err(IrError::Semantic(format!(
+            "unsupported atomic synchronization scope `{other}`"
+        ))),
+    }
+}
+
+fn parse_atomic_access(inst: &ParsedInst, natural: u32) -> Result<crate::AtomicAccess, IrError> {
+    if inst.flags.len() != 2 || inst.flags[0] != "atomic" {
+        return Err(IrError::Semantic(
+            "expected atomic keyword and memory ordering".into(),
+        ));
+    }
+    let align = if inst.align == 0 {
+        natural
+    } else {
+        check_align_value(inst.align)?;
+        u32::try_from(inst.align)
+            .map_err(|_| IrError::Semantic("atomic alignment exceeds u32".into()))?
+    };
+    Ok(crate::AtomicAccess {
+        ordering: parse_ordering(&inst.flags[1])?,
+        scope: parse_atomic_scope(inst.cond.as_deref())?,
+        align,
+        volatile: inst.volatile,
+    })
+}
+
+fn attach_atomic_properties(
+    fb: &mut FunctionBuilder,
+    parsed: &ParsedInst,
+    block: Block,
+) -> Result<(), IrError> {
+    let i = *fb
+        .func
+        .dfg
+        .block(block)
+        .inst_order
+        .last()
+        .expect("atomic just emitted");
+    let inst = fb.func.dfg.inst_mut(i);
+    inst.set_atomic_scope(parse_atomic_scope(parsed.cond.as_deref())?);
+    if parsed.align != 0 {
+        check_align_value(parsed.align)?;
+        inst.set_atomic_align(
+            u32::try_from(parsed.align)
+                .map_err(|_| IrError::Semantic("atomic alignment exceeds u32".into()))?,
+        );
+    }
+    if parsed.volatile {
+        inst.mem_flags |= MemFlags::VOLATILE;
+    }
+    Ok(())
+}
+
 fn parse_ordering(s: &str) -> Result<Ordering, IrError> {
     Ok(match s {
         "unordered" => Ordering::Unordered,
@@ -3315,9 +3144,6 @@ fn parse_rmw_op(s: &str) -> Result<AtomicRmwOp, IrError> {
         "umin" => AtomicRmwOp::Umin,
         "fadd" => AtomicRmwOp::Fadd,
         "fsub" => AtomicRmwOp::Fsub,
-        // LLVM 19+ 新操作（forge-ir 无对应编码）——宽松占位 Xchg（parse 通过）
-        "fmax" | "fmin" | "uinc_wrap" | "udec_wrap" | "usub_cond" | "usub_sat" | "fmaximum"
-        | "fminimum" | "fmaximumnum" | "fminimumnum" => AtomicRmwOp::Xchg,
         other => {
             return Err(IrError::Semantic(format!(
                 "unknown atomicrmw operation `{other}` (expected xchg/add/sub/and/nand/or/xor/max/min/umax/umin/fadd/fsub)"
@@ -3345,19 +3171,37 @@ fn agg_const_from_operands(
             IrError::Semantic("aggregate literal element out of range".to_string())
         })?;
         let child = match &e.op {
+            Operand::Wide(n) => {
+                let bits = store
+                    .scalar_bits(ety)
+                    .ok_or_else(|| IrError::Semantic("wide literal requires scalar type".into()))?;
+                fb.func.constants.intern_big(n.truncate_to_bits(bits))
+            }
             Operand::Int(n) => {
-                let bits = match store.get(ety) {
-                    TypeEntry::Int { bits } => *bits,
-                    _ => 32,
-                };
-                fb.func.constants.intern_int(*n as i128, bits)
+                let bits = store.scalar_bits(ety).ok_or_else(|| {
+                    IrError::Semantic("integer literal requires a scalar type".into())
+                })?;
+                if bits > 128 {
+                    fb.func
+                        .constants
+                        .intern_big(Big::from(*n).truncate_to_bits(bits))
+                } else {
+                    fb.func.constants.intern_int(*n as i128, bits)
+                }
             }
             Operand::UInt(n) => {
-                let bits = match store.get(ety) {
-                    TypeEntry::Int { bits } => *bits,
-                    _ => 32,
-                };
-                fb.func.constants.intern_int(*n as i128, bits)
+                // Hexadecimal floating literals carry bits, just like scalar operands.
+                // The member's actual width also covers pointers and arbitrary integers.
+                let bits = store.scalar_bits(ety).ok_or_else(|| {
+                    IrError::Semantic("bit-pattern literal requires a scalar type".into())
+                })?;
+                if bits > 128 {
+                    fb.func
+                        .constants
+                        .intern_big(Big::from(*n).truncate_to_bits(bits))
+                } else {
+                    fb.func.constants.intern_int(*n as i128, bits)
+                }
             }
             Operand::Float(f) => {
                 let bits = match store.get(ety) {
@@ -4041,6 +3885,29 @@ fn check_di_node(name: &str, vals: &[MetadataVal], distinct: bool) -> Result<(),
     Ok(())
 }
 
+/// 声明与定义共用属性装配，不能只在构建函数体时设置：byval/sret/扩展
+/// 都是调用边界的一部分，丢弃声明属性会改变规划结果并破坏跨模块契约。
+fn apply_signature_attrs(
+    function: &mut Function,
+    parsed: &ParsedFunction,
+    ctx: &TypeContext,
+) -> Result<(), IrError> {
+    function.param_attrs = parsed
+        .params
+        .iter()
+        .zip(&parsed.param_attrs)
+        // 省略号是签名边界，不是一个 void 参数，也不能占参数属性槽。
+        .filter(|((_, name), _)| name != "...")
+        .map(|(_, attrs)| parse_param_attrs(attrs, ctx))
+        .collect::<Result<_, _>>()?;
+    function.ret_attrs = if parsed.ret_attrs.is_empty() {
+        Vec::new()
+    } else {
+        vec![parse_param_attrs(&parsed.ret_attrs, ctx)?]
+    };
+    Ok(())
+}
+
 fn parse_param_attrs(
     attrs: &[String],
     ctx: &TypeContext,
@@ -4055,9 +3922,11 @@ fn parse_param_attrs(
             "readonly" => pa.readonly = true,
             "writeonly" => pa.writeonly = true,
             "nocapture" => pa.nocapture = true,
-            "immarg" => pa.extra.push(crate::ImmStr::from("immarg")),
+            // 值约束不改变物理传参，但声明、定义及二进制往返均需保留。
+            "immarg" | "returned" => pa.extra.push(crate::ImmStr::from(a.as_str())),
             "nonnull" => pa.nonnull = true,
             "inreg" => pa.inreg = true,
+            "consecutive" => pa.consecutive = true,
             other => {
                 if let Some(n) = other.strip_prefix("align ") {
                     pa.align = n
@@ -4134,133 +4003,70 @@ fn check_range_attr(s: &str) -> Result<(), IrError> {
     Ok(())
 }
 
-/// 参数属性类型文本（`i32`/`ptr`/`ptr addrspace(1)`/`%struct.S`）→ TypeId。
+/// 属性中的类型复用完整语法与布局校验；不能维护另一份标量名单，
+/// 更不能把 byval/sret 的聚合对象变成 void，否则调用接口和往返均丢失信息。
 fn attr_ty_to_type(s: &str, ctx: &TypeContext) -> Result<TypeId, IrError> {
-    if let Some(name) = s.strip_prefix('%') {
-        // fmt_parsed_type 对 Named 类型输出 `%struct.S`（名字本身含 %）
-        let name = name.trim_start_matches('%');
-        return ctx
-            .borrow()
-            .lookup_named(name)
-            .ok_or_else(|| IrError::Semantic(format!("undefined type %{name}")));
-    }
-    if let Some(bits) = s.strip_prefix('i').and_then(|b| b.parse::<u32>().ok()) {
-        return Ok(ctx.int_ty(bits));
-    }
-    // 浮点属性类型：`f16/f32/f64/f128`、任意 `f<exp>_<mant>`（如 `f5_2`）、`bf16`
-    // （以及 LLVM 的 `half`/`float`/`double`/`fp128` 等写法）。
-    let is_float_name = matches!(
-        s,
-        "half" | "bfloat" | "bf16" | "float" | "double" | "fp128" | "x86_fp80" | "ppc_fp128"
-    ) || s.strip_prefix('f').is_some_and(|rest| {
-        rest.parse::<u16>().is_ok()
-            || rest
-                .split_once('_')
-                .is_some_and(|(e, m)| e.parse::<u8>().is_ok() && m.parse::<u16>().is_ok())
-    });
-    if is_float_name {
-        return Ok(ctx.float_ty_fmt(super::lexer::float_fmt_from_text(s)));
-    }
-    if s == "ptr" {
-        return Ok(ctx.ptr_ty());
-    }
-    if let Some(rest) = s
-        .strip_prefix("ptr addrspace(")
-        .and_then(|r| r.strip_suffix(')'))
-    {
-        let asp: u32 = rest
-            .parse()
-            .map_err(|_| IrError::Semantic(format!("invalid addrspace in {s}")))?;
-        return Ok(ctx.pointer_ty(asp));
-    }
-    // 聚合类型属性（byval/sret 的 `{ ptr, i8 }`/`[8 x i8]`）——宽松占位 void
-    //（类型仅作 IR 校验用途，forge 不落 IR）
-    if s.starts_with('{') || s.starts_with('[') || s.starts_with('<') {
-        return Ok(ctx.void_ty());
-    }
-    // 占位 void 的 roundtrip（第二十九轮重建:display 输出 byval(void) 还原）
-    if s == "void" {
-        return Ok(ctx.void_ty());
-    }
-    Err(IrError::Semantic(format!("unsupported attribute type {s}")))
+    let ty = super::grammar::TypeParser::new()
+        .parse(TokenStream::new(s))
+        .map_err(|err| IrError::Parse(super::format_parse_error(s, &err)))?;
+    to_type_result(&ty, ctx)
 }
 
 // ── 操作数 → Value ──
 
 /// 把 lane 值列表编码为常量池字节（按元素类型 + 端序；大端时每 lane 字节反转）。
 fn encode_lanes_to_bytes(
-    ctx: &TypeContext,
+    store: &TypeStore,
     elem: TypeId,
     lanes: &[VecLane],
     big: bool,
 ) -> Result<Vec<u8>, IrError> {
-    // 取一次读锁（v3 S3 读路径纪律）：本函数只读类型，内部不再逐次取锁。
-    let store = ctx.borrow();
-    let mut data = Vec::with_capacity(lanes.len() * 16);
+    let mut data = Vec::new();
     for lane in lanes {
-        match (lane, store.get(elem)) {
-            (VecLane::Int(n), TypeEntry::Int { bits: 1 }) => data.push((*n & 1) as u8),
-            (VecLane::Int(n), TypeEntry::Int { bits: 8 }) => data.push(*n as u8),
-            (VecLane::Int(n), TypeEntry::Int { bits: 16 }) => {
-                data.extend((*n as i16).to_le_bytes())
-            }
-            (VecLane::Int(n), TypeEntry::Int { bits: 32 }) => {
-                data.extend((*n as i32).to_le_bytes())
-            }
-            (VecLane::Int(n), TypeEntry::Int { bits: 64 }) => data.extend({ *n }.to_le_bytes()),
-            (VecLane::UInt(n), TypeEntry::Int { bits }) if *bits <= 32 => {
-                data.extend((*n as u32).to_le_bytes()[..(*bits as usize / 8)].to_vec())
-            }
-            (VecLane::UInt(n), TypeEntry::Int { bits }) if *bits <= 64 => {
-                data.extend({ *n }.to_le_bytes()[..(*bits as usize / 8)].to_vec())
-            }
-            (VecLane::Float(f), TypeEntry::Float { fmt: FloatFmt::F32 }) => {
-                data.extend((*f as f32).to_le_bytes())
-            }
-            (VecLane::Float(f), TypeEntry::Float { fmt: FloatFmt::F64 }) => {
-                data.extend({ *f }.to_le_bytes())
-            }
-            // LLVM 允许整数字面量出现在浮点元素位置（`float 0` ≡ 0.0）
-            (VecLane::Int(n), TypeEntry::Float { fmt: FloatFmt::F32 }) => {
-                data.extend((*n as f32).to_le_bytes())
-            }
-            (VecLane::Int(n), TypeEntry::Float { fmt: FloatFmt::F64 }) => {
-                data.extend((*n as f64).to_le_bytes())
-            }
-            (VecLane::UInt(n), TypeEntry::Float { fmt: FloatFmt::F32 }) => {
-                data.extend((*n as f32).to_le_bytes())
-            }
-            (VecLane::UInt(n), TypeEntry::Float { fmt: FloatFmt::F64 }) => {
-                data.extend((*n as f64).to_le_bytes())
-            }
-            // 整数元素（i1/i8/i16/...——位宽任意；第十二轮补齐 i1/i8 lane）
-            (VecLane::Int(n), TypeEntry::Int { bits }) => {
-                let size = std::cmp::max(1u32, (*bits).div_ceil(8)) as usize;
-                let le = { *n }.to_le_bytes();
-                for i in 0..size {
-                    data.push(le[i.min(le.len() - 1)]);
+        // 整数与指针共用初值编码器，统一取模、符号扩展及非字节宽度掩码。
+        // 显式 vconst 的端序属于常量本身，可能不同于模块目标端序。
+        if store.is_int(elem) || store.is_ptr(elem) {
+            let number = match lane {
+                VecLane::Int(n) => crate::util::big::Big::from(*n),
+                VecLane::UInt(n) => crate::util::big::Big::from(*n),
+                VecLane::Wide(n) => n.clone(),
+                VecLane::Float(_) => {
+                    return Err(IrError::Semantic(
+                        "integer vector requires integer lanes".into(),
+                    ));
                 }
+            };
+            let mut bytes = global_init::integer(store, elem, &number)?;
+            if big != (store.data_layout.endianness == Endianness::Big) {
+                bytes.reverse();
             }
-            (VecLane::UInt(n), TypeEntry::Int { bits }) => {
-                let size = std::cmp::max(1u32, (*bits).div_ceil(8)) as usize;
-                let le = (*n).to_le_bytes();
-                for i in 0..size {
-                    data.push(le[i.min(le.len() - 1)]);
-                }
+            data.extend(bytes);
+            continue;
+        }
+        let value = match lane {
+            VecLane::Int(n) => *n as f64,
+            VecLane::UInt(n) => *n as f64,
+            VecLane::Float(n) => *n,
+            VecLane::Wide(_) => {
+                return Err(IrError::Semantic(
+                    "wide integer float lane is not modeled".into(),
+                ));
             }
+        };
+        let mut bytes = match store.get(elem) {
+            TypeEntry::Float { fmt: FloatFmt::F32 } => (value as f32).to_le_bytes().to_vec(),
+            TypeEntry::Float { fmt: FloatFmt::F64 } => value.to_le_bytes().to_vec(),
             _ => {
                 return Err(IrError::Semantic(format!(
                     "vector lane incompatible with element type {}",
                     store.fmt_type(elem)
                 )));
             }
+        };
+        if big {
+            bytes.reverse();
         }
-    }
-    if big {
-        let lane_size = store.size_bytes(elem) as usize;
-        for chunk in data.chunks_mut(lane_size) {
-            chunk.reverse();
-        }
+        data.extend(bytes);
     }
     Ok(data)
 }
@@ -4284,10 +4090,12 @@ struct OperandTyFacts {
     elem: Option<TypeId>,
     /// 类型字节数。
     bytes: usize,
+    endian: Endianness,
 }
 
-fn operand_ty_facts(types: &TypeStore, ty: TypeId) -> OperandTyFacts {
-    OperandTyFacts {
+fn operand_ty_facts(types: &TypeStore, ty: TypeId) -> Result<OperandTyFacts, IrError> {
+    let layout = types.layout(ty)?;
+    Ok(OperandTyFacts {
         is_metadata: matches!(types.get(ty), TypeEntry::Metadata),
         // 十六进制整数字面量按**位模式**解释：16/32/64 位浮点（含 bf16）
         int_literal_is_bits: matches!(
@@ -4298,8 +4106,9 @@ fn operand_ty_facts(types: &TypeStore, ty: TypeId) -> OperandTyFacts {
         is_float: matches!(types.get(ty), TypeEntry::Float { .. }),
         is_vector: matches!(types.get(ty), TypeEntry::Vector { .. }),
         elem: types.element_type(ty),
-        bytes: types.size_bytes(ty) as usize,
-    }
+        bytes: layout.size as usize,
+        endian: types.data_layout.endianness,
+    })
 }
 
 fn operand_to_value<'a>(
@@ -4312,10 +4121,23 @@ fn operand_to_value<'a>(
     block: Block,
 ) -> Result<Value, IrError> {
     fb.switch_to_block(block);
-    let ty = to_type(&op.ty, ctx);
+    let ty = intern_type_result(&op.ty, ctx)?;
     // 先写（`to_type` 可能 intern 新类型）→ **一次**读快照取全部类型事实 →
     // 之后各 arm 只用这些 Copy 局部量（见 [`OperandTyFacts`]）。
-    let facts = operand_ty_facts(&ctx.borrow(), ty);
+    let (facts, vector_data) = {
+        let store = ctx.borrow();
+        let facts = operand_ty_facts(&store, ty)?;
+        // lane 编码与类型分类共享快照；必须在构建常量（写类型库）前释放。
+        let data = if let Operand::VecConst(lanes) = &op.op {
+            let elem = facts
+                .elem
+                .ok_or_else(|| IrError::Semantic("vector literal requires a vector type".into()))?;
+            Some(encode_lanes_to_bytes(&store, elem, lanes, false)?)
+        } else {
+            None
+        };
+        (facts, data)
+    };
     // metadata 类型参数（`metadata i32 0`——宽松占位 undef,metadata 语义
     // 不落 IR;第二十九轮重建）
     if facts.is_metadata {
@@ -4362,6 +4184,7 @@ fn operand_to_value<'a>(
             }
         }
         Operand::Int(n) => fb.const_int(*n, ty),
+        Operand::Wide(n) => fb.const_big(n.clone(), ty),
         Operand::UInt(n) => {
             // 浮点类型的 hex 字面量是 bit 模式（LLVM：`float 0x3FC00000`）;
             // f32/f64 按位模式存;half/bfloat 低 16 位(第二十九轮重建)
@@ -4382,13 +4205,7 @@ fn operand_to_value<'a>(
         Operand::Bool(b) => fb.const_int(i128::from(*b), ty),
         Operand::Null => fb.const_int(0, ty),
         // 向量常量字面量 `<4 x float> <1.5, ...>` → 小端 vconst 值
-        Operand::VecConst(lanes) => {
-            let elem = facts.elem.ok_or_else(|| {
-                IrError::Semantic("vector literal requires a vector type".to_string())
-            })?;
-            let data = encode_lanes_to_bytes(ctx, elem, lanes, false)?;
-            fb.const_vector_bytes(data, ty)
-        }
+        Operand::VecConst(_) => fb.const_vector_bytes(vector_data.expect("encoded lanes"), ty),
         // 聚合常量字面量（3.1 值表示）：构建 AggConst 常量池节点 + AggConst Value
         //（display 原样还原字面量；store/ret/call 实参等任意操作数位置可用）
         Operand::Agg(elems) => {
@@ -4408,14 +4225,16 @@ fn operand_to_value<'a>(
         // 常量折叠表达式：`ret i64 add (i64 <l>, i64 <r>)` ——求值后落常量
         //（整数按 i64 值；浮点按位模式——const_expr_value 对 Float 已 to_bits）
         Operand::ConstExpr(e) => {
+            if facts.is_vector {
+                let bytes =
+                    global_init::encode(ctx, ty, &GlobalInitVal::Expr(Box::new(e.clone())))?;
+                return Ok(fb.const_vector_bytes_endian(bytes, ty, facts.endian));
+            }
             let v = const_expr_value(ctx, e)?;
             if facts.is_f32 {
                 fb.const_float(v as u64 & 0xFFFF_FFFF, ty)
             } else if facts.is_float {
                 fb.const_float(v as u64, ty)
-            } else if facts.is_vector {
-                // 向量常量（折叠值无意义）→ 零向量
-                fb.const_vector_bytes(vec![0u8; facts.bytes], ty)
             } else {
                 fb.const_int(v, ty)
             }
@@ -4469,6 +4288,42 @@ fn build_terminator<'a>(
 ) -> Result<(), IrError> {
     fb.switch_to_block(block);
     match term {
+        ParsedTerminator::Unsupported(reason) => return Err(IrError::Unsupported(reason.clone())),
+        ParsedTerminator::AsmBr {
+            constraints,
+            text,
+            inputs,
+            fallthrough,
+            labels,
+            metas,
+        } => {
+            let inputs: Vec<_> = inputs
+                .iter()
+                .map(|o| operand_to_value(o, ctx, value_map, func_refs, global_refs, fb, block))
+                .collect::<Result<_, _>>()?;
+            let fallthrough = fallthrough
+                .as_ref()
+                .map(|b| resolve_block_ref(b, num_to_label, label_key, block_map))
+                .transpose()?;
+            let labels: Vec<_> = labels
+                .iter()
+                .map(|(n, b)| {
+                    Ok((
+                        n.as_str(),
+                        resolve_block_ref(b, num_to_label, label_key, block_map)?,
+                        &[][..],
+                    ))
+                })
+                .collect::<Result<_, IrError>>()?;
+            fb.asm_br(
+                constraints,
+                text,
+                &inputs,
+                fallthrough.map(|b| (b, &[][..])),
+                &labels,
+            );
+            attach_term_metadata(fb, block, metas)?;
+        }
         ParsedTerminator::Return(ops, metas) => {
             let vals: Vec<Value> = ops
                 .iter()
@@ -4533,7 +4388,7 @@ fn build_terminator<'a>(
                 .iter()
                 .map(|o| operand_to_value(o, ctx, value_map, func_refs, global_refs, fb, block))
                 .collect::<Result<_, _>>()?;
-            let ret = to_type(ret_ty, ctx);
+            let ret = to_type_result(ret_ty, ctx)?;
             // 正常块第 0 个参数接收 invoke 返回值（ret_ty 非 void 时）
             let mut normal_args: Vec<Value> = Vec::new();
             if ret != TypeId::VOID

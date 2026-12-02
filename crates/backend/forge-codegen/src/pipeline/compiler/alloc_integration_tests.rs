@@ -3,8 +3,6 @@
 use super::*;
 use crate::LowerCtx;
 use crate::arch::x86;
-// 落点探针与它的类别枚举住在 `legalize::common`（v23 M6 批次 4 从本文件迁出）——
-// 只有这些集成用例还从"编译侧"看它们，所以 import 留在测试模块里。
 
 /// 生成期 AVX-512 可行性开关的作用域守卫（Drop 时清除，**panic 安全**）。
 /// 必须与 `crate::AVX512_ENV_LOCK` 配对使用——env 只放开"能否发射 EVEX"
@@ -30,18 +28,16 @@ fn build_sig(params: &[TypeId], ret: TypeId) -> FunctionSignature {
     FunctionSignature::new(&params.iter().map(|t| (*t, "")).collect::<Vec<_>>(), &[ret])
 }
 
-/// **C1 守卫**：聚合落点探针必须带**成员形状**（`TyView::from_ir_type`），否则
+/// **C1 守卫**：整签名计划必须带聚合的**成员形状**（`TyView::from_ir_type`），否则
 /// AAPCS64/LP64D 的 HFA 会被当成"普通聚合"分流成 by-ref，而被调方按浮点寄存器收参
 /// ⇒ 静默错值（v23 M2 修复）。
 ///
-/// 判据用**同尺寸、不同成员**的一对类型对照——这是唯一能证明"成员真的进了探针"的
-/// 方式（只比 size 的实现对两者给同一答案）：
+/// 在同一签名中用**同尺寸、不同成员**的一对类型对照；只按 size 分类会漏掉这种区别：
 ///
 /// - `{f64,f64,f64}`（24 B）是 HFA（aapcs64 `hfa_max = 4`）⇒ 浮点寄存器档；
 /// - `{i64,i64,i64}`（24 B）不是 HFA、且 > 16 B ⇒ 按引用（内存）档。
 #[test]
 fn aggregate_place_probe_carries_member_shapes() {
-    crate::pipeline_hooks::ensure_registered();
     let tm = crate::arch::arm64::TargetMachine::new();
     let mut store = TypeStore::new();
     let f64ty = store.float_ty(64);
@@ -53,15 +49,34 @@ fn aggregate_place_probe_carries_member_shapes() {
 
     // v25 M1：分类只有一处入口（`legalize/classify.rs`），本测试的断言意图不变——
     // **两者答案必须不同**，才说明形状带了成员（C1 修复的不变量）。
-    let mut clf = crate::pipeline::legalize::classify::Classifier::new(&tm, "aapcs64", &store);
-    let hfa_place = clf.arg_place(hfa).expect("HFA 分类");
+    let registry = forge_abi::builtin::registry().unwrap();
+    let mut clf = crate::pipeline::legalize::classify::Classifier::new(
+        &tm,
+        &registry,
+        "aapcs64",
+        forge_abi::TyView::ptr(8),
+    );
+    let signature = forge_abi::Signature::new(
+        vec![
+            ("hfa".into(), forge_abi::TyView::from_ir_type(&store, hfa)),
+            (
+                "plain".into(),
+                forge_abi::TyView::from_ir_type(&store, plain),
+            ),
+        ],
+        None,
+    );
+    let plan = clf
+        .plan(&signature)
+        .expect("同一签名里的 HFA 和普通聚合分类");
+    let hfa_place = &plan.args[0].place;
     assert!(
-        !crate::pipeline::legalize::classify::is_by_ref(&hfa_place),
+        !matches!(hfa_place, forge_abi::Placement::Indirect { .. }),
         "aapcs64 的 24 字节 HFA 必须走寄存器档（形状丢了成员就会错判成 by-ref）：{hfa_place:?}"
     );
-    let plain_place = clf.arg_place(plain).expect("普通聚合分类");
+    let plain_place = &plan.args[1].place;
     assert!(
-        crate::pipeline::legalize::classify::is_by_ref(&plain_place),
+        matches!(plain_place, forge_abi::Placement::Indirect { .. }),
         "同尺寸但非 HFA 的聚合按引用（内存）：{plain_place:?}"
     );
 }
@@ -85,7 +100,7 @@ fn test_alloc_result_assignments() {
     let (cf, alloc) = CompileSession::new(machine)
         .compile_with_alloc(&func)
         .expect("compile_with_alloc");
-    assert!(!cf.code.is_empty(), "编译产物非空");
+    assert!(!cf.function.code.is_empty(), "编译产物非空");
     assert!(
         !alloc.assignments.is_empty(),
         "assignments 非空（有 XReg 被分配）"
@@ -180,7 +195,7 @@ fn test_div_clobber_alloc_integrity() {
     let (cf, alloc) = CompileSession::new(machine)
         .compile_with_alloc(&func)
         .expect("div + clobber 压力下编译必须成功（无 RegAlloc 错误）");
-    assert!(!cf.code.is_empty(), "编译产物非空");
+    assert!(!cf.function.code.is_empty(), "编译产物非空");
     assert!(!alloc.assignments.is_empty(), "必须有分配");
     // 写死保护：clobber 寄存器（RAX=0/RDX=2）上的分配不可能是"跨 div 序列
     // 活跃的中间值"——clobber 机制在序列点把它们溢出（spill_slots 记录）
@@ -225,11 +240,11 @@ fn p0_compile_with_opt_level() {
         ))
         .compile_with_alloc(&func)
         .expect("compile 带 O1");
-    assert!(!cf0.code.is_empty(), "无优化产物非空");
-    assert!(!cf1.code.is_empty(), "O1 产物非空");
+    assert!(!cf0.function.code.is_empty(), "无优化产物非空");
+    assert!(!cf1.function.code.is_empty(), "O1 产物非空");
     // O1 常量折叠后指令更少（movabs 42 而非 movabs 21 + movabs 2 + imul）
     assert!(
-        cf1.code.len() <= cf0.code.len(),
+        cf1.function.code.len() <= cf0.function.code.len(),
         "O1 常量折叠应不增大代码（P0-1 回归：优化管线未生效）"
     );
 }
@@ -267,7 +282,8 @@ fn test_v512_byref_callee_load_is_64b() {
     let func = b.finish().expect("build v512 callee");
     let cf = CompileSession::new(x86::TargetMachine::new())
         .compile(&func)
-        .expect("compile v512 callee（FORGE_ASSUME_AVX512 下应通过守卫）");
+        .expect("compile v512 callee（FORGE_ASSUME_AVX512 下应通过守卫）")
+        .function;
     // EVEX 前缀（62）+ EVEX 编码的 0F 10 家族；32B 变体是 3 字节 VEX
     // （C4 P0 P1 10，P1 = W0/vvvv=1111/L=1/pp=00 → 0x7C）——本编码器恒发
     // 3 字节 VEX，故负向断言按 C4 形态匹配（旧的 `C5 FC 10` 恒不命中 =
@@ -333,7 +349,8 @@ fn test_v512_vconst_generates_four_evex_inserts() {
     let func = b.finish().expect("build v512 vconst");
     let cf = CompileSession::new(x86::TargetMachine::new())
         .compile(&func)
-        .expect("V512 常量应可降级（修复前：Vconst no matching rule）");
+        .expect("V512 常量应可降级（修复前：Vconst no matching rule）")
+        .function;
     // EVEX = 62 + P0 P1 P2 + opcode：窗口 [62, P0, P1, P2, opcode, modrm, imm]。
     let mut imms: Vec<u8> = Vec::new();
     for w in cf.code.windows(7) {
@@ -372,13 +389,11 @@ fn compile_wide_slot_roundtrip(lanes: usize) -> Result<CompiledFunction, IrError
     let func = b.finish().expect("build wide vector slot roundtrip");
     CompileSession::new(x86::TargetMachine::new())
         .compile(&func)
+        .map(|artifact| artifact.function)
         .map_err(Into::into)
 }
 
-/// **栈探测**（v27 M6-78）：帧超过阈值时序言必须先 `mov rax, 帧大小` + `call __chkstk`
-/// （带 `__chkstk` 重定位），否则 Windows 上会跳过 guard page ⇒ 随机 AV。
-///
-/// 正反两面都钉：大帧 ⇒ 有探测；小帧 ⇒ 无探测（不能给所有函数都加一条 call）。
+/// 大帧发射内联逐页探测，小帧直接建立正常帧；对象输出不依赖平台探针。
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn stack_probe_emitted_only_for_big_frames() {
@@ -397,35 +412,16 @@ fn stack_probe_emitted_only_for_big_frames() {
     let func = b.finish().expect("build big_frame");
     let cf = CompileSession::new(x86::TargetMachine::new())
         .compile(&func)
-        .expect("compile big_frame");
+        .expect("compile big_frame")
+        .function;
     assert!(
         cf.code.len() > 10,
         "大帧函数应有可观代码量，实测 {}",
         cf.code.len()
     );
-    // 序言 = `49 BB <imm64>`（mov r11, <绝对地址>）+ `48 B8 <imm64>`（mov rax, size）
-    // + `41 FF D3`（call r11）——绝对地址 thunk，`WA-51` 的距离问题不再存在。
-    assert_eq!(cf.code[0], 0x49, "序言首字节应为 mov r11, imm64 的 REX.WB");
-    assert_eq!(cf.code[1], 0xBB, "序言应为 mov r11, imm64（49 BB）");
-    assert_eq!(
-        cf.code[10], 0x48,
-        "符号装载之后应是 mov rax, imm64 的 REX.W"
-    );
-    assert_eq!(cf.code[11], 0xB8, "第二条应为 mov rax, imm64（48 B8）");
-    assert_eq!(
-        &cf.code[20..23],
-        &[0x41, 0xFF, 0xD3],
-        "第三条应为 call r11（41 FF D3）"
-    );
-    let probe_reloc = cf
-        .relocations
-        .iter()
-        .find(|r| r.symbol.as_str() == "__chkstk");
-    assert!(
-        probe_reloc.is_some(),
-        "大帧序言必须带 `__chkstk` 重定位，实测重定位：{:?}",
-        cf.relocations
-    );
+    assert_eq!(&cf.code[..2], &[0x48, 0xb8]);
+    assert_eq!(&cf.code[10..13], &[0x4c, 0x8b, 0xdc]);
+    assert!(cf.relocations.is_empty(), "内联探测不得产生平台辅助符号");
 
     // 小帧：同一形状但不该触发探测
     let tc2 = TypeContext::new();
@@ -438,11 +434,12 @@ fn stack_probe_emitted_only_for_big_frames() {
     let func2 = b2.finish().expect("build small_frame");
     let cf2 = CompileSession::new(x86::TargetMachine::new())
         .compile(&func2)
-        .expect("compile small_frame");
+        .expect("compile small_frame")
+        .function;
     assert!(
         !cf2.relocations
             .iter()
-            .any(|r| r.symbol.as_str() == "__chkstk"),
+            .any(|r| matches!(r.symbol, crate::SymbolRef::Runtime(_))),
         "小帧不得发栈探测，实测重定位：{:?}",
         cf2.relocations
     );
@@ -541,8 +538,7 @@ fn test_v512_slot_load_store_requires_avx512() {
 /// ≤16B → `VEC(128)`、≤32B → `VEC(256)`、>32B → **`VEC(512)`**。旧实现 >128 位
 /// 一律 `VEC(256)`，而类的 `reg_width` 决定 spill 槽大小与 `xreg.width()`
 /// ⇒ 64B 的 V512 值只有 32B 槽、搬运宽度也只报 32（溢出后高半区静默截断）。
-/// 这里同时锁住链路：`VEC(512).bytes() == 64`（类表 fallback 用
-/// `class.bytes()` 作 `reg_width`，见上方 classes 构建）。
+/// 这里锁住值视图的容量；私有溢出槽另由后端 spill_layout 声明，不能反向改变值宽。
 #[test]
 fn test_vector_reg_class_widths() {
     let tc = TypeContext::new();
@@ -563,7 +559,7 @@ fn test_vector_reg_class_widths() {
     assert_eq!(
         RegClass::VEC(512).bytes(),
         64,
-        "VEC(512) 的 reg_width 必须是 64 字节（spill 槽 = 64 字节）"
+        "VEC(512) 的值视图必须保留完整 64 字节"
     );
 }
 
@@ -578,11 +574,27 @@ fn test_fpr_spill_width_dispatch() {
     x86::ensure_registered();
     let fl = x86::FrameLowering;
     let emit = |width: u16, is_load: bool| -> Result<Vec<u8>, IrError> {
-        let mut sink = crate::pipeline::emit::CodeSink::new();
-        if is_load {
-            fl.emit_spill_load(0, -32, width, RegClass::FPR64, &mut sink)?;
+        let mut sink = crate::pipeline::emit::CodeSink::new(forge_ir::Endianness::Little);
+        // 传入真实物理视图，窄载体不能仅靠 width 参数冒充宽寄存器。
+        let class = if width == 8 {
+            RegClass::FPR64
         } else {
-            fl.emit_spill_store(0, -32, width, RegClass::FPR64, &mut sink)?;
+            RegClass::VEC(width * 8)
+        };
+        if is_load {
+            fl.emit_spill_load(
+                forge_ir::PReg::new(0, class),
+                crate::machine::frame::FrameAddress::from_fp(-32),
+                width,
+                &mut sink,
+            )?;
+        } else {
+            fl.emit_spill_store(
+                forge_ir::PReg::new(0, class),
+                crate::machine::frame::FrameAddress::from_fp(-32),
+                width,
+                &mut sink,
+            )?;
         }
         Ok(sink.bytes().to_vec())
     };
@@ -631,7 +643,7 @@ fn test_fpr_spill_width_dispatch() {
         let e = emit(w, false).expect_err("未声明宽度的 store 必须报错");
         let msg = format!("{e}");
         assert!(
-            msg.contains("spill"),
+            msg.contains("frame transfer"),
             "{w}B：错误信息应说明 spill 宽度缺失：{msg}"
         );
         assert!(emit(w, true).is_err(), "{w}B：load 同样必须 fail-closed");
@@ -649,25 +661,37 @@ fn test_mask_class_spill_is_fail_closed() {
     use crate::machine::frame::TargetFrameLowering;
     x86::ensure_registered();
     let fl = x86::FrameLowering;
-    for class in [RegClass::KReg(8), RegClass::KReg(16)] {
-        let mut sink = crate::pipeline::emit::CodeSink::new();
+    {
+        let class = RegClass::KReg(64);
+        let mut sink = crate::pipeline::emit::CodeSink::new(forge_ir::Endianness::Little);
         let err = fl
-            .emit_spill_load(0, -32, 8, class, &mut sink)
-            .expect_err("掩码类 spill load 必须报错（本仓没有掩码溢出模板）");
+            .emit_spill_load(
+                forge_ir::PReg::new(0, class),
+                crate::machine::frame::FrameAddress::from_fp(-32),
+                8,
+                &mut sink,
+            )
+            .expect_err("x86 谱未声明掩码溢出模板");
         let msg = format!("{err}");
         assert!(
-            msg.contains("掩码") && msg.contains("spill"),
+            msg.contains("KReg") && msg.contains("frame transfer"),
             "{class:?}：错误信息应点名掩码类与 spill，实际：{msg}"
         );
         assert!(
-            fl.emit_spill_store(0, -32, 8, class, &mut sink).is_err(),
+            fl.emit_spill_store(
+                forge_ir::PReg::new(0, class),
+                crate::machine::frame::FrameAddress::from_fp(-32),
+                8,
+                &mut sink
+            )
+            .is_err(),
             "{class:?}：store 同样必须 fail-closed"
         );
     }
 }
 
-/// `class` 与 `width` **不可互相替代**：同一个 `FPR(8)` 池的寄存器既能装 4 字节
-/// （f32）也能装 8 字节（f64）——宽度档由 `width` 决定，指令族由 `class` 决定。
+/// `class` 与 `width` 不可互相替代：同一个 FPR128 视图可承载 4、8、16 字节值。
+/// 实际搬运同时受值宽、物理资源和私有槽容量约束。
 /// 这条用例把两种宽度都过一遍同一个类，钉住"宽度确实参与了分派"。
 #[test]
 fn spill_width_and_class_are_independent() {
@@ -675,9 +699,14 @@ fn spill_width_and_class_are_independent() {
     x86::ensure_registered();
     let fl = x86::FrameLowering;
     let emit = |width: u16| -> Vec<u8> {
-        let mut sink = crate::pipeline::emit::CodeSink::new();
-        fl.emit_spill_store(0, -32, width, RegClass::FPR64, &mut sink)
-            .expect("FPR 溢出");
+        let mut sink = crate::pipeline::emit::CodeSink::new(forge_ir::Endianness::Little);
+        fl.emit_spill_store(
+            forge_ir::PReg::new(0, RegClass::FPR(128)),
+            crate::machine::frame::FrameAddress::from_fp(-32),
+            width,
+            &mut sink,
+        )
+        .expect("FPR 溢出");
         sink.bytes().to_vec()
     };
     // 4 字节（f32 值）与 8 字节（f64 值）走**同一个类**、不同宽度 ⇒ 允许走同一档

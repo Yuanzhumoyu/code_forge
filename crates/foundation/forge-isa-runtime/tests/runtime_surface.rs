@@ -4,13 +4,11 @@
 //! 一旦 runtime 反向引用 `forge_codegen`/`pipeline`，拆出去就白拆了。守卫做两件事：
 //!
 //! 1. **依赖面**：`Cargo.toml` 的 `[dependencies]` 只允许 `forge-ir`、
-//!    `forge-abi-model`（调用约定**产物/视图**的 leaf 数据 crate）与两个纯工具库
+//!    `forge-abi-model`（调用约定产物/视图）、`forge-compile-model`（请求及对象目标数据）与两个工具库
 //!    （`smallvec`/`thiserror`）；出现 `forge-codegen` 直接失败。
 //! 2. **源码面**：`src/**` 里不得出现 `forge_codegen` / `crate::pipeline` 之类指向**宿主**
-//!    管线的路径（文档注释里提到"管线"这个词是允许的——只查路径形态）。**例外**：
-//!    `$crate::pipeline` 是 `#[macro_export]` 宏指"定义宏的 crate 自己"（= runtime）的
-//!    正确写法（`src/erased.rs`），不是反向依赖——v19 V2 修掉这条假阳性，判据见
-//!    `pipeline_hits`，并由 `pipeline_matcher_ignores_dollar_crate_only` 钉住。
+//!    管线的路径（文档注释里提到"管线"这个词是允许的——只查路径形态）。
+//!    运行层的管线工厂表已删除，宏中的 `$crate::pipeline` 也不再允许。
 //!
 //! 反例一出现就红，因此"顺手把 pipeline 的东西塞回 runtime"不会悄悄发生。
 
@@ -34,7 +32,33 @@ fn runtime_dependencies_are_pipeline_free() {
     // （`AbiPlan`/`TyView` + 两个规则枚举，依赖只有 serde+forge-ir），
     // 不带引擎、不带规则加载层（toml），更不含编译管线。它的加入正是为了**删掉**
     // 运行面那份手抄镜像（此前"同一事实两处表示"）。
-    let allowed = ["forge-ir", "forge-abi-model", "smallvec", "thiserror"];
+    // 请求选项与优化等级同样只含数据；依赖此 leaf 可避免擦除边界两侧复制枚举，
+    // 对象目标共享模型只依赖 IR 与格式编码器，仍不引入优化器或编译器实现。
+    let model = std::fs::read_to_string(crate_dir().join("../forge-compile-model/Cargo.toml"))
+        .expect("共享请求模型 manifest");
+    let object = std::fs::read_to_string(crate_dir().join("../forge-object-model/Cargo.toml"))
+        .expect("对象模型 manifest");
+    for (manifest, allowed) in [
+        (&model, &["forge-object-model"][..]),
+        (&object, &["forge-ir", "object"][..]),
+    ] {
+        let dependencies = manifest.split("[dependencies]").nth(1).expect("模型依赖段");
+        for line in dependencies
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            let name = line.split('=').next().unwrap().trim();
+            assert!(allowed.contains(&name), "数据模型不能间接引入管线：{line}");
+        }
+    }
+    let allowed = [
+        "forge-ir",
+        "forge-abi-model",
+        "forge-compile-model",
+        "smallvec",
+        "thiserror",
+    ];
     let mut seen = 0;
     for line in deps.lines() {
         let line = line.trim();
@@ -76,42 +100,22 @@ fn runtime_sources_never_reference_the_pipeline() {
 }
 
 /// 源码行里指向**宿主管线**的路径。
-///
-/// 判据比"包含 `crate::pipeline`"细一格：`$crate::pipeline` 是
-/// `#[macro_export]` 宏里指"定义宏的 crate 自己"（= runtime）的**唯一正确写法**
-/// ——它出现在 `src/erased.rs` 的宏体里（`impl_erased_target_machine!` 的 `compile`），
-/// 不是反向依赖宿主。v19 V2 修：此前这条守卫把它当命中，而它是在 V1b 把宏搬进
-/// runtime 之后才出现的**假阳性**（本守卫只查源码形态，不含宏展开）。
 fn pipeline_hits(line: &str) -> Vec<&'static str> {
     let mut hits = Vec::new();
     if line.contains("forge_codegen") {
         hits.push("forge_codegen");
     }
-    let bytes = line.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = line[from..].find("crate::pipeline") {
-        let at = from + rel;
-        if at == 0 || bytes[at - 1] != b'$' {
-            hits.push("crate::pipeline");
-            break;
-        }
-        from = at + "crate::pipeline".len();
+    if line.contains("crate::pipeline") {
+        hits.push("crate::pipeline");
     }
     hits
 }
 
 /// 守卫自身的判据（防止"修假阳性"修成"永远不报"）。
 #[test]
-fn pipeline_matcher_ignores_dollar_crate_only() {
-    assert!(
-        pipeline_hits(
-            "        $crate::pipeline::compile_via_pipeline(self.erased_name(), self, func)"
-        )
-        .is_empty(),
-        "`$crate::pipeline` 是宏里的正确写法，不得判红"
-    );
+fn pipeline_matcher_rejects_macro_paths_too() {
+    assert_eq!(pipeline_hits("$crate::pipeline::compile(request)").len(), 1);
     assert_eq!(pipeline_hits("use crate::pipeline::emit;").len(), 1);
-    // `$` 前缀命中的**后续**出现仍要判红（循环必须继续往后扫，而不是一遇到 `$` 就收手）。
     assert_eq!(
         pipeline_hits("let a = $crate::pipeline::x; let b = crate::pipeline::y;").len(),
         1
@@ -120,7 +124,7 @@ fn pipeline_matcher_ignores_dollar_crate_only() {
     // 匹配器只管真实源码形态，不为不可能的写法加复杂度。
     assert!(pipeline_hits("let p = crate :: pipeline;").is_empty());
     assert_eq!(
-        pipeline_hits("fn f() { forge_codegen::pipeline_hooks::ensure_registered(); }").len(),
+        pipeline_hits("fn f() { forge_codegen::arch::ensure_all(); }").len(),
         1
     );
     assert_eq!(
@@ -134,12 +138,10 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
+        let rd = forge_test_model::filesystem::read_dir(&d);
+        for e in rd {
             let p = e.path();
-            if p.is_dir() {
+            if forge_test_model::filesystem::is_directory(&e) {
                 stack.push(p);
             } else if p.extension().is_some_and(|x| x == "rs") {
                 out.push(p);

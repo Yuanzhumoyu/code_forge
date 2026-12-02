@@ -1,16 +1,16 @@
 //! ISA lowering coverage matrix — 迁移自根 `tests/isa_lowering_coverage.rs`。
 //!
 //! 对每个代表性 IR opcode × 每个后端，构建最小函数并 `compile`，
-//! 记录 lowering 是否成功。v11 后端已删除，本文件只覆盖 唯一的发行后端
-//! （x86）；零缺口断言以 ISA-DSL TOML 实际声明的 lowering op 集为准。
+//! 记录 lowering 是否成功。本文件的编译回归以 x86 为代表，实际跨 ISA 执行
+//! 由 jit_matrix 与独立集成用例覆盖；通用合法化的操作不要求 ISA 重复声明。
 //! 运行：cargo test -p forge-tests -- --nocapture
 
 use code_forge::backend::CompileSession;
 use code_forge::backend::TargetMachine;
 use code_forge::ir::*;
 
-/// 全部 75 个 opcode 名字（coverage 矩阵的权威列表）。
-pub const COVERAGE_OPS: [&str; 75] = [
+/// 最小构造器实际覆盖的 opcode；新增行必须同时提供构造逻辑。
+pub const COVERAGE_OPS: &[&str] = &[
     "Iadd",
     "Isub",
     "Imul",
@@ -62,11 +62,20 @@ pub const COVERAGE_OPS: [&str; 75] = [
     "Uextend",
     "Ireduce",
     "Bitcast",
+    "Fptosi",
+    "Fptoui",
+    "FptosiSat",
+    "FptouiSat",
+    "Sitofp",
+    "Uitofp",
+    "Fpext",
+    "Fptrunc",
     "Load",
     "StackAddr",
     "Alloca",
     "GetElementPtr",
     "GlobalAddr",
+    "TlsAddr",
     "Iconst",
     "Fconst",
     "Nop",
@@ -88,92 +97,14 @@ pub const COVERAGE_OPS: [&str; 75] = [
     "Fence",
 ];
 
-/// opcode 名字 → Opcode 的解析（75 个分支）。
+/// 复用操作码元数据；拼错名字必须失败，不能静默生成 Nop。
 pub fn parse_opcode_name(name: &str) -> Opcode {
-    match name {
-        "Iadd" => Opcode::Iadd,
-        "Isub" => Opcode::Isub,
-        "Imul" => Opcode::Imul,
-        "Udiv" => Opcode::Udiv,
-        "Sdiv" => Opcode::Sdiv,
-        "Urem" => Opcode::Urem,
-        "Srem" => Opcode::Srem,
-        "Band" => Opcode::Band,
-        "Bor" => Opcode::Bor,
-        "Bxor" => Opcode::Bxor,
-        "Ishl" => Opcode::Ishl,
-        "Ushr" => Opcode::Ushr,
-        "Sshr" => Opcode::Sshr,
-        "Rotl" => Opcode::Rotl,
-        "Rotr" => Opcode::Rotr,
-        "Smin" => Opcode::Smin,
-        "Smax" => Opcode::Smax,
-        "Umin" => Opcode::Umin,
-        "Umax" => Opcode::Umax,
-        "SaddSat" => Opcode::SaddSat,
-        "SsubSat" => Opcode::SsubSat,
-        "UaddSat" => Opcode::UaddSat,
-        "UsubSat" => Opcode::UsubSat,
-        "Bnot" => Opcode::Bnot,
-        "Clz" => Opcode::Clz,
-        "Ctz" => Opcode::Ctz,
-        "Popcnt" => Opcode::Popcnt,
-        "Bitreverse" => Opcode::Bitreverse,
-        "Abs" => Opcode::Abs,
-        "Bswap" => Opcode::Bswap,
-        "Fadd" => Opcode::Fadd,
-        "Fsub" => Opcode::Fsub,
-        "Fmul" => Opcode::Fmul,
-        "Fdiv" => Opcode::Fdiv,
-        "Fmin" => Opcode::Fmin,
-        "Fmax" => Opcode::Fmax,
-        "Fcopysign" => Opcode::Fcopysign,
-        "Fma" => Opcode::Fma,
-        "Fneg" => Opcode::Fneg,
-        "Fabs" => Opcode::Fabs,
-        "Fsqrt" => Opcode::Fsqrt,
-        "Ffloor" => Opcode::Ffloor,
-        "Fceil" => Opcode::Fceil,
-        "Ftrunc" => Opcode::Ftrunc,
-        "Fround" => Opcode::Fround,
-        "Icmp" => Opcode::Icmp,
-        "Fcmp" => Opcode::Fcmp,
-        "Sextend" => Opcode::Sextend,
-        "Uextend" => Opcode::Uextend,
-        "Ireduce" => Opcode::Ireduce,
-        "Bitcast" => Opcode::Bitcast,
-        "Load" => Opcode::Load,
-        "StackAddr" => Opcode::StackAddr,
-        "Alloca" => Opcode::Alloca,
-        "GetElementPtr" => Opcode::GetElementPtr,
-        "GlobalAddr" => Opcode::GlobalAddr,
-        "Iconst" => Opcode::Iconst,
-        "Fconst" => Opcode::Fconst,
-        "Nop" => Opcode::Nop,
-        "Trap" => Opcode::Trap,
-        "Copy" => Opcode::Copy,
-        "Freeze" => Opcode::Freeze,
-        "SaddOverflow" => Opcode::SaddOverflow,
-        "UaddOverflow" => Opcode::UaddOverflow,
-        "SsubOverflow" => Opcode::SsubOverflow,
-        "UsubOverflow" => Opcode::UsubOverflow,
-        "SmulOverflow" => Opcode::SmulOverflow,
-        "UmulOverflow" => Opcode::UmulOverflow,
-        "IsNull" => Opcode::IsNull,
-        "IsNotNull" => Opcode::IsNotNull,
-        "Select" => Opcode::Select,
-        "Call" => Opcode::Call,
-        "CallIndirect" => Opcode::CallIndirect,
-        "AtomicRmw" => Opcode::AtomicRmw,
-        "Fence" => Opcode::Fence,
-        _ => Opcode::Nop,
-    }
+    Opcode::from_name(name).unwrap_or_else(|| panic!("unknown coverage opcode: {name}"))
 }
 
 /// 构建一个最小函数，执行 `op`（带 i32/i64/f64 参数 a/b/x/y）。
 pub fn build_min(op: Opcode) -> Function {
-    // 4 参数（≤ Windows x64 by-position 寄存器容量——第 5 参数栈传未实现）：
-    // a→RCX(0)、b→RDX(1)、x→XMM2(2)、y→XMM3(3)
+    // 四个参数分别覆盖整数和浮点路径，位置由所选目标的调用约定决定。
     let sig = FunctionSignature::new(
         &[
             (TypeId::I32, "a"),
@@ -251,12 +182,34 @@ pub fn build_min(op: Opcode) -> Function {
         Opcode::Uextend => b.uextend(a, TypeId::I64),
         Opcode::Ireduce => b.ireduce(bv, TypeId::I8),
         Opcode::Bitcast => b.bitcast(a, TypeId::I32),
+        Opcode::Fptosi => b.fptosi(x, TypeId::I32),
+        Opcode::Fptoui => b.fptoui(x, TypeId::I32),
+        Opcode::FptosiSat => b.fptosi_sat(x, TypeId::I32),
+        Opcode::FptouiSat => b.fptoui_sat(x, TypeId::I32),
+        Opcode::Sitofp => b.sitofp(a, TypeId::F64),
+        Opcode::Uitofp => b.uitofp(a, TypeId::F64),
+        Opcode::Fptrunc => b.fptrunc(x, TypeId::F32),
+        Opcode::Fpext => {
+            let narrow = b.fptrunc(x, TypeId::F32);
+            b.fpext(narrow, TypeId::F64)
+        }
         // ── memory ──
-        Opcode::Load => b.load(bv, TypeId::I32),
+        Opcode::Load => {
+            let addr = b.alloca(TypeId::I32, 1);
+            b.store(a, addr);
+            b.load(addr, TypeId::I32)
+        }
         Opcode::StackAddr => b.stack_addr(0),
         Opcode::Alloca => b.alloca(TypeId::I32, 4),
-        Opcode::GetElementPtr => b.gep(bv, &[a], TypeId::I32),
+        Opcode::GetElementPtr => {
+            let addr = b.alloca(TypeId::I32, 1);
+            b.gep(addr, &[a], TypeId::I32)
+        }
         Opcode::GlobalAddr => b.global_addr(GlobalId::new(0)),
+        // TLS 取址保留显式模型和指针结果，不用普通 GlobalAddr 代替。
+        // 此最小函数未指定 ELF 交付目标，不适用的格式应由编译器明确报告；
+        // 实际四模型对象与系统消费由 native_tls_addresses 及 Linux TLS 门禁负责。
+        Opcode::TlsAddr => b.tls_addr(GlobalId::new(0), TlsModel::GeneralDynamic),
         // ── constants / misc ──
         Opcode::Iconst => b.constant(1i32),
         Opcode::Fconst => b.constant(1.0f64),
@@ -280,32 +233,41 @@ pub fn build_min(op: Opcode) -> Function {
         // ── misc: is_null / select ──
         Opcode::IsNull => b.is_null(bv),
         Opcode::IsNotNull => b.is_not_null(bv),
-        Opcode::Select => b.select(a, x, y),
+        Opcode::Select => {
+            let condition = b.icmp(IntCC::Ne, a, bv);
+            b.select(condition, x, y)
+        }
         // ── call ──
         Opcode::Call => b.call(FuncRef::new(0), &[a], &[TypeId::I32])[0],
-        Opcode::CallIndirect => b.call_indirect(bv, &[a], &[TypeId::I32])[0],
+        Opcode::CallIndirect => {
+            let target = b.inttoptr(bv, TypeId::PTR);
+            b.call_indirect(target, &[a], &[TypeId::I32])[0]
+        }
         // ── atomics (via builder) ──
         Opcode::AtomicRmw => {
-            b.atomic_rmw(AtomicRmwOp::Add, a, bv, Ordering::SequentiallyConsistent)
+            let addr = b.alloca(TypeId::I32, 1);
+            b.atomic_rmw(AtomicRmwOp::Add, addr, bv, Ordering::SequentiallyConsistent)
         }
         Opcode::Fence => {
             b.fence(Ordering::SequentiallyConsistent);
             b.constant(0i32)
         }
-        _ => {
-            // Unsupported / vector / aggregate opcodes: use a trivial fallback.
-            b.constant(0i32)
-        }
+        _ => panic!("minimal coverage builder missing for {}", op.name()),
     };
-    let ret_val = r;
-    b.ret(&[ret_val]);
-    b.finish().expect("build")
+    // 返回签名必须与结果类型一致，不能凭相同机器寄存器把 i1/指针/f64 当 i32。
+    let ret_ty = b.value_type(r).expect("result type");
+    b.ret(&[r]);
+    let mut function = b.finish().expect("build");
+    let mut signature = function.types.get_signature(function.signature);
+    signature.returns = vec![ret_ty];
+    function.signature = function.types.borrow_mut().register_signature(signature);
+    function
 }
 
-/// 对单个 ISA 跑 75 ops 的 compile 检查，返回 (op 名, 结果)。
+/// 对单个 ISA 跑全部矩阵行的 compile 检查，返回 (op 名, 结果)。
 pub fn check_isa<M: TargetMachine>(machine: impl Fn() -> M) -> Vec<(String, String)> {
     let mut results = Vec::new();
-    for op_name in COVERAGE_OPS {
+    for &op_name in COVERAGE_OPS {
         let op = parse_opcode_name(op_name);
         let func = build_min(op);
         let outcome = CompileSession::new(machine())
@@ -321,9 +283,8 @@ pub fn check_isa<M: TargetMachine>(machine: impl Fn() -> M) -> Vec<(String, Stri
 // 矩阵打印测试（--nocapture 可见）
 // ═══════════════════════════════════════════════
 
-/// x86 在 TOML 中实际声明的 lowering op 集（零缺口断言的基准；
-/// 均存在于 COVERAGE_OPS 矩阵中）。
-pub const LOWERING_OPS: [&str; 20] = [
+/// 必须编译成功的回归基线，包含 ISA lowering 与通用合法化操作。
+pub const LOWERING_OPS: &[&str] = &[
     "Iadd",
     "Isub",
     "Imul",
@@ -344,9 +305,17 @@ pub const LOWERING_OPS: [&str; 20] = [
     "Load",
     "StackAddr",
     "Iconst",
+    "Fptosi",
+    "Fptoui",
+    "FptosiSat",
+    "FptouiSat",
+    "Sitofp",
+    "Uitofp",
+    "Fpext",
+    "Fptrunc",
 ];
 
-/// 打印 x86 的 lowering 覆盖矩阵（--nocapture 查看 75 ops 全表）。
+/// 打印 x86 的 lowering 覆盖矩阵（--nocapture 查看全表）。
 #[cfg(test)]
 mod coverage_matrix_tests {
     use super::*;
@@ -378,7 +347,7 @@ mod capability_tests {
     fn capability_regression_guard() {
         let results = run_isa(code_forge::backend::x86::TargetMachine::new);
         let mut failures: Vec<String> = Vec::new();
-        for op_name in LOWERING_OPS {
+        for &op_name in LOWERING_OPS {
             if let Some((_, outcome)) = results.iter().find(|(n, _)| n == op_name)
                 && outcome != "ok"
             {
@@ -415,20 +384,34 @@ mod no_coverage_list {
         ("Store", "由后端 lowering 用例覆盖（矩阵只取代表性行）"),
         ("Fload", "浮点 load：由 f64/f32 用例覆盖"),
         ("Fstore", "浮点 store：由 f64/f32 用例覆盖"),
+        (
+            "AtomicLoad",
+            "显式顺序与访问宽度：由 forge-codegen/tests/atomic_access.rs 覆盖",
+        ),
+        (
+            "AtomicStore",
+            "显式顺序与访问宽度：由 forge-codegen/tests/atomic_access.rs 覆盖",
+        ),
+        (
+            "OutgoingArgAddr",
+            "传出区坐标：由 forge-codegen/tests/call_outgoing_area.rs 覆盖",
+        ),
         // 内联汇编：操作数/结果个数由宿主约束决定（variadic），矩阵无法用固定形状建行；
         // 由 forge-rustc 的 `inline_asm_*` e2e 与 x86 汇编器用例覆盖（v27 M2.5）。
         (
             "InlineAsm",
             "variadic 形状：由 inline asm e2e + 汇编器用例覆盖",
         ),
-        // 浮点单目/转换/指针转换：不在 ISA-DSL 声明集（见 LOWERING_OPS 注释）。
+        (
+            "AsmBr",
+            "需要 CFG 与边操作数；由 tests/asm_branch.rs 的执行用例覆盖",
+        ),
+        (
+            "AsmResult",
+            "需要汇编操作数上下文；由 tests/asm_operands.rs 的执行用例覆盖",
+        ),
+        // 其余浮点与指针操作：这里记录最小构造器未覆盖的原因。
         ("Frem", "ISA-DSL 未声明 lowering（浮点取余）"),
-        ("Fptrunc", "ISA-DSL 未声明 lowering"),
-        ("Fpext", "ISA-DSL 未声明 lowering"),
-        ("Fptosi", "ISA-DSL 未声明 lowering"),
-        ("Sitofp", "ISA-DSL 未声明 lowering"),
-        ("Fptoui", "ISA-DSL 未声明 lowering"),
-        ("Uitofp", "ISA-DSL 未声明 lowering"),
         ("Ptrtoint", "ISA-DSL 未声明 lowering"),
         ("Inttoptr", "ISA-DSL 未声明 lowering"),
         ("AddrSpaceCast", "地址空间转换：ISA-DSL 未声明 lowering"),
@@ -504,8 +487,7 @@ mod no_coverage_list {
     ];
 }
 
-/// ISA-DSL 声明的 lowering op 全部必须 lowering ok（其余 op 为向量/浮点/转换等
-/// ISA-DSL 未声明，或由其它用例覆盖——缺口逐条登记在 `no_coverage_list`）。
+/// 基线操作必须编译成功；最小构造器未覆盖的操作逐条登记在 no_coverage_list。
 #[cfg(test)]
 mod zero_gaps_tests {
     use super::*;
@@ -514,7 +496,7 @@ mod zero_gaps_tests {
     fn declared_ops_zero_gaps() {
         let results = check_isa(code_forge::backend::x86::TargetMachine::new);
         let mut failures: Vec<String> = Vec::new();
-        for op_name in LOWERING_OPS {
+        for &op_name in LOWERING_OPS {
             if let Some((_, outcome)) = results.iter().find(|(n, _)| n == op_name)
                 && outcome != "ok"
             {

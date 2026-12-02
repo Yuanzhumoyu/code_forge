@@ -6,6 +6,14 @@ use crate::IrError;
 use forge_ir::*;
 
 pub(crate) fn expand_extractvalues(func: &mut Function) -> Result<usize, IrError> {
+    // 调度器可多次进入；先按操作语义筛选，纯标量函数无需类型快照。
+    if !func
+        .dfg
+        .insts()
+        .any(|(_, inst)| inst.opcode == Opcode::ExtractValue)
+    {
+        return Ok(0);
+    }
     let store = func.types.borrow();
     let mut count = 0usize;
     let blocks: Vec<Block> = func.dfg.blocks().map(|(b, _)| b).collect();
@@ -44,8 +52,12 @@ pub(crate) fn expand_extractvalues(func: &mut Function) -> Result<usize, IrError
                 .iter()
                 .position(|&x| x == ii)
                 .unwrap_or(tail);
-            let (_alloca, slot) =
-                crate::pipeline::legalize::common::place_addr_of_slot(func, block, size);
+            let (_alloca, slot) = crate::pipeline::legalize::common::place_addr_of_slot(
+                func,
+                block,
+                size,
+                store.alignment(agg_ty),
+            );
             // store 整个聚合到槽；后续 pass 会把聚合 store 展开/物化。
             func.make_inst(
                 Opcode::Store,
@@ -55,16 +67,20 @@ pub(crate) fn expand_extractvalues(func: &mut Function) -> Result<usize, IrError
                 &[],
                 InstFlags::SIDE_EFFECT,
             );
-            let addr = add_const(func, block, slot, foff);
-            let ld = func.make_inst(
-                Opcode::Load,
-                block,
-                smallvec::smallvec![addr],
-                smallvec::smallvec![],
-                &[fty],
-                InstFlags::NONE,
-            );
-            let out = func.dfg.inst_data(ld).results[0];
+            let addr = super::object_memory::offset(func, block, slot, foff as usize);
+            let out = if store.is_aggregate(fty) {
+                let ld = func.make_inst(
+                    Opcode::Load,
+                    block,
+                    smallvec::smallvec![addr],
+                    smallvec::smallvec![],
+                    &[fty],
+                    InstFlags::NONE,
+                );
+                func.dfg.inst_data(ld).results[0]
+            } else {
+                super::object_memory::load_scalar(func, block, addr, fty)
+            };
             {
                 let order = &mut func.dfg.block_mut(block).inst_order;
                 let moved: Vec<Inst> = order.split_off(tail);
@@ -77,33 +93,4 @@ pub(crate) fn expand_extractvalues(func: &mut Function) -> Result<usize, IrError
         }
     }
     Ok(count)
-}
-
-fn const_i64(func: &mut Function, block: Block, v: i64) -> Value {
-    let cid = func.constants.intern_int(v as i128, 64);
-    let ii = func.make_inst(
-        Opcode::Iconst,
-        block,
-        smallvec::smallvec![],
-        smallvec::smallvec![Immediate::Const(cid)],
-        &[TypeId::I64],
-        InstFlags::NONE,
-    );
-    func.dfg.inst_data(ii).results[0]
-}
-
-fn add_const(func: &mut Function, block: Block, addr: Value, k: u32) -> Value {
-    if k == 0 {
-        return addr;
-    }
-    let c = const_i64(func, block, k as i64);
-    let ii = func.make_inst(
-        Opcode::Iadd,
-        block,
-        smallvec::smallvec![addr, c],
-        smallvec::smallvec![],
-        &[TypeId::PTR],
-        InstFlags::NONE,
-    );
-    func.dfg.inst_data(ii).results[0]
 }

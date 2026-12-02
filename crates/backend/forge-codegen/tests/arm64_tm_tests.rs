@@ -30,7 +30,7 @@ fn compile_binop(
     b.ret(&[v]);
     let func = b.finish().expect("build");
     let compiler = CompileSession::new(forge_codegen::arm64::TargetMachine::new());
-    compiler.compile(&func).expect("compile")
+    compiler.compile(&func).expect("compile").function
 }
 
 /// 编译无参常量函数 `fn name() -> i64`。
@@ -42,7 +42,7 @@ fn compile_const(name: &str, v: i64) -> forge_codegen::CompiledFunction {
     b.ret(&[c]);
     let func = b.finish().expect("build");
     let compiler = CompileSession::new(forge_codegen::arm64::TargetMachine::new());
-    compiler.compile(&func).expect("compile")
+    compiler.compile(&func).expect("compile").function
 }
 
 /// 找最后一个 4 字节字 == 给定小端字（尾声 RET 应在函数末尾）。
@@ -123,7 +123,7 @@ fn tm_compile_addw_width_dispatch() {
     b.ret(&[v]);
     let func = b.finish().expect("build");
     let compiler = CompileSession::new(forge_codegen::arm64::TargetMachine::new());
-    let cf = compiler.compile(&func).expect("compile addw");
+    let cf = compiler.compile(&func).expect("compile addw").function;
     eprintln!("addw code ({} bytes): {:02x?}", cf.code.len(), cf.code);
     assert!(
         has_top8(&cf.code, 0x0B),
@@ -314,6 +314,7 @@ fn tm_unreachable_emits_udf() {
         .compile(&func)
         .expect("dead 函数应能编（Unreachable → UDF）");
     let words: Vec<u32> = cf
+        .function
         .code
         .chunks(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))

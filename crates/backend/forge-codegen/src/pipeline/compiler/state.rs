@@ -11,6 +11,10 @@ use forge_ir::*;
 use std::collections::HashMap;
 
 pub(crate) struct CompileState<I: MachineInst> {
+    pub(crate) saved_registers: forge_isa_runtime::machine::saved_registers::SavedRegisters,
+    pub(crate) fixed_saved_registers: forge_isa_runtime::machine::saved_registers::SavedRegisters,
+    pub(crate) frame_base: forge_isa_runtime::machine::stack::StackBase,
+    pub(crate) diagnostics: crate::pipeline::trace::FunctionDiagnostics,
     pub(crate) vcode: VCode<I>,
     /// XReg → 微指令寄存器字段映射（与 vcode 的指令序列平行）。
     /// 由各指令包的 inst_ops 聚合；分配器按此构建活区间并回写字段。
@@ -19,18 +23,18 @@ pub(crate) struct CompileState<I: MachineInst> {
     pub(crate) inst_ops: Vec<smallvec::SmallVec<[crate::machine::lowering::OperandBind; 2]>>,
     /// 每条 vcode 指令的写死物理寄存器集（与 inst_ops/instructions 平行；
     /// 来自 lower 规则的 clobbers 声明，包级展开到包内每条指令）。
-    pub(crate) inst_clobbers: Vec<Vec<(u32, crate::prelude::RegClass)>>,
+    pub(crate) inst_clobbers: Vec<Vec<forge_ir::RegClobber>>,
+    /// 汇编搬入／逐出口捕获期间尚未消费的物理值，交给溢出编辑器保护。
+    pub(crate) protected_regs: HashMap<usize, Vec<PReg>>,
     /// IR 值 → XReg 映射（v3 S2：`Value` 是密集句柄 ⇒ `SecondaryMap`，不哈希）。
     pub(crate) value_to_xreg: SecondaryMap<Value, XReg>,
     /// IR 块 → VCode 块映射（同理：`Block` 是密集句柄）。
     pub(crate) block_map: SecondaryMap<Block, VBlockId>,
-    /// **块参数各自的 XReg 与类**（`map_block_params` 填）：终结符要按这张表发拷贝。
-    ///
-    /// 为什么不能只看 `value_to_xreg`：参数值 → xreg 的映射一旦被"实参复用"改写，
-    /// 就分不清"参数独立寄存器"与"实参寄存器别名"了；拷贝需要后者恒为独立。
+    /// 块参数独立 XReg 与目标寄存器类；各入边按此表发并行拷贝。
     pub(crate) block_param_xregs: SecondaryMap<Block, Vec<(XReg, crate::prelude::RegClass)>>,
     pub(crate) ctx: LowerCtx,
     pub(crate) param_xregs: Vec<XReg>,
+    pub(crate) entry_sret_value: Option<Value>,
     /// Alloca 指令 → 帧槽偏移（预扫描分配；lowering 时经 ctx.current_alloca_offset
     /// 供 `lea_off rd, alloca_offset` 规则取用）。`Inst` 是密集句柄 ⇒ `SecondaryMap`。
     pub(crate) alloca_offsets: SecondaryMap<Inst, i64>,
@@ -48,71 +52,64 @@ pub(crate) struct CompileState<I: MachineInst> {
     /// 为什么存成闭包：`CompileState` 不能借住 `&M`（生命周期），而汇编器本身是
     /// `Arc<dyn TargetAssembler>`（`Send + Sync + 'static`）⇒ clone 一个 Arc 即可。
     pub(crate) asm_parse:
-        Option<std::sync::Arc<dyn Fn(&str, &[(&str, i64)]) -> Option<Vec<I>> + Send + Sync>>,
-    /// v27 M2.5/S2a：寄存器编号 + 类 → 汇编拼写（内联 asm 替换占位符用）。
-    /// v27 M2.5/S2b：汇编拼写 → 寄存器编号（显式寄存器名用）。
-    pub(crate) reg_by_name_of:
-        Option<std::sync::Arc<dyn Fn(&str, RegClass) -> Option<u32> + Send + Sync>>,
-    pub(crate) reg_name_of:
-        Option<std::sync::Arc<dyn Fn(u32, RegClass) -> Option<&'static str> + Send + Sync>>,
-    /// v27 M2.5/S2a：**可分配的通用寄存器顺序**（内联 asm 挑约束寄存器用；挑中的会
-    /// 写进 `inst_clobbers`，所以挑到 callee-saved 也只是多存一次、不会错）。
-    pub(crate) gp_alloc_order: Vec<u32>,
-    /// v27 S4：本 ISA 声明的寄存器类（纯 clobber 的显式名要**跨类**解析——
-    /// `clobber_abi` 会展开出 FPR 之类的非 GPR 寄存器）。
-    pub(crate) reg_classes: Vec<RegClass>,
+        Option<std::sync::Arc<dyn Fn(&str, &[(&str, Block)]) -> Option<Vec<I>> + Send + Sync>>,
+    /// 合法化与展开共用目标汇编目录；不另存名字闭包与单一整数池。
+    pub(crate) asm_registers: Option<crate::machine::inline_asm::AsmRegisterFile>,
 }
 
 impl<I: MachineInst + 'static> CompileState<I> {
     pub(super) fn new<M: TargetMachine<Inst = I>>(
-        machine: &M,
+        request: &crate::CompileContext<M>,
         func: &Function,
         module_sigs: Option<std::sync::Arc<forge_ir::ModuleSigs>>,
         abi_slots: Option<crate::pipeline::va_expand::AbiSlots>,
+        abi: crate::pipeline::legalize::abi_projection::AbiProjection,
+        diagnostics: crate::pipeline::trace::FunctionDiagnostics,
     ) -> Result<Self, IrError> {
+        let machine = request.machine();
         // 取一次读锁（v3 S3 读路径纪律）：本函数只读类型，内部不再逐次取锁。
         // 先从 func.types clone 出 TypeContext（Arc，O(1)）再取**一次快照**——守卫借的是
         // 这个局部，不与 func 的 &mut 借用冲突；快照交给 LowerCtx（lowering 期间类型表
         // 只读，生成代码不再逐指令取锁，见 v3 S3 余项①）。
         // v27 M2.5/S1：把本 ISA 的汇编器 clone 进来（闭包转 `Vec<I>`；无汇编器 ⇒ None）。
         let asm_parse: Option<
-            std::sync::Arc<dyn Fn(&str, &[(&str, i64)]) -> Option<Vec<I>> + Send + Sync>,
+            std::sync::Arc<dyn Fn(&str, &[(&str, Block)]) -> Option<Vec<I>> + Send + Sync>,
         > = machine.assembler().map(|a| {
             let a = std::sync::Arc::clone(a);
-            let f = move |text: &str, labels: &[(&str, i64)]| {
+            let f = move |text: &str, labels: &[(&str, Block)]| {
                 a.parse_insts_with_labels(text, labels).ok()
             };
             std::sync::Arc::new(f)
-                as std::sync::Arc<dyn Fn(&str, &[(&str, i64)]) -> Option<Vec<I>> + Send + Sync>
+                as std::sync::Arc<dyn Fn(&str, &[(&str, Block)]) -> Option<Vec<I>> + Send + Sync>
         });
-        // v27 M2.5/S2a：寄存器名表与可分配 GPR 顺序的快照（同上：不借住 &M）。
-        let reg_by_name_of: Option<
-            std::sync::Arc<dyn Fn(&str, RegClass) -> Option<u32> + Send + Sync>,
-        > = Some({
-            let ri = std::sync::Arc::clone(machine.reg_info());
-            std::sync::Arc::new(move |name: &str, class: RegClass| ri.reg_by_name(name, class))
-        });
-        let reg_name_of: Option<
-            std::sync::Arc<dyn Fn(u32, RegClass) -> Option<&'static str> + Send + Sync>,
-        > = Some({
-            // `reg_info()` 给 `&Arc<dyn TargetRegInfo>` ⇒ clone 成 'static 句柄，闭包才活得过本函数。
-            let ri = std::sync::Arc::clone(machine.reg_info());
-            std::sync::Arc::new(move |reg: u32, class: RegClass| ri.reg_name(reg, class))
-        });
-        let reg_classes: Vec<RegClass> = machine
-            .reg_info()
-            .register_classes()
-            .into_iter()
-            .map(|c| c.reg_class)
-            .collect();
-        let gp_alloc_order: Vec<u32> = machine
-            .reg_info()
-            .allocatable_gp_order()
-            .into_iter()
-            .collect();
+        // 大多数函数没有汇编；只在需要时物化目录，避免逐函数复制整个寄存器文件。
+        let asm_registers = func
+            .dfg
+            .insts()
+            .any(|(_, d)| {
+                matches!(
+                    d.opcode,
+                    Opcode::InlineAsm | Opcode::AsmBr | Opcode::AsmResult
+                )
+            })
+            .then(|| {
+                crate::machine::inline_asm::AsmRegisterFile::from_target(
+                    machine.reg_info().as_ref(),
+                )
+            });
         let types_ctx = func.types.clone();
         let store = types_ctx.borrow();
         let mut ctx = LowerCtx::new();
+        ctx.target_features = request.options().target_features().clone();
+        ctx.relocation_model = request.options().relocation_model();
+        ctx.object_format = request
+            .options()
+            .object_target()
+            .map(|target| target.format());
+        ctx.conv.planner = Some(request.call_planner());
+        let entry_sret_value = abi.entry_sret_value;
+        ctx.conv.materialized_calls = abi.calls;
+        ctx.conv.layout = abi.entry;
         ctx.type_store = Some(store.clone());
         // 值/地址寄存器类与栈槽单位：全部由 TargetRegInfo 元数据提供
         //（DSL 从 [meta].value_gpr_width/addr_width/slot_bytes 生成）——
@@ -130,36 +127,26 @@ impl<I: MachineInst + 'static> CompileState<I> {
         // **调用约定装配**（v20）：名字解析（未注册 fail-closed）、约定级返回槽、函数级
         // plan（算不出 = 编译错误）、约定级破坏集、模块签名表——规则与消息都在
         // `pipeline/abi_setup.rs`，这里一个调用点。
-        let abi_plan =
-            crate::pipeline::abi_setup::setup_conv(&mut ctx, machine, func, module_sigs)?;
+        let abi_plan = crate::pipeline::abi_setup::setup_conv(
+            &mut ctx,
+            machine,
+            request.abi_registry(),
+            func,
+            module_sigs,
+            &diagnostics,
+        )?;
 
-        // StackAddr 的 lea 基准需要跳过 callee-saved 区（局部变量不能写在 push
-        // 槽上）：fp 保存槽（frame_pointer_overhead）+ callee-saved 寄存器区。
-        // 之前只算了 callee-saved 区，漏掉 fp 的 8 字节，局部变量落进 push 槽
-        //（覆盖调用者寄存器保存值 → mini_c JIT SEGV/逻辑错误）。
-        // 帧布局三数值统一推导：min_frame / callee_saved_bytes / 栈槽平移
-        // 都由 frame_layout_info() 从 [machine.frame].layout + callee-saved 表算出
-        //（fp-inside：csb=0、栈槽平移=fp_push；fp-outside：csb=pushed、平移
-        // 回退 csb）。compiler.rs 的 LowerCtx 与 emission.rs 共用同一来源；
-        // **有 plan 时用 plan 的 callee-saved 表**（v20 A5-3 ④：同一台机器换约定，
-        // 保存集与破坏集必须一起换）。
-        // v23 M5（C6 帧记账单点）：三数值**只在这里算一次**，此后 emission / spill /
-        // 序言账目全读 ctx 上这三个字段（min_frame 一并填，calculate_frame_size
-        // 不再自己重算——同一份输入重算两次，口径一漂移就是帧字节数不一致）。
-        let fl = crate::pipeline::frame_layout::frame_layout_info(machine, ctx.conv.layout());
+        // 固定保存与 ABI 保存槽统一布局；局部平移只包含实际位于 FP 下方的区域。
+        // 所有阶段消费同一份槽表，不另用地址宽度预留 FP 间隙。
+        let fl = crate::pipeline::frame_layout::frame_layout_info(machine, ctx.conv.layout())?;
         ctx.callee_saved_bytes = fl.callee_saved_bytes;
         ctx.stack_slot_shift = fl.stack_slot_shift;
         ctx.min_frame = fl.min_frame;
-        ctx.is_float_return = func
-            .return_types()
+        ctx.is_float_return = store
+            .get_signature(func.signature)
+            .returns
             .iter()
             .any(|t| ctx.reg_class_for(t).is_fp());
-        // S2：sret 隐藏参数——函数返回宽向量（>16 字节）→ 首 int 槽被
-        // sret 指针占用（move_args 收参 __gi 从 1 起；调用方 sret 约定）。
-        ctx.is_sret_return = func.return_types().iter().any(|t| {
-            let s = &store;
-            (s.is_vector(*t) || s.is_scalable_vector(*t)) && s.size_bytes(*t) > 16
-        });
         ctx.constant_pool = Some(func.constants.clone());
 
         // **变参 ABI 槽**（v20 变参 V3）：保存区与 `va_list` 对象两段的深度由
@@ -167,35 +154,43 @@ impl<I: MachineInst + 'static> CompileState<I> {
         // 这里只**播种**：抬 `max_stack_bytes`（帧尺寸要覆盖它们）并记下序言 spill 用的
         // 保存区偏移。展开出来的 `StackAddr` 会让 lowering 自己再统计一次（同一组深度）。
         //
-        // **保存区要求与栈实参连续**时（v20 V7，形状数据）保存区改放**帧顶**
-        // （`[入口 sp - save_size, 入口 sp)`）：`va_top` 把 ra/fp、callee-saved 的保存槽与
-        // 局部槽一起下移一个 save_size（前两者由生成物读 `AllocResult.va_top`，后者由
-        // `stack_slot_shift` 加同一份），帧尺寸也要跟着长。
+        // 连续保存区已作为固定保存前缀参与 frame_layout，不能在此再次平移局部区。
         if let Some(sl) = abi_slots {
-            ctx.va_save_off = (sl.save_depth > 0).then_some(sl.save_off);
-            ctx.va_top = sl.va_top;
-            // 帧顶给保存区让出的字节：局部槽（`StackAddr`）与 ra/fp、callee-saved 的保存槽
-            // 一起下移同一份（后者由生成物读 `AllocResult.va_top`），帧尺寸也因此长一截。
-            ctx.stack_slot_shift += sl.va_top as i32;
+            // 是否保存由计划决定；调用方 home 区不占本帧深度，不能以深度零判定无保存区。
+            ctx.va_save_off = ctx
+                .conv
+                .layout()
+                .and_then(|plan| plan.va_area.as_ref())
+                .and_then(|va| va.save.as_ref())
+                .filter(|save| save.size != 0)
+                .map(|_| sl.save_off);
+            if i64::from(ctx.stack_slot_shift) != sl.shift {
+                return Err(crate::pipeline::frame_bounds::invalid(
+                    "inconsistent local frame coordinates",
+                ));
+            }
             ctx.max_stack_bytes = ctx.max_stack_bytes.max(sl.max_depth);
         }
         Ok(Self {
+            saved_registers: fl.saved_registers,
+            fixed_saved_registers: fl.fixed_saved_registers,
+            frame_base: fl.frame_base,
+            diagnostics,
             fn_name: func.name.clone(),
             vcode: VCode::new(),
             inst_ops: Vec::new(),
             inst_clobbers: Vec::new(),
+            protected_regs: HashMap::new(),
             value_to_xreg: SecondaryMap::new(),
             block_map: SecondaryMap::new(),
             block_param_xregs: SecondaryMap::new(),
             ctx,
             param_xregs: Vec::new(),
+            entry_sret_value,
             alloca_offsets: SecondaryMap::new(),
             abi_plan,
             asm_parse,
-            reg_name_of,
-            reg_by_name_of,
-            gp_alloc_order,
-            reg_classes,
+            asm_registers,
         })
     }
 
@@ -219,32 +214,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
                 info.reg_class,
                 ClassConfig {
                     allocatable: info.allocatable.clone(),
-                    reg_width: info.width as u8,
-                },
-            );
-        }
-
-        // 主 GPR/FPR 类推导（元数据驱动）：由 ISA 的 default_*_class() 显式
-        // 暴露（DSL 从 `[reg.*]` 与 `[meta]` 生成），compiler 不再猜测
-        // GPR64/FPR64。例如 x86 浮点值主类为 FPR(8)（f64 值宽），即使其 XMM
-        // 寄存器组是 FPR(16)。
-        let main_gpr = ri.default_gpr_class();
-        let main_fpr = ri.default_fpr_class();
-
-        // 非 DSL 后端/测试替身（类表为空）时的兜底：至少让主类可用。
-        if classes.is_empty() {
-            classes.insert(
-                main_gpr,
-                ClassConfig {
-                    allocatable: ri.allocatable_gp_order(),
-                    reg_width: main_gpr.bytes() as u8,
-                },
-            );
-            classes.insert(
-                main_fpr,
-                ClassConfig {
-                    allocatable: ri.allocatable_fp_order(),
-                    reg_width: main_fpr.bytes() as u8,
+                    spill: machine.frame_lowering().spill_layout(info.reg_class)?,
                 },
             );
         }
@@ -255,8 +225,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
         //
         // v20 A6 起**两类都喂**：GPR 与 FPR 各占一项（编号空间分开，免得 X8 与 V8 同号
         // 相撞）。FPR 那半只有在"发射侧能按类保存"之后才敢开——`callee_save` 角色已带类
-        // 限定（arm64 的 STURD），`callee_saved_to_save` 也扫主 FPR 类表，`frame_layout_info`
-        // 的帧字节数按 plan 的表算（见那里的注释）。缺任何一环，FPR 值就会跨调用被静默破坏。
+        // 限定；保存槽按完整 plan 的精确宽度生成。缺任何一环，FPR 值都会跨调用被破坏。
         // v23 M5（C4）：**(类, 号) 一张表** —— 以前这里按类分成两条平行 `Vec<u32>`，
         // 消费端"只比号不比类"（GPR 号与 FPR 号互相误判）。现在类随号一起走。
         let callee_saved: Vec<(forge_ir::RegClass, u32)> = match self.ctx.conv.layout() {
@@ -273,18 +242,17 @@ impl<I: MachineInst + 'static> CompileState<I> {
         };
 
         let reg_info = NewRegAllocConfig {
+            topology: ri.register_topology(),
+            diagnostics: self.diagnostics.clone(),
             classes,
-            main_gpr_class: main_gpr,
-            main_fpr_class: main_fpr,
-            sp_reg: ri.sp_reg().register_index().unwrap_or(0),
-            fp_reg: ri.fp_reg().map(|r| r.to_index()),
+            sp_reg: match ri.sp_reg() {
+                FrameAccess::Register(r) => Some(PReg::new(r.to_index(), r.class())),
+                FrameAccess::StackOffset(_) | FrameAccess::None => None,
+            },
+            fp_reg: ri.fp_reg().map(|r| PReg::new(r.to_index(), r.class())),
             callee_saved,
-            scratch_regs: ri
-                .scratch_regs()
-                .iter()
-                // scratch 是值搬运临时寄存器 → 类 = ISA 值池类（x86 = GPR(8)）。
-                .map(|&n| PReg::new(n, ri.value_gpr_class()))
-                .collect(),
+            protected_regs: self.protected_regs.clone(),
+            scratch_regs: ri.scratch_regs(),
             param_xregs: self.param_xregs.clone(),
             // 寄存器参数数 = **布局里在寄存器里落一个值的形参个数**（v20 A5-3：谱面的
             // `[abi.arg_class]` 已删除，不再用"int 参数槽上限"这个生成期近似——
@@ -319,6 +287,14 @@ impl<I: MachineInst + 'static> CompileState<I> {
                     cl.args
                         .iter()
                         .filter_map(|a| a.place.as_reg().map(RegRef::preg))
+                        // 隐式结果指针在序言之后才捕获，收用户参数时也必须保护其源。
+                        .chain(
+                            cl.hidden
+                                .sret
+                                .iter()
+                                .filter_map(forge_abi::PointerLoc::as_reg)
+                                .map(RegRef::preg),
+                        )
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -387,7 +363,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
                                 .find(|o| o.field == bind.field && o.role == bind.role)
                                 && op.class.is_none()
                                 && bind.class.is_none()
-                                && crate::pipeline::trace::knob("FORGE_TRACE_M4")
+                                && self.diagnostics.enabled(crate::Trace::Binding)
                             {
                                 eprintln!(
                                     "[m4] 多类槽字段 {} 的 vreg {} 没有值宽类记录 ⇒ 回填退池宽类\
@@ -439,13 +415,13 @@ impl<I: MachineInst + 'static> CompileState<I> {
             &self.inst_clobbers,
         )?;
 
-        // S2：sret 隐藏参数标记（move_args 收参跳过首 int 槽）——
-        // 由 CompileState::new 的 LowerCtx.is_sret_return 预计算。
         let mut alloc_result = alloc_result;
-        alloc_result.sret = self.ctx.is_sret_return;
+        // 分配器不重新推导保存义务；所有帧机制共用分配前建立的槽布局。
+        alloc_result.saved_registers = self.saved_registers.clone();
+        alloc_result.fixed_saved_registers = self.fixed_saved_registers.clone();
         // v20 A3b-2b：把中性调用布局一并交给帧件（序言/尾声只拿到 AllocResult）。
         alloc_result.call_layout = self.ctx.conv.layout.clone();
-        // 栈参数区字节数（move_args 收栈参数时计算 spill 槽地址）
+        // 原始 ABI outgoing 区大小；spill 起点由整帧布局独立对齐。
         alloc_result.stack_arg_bytes = self.ctx.max_stack_arg_bytes;
         // rbp 之下的字节数（spill 基点）：与 emission 同一来源（frame_layout_info），
         // 否则 move_args 收 spilled 参数与 spill 编辑按不同基点寻址（v27 M6-95）。
@@ -453,22 +429,28 @@ impl<I: MachineInst + 'static> CompileState<I> {
         // 寄存器保存区 / 对象槽偏移（v20 变参 V3）：序言 spill 用前者。
         alloc_result.va_save_off = self.ctx.va_save_off;
         // 帧顶保存区字节数（v20 V7）：fp-inside 的存取机制要按它把自己的偏移减掉一份。
-        alloc_result.va_top = self.ctx.va_top;
         // 参数字节宽（IR 类型 size_bytes）——@move_args 的 by-ref 宽向量收参按
         // 真实字节宽分派 32B/64B load 变体。寄存器类宽对 >128 位向量恒为
         // VEC(32)（reg_class_for），无法区分 V256/V512：旧实现用 __pv.width()
         // 使 64B 分支永不可达 → V512 收参只 load 32B（WA-37 D5）。
-        alloc_result.param_bytes = self
-            .param_xregs
-            .iter()
-            .map(|v| {
-                self.ctx
-                    .desc_of(v)
-                    .and_then(|d| self.ctx.type_store.as_ref().map(|s| s.size_bytes(d.ty)))
-                    .map(|b| b as u16)
-                    .unwrap_or(0)
-            })
-            .collect();
+        alloc_result.param_bytes =
+            self.param_xregs
+                .iter()
+                .map(|v| {
+                    self.ctx
+                        .desc_of(v)
+                        .and_then(|d| self.ctx.type_store.as_ref().map(|s| s.size_bytes(d.ty)))
+                        // 不让大对象大小经窄化截断后伪装成一个可搬运的小参数。
+                        .map(|b| {
+                            u16::try_from(b).map_err(|_| {
+                            IrError::capability("ABI_ENTRY_OBJECT_SIZE", format!(
+                                "entry parameter object size exceeds representation: {b} bytes"
+                            ))
+                        })
+                        })
+                        .unwrap_or(Ok(0))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
 
         // 分配后回写：按 inst_ops 把 XReg 的分配结果填入微指令寄存器字段（物理 Reg）
         let mut global_inst = 0usize;
@@ -482,7 +464,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
                             // 值描述推，与 emission 的 spill 回填口径不同）；
                             // `None`（该 vreg 没有类型记录）退到 vreg 自身类。
                             let cls = bind.class.unwrap_or_else(|| xreg.class());
-                            inst.set_reg_field(field_idx as usize, preg.num, cls);
+                            inst.set_reg_field(field_idx as usize, preg, cls)?;
                         }
                     }
                 }
@@ -491,20 +473,24 @@ impl<I: MachineInst + 'static> CompileState<I> {
         }
         let _ = std::mem::take(&mut self.param_xregs); // param_xregs 现在由 alloc_result 管理
 
-        // 回写自检（debug 常开 / release 由 `FORGE_VERIFY_FIELDS` 开）：字段里的寄存器
+        // 回写自检服从请求策略（仅 Auto 取决于构建模式）：字段里的寄存器
         // 必须来自"分配结果"或"溢出编辑"，不许停在 lowering 期的占位寄存器上。
-        if cfg!(debug_assertions) || std::env::var_os("FORGE_VERIFY_FIELDS").is_some() {
+        if self.diagnostics.options().verify_fields().enabled() {
             crate::pipeline::field_check::verify_field_bindings(
                 self.fn_name.as_str(),
                 &self.vcode,
                 &self.inst_ops,
                 &alloc_result,
+                &reg_info.topology,
             )?;
-            // 槽初始化探针**只在显式开关下跑**：它目前会误报（序言写槽不在种子里），
-            // 每编一个函数就刷几十行 stderr 会淹没真正要看的东西。
-            if std::env::var_os("FORGE_VERIFY_SPILL_INIT").is_some() {
-                crate::pipeline::spill_init::verify_spill_init("", &self.vcode, &alloc_result)?;
-            }
+        }
+        // 槽初始化检查独立于字段检查；序言写槽尚未全量建模，默认关闭。
+        if self.diagnostics.options().verify_spill_init() {
+            crate::pipeline::spill_init::verify_spill_init(
+                self.fn_name.as_str(),
+                &self.vcode,
+                &alloc_result,
+            )?;
         }
         Ok(alloc_result)
     }

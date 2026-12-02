@@ -8,28 +8,45 @@ use forge_ir::{CallConvId, PhysReg};
 /// 帧布局模式（[machine.frame].layout）：callee-saved 保存槽相对帧的位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameLayoutKind {
-    /// fp-outside（x86/demo）：callee-saved 用硬件 push 在帧指针上方（帧外）。
+    /// fp-outside（x86/demo）：callee-saved 在 FP 下方、sub SP 区域之外。
     Outside,
     /// fp-inside（riscv）：ra/fp/callee-saved 保存槽在帧内顶部。
     Inside,
 }
 
-/// 声明式帧布局（[machine.frame] 的两个正交事实）。其余帧数值
+/// 声明式帧机制（[machine.frame]）。其余帧数值
 /// （min_frame / callee_saved_bytes / stack_slot_shift）由
 /// `pipeline::frame_layout::frame_layout_info` 从本结构 + reg_info 推导。
 #[derive(Debug, Clone, Copy)]
 pub struct FrameLayout {
+    /// 调用指令在进入被调方前实际压入的字节数；返回地址在寄存器中时为 0。
+    /// 与 ABI 调用点对齐共同决定入口余数，不从地址宽度或后端名称猜测。
+    pub call_push_bytes: u32,
     /// 帧布局模式（缺省 fp-outside）。
     pub kind: FrameLayoutKind,
-    /// prologue 在帧指针上方保存的帧指针槽字节数（x86 = 8、riscv 16）。
-    pub fp_push_bytes: u32,
+}
+
+impl FrameLayout {
+    /// FP 的实际地址保证：内置帧指向入口 SP，外置帧位于固定保存区下方。
+    /// 布局与发射共用此转换，固定前缀和槽间填充均包含在 fixed_depth 中。
+    pub fn frame_base(
+        self,
+        align: u32,
+        fixed_depth: u32,
+    ) -> Result<super::stack::StackBase, forge_ir::IrError> {
+        let entry = super::stack::StackBase::aligned(align)?.subtract(self.call_push_bytes);
+        Ok(match self.kind {
+            FrameLayoutKind::Inside => entry,
+            FrameLayoutKind::Outside => entry.subtract(fixed_depth),
+        })
+    }
 }
 
 impl Default for FrameLayout {
     fn default() -> Self {
         FrameLayout {
+            call_push_bytes: 0,
             kind: FrameLayoutKind::Outside,
-            fp_push_bytes: 8,
         }
     }
 }
@@ -67,20 +84,6 @@ pub trait TargetABI: Send + Sync + 'static {
         self.arg_regs().len()
     }
 
-    /// 返回值寄存器（按顺序）。
-    ///
-    /// **v20 A5-3 起谱面不再声明 `[abi].ret_regs`**：返回槽由 plan 给
-    /// （`Return` 读 `CallLayout::ret`、`Call` 读宿主的约定级 `LowerCtx::conv_ret_gpr`），
-    /// 因此这个方法**没有消费者**——保留 trait 方法只为不破坏手工后端，缺省空表。
-    fn ret_regs(&self) -> Vec<Self::Reg> {
-        Vec::new()
-    }
-
-    /// 栈对齐（字节）。
-    fn stack_align(&self) -> u32 {
-        16
-    }
-
     /// 按引用传参的向量大小阈值（字节）：**超过**此字节的向量参数/返回走
     /// by-ref（调用方栈上分配副本、传指针 GPR；被调方入口从 [ptr] 加载）。
     /// 例如 x86 声明 `vector by-ref limit=128`（位）→ 16 字节：>16 字节向量
@@ -88,15 +91,6 @@ pub trait TargetABI: Send + Sync + 'static {
     /// None = 不启用 by-ref（缺省；宽向量参数/返回将被拒绝）。
     fn vector_by_ref_limit(&self) -> Option<u32> {
         None
-    }
-
-    /// 帧布局的额外栈填充（字节）：x86 = 8（align/2，SysV/Windows x64
-    /// red-zone 约束）；其他 ABI 缺省 0。**机器事实**由 TOML 的
-    /// `[machine].padding` 声明（v20 A5-3 起是机器事实，v21 W9 改名自 `frame_padding`；
-    /// 此前在 `[abi]`）；
-    /// 有 plan 时管线优先用 plan 的 `frame_padding`（那是约定侧的值）。
-    fn frame_padding(&self) -> i32 {
-        0
     }
 
     /// **寄存器位置的计数规则**（缺省 `by_class`）：`by_position` = int/float 共用位置
@@ -110,10 +104,8 @@ pub trait TargetABI: Send + Sync + 'static {
         ArgPlacement::ByClass
     }
 
-    /// 声明式帧布局：`[machine.frame].layout`（fp-inside/fp-outside）+
-    /// `fp_push_bytes`。min_frame / callee_saved_bytes / stack_slot_shift
-    /// 三数值由 `pipeline::frame_layout::frame_layout_info` 从本结构
-    /// + reg_info 推导，不再有 `min_frame_bytes` 等魔法数方法。
+    /// 帧布局机制与调用压栈量；固定保存列表由 TargetFrameLowering 提供。
+    /// min_frame / callee_saved_bytes / stack_slot_shift 从两区的实际槽表推导。
     fn frame_layout(&self) -> FrameLayout {
         FrameLayout::default()
     }

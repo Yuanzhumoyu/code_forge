@@ -24,9 +24,9 @@ pub enum ParseErr {
     Other(String),
 }
 
-/// 一个 ISA 的汇编器适配面（[`super::targets`] 里逐个实现）。
+/// 由调用方传入的汇编器能力；名称用于诊断，不用于选择实现。
 pub trait AsmTarget: Sync {
-    fn isa(&self) -> &'static str;
+    fn isa(&self) -> &str;
     /// 解析一段汇编源码；返回指令条数。
     fn parse(&self, src: &str) -> Result<usize, ParseErr>;
     /// 线性扫描探针：本 ISA 的候选里有没有哪条的**首段**能匹配这段文本

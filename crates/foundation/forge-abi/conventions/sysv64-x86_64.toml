@@ -6,6 +6,30 @@
 
 isa = "x86_64"
 conv = "sysv64"
+frontend = [
+  { frontend = "forge-ir", abi = "c", targets = ["x86_64-*-linux-gnu", "x86_64-*-linux-musl"] },
+  { frontend = "forge-ir", abi = "c", targets = ["x86_64-apple-darwin", "x86_64-*-freebsd", "x86_64-*-netbsd", "x86_64-*-openbsd", "x86_64-*-dragonfly", "x86_64-linux-android"] },
+  { frontend = "rustc", abi = "sysv64", targets = ["x86_64-*"] },
+  { frontend = "rustc", abi = "C", targets = ["x86_64-*-linux-gnu", "x86_64-*-linux-musl"] },
+  { frontend = "rustc", abi = "Rust", targets = ["x86_64-*-linux-gnu", "x86_64-*-linux-musl"] },
+]
+
+# MOVABS 的命名字段是完整整数；由对象编码器选择目标格式的类型号。
+# 同 ISA 的链接表跨约定合并，win64/rust 同样消费这些声明。
+[link.elf]
+abs64 = { encoding = "integer" }
+got_pc32 = { encoding = "integer" }
+# ELF AMD64 的 TLS 和 PLT 类型号；立即数字段先清零，隐式 PC 调整由对象出口合入 addend。
+tls_gd_pc32 = { encoding = "native", type = 19, clear_bits = [{ start = 0, width = 32 }] }
+tls_ld_pc32 = { encoding = "native", type = 20, clear_bits = [{ start = 0, width = 32 }] }
+tls_dtp32 = { encoding = "native", type = 21, clear_bits = [{ start = 0, width = 32 }] }
+tls_gottp_pc32 = { encoding = "native", type = 22, clear_bits = [{ start = 0, width = 32 }] }
+tls_tp32 = { encoding = "native", type = 23, clear_bits = [{ start = 0, width = 32 }] }
+helper_plt32 = { encoding = "native", type = 4, clear_bits = [{ start = 0, width = 32 }] }
+[link.coff]
+abs64 = { encoding = "integer" }
+[link.macho]
+abs64 = { encoding = "integer" }
 
 [pools]
 
@@ -28,8 +52,8 @@ float = [
 cs_gpr = ["RBX", "R12", "R13", "R14", "R15"]
 
 # `%al`：变参函数调用点写入"实际用了几个向量寄存器"。单槽池 → 引擎按
-# `hidden.va_meta_pool` 取 `pool[0]`（不是取游标位，见 `engine::plan_fn` ③）。
-va_meta = ["RAX"]
+# 元信息占独立的低字节视图；值宽由规则声明，不能把写入范围扩成整个 RAX。
+va_meta = ["AL"]
 
 # 返回寄存器（SysV：标量在 RAX/XMM0；≤16B 聚合按 `RAX:RDX` / `XMM0:XMM1` 两槽）。
 # 与参数池**不共用**：SysV 的第一个参数在 RDI，不在 RAX。

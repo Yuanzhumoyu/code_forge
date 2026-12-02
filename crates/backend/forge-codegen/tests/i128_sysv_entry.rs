@@ -21,7 +21,10 @@ fn i128_sysv_entry_compiles() {
     b.ret(&[narrowed]);
     let f = b.finish().expect("build");
     match CompileSession::new(x86::TargetMachine::new()).compile(&f) {
-        Ok(c) => println!("sysv i128 entry compiled: code len {}", c.code.len()),
+        Ok(c) => println!(
+            "sysv i128 entry compiled: code len {}",
+            c.function.code.len()
+        ),
         Err(e) => panic!("sysv i128 entry should compile: {e}"),
     }
 }
@@ -40,7 +43,10 @@ fn i128_sysv_return_compiles() {
     b.ret(&[wide]);
     let f = b.finish().expect("build");
     match CompileSession::new(x86::TargetMachine::new()).compile(&f) {
-        Ok(c) => println!("sysv i128 return compiled: code len {}", c.code.len()),
+        Ok(c) => println!(
+            "sysv i128 return compiled: code len {}",
+            c.function.code.len()
+        ),
         Err(e) => panic!("sysv i128 return should compile: {e}"),
     }
 }

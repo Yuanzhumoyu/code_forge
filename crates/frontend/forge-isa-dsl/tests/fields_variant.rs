@@ -35,9 +35,9 @@ class = "gpr"
 
 [form.F]
 fields = [
-  "u8[31:24]:opcode",
-  "u5[11:7]:rd",
-  "u5[12:8]:imm",
+  "opcode[31:24]",
+  "rd[11:7]",
+  "imm[12:8]",
 ]
 
 [inst.FV]

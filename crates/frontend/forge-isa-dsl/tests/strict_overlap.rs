@@ -1,24 +1,17 @@
 //! `validate --strict-overlap` 的**清单快照**（v19 V6b）。
 //!
-//! 判据与结论（2026-09-23 实测，计划 §5 V6b）：
-//!
-//! - 三份发行谱的"同 op 两条规则取值域相交、但互不包含"共 **54** 条
-//!   （x86 32 / arm64 8 / riscv64 **20**），抽查全部是**故意的"特化 + 兜底"**
-//!   （例：riscv `Iadd` 的 `{rs1_width=32}` 特化规则 + 无 `when` 的通用规则；
-//!   2026-10-01 riscv 21 → 23：补 `Fload`/`Fstore` 的 lowering 各多一对"单/双精度"规则，
-//!   与既有 `Load`/`Store`/`Fcmp` 同一形态；同日 riscv 23 → 27：补浮点算术
-//!   `Fadd`/`Fsub`/`Fmul`/`Fdiv`，同样是"{rs1_width=32} 特化 + 无 when 兜底"这一对形状，
-//!   与 `Iadd`/`Fptosi`/`Fload` 完全同款——**不是** when 写窄）；
-//! - 因此**不能**把它当硬错误/默认开（那会把 63 条合法写法变成错误），
-//!   只作为 `--strict-overlap` 的**评审清单**；CI 不开这个档。
-//! - 本文件把清单**钉成数字**：数字变了就说明有人改了 lowering 的取值域形状，
-//!   必须人工复核是"新增的合法特化"还是"when 写窄/priority 乱用"。
+//! 2026-11-08：谓词域与扩展条件共同参与包含关系。明确的特化 + 兜底不再
+//! 被误报为部分重叠；剩余 x86 19、arm64 4、riscv64 0，仍是可选评审清单。
+//! 数字变化需要复核规则或判定语义，不自动刷新快照。
 //!
 //! 注意：**默认档必须仍然零结论**（严格档是纯 opt-in，不得影响历史行为）。
 
 use std::path::{Path, PathBuf};
 
 use forge_isa_dsl::report;
+mod common;
+#[path = "common/pins.rs"]
+mod pins;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -44,19 +37,37 @@ fn strict_overlap_inventory_matches_snapshot() {
     // `{rs1_width=32} + 兜底` 同款合法写法；兜底覆盖的是未显式列出的窄宽度）。
     // arm64 9 → 16（2026-10-25，v27 M6-100）：`Ishl`/`Ushr`/`Sshr`/`Sdiv`/`Udiv`/
     // `Srem`/`Urem` 各按 64/其余 成对（同样"特化 + 兜底"）。`Fma`/`Fceil`/`Ffloor`/`Fconst`\n    // 又各多一对（M6-102）⇒ 9 → 16 → 18。
-    for (isa, want) in [("x86.toml", 32), ("arm64.toml", 32), ("riscv64.toml", 17)] {
+    // 2026-11-07：RV64 转换取消四个固定宽度特例；x86 去掉扩展特例并新增全宽 Sshr，净值不变。
+    // AArch64 的六组检查算术规则已由通用计算肢合法化替代。
+    // 比较重构：x86 的 i8 特化被通用规则完整包含，不增加部分重叠；
+    // AArch64 删除 32 位特化，改为按条件码互斥分组。
+    // 位操作统一合法化后，AArch64 Clz 的窄/宽成对规则不再参与重叠统计。
+    // 四类整数除法改由通用循环合法化，AArch64 的四组宽/窄规则随之删除。
+    // 2026-11-08：RV64 的 Iadd/Isub/Imul 改用低位模运算，各少一对重叠；
+    // Fptosi/Fptoui 的三条交叉宽度分派移入通用合法化，再少三对。
+    // 2026-11-08：原判定只检查前序包含后序，误计后序兜底包含前序特化。
+    // 加入反方向包含证明后分别去掉 13/16/7 对；不修改发行规则或机器码。
+    let inventory = pins::read_pins();
+    for (path, _) in common::shipped_specs() {
+        let isa = path.file_name().unwrap().to_str().unwrap();
+        let key = format!("lint.strict_overlap.{isa}");
+        let expected: usize = inventory
+            .get(&key)
+            .unwrap_or_else(|| panic!("缺少 {key}"))
+            .parse()
+            .unwrap();
         assert_eq!(
             overlaps(isa, true),
-            want,
-            "{isa} 的部分重叠条数变了——请人工复核（新增的合法特化？还是 when 写窄/priority 乱用？），\
-             复核后同步更新本快照数字与计划 §5 的结论"
+            expected,
+            "{isa} 部分重叠清单变化须复核谓词域与扩展条件，并同步快照说明"
         );
     }
 }
 
 #[test]
 fn strict_overlap_is_opt_in_only() {
-    for isa in ["x86.toml", "arm64.toml", "riscv64.toml"] {
+    for (path, _) in common::shipped_specs() {
+        let isa = path.file_name().unwrap().to_str().unwrap();
         assert_eq!(
             overlaps(isa, false),
             0,

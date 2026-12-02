@@ -62,7 +62,12 @@ impl Diags {
 
     /// 用声明索引把一条"裸消息"（含前缀约定）变成带精确位置的诊断。
     pub fn push_anchored(&mut self, idx: &DeclIndex, msg: &str) {
-        self.push_resolved(idx.anchor(msg), msg);
+        let (_, name) = parse_prefix(msg);
+        let expanded = name
+            .as_ref()
+            .and_then(|name| idx.inst_origins.get(name))
+            .map(|origin| format!("{msg}\n{origin}"));
+        self.push_resolved(idx.anchor(msg), expanded.as_deref().unwrap_or(msg));
     }
 
     /// 重复声明专用：诊断落在**最后一处**声明上，并附注首次声明位置。
@@ -232,6 +237,8 @@ pub(crate) fn section_code(kind: &str) -> &'static str {
 /// | `[[lower.<模式名>]]`（树模式 ✗） | 同 `[[lower.*]]`：`("lower", "<模式名>")` |
 #[derive(Debug, Default)]
 pub struct DeclIndex {
+    /// 展开指令的源码来源，让后续槽/角色/绑定错误仍能指回族的具体行。
+    inst_origins: BTreeMap<String, String>,
     /// (kind, name) → 声明列表（>1 = 重复声明）。
     decls: BTreeMap<(String, String), Vec<Decl>>,
     /// kind → 该节全部声明（无名字节与兜底定位用）。
@@ -249,6 +256,71 @@ struct Decl {
 }
 
 impl DeclIndex {
+    pub fn register_families(&mut self, model: &super::model::IsaModel, source: &str) {
+        #[derive(serde::Deserialize)]
+        struct Sources {
+            #[serde(default)]
+            family: BTreeMap<String, FamilySource>,
+        }
+        #[derive(serde::Deserialize)]
+        struct FamilySource {
+            asm: toml::Spanned<toml::Value>,
+            rows: Vec<RowSource>,
+        }
+        #[derive(serde::Deserialize)]
+        struct RowSource {
+            inst: toml::Spanned<String>,
+        }
+        // 模型已解析成功；使用值跨度定位，避免引号、同行变体及字符串中的伪节头干扰。
+        let Ok(sources) = toml::from_str::<Sources>(source) else {
+            return;
+        };
+        let position = |offset: usize| {
+            let before = &source[..offset];
+            Pos {
+                line: before.bytes().filter(|&b| b == b'\n').count() + 1,
+                col: before.rsplit('\n').next().unwrap_or("").chars().count() + 1,
+            }
+        };
+        for (index, template) in model.templates.iter().enumerate() {
+            let family = template.label(index);
+            let Some(origin) = sources.family.get(&family) else {
+                continue;
+            };
+            let asm = position(origin.asm.span().start);
+            let parameters = template
+                .body
+                .as_ref()
+                .and_then(|shared| {
+                    super::template_macro::MacroTemplate::compile(
+                        shared,
+                        &format!("[family.{family}]"),
+                    )
+                    .ok()
+                    .map(|compiled| compiled.describe_parameters())
+                })
+                .unwrap_or_default();
+            for (row_index, row) in template.rows.iter().enumerate() {
+                let pos = origin
+                    .rows
+                    .get(row_index)
+                    .map(|row| position(row.inst.span().start))
+                    .unwrap_or(asm);
+                self.decls
+                    .entry(("inst".into(), row.inst.clone()))
+                    .or_default()
+                    .push(Decl {
+                        pos,
+                        block: (pos.line, pos.line),
+                    });
+                self.inst_origins.insert(row.inst.clone(),format!(
+                    "来源：[family.{family}].rows[{row_index}] 变体 `{}`；asm 模板在 {}:{}；{parameters}",
+                    row.inst, asm.line, asm.col
+                ));
+            }
+        }
+    }
+
     /// 扫描源文本建立索引（纯文本扫描，不依赖 TOML 解析成功）。
     pub fn build(source: &str) -> Self {
         // 先收集块（头行 + 名字行），再回填块尾：第 i 个块的尾 = 第 i+1 个块首 - 1。

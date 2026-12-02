@@ -18,7 +18,9 @@ corpus_only = 3
 [suite llvm-mc]
 files = 4
 lines = 471
-parsed = 116
+parsed = 115
 no_prefix = 1
-tail_mismatch = 0
+tail_mismatch = 1
 corpus_only = 354
+# 上游明确要求拒绝混用 64 位基址与 32 位索引；此差异是负例被正确拒绝。
+# mismatch: intel-syntax-invalid-basereg.s:7	lea rax, [rdi + edx]	line 1: address registers require one supported address class

@@ -5,67 +5,73 @@
 
 pub(crate) use crate::error::ForgeError;
 pub(crate) use crate::func_ref::FuncRefTable;
-pub(crate) use crate::layout::{
-    is_agg_mem, is_scalar_pair_abi, layout_bytes, layout_size, scalar_pair_offsets,
-    scalar_pair_widths, scalar_width_type,
-};
+pub(crate) use crate::layout::layout_bytes;
 use crate::prelude::*;
 pub(crate) use crate::rustc_compat::substs_first_ty;
 pub(crate) use crate::types::map_type;
 
+mod assert;
+mod atomic;
 pub(crate) mod const_eval;
+mod debug;
+mod drop;
+mod enum_value;
+mod inline_asm;
+mod integer;
 pub(crate) mod intrinsics;
+mod llvm_intrinsics;
+mod memory;
+mod params;
 pub(crate) mod place;
+mod pointer;
 pub(crate) mod rvalue;
+mod simd;
 pub(crate) mod statement;
+mod storage;
+mod tls;
+mod volatile;
 pub(crate) mod vtable;
 
-/// `i128`/`u128`（16 字节整数标量）：**跨 ABI 边界**的形态由 rustc `FnAbi` 决定
-/// （`abi::wide_int_abi`），函数体内部仍是真正的 `i128`，由 legalize 的 `wide_split` 拆肢。
-pub(crate) fn is_wide_int_ty(ty: Ty<'_>) -> bool {
-    matches!(
-        ty.kind(),
-        ty::TyKind::Int(ty::IntTy::I128) | ty::TyKind::Uint(ty::UintTy::U128)
-    )
-}
-
 pub(crate) struct LocalSlot {
-    /// 相对 rbp 的负偏移（-8, -16, ...，8 字节对齐）。
-    offset: i32,
-    /// 槽的 codegen 类型（bool 保持 BOOL，后端 opsize 按 4 字节存取）。
+    /// 入口 Alloca 的对象地址；布局和最终帧偏移交由后端决定。
+    addr: Value,
+    /// ABI 使用的值类型；内存访问另按对象表示选择宽度。
     ty: TypeId,
+    /// 不定长参数的槽保存宽指针；对象由调用方持有到本次调用结束。
+    indirect_layout: Option<pointer::PointerLayout>,
+    /// Exact storage passed to allocate_object, including the wide-pointer
+    /// storage representation of an unsized local.
+    storage_layout: crate::dwarf::collection::Layout,
 }
 
 pub(crate) struct LowerCtxt<'tcx, 'f> {
     pub(crate) tcx: TyCtxt<'tcx>,
+    /// 前端约定映射和机器码编译共用同一后端、ABI 与资源快照。
+    compilation: &'f crate::compile::Compilation,
     pub(crate) body: &'tcx Body<'tcx>,
+    /// 单态化实例用于解释内联来源和源码函数签名。
+    instance: Instance<'tcx>,
     /// 函数显示名(def_path_str),FORGE_TRACE_FN 诊断用。
     pub(crate) fn_name: String,
     /// mangled 符号名（对象文件符号，DWARF reloc 目标）。
     pub(crate) sym_name: String,
     pub(crate) builder: FunctionBuilder,
-    /// MIR local → 栈槽。SSA 寄存器模型没有 phi，无法处理循环回边重定义，
-    /// 因此所有局部变量都落在栈上，读写走 load/store。
+    /// MIR local → 地址稳定的栈槽。提升为 SSA 由后续优化器完成。
     pub(crate) locals: HashMap<mir::Local, LocalSlot>,
     pub(crate) blocks: HashMap<mir::BasicBlock, Block>,
     /// 跨函数共享的 FuncRef 表（直接调用的重定位符号映射）。
     pub(crate) func_refs: &'f mut FuncRefTable,
-    /// sret（>16 字节聚合返回）：隐藏 ret 指针参数（RCX），Return 时写 ret 缓冲。
+    /// 输出缓冲地址，入口以 PTR + sret 属性接收；Return 写缓冲后由 ABI 层回送地址。
     pub(crate) sret_ptr: Option<Value>,
-    /// 聚合常量实参（Layout 等非 ScalarPair）的临时槽偏移：调用前写字节、
-    /// 被调方入口复制后废弃。每函数一个（嵌套调用各用各的帧，不冲突）。
-    pub(crate) temp_arg_off: Option<i32>,
+    /// 定义侧 FnAbi 的返回模式；不能以 ScalarPair 布局代替传递模式。
+    own_sret: bool,
     /// `#[unsafe(naked)]`：**不建栈槽、不做入口收参**（裸函数的参数直接留在 ABI
     /// 寄存器里，由函数体里的汇编自己读）。与 IR `NO_FRAME` 配对使用。
     pub(crate) naked: bool,
-    /// 本函数 128 位整数边界的形态（问 rustc `FnAbi` 得来；见 `abi::wide_int_abi`）。
-    /// `None` = 签名里没有 128 位边界。
-    pub(crate) own_wide: Option<crate::abi::WideIntAbi>,
-    /// **按引用**传 128 位的临时槽（16 字节对齐，每个 32 字节）：调用前把值写进去、
-    /// 把地址当实参传。数量 = 本函数里"一次调用最多几个 128 位按引用实参"。
-    pub(crate) wide_temps: Vec<i32>,
-    /// 当前调用点已用掉的临时槽数（每个 `TerminatorKind::Call` 开始时归零）。
-    pub(crate) wide_temp_used: usize,
+    /// 定义、收参、返回共用的 FnAbi 载体计划。
+    own_boundary: crate::abi::params::Boundary,
+    caller_location: Option<Value>,
+    requires_caller_location: bool,
     /// 本函数**直接引用**的被调实例（符号名 + Instance）：后端据此在 rustc 的
     /// CGU 分区没有包含某个 AvailableExternally 实例时**按需补编**（-O1+ 的
     /// MIR inliner 会把 #[inline] 实例内联掉、不留定义；forge 优化器没有内联
@@ -83,17 +89,41 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         func_refs: &'f mut FuncRefTable,
         referenced: &'f mut Vec<(String, Instance<'tcx>)>,
         naked: bool,
-    ) -> Self {
-        let own_wide = crate::abi::wide_int_abi(tcx, instance);
-        let sig = build_signature(tcx, instance, body, own_wide);
+        compilation: &'f crate::compile::Compilation,
+    ) -> Result<Self, ForgeError> {
+        let types = TypeContext::new();
+        types.borrow_mut().data_layout = crate::types::ir_data_layout(tcx);
+        let own_boundary = crate::abi::params::definition(tcx, compilation, instance, &types)?;
+        let own_sret = matches!(
+            own_boundary.result.passing,
+            crate::abi::params::Passing::Indirect { .. }
+        );
+        let sig = params::signature(&own_boundary);
         // 函数名（display 用）：闭包/内部 shim 的 DefId 无 item_name（ICE），
         // 用 def_path_str 安全获取（如 `crate::main::{{closure}}`）
-        let name = tcx.def_path_str(instance.def_id());
-        // 为每个非零大小 local 分配栈槽（负数偏移，按 layout 大小对齐到 8）。
+        let name = crate::trace::def_path(tcx, instance.def_id());
+        let mut builder = FunctionBuilder::new(name.as_str(), types, sig)
+            .with_instruction_trace(crate::trace::trace_enabled("IR", compilation.traces()));
+        // 必须先安装目标布局：宿主位宽和默认 TypeContext 均不能代表目标。
+        let data_layout = builder.type_ctx().borrow().data_layout.clone();
+        builder.set_data_layout(data_layout);
+        let mut param_attrs = Vec::new();
+        if own_sret {
+            param_attrs.push(own_boundary.result.sret_attributes(builder.type_ctx())?);
+        }
+        param_attrs.extend(
+            own_boundary
+                .params
+                .iter()
+                .flat_map(|p| p.slots())
+                .map(|(_, attrs)| attrs),
+        );
+        builder.set_param_attrs(param_attrs);
+        let (entry, _) = builder.create_entry_block();
+        // 为每个 local 按 rustc 目标布局创建静态对象，包括可取址的 ZST。
         // 槽覆盖全部 local（含返回槽 _0 与参数），循环回边后重新 load
         // 保证重定义可见；聚合类型（结构体/元组/数组）的槽按真实大小分配。
         let mut locals = HashMap::new();
-        let mut next_offset = 0i32;
         let args_set: std::collections::HashSet<mir::Local> = body.args_iter().collect();
         for (i, local_decl) in body.local_decls.iter().enumerate() {
             // naked：不建槽（见 `new` 的文档），直接跳过。
@@ -101,48 +131,34 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                 break;
             }
             let local = mir::Local::from_usize(i);
-            let ty = map_type(local_decl.ty, tcx).unwrap_or(TypeId::I32);
-            if ty == TypeId::VOID {
-                // unit/never 类型（如 `?` 的 Err 分支、fmt 的 () 返回值）：MIR 仍可能
-                // 经 place_addr/load/store 引用（probe7 的 `?` 链曾 ICE：
-                // `self.locals[&place.local]` no entry found for key）。分配 8 字节
-                // 占位槽保证索引安全；值读写由 load_place/store_place 的 VOID
-                // 短路处理（load 返回 0、store no-op），不产生实际内存访问。
-                next_offset -= 8;
-                if crate::trace::trace_enabled("SLOT") {
-                    let kind = if i == 0 {
-                        "ret"
-                    } else if args_set.contains(&local) {
-                        "arg"
-                    } else {
-                        "loc"
-                    };
-                    eprintln!(
-                        "[forge] slot _{} [{}] size=8 offset={} ty={} (void placeholder)",
-                        i, kind, next_offset, local_decl.ty
-                    );
-                }
-                locals.insert(
-                    local,
-                    LocalSlot {
-                        offset: next_offset,
-                        ty,
-                    },
-                );
-                continue;
-            }
-            let size = layout_size(tcx, local_decl.ty);
-            // v27 M5 缺陷：槽位必须按**类型的 ABI 对齐**放（此前只减 size ⇒ 16 字节对齐的
-            // 局部（`#[repr(align(16))]`、u128）拿到 8 对齐地址 ⇒ rustc 插入的
-            // `assert(misaligned pointer dereference)` 在运行期触发 ⇒ 产物 panic）。
-            // 负偏移用位与向下（更负）取整：`-40 & !15 == -48`，且
-            // `offset + size <= 取整前的 next_offset` ⇒ 不会与已分配槽重叠。
-            let align = crate::layout::layout_align(tcx, local_decl.ty).max(1) as i32;
-            next_offset -= size as i32;
-            if align > 0 && (align & (align - 1)) == 0 {
-                next_offset &= !(align - 1);
-            }
-            if crate::trace::trace_enabled("SLOT") {
+            let ty = map_type(local_decl.ty, tcx, builder.type_ctx())?;
+            let layout = tcx
+                .layout_of(ty::PseudoCanonicalInput {
+                    typing_env: ty::TypingEnv::fully_monomorphized(),
+                    value: local_decl.ty,
+                })
+                .map_err(|e| ForgeError::Message(format!("local layout: {e:?}")))?;
+            let (storage_layout, indirect_layout) = if layout.is_unsized() {
+                let pointer_ty = Ty::new_mut_ptr(tcx, local_decl.ty);
+                let pointer_layout = tcx
+                    .layout_of(ty::PseudoCanonicalInput {
+                        typing_env: ty::TypingEnv::fully_monomorphized(),
+                        value: pointer_ty,
+                    })
+                    .map_err(|e| {
+                        ForgeError::Message(format!("unsized local pointer layout: {e:?}"))
+                    })?;
+                let indirect = pointer::pointer_layout(tcx, pointer_ty, builder.type_ctx())?
+                    .ok_or_else(|| {
+                        ForgeError::Message("unsized local lacks metadata layout".into())
+                    })?;
+                (pointer_layout, Some(indirect))
+            } else {
+                (layout, None)
+            };
+            let size = storage_layout.size.bytes();
+            let addr = storage::allocate_object(&mut builder, size, storage_layout.align.bytes())?;
+            if crate::trace::trace_enabled("SLOT", compilation.traces()) {
                 let kind = if i == 0 {
                     "ret"
                 } else if args_set.contains(&local) {
@@ -151,75 +167,41 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     "loc"
                 };
                 eprintln!(
-                    "[forge] slot _{} [{}] size={} offset={} ty={}",
-                    i, kind, size, next_offset, local_decl.ty
+                    "[forge] slot _{} [{}] size={} addr={:?} ty={}",
+                    i, kind, size, addr, local_decl.ty
                 );
             }
             locals.insert(
                 local,
                 LocalSlot {
-                    offset: next_offset,
+                    addr,
                     ty,
+                    indirect_layout,
+                    storage_layout: crate::dwarf::collection::storage_layout(tcx, storage_layout),
                 },
             );
         }
-        // 聚合常量实参临时槽（32 字节，覆盖最大 16 字节聚合 + 对齐）
-        let temp_arg_off = if naked {
-            None
-        } else {
-            next_offset -= 32;
-            Some(next_offset)
-        };
-        // **128 位按引用实参的临时槽**：16 字节对齐（LLVM 的 `Indirect` 带
-        // `pointee_align: 16`，被调方可能用对齐搬移）。数量取"一次调用里最多的
-        // 128 位按引用实参个数"——同一调用点的多个常量实参不能共用一个槽。
-        let mut wide_temps = Vec::new();
-        if !naked {
-            let mut max_slots = 0usize;
-            for bb in body.basic_blocks.iter() {
-                if let TerminatorKind::Call { func, args, .. } = &bb.terminator().kind {
-                    if crate::abi::callee_wide_int_abi(tcx, func, body).and_then(|w| w.arg)
-                        == Some(crate::abi::WideIntArg::ByRef)
-                    {
-                        let n = args
-                            .iter()
-                            .filter(|a| is_wide_int_ty(a.node.ty(&body.local_decls, tcx)))
-                            .count();
-                        max_slots = max_slots.max(n);
-                    }
-                }
-            }
-            for _ in 0..max_slots {
-                next_offset -= 32;
-                next_offset &= !15;
-                wide_temps.push(next_offset);
-            }
-        }
         // mangled 符号名（与 backend.rs add_function 的对象符号一致）
-        let sym_name = mono_symbol_of(tcx, instance);
-        LowerCtxt {
+        let sym_name = symbol_name_for_instance(tcx, instance, compilation.traces());
+        Ok(LowerCtxt {
             tcx,
+            compilation,
             body,
             fn_name: name.clone(),
             sym_name,
-            // **必须按 rustc target 设置 IR DataLayout**（v28 M4）：此前恒为默认
-            // x86_64（PTR=64），32/16 位目标上指针/尺寸类型全错。
-            builder: {
-                let mut b = FunctionBuilder::new(name.as_str(), TypeContext::new(), sig);
-                b.set_data_layout(crate::types::ir_data_layout(tcx));
-                b
-            },
+            builder,
             locals,
-            blocks: HashMap::new(),
+            blocks: HashMap::from([(mir::START_BLOCK, entry)]),
             func_refs,
             sret_ptr: None,
-            temp_arg_off,
+            own_sret,
             naked,
-            own_wide,
-            wide_temps,
-            wide_temp_used: 0,
+            own_boundary,
+            instance: *instance,
+            caller_location: None,
+            requires_caller_location: instance.def.requires_caller_location(tcx),
             referenced,
-        }
+        })
     }
     /// switchInt 的判别值：枚举（Adt）discr 先读判别（switchInt 的 case 是
     /// 变体索引）——rustc 的 MIR 有时直接 switchInt 枚举值本身而不先
@@ -229,7 +211,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
     /// unreachable → panic handler 死循环）。与 rustc codegen 的隐式
     /// discriminant 一致；非枚举（bool/整数）走原 lower_operand。
     fn lower_switch_discr(&mut self, discr: &Operand<'tcx>) -> Result<Value, ForgeError> {
-        if crate::trace::trace_enabled("DISCR") {
+        if crate::trace::trace_enabled("DISCR", self.compilation.traces()) {
             let t = discr.ty(&self.body.local_decls, self.tcx);
             eprintln!("[forge] SWITCH-DISCR operand={discr:?} ty={t}");
         }
@@ -270,7 +252,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
     /// WA-24：可达基本块集合——从 entry 出发 BFS，switchInt 按 const 判别
     /// 折叠只取目标分支；不可达块（UbChecks=false 时的 precondition_check
     /// 调用块等）不 lower（否则其 Call 引用 core rlib 缺失符号 → LNK2019）。
-    fn reachable_blocks(&self) -> std::collections::HashSet<mir::BasicBlock> {
+    fn reachable_blocks(&self) -> Result<std::collections::HashSet<mir::BasicBlock>, ForgeError> {
         use rustc_middle::mir::TerminatorKind;
         let body = self.body;
         let mut reachable = std::collections::HashSet::new();
@@ -282,8 +264,23 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
             let Some(bb_data) = body.basic_blocks.get(bb) else {
                 continue;
             };
+            // 无居留构造终止控制流，不能再把原MIR后继建成孤立块；孤立块中的
+            // 入口栈槽引用将违反支配关系。建块与发射必须共享这条边界。
+            let mut uninhabited = false;
+            for statement in &bb_data.statements {
+                if self.statement_is_uninhabited(statement)? {
+                    uninhabited = true;
+                    break;
+                }
+            }
+            if uninhabited {
+                continue;
+            }
             match &bb_data.terminator().kind {
-                TerminatorKind::Goto { target } => queue.push(*target),
+                TerminatorKind::Goto {
+                    target,
+                    loop_hint_attrs: _,
+                } => queue.push(*target),
                 TerminatorKind::SwitchInt { discr, targets } => {
                     if let Some(v) = self.const_switch_discr(discr) {
                         // 折叠：只推目标分支
@@ -320,155 +317,47 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                 _ => {}
             }
         }
-        reachable
+        Ok(reachable)
     }
     pub(crate) fn lower_body(mut self, body: &Body<'tcx>) -> Result<Function, ForgeError> {
-        if crate::trace::trace_enabled("FN") {
+        if crate::trace::trace_enabled("FN", self.compilation.traces()) {
             eprintln!("[forge] === fn: {}", self.fn_name);
         }
-        if crate::trace::trace_enabled("MIR") {
+        if crate::trace::trace_enabled("MIR", self.compilation.traces()) {
             eprintln!("[forge] MIR body dump:\n{body:?}");
         }
-        // C1 DebugInfo line-tables-only：记录函数起始源码行（body.span 的
-        // 起始行；闭包/内部 shim 的 span 可能为空 → 0 跳过）。符号用
-        // mangled 名（与 add_function 的对象符号一致，DWARF reloc 指向）。
-        // backend.rs 在 -C debuginfo 开启时生成 .debug_line/.debug_info。
-        let lo = body.span.lo();
-        if let Ok(sfl) = self.tcx.sess.source_map().lookup_line(lo) {
-            self.func_refs
-                .add_line_entry(&self.sym_name, (sfl.line + 1) as u32);
+        // 记录函数声明的完整来源；合成 span 不借用其他函数的位置。
+        // 符号与对象定义一致；backend.rs 仅在 debuginfo 开启时生成调试段。
+        if let Some(location) = crate::source_location::from_span(self.tcx, body.span) {
+            self.func_refs.add_line_entry(&self.sym_name, location);
         }
         // C2 debuginfo 调研：dump rustc 的 var_debug_info（源变量清单：
         // name/place/scope）——LLVM/cranelift 的变量 DIE 都从它出发。
-        if crate::trace::trace_enabled("VAR") {
+        if crate::trace::trace_enabled("VAR", self.compilation.traces()) {
             for (vi, vdi) in body.var_debug_info.iter().enumerate() {
                 eprintln!("[forge] var#{vi} {vdi:?}");
             }
             eprintln!("[forge] source_scopes: {:?}", body.source_scopes);
         }
-        // C2 DebugInfo（full）：登记源变量 → (名, 槽偏移, 类型, 是否参数, 行)。
-        // 变量位置 = 无投影 place 的 local 栈槽（forge 全栈槽模型——fbreg
-        // 直接 = 实际槽相对 rbp 的偏移）；const 变量（x = const）与带投影
-        // place（字段/解引用）暂跳过（C2 首版标量/局部）。
-        // fbreg 基准：LowerCtxt 槽偏移是"相对 rbp 的逻辑偏移"，主库发射时
-        // 平移 callee_saved 区（stack_slot_shift = fp_push 8 + 7 callee-saved
-        // ×8 = 64，x86 [machine].callee_saved_gpr/[machine.frame] 固定）——实际槽 =
-        // rbp + (slot.offset - 64)，故 fbreg = slot.offset - 64。
-        {
-            use rustc_middle::mir::VarDebugInfoContents;
-            const X86_STACK_SLOT_SHIFT: i32 = 64; // x86 callee_saved_bytes
-            let mut vars: Vec<crate::dwarf::VarEntry> = Vec::new();
-            for vdi in &body.var_debug_info {
-                let VarDebugInfoContents::Place(p) = &vdi.value else {
-                    continue;
-                };
-                if !p.projection.is_empty() {
-                    continue;
-                }
-                let local = p.local;
-                let Some(slot) = self.locals.get(&local) else {
-                    continue;
-                };
-                let is_arg = body.args_iter().any(|a| a == local);
-                let line = self
-                    .tcx
-                    .sess
-                    .source_map()
-                    .lookup_line(body.local_decls[local].source_info.span.lo())
-                    .map(|sfl| (sfl.line + 1) as u32)
-                    .unwrap_or(0);
-                vars.push(crate::dwarf::VarEntry {
-                    name: vdi.name.to_string(),
-                    slot_offset: slot.offset - X86_STACK_SLOT_SHIFT,
-                    ty_desc: format!("{:?}", body.local_decls[local].ty),
-                    is_arg,
-                    decl_line: line,
-                    members: crate::layout::struct_members(self.tcx, body.local_decls[local].ty)
-                        .unwrap_or_default(),
-                    size: layout_bytes(self.tcx, body.local_decls[local].ty),
-                });
-                // C-like 枚举（unit 变体）登记到聚合类型注册表（dwarf 生成
-                // DW_TAG_enumeration_type + enumerator）
-                if let Some(variants) =
-                    crate::layout::enum_variants(self.tcx, body.local_decls[local].ty)
-                {
-                    self.func_refs.add_enum_type(crate::dwarf::EnumTypeEntry {
-                        desc: format!("{:?}", body.local_decls[local].ty),
-                        size: layout_bytes(self.tcx, body.local_decls[local].ty),
-                        variants,
-                    });
-                }
-            }
-            if !vars.is_empty() {
-                self.func_refs.add_var_entries(&self.sym_name, vars);
-            }
+        // Capture the owned storage/type/projection graph only for full debug.
+        // Final locations are supplied by the successful compiled artifact.
+        if self.tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::Full {
+            let debug = self.debug_function()?;
+            self.func_refs.add_function_debug(debug)?;
         }
-        // 向量跨函数 ABI（WA-37 D2/D3 全线放行，2026-09）：SimdVector
-        // backend_repr 的 rustc 类型不再编译期门控——
-        // - >16B（V256 32B）：abi.rs 归类 Indirect（Windows x64 无 YMM
-        //   参数寄存器，rustc/LLVM 按内存间接传参），走通用聚合槽路径
-        //   （arg 指针 + 收参 copy_agg / sret ret 缓冲），值全程内存建模；
-        // - ≤16B（V64 8B/V128 16B）：rustc FnAbi Direct（按值 XMM）——
-        //   主库 v14 DSL 对 VEC(16) 类参数/返回/实参做全宽 128 位 XMM
-        //   移动（vec_mov_inst=MOVAPS，非 MOVSD/MOVSS 8/4B 截断）。
-        // simd_v128_*/simd_v64_* 探针（若存在）与 simd_v256_* 守护回归。
-        // 1. 为入口块创建带参数（函数参数）的 block
-        // 聚合参数（≤16 字节、2 标量——ScalarPair ABI）拆两个整数寄存器收参，
-        // 否则 rustc 按 rcx/rdx 传值而我们只收 rcx（rdx 丢失 → 字段读 0/值当地址）
-        let _ret_sz = layout_bytes(self.tcx, body.return_ty());
-        let sret = is_agg_mem(self.tcx, body.return_ty());
-        // P4.1：跳过 Ignore/ZST 参数（Global 等），与 build_signature/调用侧一致
-        let mut entry_args: Vec<(TypeId, String)> = Vec::new();
-        if sret {
-            entry_args.push((TypeId::I64, "sret_ptr".to_string()));
-        }
-        entry_args.extend(
-            body.args_iter()
-                .filter(|local| layout_bytes(self.tcx, body.local_decls[*local].ty) > 0)
-                .flat_map(|local| {
-                    let ty = body.local_decls[local].ty;
-                    let codegen_ty = map_type(ty, self.tcx).unwrap_or(TypeId::I32);
-                    if is_wide_int_ty(ty) {
-                        // 128 位整数标量：形态来自 `FnAbi`（与 `build_signature` 同一判据）。
-                        match self.own_wide.and_then(|w| w.arg) {
-                            Some(crate::abi::WideIntArg::ByRef) => {
-                                vec![(TypeId::I64, format!("arg_{}_ptr", local.index()))]
-                            }
-                            _ => vec![
-                                (TypeId::I64, format!("arg_{}_lo", local.index())),
-                                (TypeId::I64, format!("arg_{}_hi", local.index())),
-                            ],
-                        }
-                    } else if is_scalar_pair_abi(self.tcx, ty) {
-                        vec![
-                            (TypeId::I64, format!("arg_{}_lo", local.index())),
-                            (TypeId::I64, format!("arg_{}_hi", local.index())),
-                        ]
-                    } else if is_agg_mem(self.tcx, ty) {
-                        // 16 字节非 ScalarPair 聚合参数：间接传递（&实参槽）
-                        vec![(TypeId::I64, format!("arg_{}_ptr", local.index()))]
-                    } else {
-                        vec![(codegen_ty, format!("arg_{}", local.index()))]
-                    }
-                }),
-        );
-
+        // 入口与签名消费同一份目标 FnAbi 计划；向量和聚合不再以大小阈值重分类。
+        let sret = self.own_sret;
         let entry_bb = mir::BasicBlock::from_usize(0);
-        let (entry_blk, entry_params) = self.builder.create_block_with_params(
-            &entry_args
-                .iter()
-                .map(|(t, s)| (*t, s.as_str()))
-                .collect::<Vec<_>>(),
-        );
-        self.blocks.insert(entry_bb, entry_blk);
+        let entry_blk = self.blocks[&entry_bb];
+        let entry_params = self.builder.block_params(entry_blk);
 
         // 2. 为其他 MIR 基本块创建 block——跳过不可达块（WA-24：const 判别
         // 折叠使部分块不可达；若预创建且不 lower，finish 断言"块无终结符"）
-        let reachable = self.reachable_blocks();
+        let reachable = self.reachable_blocks()?;
         for (bb_idx, _) in body.basic_blocks.iter().enumerate().skip(1) {
             let bb = mir::BasicBlock::from_usize(bb_idx);
             if !reachable.contains(&bb) {
-                if crate::trace::trace_enabled("BLOCK") {
+                if crate::trace::trace_enabled("BLOCK", self.compilation.traces()) {
                     eprintln!("[forge] pre-skip unreachable bb{bb_idx}");
                 }
                 continue;
@@ -481,98 +370,50 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
 
         // 3. 切换到入口块，把函数参数写入各自的栈槽
         self.builder.switch_to_block(entry_blk);
-        let arg_locals: Vec<mir::Local> = body.args_iter().collect();
+        let arg_places = params::argument_places(self.tcx, body);
         let mut pi = 0;
         if sret {
             self.sret_ptr = Some(entry_params[0]);
             pi = 1;
         }
-        // 3.1 槽零初始化：对非参数 local 的栈槽逐 8 字节写 0。消灭
-        // "未初始化槽读垃圾"类崩溃（box_write 的 [rbp-0x68]=0/垃圾、Vec 的
-        // ptr 槽残留）——未写槽的读取从"随机崩溃"变"确定性 0"，再配合
-        // store 链修复根因；参数槽由收参写入（不需零初始化）。
-        for local in body.local_decls.indices() {
-            if local == mir::Local::from_usize(0) || body.args_iter().any(|a| a == local) {
-                continue;
+        // spread_arg 先映射为元组字段，再逐参数消费同一份 FnAbi 计划。
+        // ZST 仍占逻辑位置但不占载体槽；禁止以载体耗尽为由静默跳过实参。
+        if !self.naked {
+            if arg_places.len() + usize::from(self.requires_caller_location)
+                != self.own_boundary.params.len()
+            {
+                return Err(ForgeError::Message(
+                    "MIR/FnAbi logical argument count mismatch".into(),
+                ));
             }
-            let ty = body.local_decls[local].ty;
-            if map_type(ty, self.tcx).unwrap_or(TypeId::I32) == TypeId::VOID {
-                continue;
-            }
-            if let Some(slot) = self.locals.get(&local) {
-                let sz = layout_size(self.tcx, ty);
-                let base = self.builder.stack_addr(slot.offset);
-                let zero = self.builder.const_int(0, TypeId::I64);
-                for k in (0..sz).step_by(8) {
-                    let addr = if k == 0 {
-                        base
-                    } else {
-                        let kv = self.builder.const_int(k as i64, TypeId::I64);
-                        self.builder.iadd(base, kv)
-                    };
-                    self.builder.store(zero, addr);
-                }
-            }
-        }
-        // naked：**不做入口收参**——没有槽可写，参数留在 ABI 寄存器里给汇编用。
-        for &local in arg_locals.iter() {
-            if self.naked || pi >= entry_params.len() {
-                break;
-            }
-            let ty = body.local_decls[local].ty;
-            // P4.6：跳过 ZST/Ignore 参数（RangeFull、Global 等）——与 entry_args
-            // 构建的 layout>0 filter 对称。ZST 在有效参数之前时（如
-            // <RangeFull as SliceIndex<[u8]>>::index(self: RangeFull, slice: &[u8])）
-            // 若不跳过，lo(ptr) 被存进 ZST 槽、slice 只收到 hi(len) →
-            // &[u8] 槽 = len 垃圾（vecfrom/slicelen 的 fat ptr 错位根因）。
-            if layout_bytes(self.tcx, ty) == 0 {
-                if crate::trace::trace_enabled("ARGS") {
-                    eprintln!("[forge] entry skip ZST arg local={} ty={ty}", local.index());
-                }
-                continue;
-            }
-            if is_wide_int_ty(ty) {
-                // **128 位形参的收参形态来自 `FnAbi`**（v27 M6-88，`WA-52`）：
-                // 按引用 ⇒ 入口参数是指针，复制 16 字节进本地槽；其余 ⇒ 两个整数槽。
-                // 形态求不出时**明确失败**（不按某一侧猜着继续）。
-                let shape = self.own_wide.and_then(|w| w.arg);
-                let slot = &self.locals[&local];
-                let base = self.builder.stack_addr(slot.offset);
-                match shape {
-                    Some(crate::abi::WideIntArg::ByRef) => {
-                        let size = layout_bytes(self.tcx, ty);
-                        self.copy_agg(base, entry_params[pi], size);
-                        pi += 1;
+            for (index, place) in arg_places.iter().enumerate() {
+                let plan = self.own_boundary.params[index].clone();
+                let count = plan.slots().len();
+                let values = entry_params.get(pi..pi + count).ok_or_else(|| {
+                    ForgeError::Message("entry ABI carrier count mismatch".into())
+                })?;
+                let addr = if matches!(
+                    plan.passing,
+                    crate::abi::params::Passing::UnsizedIndirect { .. }
+                ) {
+                    if !place.projection.is_empty() {
+                        return Err(ForgeError::Message(
+                            "unsized argument cannot be a spread tuple field".into(),
+                        ));
                     }
-                    Some(crate::abi::WideIntArg::Pairs) => {
-                        self.pack_sp(base, entry_params[pi], entry_params[pi + 1], ty);
-                        pi += 2;
-                    }
-                    None => {
-                        return Err(crate::abi::wide_int_shape_unsupported(format!(
-                            "定义 `{}`：128 位形参 `{ty}`",
-                            self.fn_name
-                        )));
-                    }
-                }
-            } else if is_scalar_pair_abi(self.tcx, ty) && pi + 1 < entry_params.len() {
-                // 聚合参数拆两个标量：按 pair 内存偏移写槽（重排后非固定 0/8）
-                let slot = &self.locals[&local];
-                let base = self.builder.stack_addr(slot.offset);
-                self.pack_sp(base, entry_params[pi], entry_params[pi + 1], ty);
-                pi += 2;
-            } else if is_agg_mem(self.tcx, ty) {
-                // 16 字节非 ScalarPair 聚合参数：间接传递——入口参数是
-                // &实参槽 指针，解引用复制到本函数 local 槽。
-                let slot = &self.locals[&local];
-                let sz = layout_bytes(self.tcx, ty);
-                let base = self.builder.stack_addr(slot.offset);
-                let p = entry_params[pi];
-                self.copy_agg(base, p, sz);
+                    self.locals[&place.local].addr
+                } else {
+                    self.place_addr(place)
+                };
+                self.receive_parameter(addr, &plan, values)?;
+                pi += count;
+            }
+            if self.requires_caller_location {
+                self.caller_location = Some(entry_params[pi]);
                 pi += 1;
-            } else {
-                self.store_local(local, entry_params[pi]);
-                pi += 1;
+            }
+            if pi != entry_params.len() {
+                return Err(ForgeError::Message("unconsumed entry ABI carriers".into()));
             }
         }
 
@@ -581,39 +422,34 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         // 若仍 lower 不可达块，其调用引用 core rlib 缺失符号 → LNK2019）。
         // 可达性 BFS 复用 const-fold 判定：Goto/SwitchInt(折叠)/Call/Assert 的
         // 后继块。
-        let reachable = self.reachable_blocks();
+        let reachable = self.reachable_blocks()?;
         for (bb_idx, bb_data) in body.basic_blocks.iter().enumerate() {
             let bb = mir::BasicBlock::from_usize(bb_idx);
             if !reachable.contains(&bb) {
-                if crate::trace::trace_enabled("BLOCK") {
+                if crate::trace::trace_enabled("BLOCK", self.compilation.traces()) {
                     eprintln!("[forge] skip unreachable bb{bb_idx}");
                 }
                 continue;
             }
             let block_id = self.blocks[&bb];
-            if crate::trace::trace_enabled("BLOCK") {
+            if crate::trace::trace_enabled("BLOCK", self.compilation.traces()) {
                 eprintln!("[forge] lower block bb{bb_idx} -> {:?}", block_id);
             }
             self.builder.switch_to_block(block_id);
 
+            let mut terminated = false;
             for stmt in &bb_data.statements {
-                // B1（per-statement line-tables）：每条语句前设置后续 forge-ir
-                // 指令的源码行（stmt.source_info.span → 行号）——Instruction.loc
-                // 附带行号，主库 emission 生成 (机器码偏移, 行) 行号表。
-                // debuginfo 关闭时仍设（开销 = 每语句一次 source_map 查询 +
-                // loc clone，量级可忽略）——由主库按 -C debuginfo 决定是否输出。
-                if crate::trace::trace_enabled("LOC") {
-                    let _ = stmt;
+                if self.statement_is_uninhabited(stmt)? {
+                    self.builder.unreachable();
+                    terminated = true;
+                    break;
                 }
-                let stmt_line = self
-                    .tcx
-                    .sess
-                    .source_map()
-                    .lookup_line(stmt.source_info.span.lo())
-                    .ok()
-                    .map(|sfl| (sfl.line + 1) as u32);
+                // 内联 MIR 也可来自其他文件；文件/行/列一起传入，未知位置清空。
                 self.builder
-                    .set_current_loc(stmt_line.map(crate::prelude::SourceLocation::line_only));
+                    .set_current_loc(Some(crate::source_location::from_source_info(
+                        self.tcx,
+                        stmt.source_info,
+                    )?));
                 // A4：错误增强——附函数名 + bb 序号 + 语句 Debug（否则深层
                 // lowering 的裸错误无法定位到具体 MIR 语句）。
                 self.lower_statement(stmt).map_err(|e| {
@@ -623,8 +459,17 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     ))
                 })?;
             }
+            if terminated {
+                continue;
+            }
 
-            if crate::trace::trace_enabled("TERM") {
+            // 调用和返回通常是 terminator，不能沿用上一 statement 的位置。
+            self.builder
+                .set_current_loc(Some(crate::source_location::from_source_info(
+                    self.tcx,
+                    bb_data.terminator().source_info,
+                )?));
+            if crate::trace::trace_enabled("TERM", self.compilation.traces()) {
                 eprintln!(
                     "[forge] term in bb{}: {:?}",
                     block_id.index(),
@@ -638,7 +483,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                         let ret_ty = body.local_decls[ret_local].ty;
                         let sz = layout_bytes(self.tcx, ret_ty);
                         let slot = &self.locals[&ret_local];
-                        let base = self.builder.stack_addr(slot.offset);
+                        let base = slot.addr;
                         // **`()`/ZST 返回：什么都不返**。此前落到下面 `load_local + ret(&[val])`
                         // 两支：IR 里先是 `Load` 一个 `TypeId(0)`（void 没有大小 ⇒ 校验报
                         // "loadable type with nonzero size"），再是 `Ret` 带 1 个值而签名要 0 个
@@ -646,44 +491,24 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                         // （`-Coverflow-checks=on` 的 panic 冷路径必经）⇒ 后端直接 Internal error。
                         if sz == 0 {
                             self.builder.ret(&[]);
-                        } else if let Some(rp) = self.sret_ptr
-                            && is_agg_mem(self.tcx, ret_ty)
-                        {
-                            self.copy_agg(rp, base, sz);
+                        } else if let Some(rp) = self.sret_ptr {
+                            self.copy_bytes(rp, base, u64::from(sz))?;
                             self.builder.ret(&[]);
-                        } else if is_wide_int_ty(ret_ty) {
-                            // **128 位返回的落点来自 `FnAbi`**（v27 M6-88，`WA-52`）：
-                            // `Cast{Vector 16}` ⇒ 一个 16 字节向量值（`XMM0`）；`Direct` ⇒
-                            // 两个整数寄存器。槽按位模式读，不关心向量的元素类型。
-                            let shape = self.own_wide.and_then(|w| w.ret);
-                            match shape {
-                                Some(crate::abi::WideIntRet::Vector) => {
-                                    let v = self.load_ty(base, TypeId::V128);
-                                    self.builder.ret(&[v]);
-                                }
-                                Some(crate::abi::WideIntRet::Registers) => {
-                                    let (lo, hi) = self.unpack_sp(base, ret_ty);
-                                    self.builder.ret(&[lo, hi]);
-                                }
-                                _ => {
-                                    return Err(crate::abi::wide_int_shape_unsupported(format!(
-                                        "定义 `{}`：128 位返回 `{ret_ty}`",
-                                        self.fn_name
-                                    )));
-                                }
-                            }
-                        } else if is_scalar_pair_abi(self.tcx, ret_ty) {
-                            let (lo, hi) = self.unpack_sp(base, ret_ty);
-                            self.builder.ret(&[lo, hi]);
                         } else {
-                            let val = self.load_local(ret_local);
-                            self.builder.ret(&[val]);
+                            let plan = self.own_boundary.result.clone();
+                            let values =
+                                self.pack_parameter(params::Argument::sized(base), &plan)?;
+                            self.builder.ret(&values);
                         }
                     } else {
                         self.builder.ret(&[]);
                     }
                 }
-                TerminatorKind::Goto { target } => {
+                // 循环展开提示不改变 CFG 目标；当前优化管线没有对应提示接口。
+                TerminatorKind::Goto {
+                    target,
+                    loop_hint_attrs: _,
+                } => {
                     let tgt = self.blocks[target];
                     self.builder.jump(tgt, &[]);
                 }
@@ -706,7 +531,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                             .find(|&(v, _)| v as i128 == discr_val)
                             .map(|(_, bb)| bb)
                             .unwrap_or_else(|| targets.otherwise());
-                        if crate::trace::trace_enabled("TERM") {
+                        if crate::trace::trace_enabled("TERM", self.compilation.traces()) {
                             eprintln!(
                                 "[forge] switchInt const fold: discr={discr_val} -> bb{}",
                                 tgt.index()
@@ -715,7 +540,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                         let tgt_blk = self.blocks[&tgt];
                         self.builder.jump(tgt_blk, &[]);
                     } else {
-                        if crate::trace::trace_enabled("TERM") {
+                        if crate::trace::trace_enabled("TERM", self.compilation.traces()) {
                             let mir_ty = discr.ty(&self.body.local_decls, self.tcx);
                             eprintln!(
                                 "[forge] SWITCH discr={discr:?} ty={mir_ty} cases={:?}",
@@ -723,9 +548,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                             );
                         }
                         let discr_val = self.lower_switch_discr(discr)?;
-                        // 而 case 只有 0/1（`ControlFlow` 的 tag 只写低位）⇒ 高 4 字节是垃圾，
-                        // 8 字节比较失败 ⇒ 落 `otherwise: unreachable` ⇒ ud2。按**case 值能表示的
-                        // 最小宽度**裁剪后再零扩展参与比较（case 集定义了判别值的有效位宽）。
+                        // 判别类型决定有效位宽；不能由 case 集合猜测并裁剪输入。
                         let otherwise = targets.otherwise();
                         let targets_vec: Vec<_> = targets.iter().collect();
 
@@ -749,7 +572,14 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                             // 把这条比较优化成 `switchInt(copy _2) -> [7: …]`，
                             // `-O` 下 verifier 直接拒绝）。
                             let discr_mir_ty = discr.ty(&self.body.local_decls, self.tcx);
-                            let case_ty = map_type(discr_mir_ty, self.tcx)?;
+                            let discr_mir_ty = if matches!(discr_mir_ty.kind(), ty::TyKind::Adt(adt, _) if adt.is_enum())
+                            {
+                                discr_mir_ty.discriminant_ty(self.tcx)
+                            } else {
+                                discr_mir_ty
+                            };
+                            let case_ty =
+                                map_type(discr_mir_ty, self.tcx, self.builder.type_ctx())?;
                             // **窄的有符号判别**（`Ordering` 等 `repr(i8)` 枚举）：
                             // i8 的 -1 在寄存器里是 0xFF，而 A64 的 `CMPIMMW` 是 32 位
                             // 比较（常量 -1 ⇒ 0xFFFF_FFFF）⇒ 0xFF ≠ 0xFFFF_FFFF，
@@ -771,6 +601,11 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                                         (low as u16 as i16) as i64
                                     };
                                     (d, self.builder.const_int(sv as i128, TypeId::I64))
+                                } else if matches!(case_ty, TypeId::I8 | TypeId::I16) {
+                                    // 窄无符号 case 的最高位不能在机器比较中被常量
+                                    // 符号扩展（例如 u8 193 不能变为 32 位 -63）。
+                                    let d = self.builder.uextend(d, TypeId::I32);
+                                    (d, self.builder.const_int(value as i128, TypeId::I32))
                                 } else {
                                     (d, self.builder.const_int(value as i128, case_ty))
                                 };
@@ -795,279 +630,120 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     target,
                     ..
                 } => {
-                    let dest_ty = body.local_decls[destination.local].ty;
-                    let _dest_sz = layout_bytes(self.tcx, dest_ty);
-                    // **调用点 128 位形态：问被调方的 `FnAbi`**（v27 M6-88，`WA-52`）。
-                    // 打包必须在参数循环**之前**拿到它：同一个 `u128` 实参，按引用是
-                    // 一个指针、两个整数槽是 lo/hi——形状不同，不能事后补。
-                    let callee_wide = crate::abi::callee_wide_int_abi(self.tcx, func, self.body);
-                    if crate::trace::trace_enabled("CALL") {
-                        let callee = match func {
-                            Operand::Constant(c) => format!("{}", c.const_.ty()),
-                            _ => "indirect".to_string(),
-                        };
-                        eprintln!(
-                            "[forge] CALL {} dest={} dest_ty={} args={} callee_wide={:?}",
-                            callee,
-                            destination.local.index(),
-                            dest_ty,
-                            args.len(),
-                            callee_wide
-                        );
-                    }
-                    // 聚合参数（≤16 字节、2 标量）调用方按 rcx/rdx 两个寄存器传值
-                    //（与被调方 entry 参数拆包一致；否则 rdx 传垃圾 → 字段读错/解引用崩）
-                    let mut call_args: Vec<Value> = Vec::new();
-                    if is_agg_mem(self.tcx, dest_ty) {
-                        // sret：第 0 参数传 ret 缓冲指针（&destination 槽）
-                        let slot = &self.locals[&destination.local];
-                        call_args.push(self.builder.stack_addr(slot.offset));
-                    }
-                    // P4.1：跳过 Ignore/ZST 参数——Global 等零大小类型不占参数槽，
-                    // 传了会导致与 LLVM 侧实例错位（to_vec 的 alloc 参数，断言
-                    // expects 3 / packs 4）。ZST（size==0）判定与 rustc FnAbi 的
-                    // Ignore mode 务实一致（打包循环先于 callee instance 解析，
-                    // 无法查 FnAbi）。
-                    self.wide_temp_used = 0;
-                    for (arg_i, arg) in args.iter().enumerate() {
-                        let a_ty = arg.node.ty(&self.body.local_decls, self.tcx);
-                        if layout_bytes(self.tcx, a_ty) == 0 {
-                            if crate::trace::trace_enabled("CALL") {
-                                eprintln!("[forge]   arg[{arg_i}] {a_ty} ZST 跳过");
-                            }
-                            continue;
-                        }
-                        if crate::trace::trace_enabled("CALL") {
-                            let kind = match &arg.node {
-                                Operand::Move(p) => format!("move({:?})", p),
-                                Operand::Copy(p) => format!("copy({:?})", p),
-                                Operand::Constant(c) => format!("const({})", c.const_.ty()),
-                                Operand::RuntimeChecks(_) => "runtime_checks".to_string(),
-                            };
-                            eprintln!(
-                                "[forge]   arg {a_ty} sp={} mem={} op={}",
-                                is_scalar_pair_abi(self.tcx, a_ty),
-                                is_agg_mem(self.tcx, a_ty),
-                                kind
-                            );
-                        }
-                        // **128 位整数实参：形态问被调方 `FnAbi`**（v27 M6-88，`WA-52`）。
-                        // 按引用 ⇒ 传"指向**调用方 16 字节对齐副本**的指针"；其余 ⇒
-                        // 落到下面的 lo/hi 两条路。形态求不出（间接调用等）⇒ **明确失败**。
-                        //
-                        // 为什么即使实参本来就是 place 也要复制：LLVM 的 `Indirect` 带
-                        // `pointee_align: 16`（实测），被调方可能用对齐搬移；而 place 可能是
-                        // 对齐不足的字段（相邻槽、`#[repr(packed)]`）。复制 16 字节最便宜。
-                        if is_wide_int_ty(a_ty) {
-                            match callee_wide.and_then(|w| w.arg) {
-                                Some(crate::abi::WideIntArg::ByRef) => {
-                                    let Some(&off) = self.wide_temps.get(self.wide_temp_used)
-                                    else {
-                                        return Err(ForgeError::from(IrError::Internal(
-                                            "128 位按引用实参的临时槽不足（预扫描与实参个数不一致）"
-                                                .to_string(),
-                                        )));
-                                    };
-                                    self.wide_temp_used += 1;
-                                    let base = self.builder.stack_addr(off);
-                                    match &arg.node {
-                                        Operand::Move(p) | Operand::Copy(p) => {
-                                            let src = self.place_addr(p);
-                                            let size = layout_bytes(self.tcx, a_ty);
-                                            self.copy_agg(base, src, size);
-                                        }
-                                        Operand::Constant(ct) => {
-                                            let Some(bytes) = self.eval_const_bytes(ct.const_)
-                                            else {
-                                                return Err(
-                                                    crate::abi::wide_int_shape_unsupported(
-                                                        format!(
-                                                            "调用 `{}`：128 位按引用实参常量 `{a_ty}` 求不出字节",
-                                                            self.fn_name
-                                                        ),
-                                                    ),
-                                                );
-                                            };
-                                            self.agg_const_bytes(base, &bytes);
-                                        }
-                                        _ => {
-                                            return Err(crate::abi::wide_int_shape_unsupported(
-                                                format!(
-                                                    "调用 `{}`：128 位按引用实参来源不可物化（{:?}）",
-                                                    self.fn_name, arg.node
-                                                ),
-                                            ));
-                                        }
-                                    }
-                                    call_args.push(base);
-                                    continue;
-                                }
-                                Some(crate::abi::WideIntArg::Pairs) => {}
-                                None => {
-                                    return Err(crate::abi::wide_int_shape_unsupported(format!(
-                                        "调用 `{}`：128 位实参 `{a_ty}` 的被调方",
-                                        self.fn_name
-                                    )));
-                                }
-                            }
-                        }
-                        // &str/&[T] 字面量实参（ConstValue::Slice）：ptr = rodata
-                        // 地址（global_addr + intern_const_data 内容去重落盘）、
-                        // meta = len——拆 lo(ptr) / hi(len) 两个标量传（eval_const_bytes 对
-                        // Slice 返回 None，退化 0 会传空指针）。
-                        if let Operand::Constant(ct) = &arg.node
-                            && let rustc_middle::mir::Const::Val(
-                                rustc_middle::mir::ConstValue::Slice { alloc_id, meta },
-                                _,
-                            ) = ct.const_
-                            && let Some(addr) = self.const_data_addr(alloc_id)?
-                        {
-                            call_args.push(addr);
-                            call_args.push(self.builder.const_int(meta as i64, TypeId::I64));
-                            continue;
-                        }
-                        // ScalarPair 聚合常量实参（如 Layout 常量
-                        // <i32 as SizedTypeProperties>::LAYOUT）：eval 字节拆
-                        // lo/hi 两个标量传（lower_operand 的 const 分支只处理
-                        // 标量，聚合常量会退化为 0）。
-                        if let Operand::Constant(ct) = &arg.node {
-                            let a_sz = layout_bytes(self.tcx, a_ty);
-                            if a_sz > 8
-                                && is_scalar_pair_abi(self.tcx, a_ty)
-                                && let Some(bytes) = self.eval_const_bytes(ct.const_)
-                            {
-                                let lo = u64::from_le_bytes(
-                                    bytes.get(..8).unwrap_or(&[0; 8]).try_into().unwrap(),
-                                );
-                                let hi = u64::from_le_bytes(
-                                    bytes.get(8..16).unwrap_or(&[0; 8]).try_into().unwrap(),
-                                );
-                                call_args.push(self.builder.const_int(lo as i64, TypeId::I64));
-                                call_args.push(self.builder.const_int(hi as i64, TypeId::I64));
-                                continue;
-                            }
-                        }
-                        if is_scalar_pair_abi(self.tcx, a_ty)
-                            && let Operand::Move(p) | Operand::Copy(p) = &arg.node
-                        {
-                            let base = self.place_addr(p);
-                            let (lo, hi) = self.unpack_sp(base, a_ty);
-                            call_args.push(lo);
-                            call_args.push(hi);
-                        } else if is_agg_mem(self.tcx, a_ty) {
-                            // 16 字节非 ScalarPair 聚合参数：间接传递（&实参槽）
-                            if let Operand::Move(p) | Operand::Copy(p) = &arg.node {
-                                call_args.push(self.place_addr(p));
-                            } else if let Operand::Constant(ct) = &arg.node
-                                && let Some(bytes) = self.eval_const_bytes(ct.const_)
-                            {
-                                // const 聚合（如 LAYOUT）：eval 字节写临时槽后传地址
-                                let off = self.temp_arg_off.unwrap_or(-32);
-                                let base = self.builder.stack_addr(off);
-                                self.agg_const_bytes(base, &bytes);
-                                call_args.push(self.builder.stack_addr(off));
-                            } else {
-                                call_args.push(self.lower_operand(&arg.node)?);
-                            }
+                    // MIR 调用目的地可以是字段/解引用，结果布局必须取投影后的类型。
+                    // 内联内建不是 ABI 调用。volatile 必须在聚合参数拆分、sret 和
+                    // 宽整数返回分类之前消费原始 MIR 操作数及目的地。
+                    if let Operand::Constant(c) = func
+                        && let ty::TyKind::FnDef(id, substs) = c.const_.ty().kind()
+                        && let Some(intr) = self.tcx.intrinsic(*id)
+                        && matches!(
+                            intr.name.as_str(),
+                            "volatile_load"
+                                | "volatile_store"
+                                | "unaligned_volatile_load"
+                                | "unaligned_volatile_store"
+                        )
+                    {
+                        let operands: Vec<_> = args.iter().map(|arg| arg.node.clone()).collect();
+                        self.lower_volatile(
+                            intr.name.as_str(),
+                            substs.skip_binder().type_at(0),
+                            &operands,
+                            destination,
+                        )?;
+                        if let Some(target) = target {
+                            self.builder.jump(self.blocks[target], &[]);
                         } else {
-                            call_args.push(self.lower_operand(&arg.node)?);
+                            self.builder.unreachable();
                         }
+                        continue;
                     }
-                    let arg_ops: Vec<rustc_middle::mir::Operand<'tcx>> =
-                        args.iter().map(|a| a.node.clone()).collect();
-                    let args = call_args;
-
-                    // v27 M5 缺陷（`u128` 值传输）：返回类型不能只看 `map_type`——
-                    // `map_type(u128)` 会被 `WIDE_INT` 拒绝 ⇒ `unwrap_or(VOID)` ⇒ 调用不绑定返回值，
-                    // 被调方的两个寄存器返回被丢弃（IR 实测 `call @f1(...)` 没有结果）。
-                    // 128 位按 ABI 是 **ScalarPair 两个 I64**（与 `build_signature` 一致）。
-                    let ret_ty = map_type(dest_ty, self.tcx).unwrap_or(TypeId::VOID);
-
-                    // ABI 观测：调用点对返回值的判级（dest_ty + 两个谓词）
-                    if crate::trace::trace_enabled("ABI") {
-                        eprintln!(
-                            "[forge] CALLSITE dest_ty={dest_ty} ret_ty={ret_ty:?} agg_mem={} pair_abi={}",
-                            is_agg_mem(self.tcx, dest_ty),
-                            is_scalar_pair_abi(self.tcx, dest_ty)
-                        );
-                    }
-                    // 128 位整数现在是真正的 `i128` 值（后端 legalize 拆成 n 肢），
-                    // 但**跨 ABI 边界的返回形态**按被调方 `FnAbi` 决定（v27 M6-88，`WA-52`）：
-                    // 16 字节向量槽 ⇒ 一个 `V128` 值（发射侧读 `XMM0`）；否则两个整数槽。
-                    let ret_tys: Vec<TypeId> = if ret_ty == TypeId::VOID {
-                        vec![]
-                    } else if is_agg_mem(self.tcx, dest_ty) {
-                        // sret（16 字节及以上非 ScalarPair 聚合）：void 返回
-                        //（ret 缓冲由隐藏参数写入）
-                        vec![]
-                    } else if is_wide_int_ty(dest_ty) {
-                        match callee_wide.and_then(|w| w.ret) {
-                            Some(crate::abi::WideIntRet::Vector) => vec![TypeId::V128],
-                            Some(crate::abi::WideIntRet::Registers) => {
-                                vec![TypeId::I64, TypeId::I64]
-                            }
-                            _ => {
-                                return Err(crate::abi::wide_int_shape_unsupported(format!(
-                                    "调用 `{}`：128 位返回 `{dest_ty}` 的被调方",
-                                    self.fn_name
-                                )));
-                            }
+                    let arg_ops: Vec<_> = args.iter().map(|arg| arg.node.clone()).collect();
+                    // 内联内建没有机器调用边界，必须先处理，避免把其元组／SIMD
+                    // 输入误送给 FnAbi 参数计划。
+                    if self.lower_inline_call(
+                        func,
+                        &arg_ops,
+                        destination,
+                        bb_data.terminator().source_info,
+                        block_id,
+                    )? {
+                        if let Some(target) = target {
+                            self.builder.jump(self.blocks[target], &[]);
+                        } else {
+                            self.builder.unreachable();
                         }
-                    } else if is_scalar_pair_abi(self.tcx, dest_ty) {
-                        // ScalarPair（如 (i32,bool) 8 字节、16 字节结构体）返回：
-                        // RAX + RDX 两个标量。判断用 backend_repr 而非字节区间——
-                        // 8 字节的 (value, bool) checked 结果也是 ScalarPair。
-                        vec![TypeId::I64, TypeId::I64]
+                        continue;
+                    }
+                    let sig = crate::abi::params::callee_signature(
+                        self.tcx,
+                        func.ty(&body.local_decls, self.tcx),
+                    )?;
+                    let extras: Vec<_> = if sig.skip_binder().c_variadic() {
+                        arg_ops
+                            .iter()
+                            .skip(sig.skip_binder().inputs().len())
+                            .map(|op| op.ty(&body.local_decls, self.tcx))
+                            .collect()
                     } else {
-                        vec![ret_ty]
+                        vec![]
                     };
+                    let boundary = crate::abi::params::call(
+                        self.tcx,
+                        self.compilation,
+                        func,
+                        body,
+                        &extras,
+                        self.builder.type_ctx(),
+                    )?;
+                    let callee_sret = matches!(
+                        boundary.result.passing,
+                        crate::abi::params::Passing::Indirect { .. }
+                    );
+                    let mut logical = self.expanded_call_arguments(func, &arg_ops)?;
+                    let instance = crate::abi::callee_instance(self.tcx, func);
+                    let virtual_table = if instance
+                        .is_some_and(|i| matches!(i.def, ty::InstanceKind::Virtual(..)))
+                    {
+                        let (data, table) = self.virtual_receiver(&arg_ops[0])?;
+                        let addr = storage::allocate_object(
+                            &mut self.builder,
+                            self.tcx.data_layout.pointer_size().bytes(),
+                            self.tcx.data_layout.pointer_align().bytes(),
+                        )?;
+                        self.builder.store(data, addr);
+                        logical[0] = params::Argument::sized(addr);
+                        Some(table)
+                    } else {
+                        None
+                    };
+                    if let Some(instance) = instance {
+                        self.append_caller_location(
+                            &instance,
+                            bb_data.terminator().source_info,
+                            &mut logical,
+                        )?;
+                    }
+                    let result = callee_sret.then(|| self.place_addr(destination));
+                    let params::PreparedCall {
+                        args,
+                        attrs: result_attrs,
+                        returns: ret_tys,
+                        site,
+                    } = self.prepare_call(&boundary, &logical, result)?;
 
                     let results: Vec<Value> = if let Operand::Constant(constant) = func {
                         let fty = constant.const_.ty();
                         if let ty::TyKind::FnDef(def_id, substs) = fty.kind() {
-                            // intrinsics（size_of_val/align_of_val/ctpop/transmute 等）
-                            // 在单态化实例中内联处理，不生成外部调用
-                            if let Some(intr) = self.tcx.intrinsic(*def_id) {
-                                let name = intr.name.as_str();
-                                // **内建的实参与 MIR 操作数一一对应**（v27 M5）：内建是**内联**的，
-                                // 不走 ABI——而上面 `call_args` 会按约定把 `ScalarPair` 实参
-                                // 拆成 lo/hi 两半（`u128` 就落在里面）⇒ 内建只能看到低半
-                                //（实测 `u128::leading_zeros(0)` 得 64 而非 128）。
-                                let intr_args: Vec<Value> = {
-                                    let mut v = Vec::with_capacity(arg_ops.len());
-                                    for op in &arg_ops {
-                                        v.push(self.lower_operand(op)?);
-                                    }
-                                    v
-                                };
-                                self.lower_intrinsic(
-                                    name, intr_args, &arg_ops, substs, fty, block_id,
-                                )?
-                            } else if self.tcx.is_lang_item(
-                                *def_id,
-                                rustc_hir::attrs::lang_items::LangItem::DropGlue,
-                            ) && !substs_first_ty(&substs)
-                                .unwrap_or_else(|| self.tcx.types.unit)
-                                .needs_drop(self.tcx, ty::TypingEnv::fully_monomorphized())
                             {
-                                // drop_in_place<T>：T 无需 drop 时为空操作（no-op），
-                                // 否则需编译 drop glue（collect_instances 会收集）
-                                vec![]
-                            } else {
                                 // 直接调用：解析 FnDef → instance → 符号名 → FuncRef 序号。
                                 // 跨 crate 函数（core/alloc 泛型）在符号表注册后，链接器
                                 // 与同一模块内编译出的该函数实例重定位一致。
                                 // 优先 try_resolve 完整单态化（trait 方法等部分替换的
                                 // substs 会导致 symbol_name_for_instance 断言 panic）
-                                let resolved = ty::Instance::try_resolve(
-                                    self.tcx,
-                                    ty::TypingEnv::fully_monomorphized(),
-                                    *def_id,
-                                    substs.skip_binder(),
-                                )
-                                .ok()
-                                .flatten();
-                                if crate::trace::trace_enabled("SUBSTS") {
+                                let resolved = crate::abi::callee_instance(self.tcx, func);
+                                if crate::trace::trace_enabled("SUBSTS", self.compilation.traces())
+                                {
                                     eprintln!(
                                         "[forge] call {def_id:?} substs={substs:?} resolved={}",
                                         resolved.is_some()
@@ -1079,79 +755,59 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                                 // 虚方法（<dyn Trait as Trait>::method）：从 receiver
                                 // 的 fat pointer 加载 vtable，按槽索引间接调用。
                                 // vtable 布局：receiver 是 (数据指针, vtable 指针) 双字；
-                                // vtable[0]=drop_in_place，trait 方法从 vtable[1] 起
-                                // （rustc 的 InstanceKind::Virtual(def_id, idx)）。
+                                // 公共槽依次为 drop_in_place/size/align；Virtual 的 idx
+                                // 已包含这些槽，不能再次增加方法区偏移。
                                 if let ty::InstanceKind::Virtual(_, idx) = instance.def {
-                                    // &dyn Trait 参数按 ScalarPair 传（data, vtable 两个
-                                    // 值）——args[0]=数据指针、args[1]=vtable 指针。
-                                    let vtable = args
-                                        .get(1)
-                                        .copied()
-                                        .unwrap_or_else(|| self.builder.const_int(0, TypeId::I64));
-                                    // **vtable 是地址**（2026-11-02 修）：指针值在本后端按
-                                    // 整数宽度走（`map_type` 给 I64），但拿它**当地址**用
-                                    // 之前必须转成 `ptr`——否则 `add i64` + `load i64, i64`
-                                    // 就是非法 IR（verifier：`LoadAddrNotPointer` +
-                                    // `CallInvalidTarget`；实测 `dyn_u128` 编译失败）。
-                                    let vtable = self.ptr_operand(vtable);
+                                    // FnAbi 的虚方法 receiver 已变为薄指针。vtable 从
+                                    // 原始逻辑 receiver 读取，不从物理参数序号反推。
+                                    let vtable = virtual_table.ok_or_else(|| {
+                                        ForgeError::Message("virtual call lacks vtable".into())
+                                    })?;
                                     // vtable 槽：rustc 的 idx 是绝对索引（含
                                     // drop_in_place/size/align 公共槽偏移），直接用
-                                    let slot_v =
-                                        self.builder.const_int(idx as i64 * 8, TypeId::I64);
-                                    let slot_addr = self.builder.iadd(vtable, slot_v);
+                                    let slot_addr = self.byte_offset(
+                                        vtable,
+                                        idx as u64 * self.tcx.data_layout.pointer_size().bytes(),
+                                    );
                                     // 方法指针**本身是地址** ⇒ 按 `ptr` 读；按 i64 读会让
                                     // 间接调用的 callee 不是指针（`CallInvalidTarget`）。
                                     let fn_ptr = self.builder.load(slot_addr, TypeId::PTR);
-                                    // 方法只收 receiver（data 指针）——vtable 是 fat
-                                    // pointer 元数据，不传给方法；**但显式实参必须带上**
-                                    // （此前只传 args[0] ⇒ 带参数的虚方法会把实参丢掉、
-                                    // 被调方读寄存器垃圾；v27 M6-89 修）。
-                                    // 布局：args = [receiver.data, receiver.vtable, 显式实参…]。
-                                    let mut method_args: Vec<Value> = Vec::new();
-                                    if let Some(&r) = args.first() {
-                                        method_args.push(r);
-                                    }
-                                    if let Some(rest) = args.get(2..) {
-                                        method_args.extend_from_slice(rest);
-                                    }
-                                    self.builder.call_indirect(fn_ptr, &method_args, &ret_tys)
+                                    self.builder.call_indirect_with_site(
+                                        fn_ptr,
+                                        &args,
+                                        &ret_tys,
+                                        &result_attrs,
+                                        site,
+                                    )
                                 } else {
-                                    // P4.1：按 rustc FnAbi 补齐参数（track_caller
-                                    // 隐藏 &Location 等），否则被调方收参错位。
-                                    // A2：补齐后做 arg count 一致性校验（release
-                                    // 也生效，FORGE_STRICT_ABI=0 可关闭）。
-                                    // 调用约定也必须先过白名单：`extern "sysv64"` 这类
-                                    // 不是 Win64 的约定按 C 打包会静默错值（`[cap:CALL_CONV]`）。
-                                    crate::abi::check_conv_supported(
+                                    // 约定已由 boundary 解析；直接、虚方法与函数指针
+                                    // 共用同一投影，不能在此另建仅检查直接调用的白名单。
+                                    let sym = symbol_name_for_instance(
                                         self.tcx,
                                         &instance,
-                                        &format!("调用（在 `{}` 内）", self.fn_name),
-                                    )?;
-                                    let args = crate::abi::pad_call_args(
-                                        self.tcx,
-                                        &instance,
-                                        args,
-                                        || self.builder.const_int(0, TypeId::I64),
+                                        self.compilation.traces(),
                                     );
-                                    crate::abi::check_arg_count_consistency(
-                                        self.tcx,
-                                        &instance,
-                                        args.len(),
-                                        &format!("call in {}", self.fn_name),
-                                    );
-                                    let sym = symbol_name_for_instance(self.tcx, &instance);
                                     self.referenced.push((sym.clone(), instance));
-                                    if crate::trace::trace_enabled("CALL") {
+                                    if crate::trace::trace_enabled(
+                                        "CALL",
+                                        self.compilation.traces(),
+                                    ) {
                                         // v27 M5：mangled 符号会被截断/难读 ⇒ 同时打印
                                         // **可读的 def path**（与 `=== IR dump: … ===` 同名）。
                                         eprintln!(
                                             "[forge] CALLSYM {} -> {}",
                                             self.fn_name,
-                                            self.tcx.def_path_str(instance.def_id())
+                                            crate::trace::def_path(self.tcx, instance.def_id())
                                         );
                                     }
                                     let fr = self.func_refs.intern(&sym);
-                                    self.builder.call(FuncRef::new(fr), &args, &ret_tys)
+                                    self.builder.call_with_site(
+                                        FuncRef::new(fr),
+                                        &args,
+                                        &ret_tys,
+                                        &result_attrs,
+                                        site,
+                                    )
                                 }
                             }
                         } else {
@@ -1163,7 +819,13 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                             // 指针值在本后端按整数宽度走（见 `LowerCtx::ptr_operand`），
                             // `&dyn T` 的方法指针正是从 vtable 槽 `load i64` 出来的。
                             let callee = self.ptr_operand(func_val);
-                            self.builder.call_indirect(callee, &args, &ret_tys)
+                            self.builder.call_indirect_with_site(
+                                callee,
+                                &args,
+                                &ret_tys,
+                                &result_attrs,
+                                site,
+                            )
                         }
                     } else {
                         let func_val = match self.fn_item_addr_operand(func, body)? {
@@ -1172,18 +834,18 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                         };
                         // 同上：间接调用前把被调者转成 `ptr`。
                         let callee = self.ptr_operand(func_val);
-                        self.builder.call_indirect(callee, &args, &ret_tys)
+                        self.builder.call_indirect_with_site(
+                            callee,
+                            &args,
+                            &ret_tys,
+                            &result_attrs,
+                            site,
+                        )
                     };
 
                     if !results.is_empty() {
-                        let dty = body.local_decls[destination.local].ty;
-                        if is_scalar_pair_abi(self.tcx, dty) && results.len() >= 2 {
-                            let slot = &self.locals[&destination.local];
-                            let base = self.builder.stack_addr(slot.offset);
-                            self.pack_sp(base, results[0], results[1], dty);
-                        } else {
-                            self.store_local(destination.local, results[0]);
-                        }
+                        let base = self.place_addr(destination);
+                        self.receive_parameter(base, &boundary.result, &results)?;
                     }
 
                     if let Some(target_bb) = target {
@@ -1202,78 +864,22 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     cond,
                     expected,
                     target,
+                    msg,
                     ..
                 } => {
-                    let cond_val = self.lower_operand(cond)?;
-                    let fail_blk = self.builder.create_block();
-                    if crate::trace::trace_enabled("ASSERT") {
-                        eprintln!(
-                            "[forge] assert in bb{} target=bb{} expected={} -> Block({:?}) cond={cond_val:?}",
-                            block_id.index(),
-                            target.index(),
-                            expected,
-                            self.blocks.get(target).map(|b| b.index()),
-                        );
-                    }
-                    // 成功路径必须跳转 MIR 的 success target 块（blocks 已预建），
-                    // 不能新建 merge 块——否则 target 块（含其全部语句，如数组
-                    // 索引链）成为孤立块，执行路径跳过它，局部变量槽未写 → 0。
-                    let succ_blk = Some(self.blocks[target]);
-                    self.builder.switch_to_block(block_id);
-                    if let Some(succ) = succ_blk {
-                        if *expected {
-                            self.builder.branch(cond_val, succ, &[], fail_blk, &[]);
-                        } else {
-                            self.builder.branch(cond_val, fail_blk, &[], succ, &[]);
-                        }
-                        // 失败路径：调用 panic_handler（rust_begin_unwind）——
-                        // assert 失败走 panic 语义而非裸 ud2 abort；panic_handler
-                        // 返回 !，其后 unreachable 兜底（finish 断言要求终结符）。
-                        self.builder.switch_to_block(fail_blk);
-                        if let Some(panic_def) = self.tcx.lang_items().panic_impl() {
-                            let inst = ty::Instance::new_raw(panic_def, ty::GenericArgs::empty());
-                            let sym = symbol_name_for_instance(self.tcx, &inst);
-                            let fr = self.func_refs.intern(&sym);
-                            // 占位 &PanicInfo（当前后端不构造 PanicInfo；panic_handler
-                            // 若访问 info 需自备占位布局——e2e 用例的 handler 为 loop）
-                            let zero = self.builder.const_int(0, TypeId::I64);
-                            self.builder.call(FuncRef::new(fr), &[zero], &[]);
-                        }
-                        self.builder.unreachable();
-                        // 成功路径：后续语句继续在 success 块（lower_body 按
-                        // MIR 块序翻译，switch 到 succ 保持块内语句连续性）
-                        self.builder.switch_to_block(succ);
-                    } else {
-                        // 无 target（如 never 路径）：失败/成功都 unreachable
-                        if *expected {
-                            self.builder.branch(cond_val, fail_blk, &[], fail_blk, &[]);
-                        }
-                        self.builder.switch_to_block(fail_blk);
-                        self.builder.unreachable();
-                    }
+                    self.lower_assert(
+                        cond,
+                        *expected,
+                        msg,
+                        *target,
+                        bb_data.terminator().source_info,
+                    )?;
                 }
                 TerminatorKind::Yield { .. } => {
                     self.builder.unreachable();
                 }
-                // Drop terminator：作用域末的自动 drop —— **必须真的调用 drop glue**。
-                // 此前这里只 jump 到 target（"显式 drop() 是 Call terminator"），于是
-                // 携带 `Drop` impl 的局部（`core::slice::sort` 的 `CopyOnDrop`，
-                // 负责把 gap 里暂存的元素写回数组）**永远不会执行析构**：实测
-                // `[2,1].sort_unstable()` 得到 `[2,2]`（元素 1 被 2 覆盖后没写回）。
-                // 现在按 rustc 的 `Instance::resolve_drop_in_place` 直接调用 glue；
-                // 类型不需要 drop 时保持原 no-op（只连边）。
                 TerminatorKind::Drop { place, target, .. } => {
-                    let ty = place.ty(&self.body.local_decls, self.tcx).ty;
-                    if ty.needs_drop(self.tcx, ty::TypingEnv::fully_monomorphized()) {
-                        let inst = ty::Instance::resolve_drop_glue(self.tcx, ty);
-                        let sym = symbol_name_for_instance(self.tcx, &inst);
-                        self.referenced.push((sym.clone(), inst));
-                        let fr = self.func_refs.intern(&sym);
-                        let addr = self.place_addr(place);
-                        self.builder.call(FuncRef::new(fr), &[addr], &[]);
-                    }
-                    let tgt = self.blocks[target];
-                    self.builder.jump(tgt, &[]);
+                    self.lower_drop(place, *target, bb_data.terminator().source_info)?;
                 }
                 TerminatorKind::InlineAsm {
                     template,
@@ -1293,12 +899,12 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     // 见 `global_asm::const_text`，与 `global_asm!` 同一处实现）。
                     // **`label` 操作数**（v27 M6-94）：rustc 的 `label` 指向 MIR 基本块
                     // （`targets[target_index]`）。文本里写一个**唯一名字**，同时把
-                    // (名字 → 目标 IR 块下标) 作为额外立即数交给管线；汇编器在文本标签表里
-                    // 查不到该名字时回退到这张外部表，把值（块下标）写进 label 槽；指令的
-                    // 编码器随后用 `use_label_at` 把它变成相对位移（与普通分支同一条路）。
+                    // (名字 → 目标 IR Block) 写进 AsmBr 的 CFG 出口。汇编器保留块身份，
+                    // 编码器随后用 `use_label_at` 按目标布局计算相对位移；这里不乘分支单位，
+                    // 也不把块编号按 32/64 位目标指针类型转换。
                     //
                     // 名字前缀 + 操作数序号保证唯一（同一 asm 里多个 label 不撞）。
-                    let mut asm_labels: Vec<Option<(String, i64)>> = vec![None; operands.len()];
+                    let mut asm_labels: Vec<Option<(String, Block)>> = vec![None; operands.len()];
                     for (i, op) in operands.iter().enumerate() {
                         if let rustc_middle::mir::InlineAsmOperand::Label { target_index } = op {
                             let Some(bb) = targets.get(*target_index) else {
@@ -1314,8 +920,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                                      （该块没有 IR 落点）"
                                 )));
                             };
-                            asm_labels[i] =
-                                Some((format!("__forge_asm_label_{i}"), i64::from(ir_blk.index())));
+                            asm_labels[i] = Some((format!("__forge_asm_label_{i}"), *ir_blk));
                         }
                     }
                     let mut reg_ord: Vec<Option<usize>> = vec![None; operands.len()];
@@ -1339,17 +944,31 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     for piece in template.iter() {
                         match piece {
                             rustc_ast::InlineAsmTemplatePiece::String(s) => {
-                                text.push_str(s.as_ref())
+                                // rustc已解析作者的字面大括号；再次编码，避免后端把寄存器列表
+                                // 的大括号误认成值占位符（各目标共用同一模板协议）。
+                                for ch in s.chars() {
+                                    if matches!(ch, '{' | '}') {
+                                        text.push(ch);
+                                    }
+                                    text.push(ch);
+                                }
                             }
                             rustc_ast::InlineAsmTemplatePiece::Placeholder {
-                                operand_idx, ..
+                                operand_idx,
+                                modifier,
+                                ..
                             } => {
+                                // 子寄存器修饰决定真实汇编拼写，不能丢掉后改用全宽寄存器。
                                 let idx = *operand_idx;
                                 match reg_ord[idx] {
                                     Some(ord) => {
                                         // 手工拼 `{序}`：`format!` 的字面大括号在模板化生成里太容易出错。
                                         text.push('{');
                                         text.push_str(&ord.to_string());
+                                        if let Some(modifier) = modifier {
+                                            text.push(':');
+                                            text.push(*modifier);
+                                        }
                                         text.push('}');
                                     }
                                     None => {
@@ -1402,22 +1021,14 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                         }
                     }
 
-                    // S2a 口径：只接 `in(reg)`/`out(reg)`/`inout(reg)`（`RegClass` 形态）且**只接 64 位整数**
-                    // （搬运指令是 64 位 `mov`）；显式寄存器名（S2b）、const/sym（S3）、label（S4）、
-                    // noreturn 保持 fail-closed。
-                    // 寄存器约束的后缀：`g` = 让后端挑；其余 = **显式寄存器名**（S2b）。
-                    // 本 nightly 的 MIR 侧枚举来自 `rustc_target`（与 `rustc_ast` 同名不同类型）。
-                    let reg_suffix =
-                        |reg: &rustc_target::asm::InlineAsmRegOrRegClass| -> Option<String> {
-                            match reg {
-                                rustc_target::asm::InlineAsmRegOrRegClass::RegClass(_) => {
-                                    Some("g".to_string())
-                                }
-                                rustc_target::asm::InlineAsmRegOrRegClass::Reg(r) => {
-                                    Some(r.name().to_string())
-                                }
-                            }
-                        };
+                    // 块注释中的占位符不生成寄存器拼写，修饰符因而不影响机器语义。
+                    // 约束和输入输出仍保留，禁止把编译屏障删为普通赋值或忽略真实指令修饰。
+                    text = machine::assembler::mask_block_comments(&text)
+                        .map_err(|error| ForgeError::Message(error.to_string()))?;
+
+                    // 前端保留源标量类型；载体宽度由后端的目标寄存器能力决定。
+                    // 不把指针宽度或宿主 usize 当作整数寄存器宽度。
+                    let reg_suffix = inline_asm::reg_suffix;
                     let mut ok =
                         // v27 S4：`options(noreturn)` 现在**支持**（此前一票否决）。它不改变汇编文本，
         // 只改落点：没有 fallthrough，当前块必须以 `unreachable` 收尾（见下面的发射段）。
@@ -1425,13 +1036,13 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     let mut constraints: Vec<String> = Vec::new();
                     let mut in_vals: Vec<Value> = Vec::new();
                     let mut out_tys: Vec<TypeId> = Vec::new();
-                    // `out(reg) _` 的 place 是 `None`（值被丢弃）⇒ 仍要产出结果，但不 store。
+                    // 无目的地的 Out 只声明 clobber；InOut 则仍有一个被丢弃的输出。
                     let mut out_places: Vec<Option<rustc_middle::mir::Place<'tcx>>> = Vec::new();
                     for op in operands.iter() {
                         match op {
                             rustc_middle::mir::InlineAsmOperand::In { reg, value } => {
                                 let ty = value.ty(&self.body.local_decls, self.tcx);
-                                match (reg_suffix(reg), layout_bytes(self.tcx, ty) == 8) {
+                                match (reg_suffix(reg), self.asm_scalar_type(ty).is_some()) {
                                     (Some(sfx), true) => {
                                         constraints.push(format!("i,{sfx}"));
                                         in_vals.push(self.lower_operand(value)?);
@@ -1449,13 +1060,11 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                                     }
                                     continue;
                                 }
-                                let ty = place
-                                    .map(|p| p.ty(&self.body.local_decls, self.tcx).ty)
-                                    .unwrap_or(self.tcx.types.i64);
-                                match (reg_suffix(reg), layout_bytes(self.tcx, ty) == 8) {
-                                    (Some(sfx), true) => {
+                                let ty = place.unwrap().ty(&self.body.local_decls, self.tcx).ty;
+                                match (reg_suffix(reg), self.asm_scalar_type(ty)) {
+                                    (Some(sfx), Some(ir_ty)) => {
                                         constraints.push(format!("o,{sfx}"));
-                                        out_tys.push(map_type(ty, self.tcx)?);
+                                        out_tys.push(ir_ty);
                                         out_places.push(*place);
                                     }
                                     _ => ok = false,
@@ -1471,13 +1080,18 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                                 let ty = out_place
                                     .map(|p| p.ty(&self.body.local_decls, self.tcx).ty)
                                     .unwrap_or(ity);
-                                let wide = layout_bytes(self.tcx, ty) == 8
-                                    && layout_bytes(self.tcx, ity) == 8;
-                                match (reg_suffix(reg), wide) {
+                                let scalar = self.asm_scalar_type(ty).is_some()
+                                    && self.asm_scalar_type(ity).is_some()
+                                    && layout_bytes(self.tcx, ty) == layout_bytes(self.tcx, ity);
+                                match (reg_suffix(reg), scalar) {
                                     (Some(sfx), true) => {
                                         constraints.push(format!("io,{sfx}"));
                                         in_vals.push(self.lower_operand(in_value)?);
-                                        out_tys.push(map_type(ty, self.tcx)?);
+                                        out_tys.push(map_type(
+                                            ty,
+                                            self.tcx,
+                                            self.builder.type_ctx(),
+                                        )?);
                                         out_places.push(*out_place);
                                     }
                                     _ => ok = false,
@@ -1508,32 +1122,53 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                         }
                     }
                     if ok {
-                        // 带 `label` 操作数时，额外立即数对 `(String 名字, Uint 块下标)` 跟着
-                        // 文本一起进 IR（v27 M6-94）：管线据此把外部标签交给汇编器。
-                        let label_pairs: Vec<(&str, i64)> = asm_labels
+                        // 标签与正常出口都在 IR CFG 中；不可在汇编后统一搬出输出，
+                        // 因为目标分支会跳过那段代码；有输出时为每条边建立捕获及写回块。
+                        let label_pairs: Vec<_> = asm_labels
                             .iter()
                             .flatten()
-                            .map(|(n, v)| (n.as_str(), *v))
+                            .map(|(n, v)| (n.as_str(), *v, &[][..]))
                             .collect();
-                        let results: Vec<Value> = if label_pairs.is_empty() {
-                            self.builder.inline_asm_with(
+                        if !label_pairs.is_empty() {
+                            if !out_tys.is_empty() {
+                                let fallthrough =
+                                    if options.contains(rustc_ast::InlineAsmOptions::NORETURN) {
+                                        None
+                                    } else {
+                                        targets.first().map(|t| self.blocks[t])
+                                    };
+                                self.lower_asm_outputs(
+                                    &constraints.join(";"),
+                                    &text,
+                                    &in_vals,
+                                    &out_tys,
+                                    &out_places,
+                                    fallthrough,
+                                    &label_pairs,
+                                );
+                                continue;
+                            }
+                            let fallthrough =
+                                if options.contains(rustc_ast::InlineAsmOptions::NORETURN) {
+                                    None
+                                } else {
+                                    targets.first().map(|t| (self.blocks[t], &[][..]))
+                                };
+                            self.builder.asm_br(
                                 &constraints.join(";"),
                                 &text,
                                 &in_vals,
-                                &out_tys,
-                            )
-                        } else {
-                            self.builder.inline_asm_with_labels(
-                                &constraints.join(";"),
-                                &text,
-                                &label_pairs
-                                    .iter()
-                                    .map(|(n, v)| (*n, *v as u64))
-                                    .collect::<Vec<_>>(),
-                                &in_vals,
-                                &out_tys,
-                            )
-                        };
+                                fallthrough,
+                                &label_pairs,
+                            );
+                            continue;
+                        }
+                        let results = self.builder.inline_asm_with(
+                            &constraints.join(";"),
+                            &text,
+                            &in_vals,
+                            &out_tys,
+                        );
                         for (place, v) in out_places.iter().zip(results) {
                             if let Some(p) = place {
                                 self.store_place(p, v);
@@ -1585,10 +1220,19 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
             }
         }
 
-        self.builder.finish().map_err(ForgeError::from)
-    }
-    pub(crate) fn mono_symbol(&self, instance: &Instance<'tcx>) -> String {
-        mono_symbol_of(self.tcx, instance)
+        let ret_attrs = if self.own_sret {
+            vec![]
+        } else {
+            self.own_boundary
+                .result
+                .slots()
+                .into_iter()
+                .map(|(_, attrs)| attrs)
+                .collect()
+        };
+        let mut function = self.builder.finish().map_err(ForgeError::from)?;
+        function.ret_attrs = ret_attrs;
+        Ok(function)
     }
     /// **符号地址值**：登记隐藏全局符号 + `GlobalAddr`（对象层用 `abs64` 重定位填地址）。
     ///
@@ -1600,7 +1244,11 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
     }
     /// 函数项/函数指针常量的地址值（符号名 = 该实例的 mangled 名）。
     pub(crate) fn fn_addr_value(&mut self, instance: &Instance<'tcx>) -> Value {
-        let sym = symbol_name_for_instance(self.tcx, instance);
+        // 函数项、重化指针及常量函数地址统一使用可编译的后备身份。
+        let instance = crate::abi::body_instance(self.tcx, *instance);
+        let sym = symbol_name_for_instance(self.tcx, &instance, self.compilation.traces());
+        // 所有函数地址都登记代码依赖，包含重化及闭包适配器实例。
+        self.referenced.push((sym.clone(), instance));
         self.symbol_addr_value(&sym)
     }
     /// 调用目标操作数是**函数项**（零大小 `FnDef` 类型）时，把它的值落成符号地址。
@@ -1633,8 +1281,6 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         .flatten() else {
             return Ok(None);
         };
-        self.referenced
-            .push((symbol_name_for_instance(self.tcx, &instance), instance));
         Ok(Some(self.fn_addr_value(&instance)))
     }
 
@@ -1654,151 +1300,19 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         );
         self.symbol_addr_value(&sym)
     }
-    pub(crate) fn field_offset(&self, ty: Ty<'tcx>, idx: usize) -> i64 {
-        if let ty::TyKind::Adt(def, _) = ty.kind()
-            && def.is_enum()
-        {
-            let layout = match self.tcx.layout_of(ty::PseudoCanonicalInput {
-                typing_env: ty::TypingEnv::fully_monomorphized(),
-                value: ty,
-            }) {
-                Ok(l) => l,
-                Err(e) => {
-                    // 不 panic：报告后回退偏移 0（调用方按普通字段路径兜底）
-                    self.tcx
-                        .dcx()
-                        .warn(format!("code-forge: layout_of enum failed for {ty}: {e:?}"));
-                    return 0;
-                }
-            };
-            let f = self.enum_data_fields(&layout);
-            let r = f.get(idx).copied().unwrap_or(0);
-            if crate::trace::trace_enabled("FIELD") {
-                eprintln!("[forge] field enum {ty} idx={idx} -> {r} (data_fields={f:?})");
-            }
-            r
-        } else {
-            let l = self
-                .tcx
-                .layout_of(ty::PseudoCanonicalInput {
-                    typing_env: ty::TypingEnv::fully_monomorphized(),
-                    value: ty,
-                })
-                .ok();
-            if crate::trace::trace_enabled("FIELD")
-                && let Some(l) = &l
-            {
-                let f = l.layout.fields();
-                let mut offs = Vec::new();
-                for i in 0..f.count() {
-                    offs.push(f.offset(i).bytes());
-                }
-                eprintln!(
-                    "[forge] field {ty} idx={idx} offsets={offs:?} size={}",
-                    l.layout.size().bytes()
-                );
-            }
-            // FieldsShape::Primitive（标量）无字段：offset() 会 panic
-            // （"`Primitive`s have no fields" ICE——嵌套枚举投影如
-            // CF::Break(Err(1u8)) 的 `.0` 对 payload 标量触发）。标量
-            // 的"字段"偏移恒为 0。
-            l.map(|l| match l.layout.fields() {
-                rustc_abi::FieldsShape::Primitive => 0,
-                f => f.offset(idx).bytes() as i64,
-            })
-            .unwrap_or(0)
-        }
-    }
-    /// niche 枚举 tag 字段在枚举内的**字节偏移**（WA-44）。
-    ///
-    /// 旧实现只认「`ScalarPair` 且第二标量是指针」→ `b_offset`，其余一律 0；
-    /// 于是 niche 落在聚合 payload **非 0 偏移**的枚举（如 24 字节 `Memory` repr、
-    /// niche = 第 3 个字段 offset 16）读写都在 offset 0：判别读到字段 0 的值
-    /// → 该值为 0 时把 `Some` 误判成 `None`（e2e `niche_offset_some_zero_first`
-    /// 修复前 exit=99、期望 12）。
-    ///
-    /// 现按 rustc 自己的布局信息派生（保守：只在旧实现给 0 的分支上改进）：
-    ///
-    /// 1. `ScalarPair { a, b, b_offset }`——`a` 按定义在 offset 0，故 tag 与 `b`
-    ///    同类（primitive 相同）就用 `b_offset`（x86 `Option<(usize,&i32)>` 的
-    ///    `&i32` → 8，与 WA-26/WA-28 结论一致）；
-    /// 2. 其余形态——`Variants::Multiple { tag_field, .. }` 且字段存在 →
-    ///    `fields().offset(tag_field)`（rustc_abi 文档：Niche 编码的 niche 位于
-    ///    该枚举的 `tag_field` 字段）；
-    /// 3. 兜底 0（`Scalar` 单标量等历史行为不变）。
-    ///
-    /// fail-closed：`偏移 + tag 宽度 > 枚举尺寸` → 编译错误（绝不越界写）。
-    pub(crate) fn niche_tag_offset(
-        &self,
-        layout: &rustc_middle::ty::layout::TyAndLayout<'tcx>,
-    ) -> Result<i64, ForgeError> {
-        let rustc_abi::Variants::Multiple {
-            tag,
-            tag_field,
-            tag_encoding: rustc_abi::TagEncoding::Niche { .. },
-            ..
-        } = layout.layout.variants()
-        else {
-            return Ok(0);
-        };
-        let prim = tag.primitive();
-        let tag_size = prim.size(&self.tcx).bytes() as i64;
-        let off = match &layout.layout.backend_repr {
-            // ScalarPair：**保持 WA-26/WA-28/vl3 的经验判据**——只有 `b` 是
-            // 指针类时才取 `b_offset`（`Option<(usize,&i32)>` 的 &i32 在 8），
-            // 其余（b 非指针的 niche，如 grow 链 `Result<_, TryReserveError>`）
-            // 一律 0。**勿改成「tag 与 b 同类就用 b_offset」**：2026-09-12 实测
-            // 那样会让 grow 链三个用例（vec_push / vec_iter_enumerate /
-            // string_concat_len）走进 `unreachable_unchecked` → `ud2`
-            //（exit=0xC000001D）；本项只补下方「聚合 payload」分支。
-            rustc_abi::BackendRepr::ScalarPair { b, b_offset, .. } => {
-                if matches!(b.primitive(), rustc_abi::Primitive::Pointer(_)) {
-                    b_offset.bytes() as i64
-                } else {
-                    0
-                }
-            }
-            _ => {
-                let fields = layout.layout.fields();
-                if tag_field.index() < fields.count() {
-                    fields.offset(tag_field.index()).bytes() as i64
-                } else {
-                    0
-                }
-            }
-        };
-        let size = layout.layout.size().bytes() as i64;
-        if off + tag_size > size {
-            return Err(ForgeError::Message(format!(
-                "niche tag 偏移越界：offset {off} + tag {tag_size}B > 枚举 {size}B"
-            )));
-        }
-        Ok(off)
+    /// 非枚举字段使用真实布局；枚举字段必须通过带 variant 的 place_field_offset。
+    pub(crate) fn field_offset(&self, ty: Ty<'tcx>, idx: usize) -> Result<u64, ForgeError> {
+        self.place_field_offset(ty, None, idx)
     }
 
     pub(crate) fn field_ty(&self, ty: Ty<'tcx>, idx: usize) -> Ty<'tcx> {
         match ty.kind() {
             ty::TyKind::Adt(def, substs) if def.is_struct() || def.is_union() => {
                 def.non_enum_variant().fields.raw[idx]
-                    .ty(self.tcx, substs)
+                    .ty(self.tcx, *substs)
                     .skip_normalization()
             }
-            // enum 的 Field 投影：返回 payload 字段类型（与 enum_data_fields 的
-            // "第一个非空 variant" 一致）。若返回 enum 自身，嵌套投影
-            // `((e as Some).0).0` 的第二步会再次按 enum 算偏移——niche enum
-            // （payload@0）碰巧对，Memory enum（payload@8）偏移双加 → 读错槽
-            // （Vec grow 链 ptr=0 根因）。
-            // 无 variant 的 enum（不应出现）：报告后落到普通字段路径兜底。
-            ty::TyKind::Adt(def, substs)
-                if def.is_enum()
-                    && let Some(v) = def
-                        .variants()
-                        .iter()
-                        .find(|v| !v.fields.is_empty())
-                        .or_else(|| def.variants().iter().next()) =>
-            {
-                v.fields.raw[idx].ty(self.tcx, substs).skip_normalization()
-            }
+
             ty::TyKind::Tuple(tys) => tys[idx],
             ty::TyKind::Array(elem, _) => *elem,
             _ => ty,
@@ -1806,6 +1320,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
     }
     pub(crate) fn pointee_ty(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
         match ty.kind() {
+            ty::TyKind::Pat(base, _) => self.pointee_ty(*base),
             ty::TyKind::Ref(_, inner, _) | ty::TyKind::RawPtr(inner, _) => *inner,
             _ => ty,
         }
@@ -1818,155 +1333,16 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
     }
 }
 
-/// 实例的 mangled 符号名（与 backend.rs add_function 的对象符号一致）。
-pub(crate) fn mono_symbol_of<'tcx>(tcx: TyCtxt<'tcx>, instance: &Instance<'tcx>) -> String {
-    let def_id = instance.def_id();
-    let instantiating_crate = if def_id.is_local() {
-        rustc_hir::def_id::LOCAL_CRATE
-    } else {
-        def_id.krate
-    };
-    rustc_symbol_mangling::symbol_name_for_instance_in_crate(tcx, *instance, instantiating_crate)
-}
-
-/// FNV-1a 64 位哈希：内部数据符号（slice/vtable 常量）稳定键命名用。
-/// WA-38 残余（M5）——数据符号名不得含 rustc `AllocId` 数值（AtomicU64
-/// 首次请求序，-Z threads 真并行下随调度序漂移）；一律改为由记录内容
-/// （+ 语义鉴别键）的哈希派生 → 跨运行、跨串/并行调度序稳定；同名必同
-/// 内容（intern/merge 处 debug_assert 碰撞防护）。
-pub(crate) fn fnv1a64(data: &[u8]) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(PRIME);
-    }
-    h
-}
-
-fn build_signature<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    instance: &Instance<'tcx>,
-    body: &Body<'tcx>,
-    own_wide: Option<crate::abi::WideIntAbi>,
-) -> FunctionSignature {
-    // 提取参数类型（P4.1：跳过 Ignore/ZST 参数 + ScalarPair 拆 2 / 聚合指针，
-    // 与 lower_body 入口收参 / call 打包三处一致——否则 FunctionSignature 的
-    // param_tys 与 entry block 参数数错位，review 应-fix）
-    let params: Vec<(TypeId, String)> = body
-        .args_iter()
-        .filter(|local| layout_bytes(tcx, body.local_decls[*local].ty) > 0)
-        .flat_map(|local| {
-            let ty = body.local_decls[local].ty;
-            if crate::trace::trace_enabled("ABI")
-                && tcx.def_path_str(instance.def_id()).contains("Iterator")
-            {
-                eprintln!(
-                    "[forge] SIGPARAM {} arg={} sz={} pair={} agg={} wide={}",
-                    tcx.def_path_str(instance.def_id()),
-                    ty,
-                    layout_bytes(tcx, ty),
-                    is_scalar_pair_abi(tcx, ty),
-                    is_agg_mem(tcx, ty),
-                    is_wide_int_ty(ty)
-                );
-            }
-            // **128 位整数标量：形态来自 `FnAbi`**（v27 M6-88，`WA-52`）——按引用就是
-            // 一个指针槽，其余是两个整数槽。放在 `is_scalar_pair_abi` 之前：它对
-            // `Wide` 的旧答案恒为"两个槽"，那正是 C 家族被编错的根源。
-            if is_wide_int_ty(ty) {
-                return match own_wide.and_then(|w| w.arg) {
-                    Some(crate::abi::WideIntArg::ByRef) => {
-                        vec![(TypeId::I64, format!("arg_{}_ptr", local.index()))]
-                    }
-                    // 形态未知时按 Rust 形态落签名；入口收参会明确报错（不静默编下去）。
-                    _ => vec![
-                        (TypeId::I64, format!("arg_{}_lo", local.index())),
-                        (TypeId::I64, format!("arg_{}_hi", local.index())),
-                    ],
-                };
-            }
-            if is_scalar_pair_abi(tcx, ty) {
-                // ScalarPair 参数：两个整数寄存器（与入口收参/调用侧一致）
-                vec![
-                    (TypeId::I64, format!("arg_{}_lo", local.index())),
-                    (TypeId::I64, format!("arg_{}_hi", local.index())),
-                ]
-            } else if is_agg_mem(tcx, ty) {
-                // 16 字节非 ScalarPair 聚合参数：间接传递（&实参槽）
-                vec![(TypeId::I64, format!("arg_{}_ptr", local.index()))]
-            } else {
-                let codegen_ty = map_type(ty, tcx).unwrap_or(TypeId::I32);
-                vec![(codegen_ty, format!("arg_{}", local.index()))]
-            }
-        })
-        .collect();
-
-    // 提取返回值类型
-    let return_ty = body.return_ty();
-    // sret（≥16 字节非 ScalarPair 聚合返回）：调用约定为隐藏 ret 指针参数
-    // （RCX）+ void 返回。判定与 lower_body 的入口收参严格一致（is_agg_mem），
-    // 不能用 ret_sz > 16——16 字节非 ScalarPair 聚合（如 Result<Layout,
-    // LayoutError>）在两条路径判定不一致会导致签名与入口错位。
-    let sret = is_agg_mem(tcx, return_ty);
-    // ABI 观测：签名对返回值的判级（return_ty + 两个谓词）
-    if crate::trace::trace_enabled("ABI") {
-        eprintln!(
-            "[forge] SIGNATURE return_ty={return_ty} agg_mem={} pair_abi={}",
-            is_agg_mem(tcx, return_ty),
-            is_scalar_pair_abi(tcx, return_ty)
-        );
-    }
-    let returns = if return_ty.is_unit() || return_ty.is_never() || sret {
-        vec![]
-    } else if is_wide_int_ty(return_ty) {
-        // **128 位整数返回：形态来自 `FnAbi`**（`Cast{Vector 16}` ⇒ `XMM0`，
-        // `Direct` ⇒ `RAX:RDX`）。载体用内建 `V128`：16 字节向量，发射侧按
-        // `bank = "vec"` 的规则整寄存器搬移（`MOVAPS`），位模式不受元素类型影响。
-        match own_wide.and_then(|w| w.ret) {
-            Some(crate::abi::WideIntRet::Vector) => vec![TypeId::V128],
-            Some(crate::abi::WideIntRet::Indirect) => vec![],
-            _ => vec![TypeId::I64, TypeId::I64],
-        }
-    } else if is_scalar_pair_abi(tcx, return_ty) {
-        // ScalarPair 返回（如 (i32,bool) 8 字节）：RAX + RDX 两个标量
-        vec![TypeId::I64, TypeId::I64]
-    } else {
-        vec![map_type(return_ty, tcx).unwrap_or(TypeId::I32)]
-    };
-    let mut all_params = params.clone();
-    if sret {
-        all_params.insert(0, (TypeId::I64, "sret_ptr".to_string()));
-    }
-
-    let sig = FunctionSignature::new(
-        &all_params
-            .iter()
-            .map(|(t, s)| (*t, s.as_str()))
-            .collect::<Vec<_>>(),
-        &returns,
-    );
-    // **Rust ABI 与 C 家族分开**（v27 M6-86，`WA-52`）：`rust` 约定在 x86_64 上
-    // 只为了"128 位标量不按 Win64 C 的引用/XMM0"（规则 `builtin::RUST_ABI`，父 `win64`）。
-    // 其它目标（aarch64/riscv64）的 C 家族本来就是两整数槽/两寄存器，与 Rust ABI 同形
-    // ⇒ **不切换**，沿用该目标自己的 C 约定（否则会查不到 (arm64, rust) 的绑定）。
-    if crate::abi::abi_is_rust(tcx, instance)
-        && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::X86_64)
-    {
-        sig.with_calling_convention(CallConvId::named("rust"))
-    } else {
-        sig
-    }
-}
-
 pub(crate) fn symbol_name_for_instance<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: &Instance<'tcx>,
+    traces: &crate::trace::TraceSnapshot,
 ) -> String {
-    if crate::trace::trace_enabled("SYM") {
+    if crate::trace::trace_enabled("SYM", traces) {
         eprintln!("[forge] sym for {:?}", instance.def_id());
     }
-    let krate = instance.def_id().krate;
-    rustc_symbol_mangling::symbol_name_for_instance_in_crate(tcx, *instance, krate).to_string()
+    // 查询同时知道上游已实例化的符号和当前 crate 的本地副本。定义 crate 不是
+    // 实例化 crate：强行使用前者会让两个依赖方的泛型/inline 副本导出同一个强符号。
+    // 定义、调用、排序与去重必须共用这一身份来源。
+    tcx.symbol_name(*instance).name.to_string()
 }

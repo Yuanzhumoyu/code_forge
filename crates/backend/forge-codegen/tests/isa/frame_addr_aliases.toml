@@ -1,0 +1,7 @@
+# 地址文件的物理身份独立于类别与编码号；不依赖任何发行后端。
+include = ["frame_addr32.toml"]
+
+# 基础谱以 inline table 声明 reg，因此组合层显式替换整张表。
+[[override]]
+key = "reg"
+value = { gpr32 = { names = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7"], storage = { file = "addresses", write = [0, 64] } }, fpr16 = { names = ["Alias"], base_index = 201, storage = { file = "addresses", index = 3, offset = 32 } }, gpr16 = { names = ["Independent"], base_index = 3, storage = { file = "separate" } }, vec64 = { names = ["FullAlias"], base_index = 97, storage = { file = "addresses", index = 3 } } }

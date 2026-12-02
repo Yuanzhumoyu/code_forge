@@ -12,12 +12,13 @@
 //! - `run`：build 成功后运行产物（`--` 后参数透传 exe）
 //! - `init`：为当前 cargo 工程写 `.cargo/config.toml` + `rust-toolchain.toml`，
 //!   之后可裸 `cargo build`（不经本工具）
-//! - `gate`：**一条命令跑全套门禁**（fmt / clippy×2 / 测试 / 守卫注册表 / JIT 两矩阵 /
-//!   asm 三档 / 文档 lint），逐项报告 + 非零退出（v26 M3）
+//! - `gate`：执行 verification/gates.json 声明的步骤；逐项报告实际测试与缺测，
+//!   只有全部选中步骤通过才返回零。步骤及平台由配置扩展。
 use clap::{Parser, Subcommand};
 
 mod cmd;
 mod env;
+mod toolchain;
 
 #[derive(Parser)]
 #[command(
@@ -35,15 +36,9 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH", help_heading = "全局参数")]
     backend_dll: Option<std::path::PathBuf>,
 
-    /// 工具链（rustup 语法，原样作为 rustc/cargo 首参）
-    #[arg(
-        long,
-        global = true,
-        default_value = "+nightly",
-        value_name = "CHANNEL",
-        help_heading = "全局参数"
-    )]
-    toolchain: String,
+    /// 工具链（缺省读取仓库 rust-toolchain.toml；可带 '+' 前缀）
+    #[arg(long, global = true, value_name = "CHANNEL", help_heading = "全局参数")]
+    toolchain: Option<String>,
 
     /// 打印诊断与完整子进程输出（失败时也打印 stderr 尾部）
     #[arg(short, long, global = true, help_heading = "全局参数")]
@@ -65,7 +60,7 @@ enum Cmd {
     Run(cmd::build::BuildArgs),
     /// 为当前 cargo 工程写 .cargo/config.toml + rust-toolchain.toml（幂等覆盖）
     Init(cmd::init::Args),
-    /// 跑全套门禁（逐项报告；`--subset quick|linux|windows`、`--guards`、`--list`、`--json`）
+    /// 执行清单门禁（`--subset`、`--step`、`--guards`、`--list`、`--json`）
     Gate(cmd::gate::Args),
 }
 
@@ -82,7 +77,8 @@ fn main() {
 }
 
 fn dispatch(cli: &Cli) -> anyhow::Result<i32> {
-    let env = env::Env::resolve(cli.backend_dll.as_deref(), cli.toolchain.clone());
+    let toolchain = toolchain::resolve(cli.toolchain.as_deref())?;
+    let env = env::Env::resolve(cli.backend_dll.as_deref(), toolchain);
     match &cli.cmd {
         Cmd::Doctor => cmd::doctor::run(&env),
         Cmd::Backend(a) => cmd::backend::run(a, &env, cli.verbose),

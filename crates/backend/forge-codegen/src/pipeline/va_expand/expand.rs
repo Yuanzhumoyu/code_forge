@@ -1,16 +1,26 @@
-//! 从 `va_expand.rs` 拆出（v25 M4：逐字搬移，不改行为）。
+//! 按目标指针、游标字段和 ABI 槽位各自的宽度展开变参；三者不能互相替代。
 
 use super::AbiSlots;
 use super::slots::int_ty;
 use crate::pipeline::agg_expand::{Place, Places};
+use crate::pipeline::legalize::object_memory;
+use forge_abi::plan::VariadicAccess;
 use forge_ir::*;
 use forge_isa_runtime::machine::call_layout::{VaInfo, VaInit, VaInitVal};
+
+mod aggregate;
+mod emit;
+mod site;
+use emit::*;
+use site::va_arg_site;
 
 /// 把函数里所有 `VaStart`/`VaArg` 展开成显式 IR。
 ///
 /// 需要两样数据齐备：`va.init`（对象每个字段的初值，宿主按 plan 算）与 `va.arg_rules`
 /// （取参规则，引擎从形状数据解析）——缺任何一样都**明确报错**（不猜、也不套别的形状的偏移）。
-/// `slots` 是管线在编译入口预留的 ABI 槽（保存区 + 对象）。返回 `(物化了几份对象, 取值几条)`。
+/// `slots` 是管线扫描局部对象后预留的 ABI 槽（保存区 + 对象）。
+/// 编译流水线已在整数合法化前调用 `expand_arguments`；此处处理初始化及仍未展开的读取，
+/// 便于单独消费这套展开器。返回本次 `(物化对象数, 剩余读取数)`。
 pub(crate) fn expand_va(
     func: &mut Function,
     va: &VaInfo,
@@ -31,147 +41,127 @@ pub(crate) fn expand_va(
     };
     // ① 收集（不能边遍历边改）
     let mut starts: Vec<(Block, Inst)> = Vec::new();
-    let mut args: Vec<(Block, Inst)> = Vec::new();
     for (bid, bd) in func.dfg.blocks() {
         for &ii in &bd.inst_order {
-            match func.dfg.inst_data(ii).opcode {
-                Opcode::VaStart => starts.push((bid, ii)),
-                Opcode::VaArg => args.push((bid, ii)),
-                _ => {}
+            if func.dfg.inst_data(ii).opcode == Opcode::VaStart {
+                starts.push((bid, ii));
             }
         }
     }
-    let (n_start, n_arg) = (starts.len(), args.len());
+    let n_start = starts.len();
     // ② 逐条展开：每条都"现查自己当前下标再插"，顺序无关。
     for (b, ii) in starts.into_iter().rev() {
         expand_start(func, b, ii, &init, va, slots)?;
     }
-    for (b, ii) in args.into_iter().rev() {
-        expand_arg(func, b, ii, va, agg_slots)?;
-    }
+    let n_arg = expand_arguments(func, va, agg_slots)?;
     Ok((n_start, n_arg))
+}
+
+/// 取参只依赖显式 va_list 指针及 ABI 读取规则，不依赖保存区的帧内位置。
+/// 在宽值合法化之前展开，使任意宽标量变为普通 Load/Store 后共用拆肢逻辑；
+/// 聚合读取新建的快照槽也因此能进入随后统一的 ABI 帧槽扫描。
+pub(crate) fn expand_arguments(
+    func: &mut Function,
+    va: &VaInfo,
+    agg_slots: &mut Places,
+) -> Result<usize, IrError> {
+    let args: Vec<_> = func
+        .dfg
+        .blocks()
+        .flat_map(|(block, data)| {
+            data.inst_order
+                .iter()
+                .copied()
+                .filter_map(|inst| {
+                    (func.dfg.inst_data(inst).opcode == Opcode::VaArg).then_some((block, inst))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let count = args.len();
+    for (block, inst) in args.into_iter().rev() {
+        expand_arg(func, block, inst, va, agg_slots)?;
+    }
+    Ok(count)
 }
 
 // ── 生成小工具（**自由函数**、显式传输出向量：闭包会同时可变借用输出）────────────
 
-fn mk_iconst(func: &mut Function, b: Block, out: &mut Vec<Inst>, v: i64) -> Value {
-    let cid = func.constants.intern_int(v as i128, 64);
-    let ci = func.make_inst(
-        Opcode::Iconst,
-        b,
-        smallvec::smallvec![],
-        smallvec::smallvec![Immediate::Const(cid)],
-        &[TypeId::I64],
-        InstFlags::NONE,
-    );
-    let r = func.dfg.inst_data(ci).results[0];
-    out.push(ci);
-    r
+fn pointer_field(func: &Function, size: u32) -> Result<(), IrError> {
+    if size != func.types.borrow().data_layout.pointer_size(0) {
+        return Err(IrError::Semantic(
+            "va_list: pointer field width differs from target".into(),
+        ));
+    }
+    Ok(())
 }
 
-fn mk_binop(
+/// 步长是 ABI 槽单位，按实际传递大小取整；间接档传指针，f32 默认提升后传 f64。
+fn object_step(size: u64, slot: u32, pointer_bytes: u32) -> Result<u32, IrError> {
+    if slot == 0 {
+        return Err(IrError::Semantic("va_arg: zero slot width".into()));
+    }
+    let bytes = size
+        .max(1)
+        .div_ceil(u64::from(slot))
+        .checked_mul(u64::from(slot))
+        .ok_or_else(|| IrError::Semantic("va_arg: object stride overflow".into()))?;
+    crate::pipeline::frame_bounds::FrameBounds::new(pointer_bytes)?.value(bytes)
+}
+
+/// 返回最后一个能容纳完整实参的游标；None 表示保存区没有可用的完整位置。
+/// 在宿主 i128 中计算阈值，再检查目标范围，避免窄位宽减法把负阈值变成大正数。
+fn saved_threshold(limit: u64, step: u32, bits: u32, signed: bool) -> Result<Option<i64>, IrError> {
+    let (limit, min, max) = if signed {
+        (
+            i128::from(limit as i64),
+            -(1i128 << (bits - 1)),
+            (1i128 << (bits - 1)) - 1,
+        )
+    } else {
+        (i128::from(limit), 0, (1i128 << bits) - 1)
+    };
+    if limit < min || limit > max {
+        return Err(IrError::Semantic(
+            "va_arg: limit exceeds cursor arithmetic width".into(),
+        ));
+    }
+    let last = limit - i128::from(step);
+    Ok((last >= min).then_some(last as i64))
+}
+
+/// 按规则对齐线性地址游标；保存区的槽索引没有隐含的动态对齐语义。
+fn align_cursor(
     func: &mut Function,
     b: Block,
     out: &mut Vec<Inst>,
-    op: Opcode,
-    a: Value,
-    c: Value,
-    ty: TypeId,
+    cur: Value,
+    align: u32,
 ) -> Value {
-    let i = func.make_inst(
-        op,
-        b,
-        smallvec::smallvec![a, c],
-        smallvec::smallvec![],
-        &[ty],
-        InstFlags::NONE,
-    );
-    let r = func.dfg.inst_data(i).results[0];
-    out.push(i);
-    r
-}
-
-fn mk_load(func: &mut Function, b: Block, out: &mut Vec<Inst>, addr: Value, ty: TypeId) -> Value {
-    let i = func.make_inst(
-        Opcode::Load,
-        b,
-        smallvec::smallvec![addr],
-        smallvec::smallvec![],
-        &[ty],
-        InstFlags::NONE,
-    );
-    let r = func.dfg.inst_data(i).results[0];
-    out.push(i);
-    r
-}
-
-fn mk_fload(func: &mut Function, b: Block, out: &mut Vec<Inst>, addr: Value, ty: TypeId) -> Value {
-    let i = func.make_inst(
-        Opcode::Fload,
-        b,
-        smallvec::smallvec![addr],
-        smallvec::smallvec![],
-        &[ty],
-        InstFlags::NONE,
-    );
-    let r = func.dfg.inst_data(i).results[0];
-    out.push(i);
-    r
-}
-
-fn mk_store(func: &mut Function, b: Block, out: &mut Vec<Inst>, val: Value, addr: Value) {
-    let i = func.make_inst(
-        Opcode::Store,
-        b,
-        smallvec::smallvec![val, addr],
-        smallvec::smallvec![],
-        &[],
-        InstFlags::SIDE_EFFECT,
-    );
-    out.push(i);
-}
-
-fn mk_select(
-    func: &mut Function,
-    b: Block,
-    out: &mut Vec<Inst>,
-    cond: Value,
-    a: Value,
-    c: Value,
-    ty: TypeId,
-) -> Value {
-    let i = func.make_inst(
-        Opcode::Select,
-        b,
-        smallvec::smallvec![cond, a, c],
-        smallvec::smallvec![],
-        &[ty],
-        InstFlags::NONE,
-    );
-    let r = func.dfg.inst_data(i).results[0];
-    out.push(i);
-    r
-}
-
-fn mk_unop(
-    func: &mut Function,
-    b: Block,
-    out: &mut Vec<Inst>,
-    op: Opcode,
-    v: Value,
-    ty: TypeId,
-) -> Value {
-    let i = func.make_inst(
-        op,
-        b,
-        smallvec::smallvec![v],
-        smallvec::smallvec![],
-        &[ty],
-        InstFlags::NONE,
-    );
-    let r = func.dfg.inst_data(i).results[0];
-    out.push(i);
-    r
+    if align <= 1 {
+        return cur;
+    }
+    let original_ty = func.dfg.value_type(cur).expect("cursor type");
+    let bits = func
+        .types
+        .borrow()
+        .scalar_bits(original_ty)
+        .expect("cursor width");
+    let ty = func.types.int_ty(bits);
+    let cur = if original_ty == TypeId::PTR {
+        mk_unop(func, b, out, Opcode::Ptrtoint, cur, ty)
+    } else {
+        cur
+    };
+    let bias = mk_const(func, b, out, i64::from(align - 1), ty);
+    let mask = mk_const(func, b, out, -i64::from(align), ty);
+    let rounded = mk_binop(func, b, out, Opcode::Iadd, cur, bias, ty);
+    let aligned = mk_binop(func, b, out, Opcode::Band, rounded, mask, ty);
+    if original_ty == TypeId::PTR {
+        mk_unop(func, b, out, Opcode::Inttoptr, aligned, original_ty)
+    } else {
+        aligned
+    }
 }
 
 /// **物化 `va_list` 对象**（`VaStart`）：`ap = StackAddr(obj_off)`，随后按 `va.fields` 的
@@ -224,25 +214,22 @@ fn expand_start(
     };
     // 逐字段写（宽度 = 字段自己的宽度；地址类字段写指针）
     for (f, val) in va.fields.iter().zip(init.fields.iter()) {
-        let field_ty = int_ty(f.size.max(1))?;
+        let field_ty = int_ty(f.size)?;
         let value = match val {
-            VaInitVal::Imm(v) => {
-                let c = mk_iconst(func, b, &mut out, *v as i64);
-                // 常量按字段宽度截断（宽度不足时）
-                if f.size.max(1) >= 8 {
-                    c
-                } else {
-                    mk_unop(func, b, &mut out, Opcode::Ireduce, c, field_ty)
-                }
-            }
+            // 初值已经是该字段的位模式；直接构造字段宽度常量，不经宿主字长。
+            VaInitVal::Imm(v) => mk_const(func, b, &mut out, *v as i64, field_ty),
             VaInitVal::FrameOff(off) => {
+                pointer_field(func, f.size)?;
+                let offset = off
+                    .checked_add(slots.shift)
+                    .ok_or_else(|| IrError::Semantic("va_start: frame offset overflow".into()))?;
                 // 帧基址相对偏移 X ⇒ `StackAddr(X + shift)`（`StackAddr(v)` 的地址 =
                 // `fp + v - shift`）；正偏移（调用方的栈实参区）也走这一条。
                 let i = func.make_inst(
                     Opcode::StackAddr,
                     b,
                     smallvec::smallvec![],
-                    smallvec::smallvec![Immediate::Int(*off + slots.shift)],
+                    smallvec::smallvec![Immediate::Int(offset)],
                     &[TypeId::PTR],
                     InstFlags::NONE,
                 );
@@ -251,6 +238,11 @@ fn expand_start(
                 v
             }
             VaInitVal::SaveOff(off) => {
+                pointer_field(func, f.size)?;
+                let offset = slots
+                    .save_base_v
+                    .checked_add(i64::from(*off))
+                    .ok_or_else(|| IrError::Semantic("va_start: save offset overflow".into()))?;
                 // 保存区基址（管线分配的那段；"要求连续"时在**帧顶**，否则在前端局部槽之下）
                 // + 形状给的静态偏移：AAPCS64 的 `__gr_top`/`__vr_top` 就是"本类区域的顶端"。
                 // 基址的 `StackAddr` 立即数由 `plan_abi_slots` 统一给出（`save_base_v`）——
@@ -259,7 +251,7 @@ fn expand_start(
                     Opcode::StackAddr,
                     b,
                     smallvec::smallvec![],
-                    smallvec::smallvec![Immediate::Int(slots.save_base_v + i64::from(*off))],
+                    smallvec::smallvec![Immediate::Int(offset)],
                     &[TypeId::PTR],
                     InstFlags::NONE,
                 );
@@ -304,12 +296,14 @@ fn move_new_before(
     }
     let order = &mut func.dfg.block_mut(b).inst_order;
     let old: Vec<Inst> = order.clone();
+    // 字节复制会生成多条指令，集合查找避免重排退化为对象大小的平方。
+    let added: std::collections::HashSet<_> = new_insts.iter().copied().collect();
     let mut rebuilt: Vec<Inst> = Vec::with_capacity(old.len() + new_insts.len());
     for (k, &x) in old.iter().enumerate() {
         if k == pos {
             rebuilt.extend_from_slice(new_insts);
         }
-        if !new_insts.contains(&x) {
+        if !added.contains(&x) {
             rebuilt.push(x);
         }
     }
@@ -320,16 +314,6 @@ fn move_new_before(
     Ok(())
 }
 
-/// 一条 `va_arg` 的现场：`va_list` 指针操作数 + 结果类型判据。
-struct VaArgSite {
-    ap: Value,
-    ty: TypeId,
-    is_fp: bool,
-    is_f32: bool,
-    /// 结果类型是否为**聚合**（走 `arg_rules.aggregate` 那条路；没声明那条规则 ⇒ fail-closed）。
-    is_agg: bool,
-}
-
 /// **`va_arg` 的展开**（v20 V6，**唯一实现**）：按 plan 的取参规则跑同一套算法，
 /// 对"这是哪份约定"一无所知。
 ///
@@ -337,13 +321,14 @@ struct VaArgSite {
 /// cur    = load <游标字段宽> [ap + 游标偏移]         ; 宽度 = 字段自己的宽度；往下数式按有符号扩展
 /// addr   = base ? load [ap + 基址偏移] + cur : cur   ; 没有基址 ⇒ 游标本身就是要取的地址
 /// 有溢出支时：
-///   in_reg = icmp <slt|ult> cur, limit               ; 未超上限 ⇒ 实参还在保存区里
+///   in_reg = icmp <sle|ule> cur, limit - stride      ; 完整对象都能放入保存区
 ///   ov     = load [ap + 溢出字段偏移]
 ///   p      = select in_reg, addr, ov
-///   cur'   = select in_reg, cur + step, cur          ; 保存区步长
-///   ov'    = select in_reg, ov, ov + 溢出步长
+///   advance = counts_down ? cur < 0 : in_reg
+///   cur'   = select advance, cur + stride, cur       ; 实际传递大小向上取整到槽
+///   ov'    = select in_reg, ov, aligned_ov + 溢出步长
 /// 没有溢出支时：
-///   p = addr ; cur' = cur + step
+///   p = addr ; cur' = cur + stride
 /// val    = load/fload <结果类型> [p]                 ; f32 先取 f64 再窄回（默认提升）
 /// 写回游标（按字段宽度截断）与（有溢出支时的）溢出指针
 /// ```
@@ -360,38 +345,69 @@ pub(super) fn expand_arg(
 ) -> Result<(), IrError> {
     let site = va_arg_site(func, ii)?;
     let (ap, ty, is_fp, is_f32, is_agg) = (site.ap, site.ty, site.is_fp, site.is_f32, site.is_agg);
-    // 聚合走**自己的那条规则**（v23 收尾）：它在区域里是"指向聚合的指针"还是内联字节，
-    // 不是 int/fp 两类能表达的。没声明 ⇒ fail-closed（不猜、也不按标量 load）。
-    let agg_rule = if is_agg {
-        Some(va.arg_rules.aggregate.ok_or_else(|| {
-            crate::IrError::capability(
+    let view = forge_abi::TyView::from_ir_type(&func.types.borrow(), ty);
+    let access = va
+        .arg_rules
+        .access(&view)
+        .map_err(|msg| IrError::Semantic(msg.into()))?;
+    let rule = match access {
+        VariadicAccess::Linear(rule) => rule,
+        VariadicAccess::Classified(_) => return aggregate::expand(func, b, ii, va, agg_slots),
+        // 向量已在提取现场时独立拒绝；这里要指明缺的是哪条形状声明。
+        VariadicAccess::NoRead => {
+            return Err(IrError::capability(
                 "VA_ARG_AGG_RULE",
-                "va_arg：本约定没有声明聚合取参规则（`va_list` 形状的 `aggregate_arg`）——\
-                 调用方可按标量逐个 va_arg，或先在约定层补这条规则",
-            )
-        })?)
-    } else {
-        None
-    };
-    let rule = match agg_rule {
-        Some(a) => a.rule,
-        None if is_fp => va.arg_rules.float,
-        None => va.arg_rules.int,
+                "va_arg：本约定没有声明聚合取参规则（`va_list` 形状的 `aggregate_arg`）",
+            ));
+        }
     };
     let field = |i: usize| -> Result<(u32, u32), IrError> {
-        va.fields
-            .get(i)
-            .map(|f| (f.offset, f.size.max(1)))
-            .ok_or_else(|| {
-                // 宿主给的 plan 里缺了取参规则引用的字段 ⇒ **输入/数据不一致**，不是能力缺口
-                //（v25 M2 修正：这里以前借用了向量缺口的 ID，让台账里那条的语义被稀释）。
-                IrError::Internal(format!(
-                    "va_arg：plan 的 `va.fields` 缺第 {} 个字段（取参规则引用了它）",
-                    i + 1
-                ))
-            })
+        va.fields.get(i).map(|f| (f.offset, f.size)).ok_or_else(|| {
+            // 宿主给的 plan 里缺了取参规则引用的字段 ⇒ **输入/数据不一致**，不是能力缺口
+            //（v25 M2 修正：这里以前借用了向量缺口的 ID，让台账里那条的语义被稀释）。
+            IrError::Internal(format!(
+                "va_arg：plan 的 `va.fields` 缺第 {} 个字段（取参规则引用了它）",
+                i + 1
+            ))
+        })
     };
     let (cur_off, cur_size) = field(rule.cursor)?;
+    let pointer_bytes = func.types.borrow().data_layout.pointer_size(0);
+    let cur_ty = int_ty(cur_size.max(pointer_bytes))?;
+    int_ty(cur_size)?;
+    if rule.base.is_none() {
+        pointer_field(func, cur_size)?;
+    }
+    for index in [rule.base, rule.overflow].into_iter().flatten() {
+        pointer_field(func, field(index)?.1)?;
+    }
+    let size = u64::from(func.types.borrow().size_bytes(ty));
+    // 默认提升属于值的表示；间接传递只替换槽中的载体，不改变副本里的对象类型。
+    let promoted_ty = if is_f32 { TypeId::F64 } else { ty };
+    let object_size = u64::from(func.types.borrow().size_bytes(promoted_ty));
+    let indirect = rule.passing.is_indirect(object_size);
+    if !rule.align.is_valid() {
+        return Err(IrError::Semantic("va_arg: invalid alignment limit".into()));
+    }
+    let carrier_ty = if indirect { TypeId::PTR } else { promoted_ty };
+    // 指针大小、指针对齐与槽宽均来自各自的声明；被指对象再宽、再过对齐，
+    // 也不能使参数指针跳过后面的槽。直接构造的 plan 同样要校验对齐。
+    let align = rule
+        .align
+        .resolve(func.types.borrow().alignment(carrier_ty));
+    let passed_size = if indirect {
+        u64::from(pointer_bytes)
+    } else {
+        object_size
+    };
+    if !align.is_power_of_two() {
+        return Err(IrError::Semantic(
+            "va_arg: unsupported object alignment in saved slots".into(),
+        ));
+    }
+    crate::pipeline::frame_bounds::FrameBounds::new(pointer_bytes)?.value(u64::from(align))?;
+    let step = object_step(passed_size, rule.step, pointer_bytes)?;
+    let overflow_step = object_step(passed_size, rule.overflow_step, pointer_bytes)?;
     let pos = func
         .dfg
         .block(b)
@@ -405,7 +421,7 @@ pub(super) fn expand_arg(
     let cur_off_v = mk_iconst(func, b, &mut out, i64::from(cur_off));
     let cur_addr = mk_binop(func, b, &mut out, Opcode::Iadd, ap, cur_off_v, TypeId::PTR);
     let cur_raw = mk_load(func, b, &mut out, cur_addr, int_ty(cur_size)?);
-    let cur = if cur_size >= 8 {
+    let cur = if cur_size >= pointer_bytes {
         cur_raw
     } else {
         let op = if rule.cursor_counts_down {
@@ -413,7 +429,12 @@ pub(super) fn expand_arg(
         } else {
             Opcode::Uextend
         };
-        mk_unop(func, b, &mut out, op, cur_raw, TypeId::I64)
+        mk_unop(func, b, &mut out, op, cur_raw, cur_ty)
+    };
+    let cur = if rule.base.is_none() || rule.cursor_counts_down {
+        align_cursor(func, b, &mut out, cur, align)
+    } else {
+        cur
     };
     // ② 保存区里的地址：有基址 ⇒ 基址值 + 游标；否则游标本身就是地址
     let addr = match rule.base {
@@ -431,15 +452,43 @@ pub(super) fn expand_arg(
             mk_unop(func, b, &mut out, Opcode::Inttoptr, cur, TypeId::PTR)
         }
     };
+    // 针对“小于一个槽”的标量（含默认提升后或间接传递的载体）分别计算两区读地址。
+    // 复合对象的内存序列及多槽对象从对齐后的首地址开始。游标推进永远基于槽首。
+    let big = func.types.borrow().data_layout.endianness == Endianness::Big;
+    let payload = |func: &mut Function,
+                   out: &mut Vec<Inst>,
+                   base: Value,
+                   width: u32,
+                   policy: forge_abi::plan::SlotPlacement|
+     -> Value {
+        if (is_agg && !indirect) || passed_size == 0 || passed_size >= u64::from(width) {
+            return base;
+        }
+        let delta = policy
+            .payload_offset(big, width, passed_size as u32)
+            .expect("载体已证实小于槽宽");
+        if delta == 0 {
+            return base;
+        }
+        let offset = mk_iconst(func, b, out, i64::from(delta));
+        mk_binop(func, b, out, Opcode::Iadd, base, offset, TypeId::PTR)
+    };
+    let addr = payload(func, &mut out, addr, rule.step, rule.slot_placement);
     // ③ 取哪个地址（保存区里 / 溢出区）、两条游标各自怎么推进
     let p = match rule.overflow {
         Some(oi) => {
             let (ov_off, _) = field(oi)?;
-            let lim_v = mk_iconst(func, b, &mut out, rule.limit as i64);
-            let cc = if rule.signed_limit {
-                IntCC::Slt
+            let limit = saved_threshold(rule.limit, step, cur_size * 8, rule.signed_limit)?;
+            let lim_v = match limit {
+                Some(limit) => mk_const(func, b, &mut out, limit, cur_ty),
+                None => cur,
+            };
+            let cc = if limit.is_none() {
+                IntCC::Ult // cur < cur 恒假，不读取候选保存区地址。
+            } else if rule.signed_limit {
+                IntCC::Sle
             } else {
-                IntCC::Ult
+                IntCC::Ule
             };
             let in_reg = {
                 let i = func.make_inst(
@@ -457,67 +506,83 @@ pub(super) fn expand_arg(
             let off_v = mk_iconst(func, b, &mut out, i64::from(ov_off));
             let ov_addr = mk_binop(func, b, &mut out, Opcode::Iadd, ap, off_v, TypeId::PTR);
             let ov = mk_load(func, b, &mut out, ov_addr, TypeId::PTR);
-            let p = mk_select(func, b, &mut out, in_reg, addr, ov, TypeId::PTR);
+            let aligned_ov = align_cursor(func, b, &mut out, ov, align);
+            let ov_payload = payload(
+                func,
+                &mut out,
+                aligned_ov,
+                rule.overflow_step,
+                rule.overflow_placement,
+            );
+            let p = mk_select(func, b, &mut out, in_reg, addr, ov_payload, TypeId::PTR);
             // 推进：在保存区里就推游标，否则推溢出指针（各自**只推一边**）
-            let step_v = mk_iconst(func, b, &mut out, i64::from(rule.step));
-            let cur_next = mk_binop(func, b, &mut out, Opcode::Iadd, cur, step_v, TypeId::I64);
-            let cur_out = mk_select(func, b, &mut out, in_reg, cur_next, cur, TypeId::I64);
-            let ov_step_v = mk_iconst(func, b, &mut out, i64::from(rule.overflow_step));
-            let ov_next = mk_binop(func, b, &mut out, Opcode::Iadd, ov, ov_step_v, TypeId::PTR);
+            let step_v = mk_const(func, b, &mut out, i64::from(step), cur_ty);
+            let cur_next = mk_binop(func, b, &mut out, Opcode::Iadd, cur, step_v, cur_ty);
+            // 顶端负游标在完整对象放不下时也必须耗尽；后续参数不能
+            // 再使用被跳过的尾槽。非负时保持原值，不继续无限增加。
+            let advance = if rule.cursor_counts_down {
+                let zero = mk_const(func, b, &mut out, 0, cur_ty);
+                let compare = func.make_inst(
+                    Opcode::Icmp,
+                    b,
+                    smallvec::smallvec![cur, zero],
+                    smallvec::smallvec![Immediate::IntCC(IntCC::Slt)],
+                    &[TypeId::BOOL],
+                    InstFlags::NONE,
+                );
+                out.push(compare);
+                func.dfg.inst_data(compare).results[0]
+            } else {
+                in_reg
+            };
+            let cur_out = mk_select(func, b, &mut out, advance, cur_next, cur, cur_ty);
+            let ov_step_v = mk_iconst(func, b, &mut out, i64::from(overflow_step));
+            let ov_next = mk_binop(
+                func,
+                b,
+                &mut out,
+                Opcode::Iadd,
+                aligned_ov,
+                ov_step_v,
+                TypeId::PTR,
+            );
             let ov_out = mk_select(func, b, &mut out, in_reg, ov, ov_next, TypeId::PTR);
             store_cursor(func, b, &mut out, cur_out, cur_size, cur_off, ap)?;
             store_at(func, b, &mut out, ov_out, ov_off, ap);
             p
         }
         None => {
-            let step_v = mk_iconst(func, b, &mut out, i64::from(rule.step));
-            let cur_next = mk_binop(func, b, &mut out, Opcode::Iadd, cur, step_v, TypeId::I64);
+            let step_v = mk_const(func, b, &mut out, i64::from(step), cur_ty);
+            let cur_next = mk_binop(func, b, &mut out, Opcode::Iadd, cur, step_v, cur_ty);
             store_cursor(func, b, &mut out, cur_next, cur_size, cur_off, ap)?;
             addr
         }
     };
-    // ④ 取值：聚合 → 拷贝进自己的帧槽并登记（`agg_slots`）；f32 先取 f64 再窄回；
+    // ④ 所有间接类型共用一次指针加载；宽整数随后由整数合法化继续拆分。
+    let p = if indirect {
+        mk_load(func, b, &mut out, p, TypeId::PTR)
+    } else {
+        p
+    };
+    // 聚合 → 拷贝进自己的帧槽并登记（`agg_slots`）；f32 先取 f64 再窄回；
     //    f64 走 Fload；整数/指针走 Load。
-    if let Some(a) = agg_rule {
-        let size = {
-            let ts = func.types.borrow();
-            ts.size_bytes(ty) as usize
-        };
-        // 形态**按尺寸分档**（win64：`>8B ⇒ 指针`、`≤8B ⇒ 内联整数槽`）：
-        //   `use_pointer = indirect && (阈值 == 0 || size > 阈值)`
-        // 阈值 0 = 所有尺寸同一形态；阈值 > 0 = 只有更大的那档才是指针。
-        // 内联档就是"区域里直接放聚合的字节"（≤8B 一个槽、>8B 连续多槽），
-        // 逐 8 字节段拷进来即可——**不要**在这里多读一次指针（那是把内联字节当指针）。
-        let use_pointer = a.indirect
-            && (a.indirect_size_gt == 0 || (size as u64) > u64::from(a.indirect_size_gt));
-        // 区域里放的是**指针**时先取指针（win64 的 ">8B ⇒ 调用方副本 + 指针"）。
-        let src = if use_pointer {
-            mk_load(func, b, &mut out, p, TypeId::PTR)
-        } else {
-            p
-        };
-        // 逐 8 字节段从来源拷进槽（`size` 已按契约：调用方给的是完整聚合字节）。
-        let (alloca, slot) = crate::pipeline::legalize::common::place_addr_of_slot(func, b, size);
+    if is_agg {
+        let size = usize::try_from(size)
+            .map_err(|_| IrError::Semantic("va_arg: object exceeds host indexing range".into()))?;
+        // ABI 槽内填充不是对象字节。复制严格止于 size，且无源对齐证明时只用字节访问；
+        // 目标无需支持 I64，也不受大小端影响。快照必须在本次取参位置完成。
+        let object_align = func.types.borrow().alignment(ty);
+        let (alloca, slot) =
+            crate::pipeline::legalize::common::place_addr_of_slot(func, b, size, object_align);
         out.push(alloca);
-        let mut cur_dst = slot;
-        let mut cur_src = src;
-        let mut off = 0usize;
-        while off < size {
-            let seg = mk_load(func, b, &mut out, cur_src, TypeId::I64);
-            mk_store(func, b, &mut out, seg, cur_dst);
-            off += 8;
-            if off < size {
-                let c8 = mk_iconst(func, b, &mut out, 8);
-                cur_dst = mk_binop(func, b, &mut out, Opcode::Iadd, cur_dst, c8, TypeId::PTR);
-                cur_src = mk_binop(func, b, &mut out, Opcode::Iadd, cur_src, c8, TypeId::PTR);
-            }
-        }
+        let begin = func.dfg.block(b).inst_order.len();
+        object_memory::copy(func, b, p, slot, size, None, None);
+        out.extend_from_slice(&func.dfg.block(b).inst_order[begin..]);
         // 结果值登记成"住在该槽"，原指令墓碑化，再递归重写它的后续使用
         // （后续 `extractvalue` 因此走地址语义——与聚合展开族同一套机制）。
         let res = func.dfg.inst_data(ii).results[0];
         func.tombstone_inst(ii);
         agg_slots.set(res, Place::Mem(slot));
-        let _ = ty;
         move_new_before(func, b, pos, &out)?;
         // 聚合档已经用"值住在槽里"替换了原指令（原 `va_arg` 墓碑化）⇒ **必须提前返回**。
         // 旧实现继续往下走"原指令改 Copy"，会把已墓碑化的 `ii` 重新写成带操作数的
@@ -544,7 +609,7 @@ pub(super) fn expand_arg(
     Ok(())
 }
 
-/// 把 64 位游标按**字段宽度**截断后写回 `[ap + off]`。
+/// 运算宽度与字段宽度可能不同（例如 64 位地址配 32 位偏移），只在确需时截断。
 fn store_cursor(
     func: &mut Function,
     b: Block,
@@ -554,77 +619,11 @@ fn store_cursor(
     off: u32,
     ap: Value,
 ) -> Result<(), IrError> {
-    let stored = if cur_size >= 8 {
+    let stored = if func.dfg.value_type(cur) == Some(int_ty(cur_size)?) {
         cur
     } else {
         mk_unop(func, b, out, Opcode::Ireduce, cur, int_ty(cur_size)?)
     };
     store_at(func, b, out, stored, off, ap);
     Ok(())
-}
-
-/// `[ap + off] = val`（偏移 0 时直接用 `ap`，省一条 add）。
-fn store_at(func: &mut Function, b: Block, out: &mut Vec<Inst>, val: Value, off: u32, ap: Value) {
-    let addr = if off == 0 {
-        ap
-    } else {
-        let off_v = mk_iconst(func, b, out, i64::from(off));
-        mk_binop(func, b, out, Opcode::Iadd, ap, off_v, TypeId::PTR)
-    };
-    mk_store(func, b, out, val, addr);
-}
-
-/// `va_arg` 的现场与**按结果类型的判据**（四份约定共用，缺一不可）：
-///
-/// - 向量 ⇒ `Unsupported`：要"mem → 向量寄存器"的取值能力（尚未申报），不能拿 GPR 取值糊过去；
-/// - 标量浮点 ⇒ 只支持 `f64` 与 `f32`：`f32` 走 C/LLVM 的**默认实参提升**（调用方传 `f64`，
-///   读取方取 `f64` 再窄回），更窄的浮点还没有能力声明。
-fn va_arg_site(func: &Function, ii: Inst) -> Result<VaArgSite, IrError> {
-    let (ap, res) = {
-        let inst = func.dfg.inst_data(ii);
-        let ap = *inst
-            .operands
-            .first()
-            .ok_or_else(|| IrError::Internal("va_arg：缺 va_list 指针操作数".into()))?;
-        let res = *inst
-            .results
-            .first()
-            .ok_or_else(|| IrError::Internal("va_arg：缺结果值".into()))?;
-        (ap, res)
-    };
-    let ty = func
-        .dfg
-        .value_type(res)
-        .ok_or_else(|| IrError::Internal("va_arg：结果值没有类型".into()))?;
-    let (is_fp, is_f32, bits, is_vec, is_agg) = {
-        let ts = func.types.borrow();
-        (
-            ts.is_float(ty),
-            ts.is_float(ty) && ts.size_bytes(ty) == 4,
-            ts.size_bytes(ty) * 8,
-            ts.is_vector(ty) || ts.is_scalable_vector(ty),
-            ts.is_aggregate(ty),
-        )
-    };
-    // 聚合不再无条件拒绝：`expand_arg` 会去查 `arg_rules.aggregate`，**没声明**那条规则才
-    // fail-closed（v23 收尾：数据面已支持，win64 已声明"间接"形态）。
-    if is_vec {
-        return Err(IrError::capability(
-            "VA_ARG_VECTOR_MEM",
-            "va_arg: 向量结果需要「mem → 向量寄存器」的取值能力（尚未申报）",
-        ));
-    }
-    if is_fp && bits != 32 && bits != 64 {
-        return Err(crate::IrError::capability(
-            "VA_ARG_FLOAT_WIDTH",
-            "va_arg: 只支持 f64 与 f32（f32 走默认提升的窄回）；更窄的浮点还没有能力声明",
-        ));
-    }
-    Ok(VaArgSite {
-        ap,
-        ty,
-        is_fp,
-        is_f32,
-        is_agg,
-    })
 }

@@ -24,15 +24,13 @@ const SPEC: &str = "isa/toy16.toml";
 /// encode/decode/asm（`Parts::supports_spec_tests`，v19 V2 放宽）。
 fn options() -> ExpandOptions {
     ExpandOptions {
-        spec_tests: true,
-        name: None,
         parts: Parts::from_names(&[
             "encode".to_string(),
             "decode".to_string(),
             "asm".to_string(),
         ])
         .expect("部件名合法"),
-        params: Default::default(),
+        ..ExpandOptions::new()
     }
 }
 

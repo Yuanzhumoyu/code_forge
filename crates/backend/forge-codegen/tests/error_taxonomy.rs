@@ -20,6 +20,81 @@
 //! 判断具体是哪种，只把"缺口必须有身份"这条钉死。
 
 use std::collections::BTreeSet;
+use syn::visit::Visit;
+
+#[path = "common/production_source.rs"]
+mod production_source;
+
+/// Patterns inspect an existing error; expression paths construct an error or
+/// obtain its constructor. Macro input is parsed separately, retaining a strict
+/// fallback for opaque syntax instead of silently hiding production code.
+fn unsupported_constructors(file: &syn::File) -> Vec<String> {
+    #[derive(Default)]
+    struct Constructors(Vec<String>);
+    impl<'ast> Visit<'ast> for Constructors {
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            if path
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "Unsupported")
+            {
+                use quote::ToTokens;
+                self.0.push(path.to_token_stream().to_string());
+            }
+            syn::visit::visit_expr_path(self, path);
+        }
+
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            use syn::parse::Parser;
+            if mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "matches")
+            {
+                let parser = |input: syn::parse::ParseStream<'_>| {
+                    let value: syn::Expr = input.parse()?;
+                    input.parse::<syn::Token![,]>()?;
+                    input.call(syn::Pat::parse_multi_with_leading_vert)?;
+                    let guard = if input.peek(syn::Token![if]) {
+                        input.parse::<syn::Token![if]>()?;
+                        Some(input.parse::<syn::Expr>()?)
+                    } else {
+                        None
+                    };
+                    if input.peek(syn::Token![,]) {
+                        input.parse::<syn::Token![,]>()?;
+                    }
+                    Ok((value, guard))
+                };
+                if let Ok((value, guard)) = parser.parse2(mac.tokens.clone()) {
+                    self.visit_expr(&value);
+                    if let Some(guard) = guard {
+                        self.visit_expr(&guard);
+                    }
+                    return;
+                }
+            } else {
+                let tokens = &mac.tokens;
+                if let Ok(expression) = syn::parse2::<syn::Expr>(quote::quote!((#tokens))) {
+                    self.visit_expr(&expression);
+                    return;
+                }
+            }
+            let text = mac.tokens.to_string();
+            if text
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|s| s == "Unsupported")
+            {
+                self.0.push(format!("unparsed macro: {text}"));
+            }
+        }
+    }
+    let mut visitor = Constructors::default();
+    visitor.visit_file(file);
+    visitor.0
+}
 
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,12 +104,10 @@ fn repo_root() -> std::path::PathBuf {
 }
 
 fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             rs_files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
@@ -69,22 +142,15 @@ fn unsupported_is_always_a_capability() {
         if !rel.contains("/src/") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&p) else {
+        let Some(file) = production_source::read(&p) else {
             continue;
         };
-        for (i, line) in text.lines().enumerate() {
-            let t = line.trim_start();
-            if t.starts_with("//") {
-                continue; // 注释里提到它不算构造点
-            }
-            if !line.contains("Unsupported(") {
-                continue;
-            }
+        for expression in unsupported_constructors(&file) {
             if ALLOWED.iter().any(|(f, _)| *f == rel) {
                 allowed_hit.insert(rel.clone());
                 continue;
             }
-            hits.push(format!("{rel}:{}: {}", i + 1, line.trim()));
+            hits.push(format!("{rel}: {expression}"));
         }
     }
     assert!(
@@ -98,6 +164,39 @@ fn unsupported_is_always_a_capability() {
     assert_eq!(allowed_hit, want, "白名单条目必须被命中：{want:?}");
 }
 
+#[test]
+fn construction_guard_distinguishes_test_fixtures_and_read_patterns() {
+    let file = production_source::parse(
+        r#"
+        #[cfg(test)] mod tests { fn fixture() { IrError::Unsupported("fixture".into()); } }
+        fn inspect(error: IrError) {
+            match error { IrError::Unsupported(_) => (), _ => () }
+            assert!(matches!(error, IrError::Unsupported(_)));
+            assert!(matches!(error, IrError::Unsupported(_) if accepts(error)));
+            explain!("Unsupported(text) is documentation");
+        }
+        fn after_test_module() {
+            let _ = IrError::Unsupported
+                ("production".into());
+            forward!(IrError::Unsupported("macro".into()));
+            let constructor = IrError::Unsupported;
+        }
+    "#,
+    )
+    .unwrap();
+    assert_eq!(unsupported_constructors(&file).len(), 3);
+    let guarded = production_source::parse(
+        r#"
+        fn read(error: IrError) {
+            matches!(error, _ if accepts(IrError::Unsupported("guard".into())));
+            opaque! { custom => IrError::Unsupported("opaque".into()) }
+        }
+    "#,
+    )
+    .unwrap();
+    assert_eq!(unsupported_constructors(&guarded).len(), 2);
+}
+
 /// **`Unimplemented` 变体已删除**：全仓零出现（自跳过本文件）。
 #[test]
 fn second_variant_for_not_supported_is_gone() {
@@ -109,9 +208,7 @@ fn second_variant_for_not_supported_is_gone() {
         if p.file_name().is_some_and(|n| n == "error_taxonomy.rs") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&p) else {
-            continue;
-        };
+        let text = forge_test_model::filesystem::read_text(&p);
         for (i, line) in text.lines().enumerate() {
             if line.contains("Unimplemented") {
                 hits.push(format!(

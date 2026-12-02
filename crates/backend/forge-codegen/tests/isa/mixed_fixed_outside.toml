@@ -1,0 +1,4 @@
+include = ["mixed_fixed.toml"]
+[[override]]
+key = "machine.frame.layout"
+value = "fp-outside"

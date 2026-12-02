@@ -1,8 +1,9 @@
+#![cfg(feature = "jit")]
 #![cfg(windows)]
 //! M2：extractvalue 早期改写后，小聚合形参直接取字段。
 use forge_codegen::jit::{JitLoader, JitValue};
-use forge_codegen::pipeline::signature::{JitTarget, JitType};
 use forge_codegen::x86;
+use forge_codegen::{TargetSpec, pipeline::signature::JitType};
 use forge_ir::ir::builder::FunctionBuilder;
 use forge_ir::ir::types::{FunctionSignature, TypeContext};
 use forge_ir::{Module, TypeId};
@@ -14,7 +15,7 @@ struct Small {
 }
 
 unsafe impl JitValue for Small {
-    fn jit_type(_t: &JitTarget) -> JitType {
+    fn jit_type(_t: &TargetSpec) -> JitType {
         JitType::Struct {
             size: 8,
             align: 8,
@@ -44,7 +45,8 @@ fn extract_small_param_field() {
     let f = jit
         .bind::<extern "C" fn(Small) -> i64>("read_small")
         .expect("bind");
-    let got = f.call(Small { v: 33 });
+    // SAFETY: callee 按本用例声明的 Small 布局读取有效整数域。
+    let got = unsafe { f.call(Small { v: 33 }) };
     println!("extract_pass={got}");
     assert_eq!(got, 33);
 }

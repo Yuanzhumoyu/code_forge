@@ -1,4 +1,5 @@
-//! v32 M2-c：聚合输出（隐藏返回指针）安全绑定 `bind_out`。
+//! 输出缓冲区适配：仅在 callee 确认初始化所有字段后构造 Pair。
+#![cfg(all(feature = "jit", target_arch = "x86_64"))]
 use forge_codegen::jit::JitLoader;
 use forge_codegen::x86;
 use forge_ir::ir::builder::FunctionBuilder;
@@ -13,7 +14,7 @@ struct Pair {
 }
 
 #[test]
-fn aggregate_out_safe_call() {
+fn aggregate_out_call() {
     x86::ensure_registered();
     let mut module = Module::new();
     let sig = FunctionSignature::new(&[(TypeId::PTR, "out")], &[]);
@@ -32,7 +33,10 @@ fn aggregate_out_safe_call() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     jit.compile_module(&module).expect("compile module");
     let f = jit.bind_out::<Pair, ()>("make_pair").expect("bind_out");
-    let (pair, ()) = f.call();
+    // SAFETY: make_pair 只写 out 的两个 i64 字段，不读取未初始化内存、不保留指针。
+    let (pair, ()) = unsafe { f.call() };
+    // SAFETY: 上面的 IR 无条件初始化 Pair 的 a/b，均为有效 i64。
+    let pair = unsafe { pair.assume_init() };
     assert_eq!((pair.a, pair.b), (11, 7));
     println!("bind_out make_pair={pair:?}");
 }

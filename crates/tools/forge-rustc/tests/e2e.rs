@@ -2,7 +2,7 @@
 //! 运行产物并校验退出码（入口函数返回值 = 进程退出码）。
 //!
 //! 这是本 crate 的**统一测试体系**（P4.5）：
-//! - 用例清单即 `CASES` 数组（103 项，含 `known_failure` + `reason` 回归探针）
+//! - 用例清单即 `CASES` 数组；实际数量与 README 的机读标记由门禁双向核对
 //! - 旧的 `stage_a.rs` / `run_tests.sh` / `test_runner.sh` 已并入本文件并删除
 //! - `rustc_integration_test.ps1` 为简化版 PowerShell 入口（11 个标量用例子集；README 引用）
 //! - 未支持清单（global_asm 等）见 WORKAROUNDS.md（[WA-NN] 编号）
@@ -18,28 +18,23 @@
 //! 实现完成后应移除标记使其成为硬断言；`reason` 记录失败模式（SEGV/exit 码），
 //! 转正时对照验证（P3.3 回归探针）。
 
+#[macro_use]
+#[path = "../../../../verification/fixtures/allocator_source.rs"]
+mod allocator_source;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// 钉版 nightly 工具链（与 `.github/workflows/ci.yml` 的
-/// `toolchain: nightly-2026-09-05` 单点同步；bump 时两处一起改）。
-/// `cargo +nightly` 显式 channel 不受 rustup override 影响，必须用钉版
-/// 字面量保证 CI/本地一致（rustc_compat.rs 适配层按此版本维护；
-/// 1.100 起 `LangItem` 移至 `rustc_hir::attrs::lang_items`，1.99 无法编译。
-/// ⚠️ 日期 channel 的 rustc 提交是发布前一日：nightly-2026-09-04 =
-/// a69a63265（2026-09-03），**与本机 nightly-2026-09-05 = 0ed41eb41
-/// （2026-09-04）不同**——本地验证必须在 09-05 上。务必与本地 rustup 当前 nightly
-/// 对齐再钉版！（历史注：曾把 vec 用例的 CI-only AV 归因于该 channel 差异；
-/// 2026-09-12 已定性为 **WA-42**（niche tag 写入宽度）——与工具链版本无关，
-/// 差异来自 runner 栈残留内容，见计划 §9.7。）
-const NIGHTLY: &str = "nightly-2026-09-05";
-
-/// 本机工具链选择：CI 用钉版 NIGHTLY；本机可用 `FORGE_E2E_NIGHTLY`
-/// 环境变量覆盖（如 `nightly`——浮动 channel 指向已安装目录，避免
-/// 版本化目录缺失/rustup 安装权限限制；本机 .rustup 被 Defender 拦截
-/// 时用 `RUSTUP_HOME=target\rustup_home` junction 重定向）。
+// 临时工程不一定处于仓库配置作用域内，显式传递根配置的渠道。
+// 不另设日期常量或浮动渠道覆盖，避免调用方与后端 DLL 使用不同 rustc 私有 ABI。
 fn e2e_toolchain() -> String {
-    std::env::var("FORGE_E2E_NIGHTLY").unwrap_or_else(|_| NIGHTLY.to_string())
+    let configuration: toml::Value =
+        toml::from_str(include_str!("../../../../rust-toolchain.toml"))
+            .expect("根工具链配置必须有效");
+    configuration["toolchain"]["channel"]
+        .as_str()
+        .expect("根配置必须声明工具链渠道")
+        .to_owned()
 }
 
 /// 用例：程序体（i32 表达式）+ 期望退出码。
@@ -55,6 +50,10 @@ const PANIC_ABORT_CODE: u32 = 101;
 /// 静默回绕会正常退出回绕值（如 `i32::MIN`）⇒ 必红；断言没触发而挂起 ⇒ 超时 ⇒ 也必红。
 /// **不要**把期望码写成 `i32::MIN`：`i32::MAX + 1` 的回绕值恰好是它（v27 M1 踩过）。
 const TRAP_EXIT: i32 = PANIC_ABORT_CODE as i32;
+
+const ARENA_ALLOC: &str = allocator_source!(plain, 0, "");
+const OFFSET_ARENA_ALLOC: &str = allocator_source!(plain, 1, "");
+const BOX_ALLOC: &str = allocator_source!(plain, 0, "use alloc::boxed::Box;");
 
 /// e2e 用例。
 struct Case {
@@ -674,7 +673,7 @@ const CASES: &[Case] = &[
         name: "box_value",
         body: "let b = Box::new(42i32); *b",
         expected: 42,
-        extra: "extern crate alloc;\nuse alloc::boxed::Box;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 4096] = [0; 4096];\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, _l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        base.add(base.align_offset(32))\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;",
+        extra: BOX_ALLOC,
         entry: "mainCRTStartup",
         expect_compile_fail: false,
         expect_compile_err: "",
@@ -695,7 +694,7 @@ const CASES: &[Case] = &[
         name: "box_write",
         body: "let mut b = Box::new(7i32); *b = 42; *b",
         expected: 42,
-        extra: "extern crate alloc;\nuse alloc::boxed::Box;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 4096] = [0; 4096];\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, _l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        base.add(base.align_offset(32))\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;",
+        extra: BOX_ALLOC,
         entry: "mainCRTStartup",
         expect_compile_fail: false,
         expect_compile_err: "",
@@ -732,7 +731,7 @@ const CASES: &[Case] = &[
         name: "vec_push",
         body: "let mut v = alloc::vec::Vec::new(); v.push(1); v.push(2); v.len() as i32",
         expected: 2,
-        extra: "extern crate alloc;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 8192] = [0; 8192];\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, _l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        base.add(base.align_offset(32))\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;",
+        extra: ARENA_ALLOC,
         entry: "mainCRTStartup",
         expect_compile_fail: false,
         expect_compile_err: "",
@@ -761,7 +760,7 @@ const CASES: &[Case] = &[
         name: "vec_string",
         body: "let s = alloc::string::String::from(\"hi\"); s.len() as i32",
         expected: 2,
-        extra: "extern crate alloc;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 8192] = [0; 8192];\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, _l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        base.add(base.align_offset(32))\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;",
+        extra: ARENA_ALLOC,
         entry: "mainCRTStartup",
         expect_compile_fail: false,
         expect_compile_err: "",
@@ -784,7 +783,7 @@ const CASES: &[Case] = &[
         name: "vec_from_slice",
         body: "let v = alloc::vec::Vec::from(&[1u8, 2, 3][..]); v.len() as i32",
         expected: 3,
-        extra: "extern crate alloc;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 8192] = [0; 8192];\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, _l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        base.add(base.align_offset(32))\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;",
+        extra: ARENA_ALLOC,
         entry: "mainCRTStartup",
         expect_compile_fail: false,
         expect_compile_err: "",
@@ -1559,7 +1558,7 @@ const CASES: &[Case] = &[
         name: "vec_iter_enumerate",
         body: "let mut v = alloc::vec::Vec::new(); v.push(10); v.push(20); v.push(30); let mut s = 0; for (i, x) in v.iter().enumerate() { s += i as i32 * x; } s",
         expected: 80, // 0*10 + 1*20 + 2*30
-        extra: "extern crate alloc;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 8192] = [0; 8192];\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, _l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        base.add(base.align_offset(32))\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;",
+        extra: ARENA_ALLOC,
         entry: "mainCRTStartup",
         expect_compile_fail: false,
         expect_compile_err: "",
@@ -1577,7 +1576,7 @@ const CASES: &[Case] = &[
         name: "string_concat_len",
         body: "let mut s = alloc::string::String::from(\"ab\"); s.push('c'); s.push('d'); s.len() as i32",
         expected: 4,
-        extra: "extern crate alloc;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 8192] = [0; 8192];\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, _l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        base.add(base.align_offset(32))\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;",
+        extra: ARENA_ALLOC,
         entry: "mainCRTStartup",
         expect_compile_fail: false,
         expect_compile_err: "",
@@ -1712,21 +1711,20 @@ const CASES: &[Case] = &[
         reason: "",
     },
     // ── F2 负向测试：编译失败断言（失败即报错）──
-    // ── v27：`core::intrinsics::abort()`（此前落到 `unsupported intrinsic`）──
-    //   后端无内联 `asm!` ⇒ 实现为 kernel32 `ExitProcess(3)`（MSVC `abort` 的码；
-    //   Rust 对 `abort()` 的退出码未规定）。用例走**真调用**路径，断言退出码 = 3。
+    // `core::process::crash()` 走当前 rustc 的 abort_immediate 真调用路径。
+    // Windows 非法指令异常必须来自共享 IR Trap，不能正常返回 42。
     Case {
         name: "intrinsic_abort",
-        body: "if core::hint::black_box(true) { unsafe { core::intrinsics::abort() } } 42",
-        expected: 3,
-        extra: "#![feature(core_intrinsics)]",
+        body: "if core::hint::black_box(true) { core::process::crash() } 42",
+        expected: 0xC000_001D_u32 as i32,
+        extra: "#![feature(abort_immediate)]",
         entry: "mainCRTStartup",
         expect_compile_fail: false,
         expect_compile_err: "",
-        expect_trap: false,
+        expect_trap: true,
         known_failure: false,
         phase: "v27 intrinsics",
-        reason: "abort() → ExitProcess(3)，进程立即终止（不返回 42）",
+        reason: "crash() → abort_immediate → IR Trap，立即异常终止且不返回 42",
     },
     // ── v27 M2：`panic=unwind` **明确拒绝**（`[cap:UNWIND]`）──
     //   后端的拒绝原点是 `codegen_crate` 里的 panic 策略检查：缺 SEH 展开表
@@ -2067,10 +2065,8 @@ const CASES: &[Case] = &[
     // ── v27 M5 · M-E：128 位整数**现已真支持**（分字展开）──
     //   历史：`u128`/`i128` 曾落到 `map_type` 的兜底分支被当成 64 位 `PTR`
     //   ⇒ `1u128 << 64` 被掩码成 `1 << 0`、整条链静默算错（实测低半=6）。
-    //   **本轮（v27 M6-56）常量形态也通了**：`legalize` 的 `narrow_overflow` pass 现在
-    //   接管 8/16 位**与宽值**（> 最大原生位宽）的 `*_overflow` 加/减，改成"算术 + 比较"，
-    //   并把该 pass 排在 `wide_split` **之前**（否则 `wide_split` 先因为不认
-    //   `UaddOverflow` 而 fail-closed）。⇒ 本用例由负向翻正（O0/O2 实测 exit=5）。
+    //   检查算术现由 wide_split 按目标计算肢统一展开，数值与溢出标志同时物化。
+    //   本用例在 O0/O2 均应返回 5。
     Case {
         name: "u128_const_shift_add",
         body: "let x: u128 = (1u128 << 64) + 5; x as u64 as i32",
@@ -2705,17 +2701,17 @@ const CASES: &[Case] = &[
         reason: "u128 leading_zeros（全 0 ⇒ 128）",
     },
     Case {
-        name: "neg_inline_asm",
+        name: "inline_asm_i32_output",
         body: "let mut x: i32 = 0; unsafe { core::arch::asm!(\"mov {0}, 7\", out(reg) x) }; x",
-        expected: -1,
+        expected: 7,
         extra: "",
         entry: "mainCRTStartup",
-        expect_compile_fail: true,
-        expect_compile_err: "cap:INLINE_ASM",
+        expect_compile_fail: false,
+        expect_compile_err: "",
         expect_trap: false,
         known_failure: false,
-        phase: "M2 neg",
-        reason: "内联 asm! 尚未支持 ⇒ 编译期 fail-closed（v27 M2）",
+        phase: "target asm carriers",
+        reason: "i32 输出由目标寄存器载体截回，源对象保持四字节",
     },
     //   注：`neg_global_asm` 于 **v27 M2 删除**——`global_asm!` 已落地（正向用例
     //   `global_asm_call` 钉住"符号真的可调用"），旧的"必须编译失败"断言随之过时；
@@ -2839,23 +2835,20 @@ const CASES: &[Case] = &[
         phase: "v27 M6",
         reason: "`-Zsanitizer=address` 必须明确拒绝：静默忽略会让用户以为有内存检测",
     },
-    // ── v27 M6：**非 Win64 调用约定必须明确拒绝**（`[cap:CALL_CONV]`）──
-    //   `extern "sysv64"` 在 rustc 里是 `Conv::X86(X86Conv::SysV64)`（RDI/RSI/RDX…），
-    //   而我们按 Win64（RCX/RDX/R8/R9 + shadow space）打包 ⇒ 寄存器全错位。
-    //   因为调用方/被调方都用本后端编译，本地"自洽"看不出来，一旦跨到 LLVM 编的代码
-    //   或 `extern` 声明的外部函数就是错值 ⇒ 必须 fail-closed。
+    // 显式 SysV64 由目标绑定选择，不能再按 Win64 白名单拒绝或回落到 C。
+    // 独立 LLVM 对端另见 abi_boundary，防止自编自调掩盖寄存器错位。
     Case {
-        name: "neg_sysv64",
+        name: "explicit_sysv64",
         body: "add_sysv(1, 2) as i32",
         extra: "#[unsafe(no_mangle)]\npub extern \"sysv64\" fn add_sysv(a: i64, b: i64) -> i64 { a + b }",
         entry: "mainCRTStartup",
-        expected: 0,
-        expect_compile_fail: true,
-        expect_compile_err: "CALL_CONV",
+        expected: 3,
+        expect_compile_fail: false,
+        expect_compile_err: "",
         expect_trap: false,
         known_failure: false,
         phase: "v27 M6",
-        reason: "`extern \"sysv64\"` 不是 Win64 一族 ⇒ 明确拒绝（按 C 打包会静默错值）",
+        reason: "显式 SysV64 由后端绑定解析，不能使用宿主默认约定",
     },
     // ── v27 M6：`switchInt` 的 case 常量必须与判别值同类型（窄判别回归）──
     //   rustc 会把 `b[0] == 7`（u8）优化成 `switchInt(copy _2) -> [7: …]`；我们的
@@ -2984,7 +2977,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "u128_div_non_pow2",
-        // **非 2 的幂的 128 位除/余**：legalize 的 `wide_div` 分肢长除法（v27 M6-79）。
+        // 非幂次 128 位除/余走通用 integer_div 循环，与其余源整数共用契约。
         body: "let v = core::hint::black_box(0x99aa_bbcc_ddee_ff00u128);              if (v / 7) as u64 == 0x99aa_bbcc_ddee_ff00u64 / 7 && (v % 7) as u64 == 0x99aa_bbcc_ddee_ff00u64 % 7 { 42 } else { 7 }",
         extra: "",
         entry: "mainCRTStartup",
@@ -3187,7 +3180,7 @@ const CASES: &[Case] = &[
     Case {
         name: "oc_u128_add_overflow_traps",
         // **宽值**（128 位）加法溢出：`u128::MAX + 1` ⇒ 必须 panic。
-        // 走的是 `narrow_overflow` pass 的**宽值分支**（不扩宽，直接用回绕值比较）。
+        // wide_split 同时生成回绕值和跨肢溢出标志。
         body: "let a = core::hint::black_box(u128::MAX); let b = core::hint::black_box(1u128); (a + b) as i32",
         extra: "",
         entry: "mainCRTStartup",
@@ -4083,7 +4076,7 @@ fn e2e_stage_a_scalar_cases() {
     assert!(passed > 0, "no cases passed — backend broken");
 }
 
-/// 分配路径逐步探针（**诊断用，不做断言**；2026-09-11 加）。
+/// 分配路径逐步回归（2026-09-11 加；2026-11-05 起全部 22 个变体参与断言）。
 ///
 /// 背景：CI 上 `vec_push` / `vec_iter_enumerate` 在**某些 runner 实例**上
 /// 20/20 稳定 AV（`0xC0000005`），而 `.text` 与本机逐字节相同、本机 0 AV
@@ -4113,10 +4106,8 @@ fn e2e_alloc_step_probe() {
     std::fs::create_dir_all(&workdir).expect("create workdir");
     println!("workdir: {}", workdir.display());
 
-    // 与 vec_push 等用例完全一致的 naive 分配器：**每次 alloc 都返回同一地址**。
-    const NAIVE_ALLOC: &str = "extern crate alloc;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 8192] = [0; 8192];\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, _l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        base.add(base.align_offset(32))\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;";
-    // bump 分配器：每次 alloc 前进游标、返回**不同**地址（dealloc 仍是 no-op）。
-    const BUMP_ALLOC: &str = "extern crate alloc;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 8192] = [0; 8192];\nstatic mut CUR: usize = 0;\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        let cur = core::ptr::addr_of_mut!(CUR).read();\n        let align = if l.align() < 16 { 16 } else { l.align() };\n        let off = (cur + align - 1) & !(align - 1);\n        let next = off + l.size();\n        if next > 8192 { return core::ptr::null_mut(); }\n        core::ptr::addr_of_mut!(CUR).write(next);\n        base.add(off)\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;";
+    // 与 Vec/String 主用例共用有效 arena；游标预留期间不复用仍存活的分配。
+    // 非零起始偏移额外覆盖实际基址对齐，避免与普通 arena 变体重复。
 
     const NEW_ONLY: &str = "let v: alloc::vec::Vec<u8> = alloc::vec::Vec::new(); v.len() as i32";
     const ONE_PUSH: &str = "let mut v = alloc::vec::Vec::new(); v.push(1); v.len() as i32";
@@ -4127,57 +4118,61 @@ fn e2e_alloc_step_probe() {
 
     // 「审计分配器」：记录每次 alloc 的请求尺寸，并在返回块之后**投毒** 32 字节，
     // 供用例回读校验。用途：在**本机**确定性地检测两件本来只在 CI 机型上暴露的事——
-    // ①生成代码是否向分配器要了**错误的尺寸/对齐**（尺寸错了，naive 分配器也照样"成功"，
+    // ①生成代码是否向分配器要了**错误的尺寸/对齐**（旧分配器忽略了尺寸和对齐请求，
     //   随后按错误尺寸写/拷 → 在别的内存布局上就是 AV / 0xC0000409 栈缓冲区破坏）；
     // ②push 路径是否越界写到分配块之外（投毒字节被改写）。
-    // 记录数组：ASIZE[0..8] 尺寸、AALIGN[0..8] 对齐、APTR0 首次返回的指针、AN 次数。
-    const AUDIT_ALLOC: &str = "extern crate alloc;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 8192] = [0; 8192];\nstatic mut CUR: usize = 0;\nstatic mut ASIZE: [usize; 8] = [0; 8];\nstatic mut AALIGN: [usize; 8] = [0; 8];\nstatic mut APTR: [*mut u8; 8] = [core::ptr::null_mut(); 8];\nstatic mut AN: usize = 0;\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        let cur = core::ptr::addr_of_mut!(CUR).read();\n        let align = if l.align() < 16 { 16 } else { l.align() };\n        let off = (cur + align - 1) & !(align - 1);\n        let size = l.size();\n        if off + size + 32 > 8192 { return core::ptr::null_mut(); }\n        let n = core::ptr::addr_of_mut!(AN).read();\n        if n < 8 {\n            (*core::ptr::addr_of_mut!(ASIZE))[n] = size;\n            (*core::ptr::addr_of_mut!(AALIGN))[n] = l.align();\n        }\n        core::ptr::addr_of_mut!(AN).write(n + 1);\n        let p = base.add(off);\n        if n < 8 { (*core::ptr::addr_of_mut!(APTR))[n] = p; }\n        let mut i = 0;\n        while i < 32 { p.add(size + i).write_volatile(0xA5); i += 1; }\n        core::ptr::addr_of_mut!(CUR).write(off + size + 32);\n        p\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;";
+    // 记录通过原子发布：尺寸、对齐、返回指针与成功分配次数；哨兵计入独占容量。
+    const AUDIT_ALLOC: &str = allocator_source!(audit, 0, "");
 
     // 首次 push（空 Vec grow-from-empty）实际向分配器要多少字节？Vec<i32> 期望
     // cap=4 × 4B = 16；Vec<u8> 期望 cap=8 × 1B = 8；第五次 push 时 4→8 应要 32。
-    const AUDIT_ONE_I32: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe { (*core::ptr::addr_of!(ASIZE))[0] as i32 }";
-    const AUDIT_ONE_U8: &str = "let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new(); v.push(1); unsafe { (*core::ptr::addr_of!(ASIZE))[0] as i32 }";
-    const AUDIT_GROW_2: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); let mut i = 0; while i < 5 { v.push(i); i += 1; } unsafe { (*core::ptr::addr_of!(ASIZE))[1] as i32 }";
-    const AUDIT_ALIGN: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe { (*core::ptr::addr_of!(AALIGN))[0] as i32 }";
+    const AUDIT_ONE_I32: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe { HEAP.record(0).unwrap().size as i32 }";
+    const AUDIT_ONE_U8: &str = "let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new(); v.push(1); unsafe { HEAP.record(0).unwrap().size as i32 }";
+    const AUDIT_GROW_2: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); let mut i = 0; while i < 5 { v.push(i); i += 1; } unsafe { HEAP.record(1).unwrap().size as i32 }";
+    const AUDIT_ALIGN: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe { HEAP.record(0).unwrap().align as i32 }";
     // 投毒校验：push 若干次后回读每个分配块之后的 32 字节；全为 0xA5 ⇒ 返回 1，
     // 否则返回 1000+首个被改写的偏移（本机若出现 1000+ ⇒ 生成代码越界写）。
-    const AUDIT_POISON: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); let mut i = 0; while i < 5 { v.push(i); i += 1; } unsafe {\n        let n = core::ptr::addr_of!(AN).read();\n        let mut k = 0; let mut bad = -1;\n        while k < n && k < 8 {\n            let p = (*core::ptr::addr_of!(APTR))[k] as *const u8;\n            let sz = (*core::ptr::addr_of!(ASIZE))[k];\n            let mut j = 0;\n            while j < 32 {\n                if p.add(sz + j).read_volatile() != 0xA5 { bad = (k * 100 + j) as i32; break; }\n                j += 1;\n            }\n            if bad >= 0 { break; }\n            k += 1;\n        }\n        if bad < 0 { 1 } else { 1000 + bad }\n    }";
-    // 仅回读指针数组第 0 项与 HEAP 起点的差（期望 0）：检验"指针写入 static mut 数组再读回"。
-    const AUDIT_PTR_RT: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe {\n        let p = (*core::ptr::addr_of!(APTR))[0] as usize;\n        let base = core::ptr::addr_of!(HEAP) as usize;\n        p.wrapping_sub(base) as i32\n    }";
+    const AUDIT_POISON: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); let mut i = 0; while i < 5 { v.push(i); i += 1; } unsafe {\n        let n = HEAP.count();\n        let mut k = 0; let mut bad = -1;\n        while k < n && k < 8 {\n            let p = HEAP.record(k).unwrap().pointer as *const u8;\n            let sz = HEAP.record(k).unwrap().size;\n            let mut j = 0;\n            while j < 32 {\n                if p.add(sz + j).read_volatile() != 0xA5 { bad = (k * 100 + j) as i32; break; }\n                j += 1;\n            }\n            if bad >= 0 { break; }\n            k += 1;\n        }\n        if bad < 0 { 1 } else { 1000 + bad }\n    }";
+    // 回读首次发布的指针，并按实际堆基址与请求对齐核对；不假定首块偏移为零。
+    const AUDIT_PTR_RT: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe {\n        let record = HEAP.record(0).unwrap();\n        let base = HEAP.base_ptr();\n        let expected = base.add(base.align_offset(record.align));\n        (record.pointer == expected) as i32\n    }";
     // 只做一次"计算地址读取"：读首个分配块末尾（毒区首字节，期望 0xA5=165）。
-    const AUDIT_READ_AT_PTR: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe {\n        let p = (*core::ptr::addr_of!(APTR))[0] as *const u8;\n        let sz = (*core::ptr::addr_of!(ASIZE))[0];\n        p.add(sz).read_volatile() as i32\n    }";
-    // 同上但**不读内存**：只算地址并返回相对偏移（期望 16）——分离"地址计算"与"载入"。
-    const AUDIT_ADDR_CALC: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe {\n        let p = (*core::ptr::addr_of!(APTR))[0] as *const u8;\n        let sz = (*core::ptr::addr_of!(ASIZE))[0];\n        let base = core::ptr::addr_of!(HEAP) as usize;\n        (p as usize).wrapping_add(sz).wrapping_sub(base) as i32\n    }";
+    const AUDIT_READ_AT_PTR: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe {\n        let p = HEAP.record(0).unwrap().pointer as *const u8;\n        let sz = HEAP.record(0).unwrap().size;\n        p.add(sz).read_volatile() as i32\n    }";
+    // 同上但**不读内存**：只算有效载荷首尾的地址差（期望 16）——分离"地址计算"与"载入"。
+    const AUDIT_ADDR_CALC: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe {\n        let record = HEAP.record(0).unwrap();\n        record.pointer.add(record.size).offset_from(record.pointer) as i32\n    }";
     // 读同一字节但**把值归一化成常量**再返回（期望 165）——分离"载入成功"与"值回传"。
-    const AUDIT_READ_ONLY: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe {\n        let p = (*core::ptr::addr_of!(APTR))[0] as *const u8;\n        let sz = (*core::ptr::addr_of!(ASIZE))[0];\n        let b = p.add(sz).read_volatile();\n        if b == 0xA5 { 165 } else { b as i32 }\n    }";
+    const AUDIT_READ_ONLY: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe {\n        let p = HEAP.record(0).unwrap().pointer as *const u8;\n        let sz = HEAP.record(0).unwrap().size;\n        let b = p.add(sz).read_volatile();\n        if b == 0xA5 { 165 } else { b as i32 }\n    }";
     // 裸分配（不经过 Vec）：请求 size 字节、写一个字节再返回 1；分配失败返回 -1。
     const RAW4: &str = "unsafe {\n        let l = core::alloc::Layout::from_size_align(4, 4).unwrap();\n        let p = alloc::alloc::alloc(l);\n        if p.is_null() { return -1; }\n        p.write(7);\n        1\n    }";
     const RAW16: &str = "unsafe {\n        let l = core::alloc::Layout::from_size_align(16, 4).unwrap();\n        let p = alloc::alloc::alloc(l);\n        if p.is_null() { return -1; }\n        p.write(7);\n        1\n    }";
     const RAW64: &str = "unsafe {\n        let l = core::alloc::Layout::from_size_align(64, 4).unwrap();\n        let p = alloc::alloc::alloc(l);\n        if p.is_null() { return -1; }\n        p.write(7);\n        1\n    }";
     // 完全不经过分配器：直接写 static HEAP 前 64 字节（隔离"写 HEAP"本身）。
-    const HEAP_WRITE: &str = "unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        let mut i = 0;\n        while i < 64 { base.add(i).write_volatile(0x5A); i += 1; }\n        1\n    }";
+    const HEAP_WRITE: &str = "unsafe {\n        let base = HEAP.base_ptr();\n        let mut i = 0;\n        while i < 64 { base.add(i).write_volatile(0x5A); i += 1; }\n        1\n    }";
     // 在**出问题的机器上**取 faulting RIP：装 VEH，异常时以 0xEE0xxxxx|RIP低20位 退出。
     // （本机已验证该基础设施对正常路径无影响。）
-    const VEH_ALLOC: &str = "extern crate alloc;\nuse core::alloc::{GlobalAlloc, Layout};\nstatic mut HEAP: [u8; 8192] = [0; 8192];\nstruct A;\nunsafe impl GlobalAlloc for A {\n    unsafe fn alloc(&self, _l: Layout) -> *mut u8 { unsafe {\n        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;\n        base.add(base.align_offset(32))\n    } }\n    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}\n}\n#[global_allocator]\nstatic ALLOC: A = A;\n#[repr(C)]\nstruct Er { code: u32, flags: u32, record: *mut Er, address: *mut core::ffi::c_void, num: u32, pad: u32, info: [u64; 15] }\n#[repr(C)]\nstruct Ep { er: *mut Er, ctx: *mut u8 }\n#[link(name = \"kernel32\")]\nunsafe extern \"system\" {\n    fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern \"system\" fn(*mut Ep) -> i32) -> *mut core::ffi::c_void;\n    fn ExitProcess(code: u32) -> !;\n}\nunsafe extern \"system\" fn veh(info: *mut Ep) -> i32 {\n    unsafe {\n        let ctx = (*info).ctx;\n        let rip = *(ctx.add(0xF8) as *const u64);\n        ExitProcess(0xEE00_0000u32 | ((rip & 0x000F_FFFF) as u32))\n    }\n}\n#[inline(never)]\nunsafe fn install_veh() { unsafe { AddVectoredExceptionHandler(1, veh); } }";
+    const VEH_ALLOC: &str = allocator_source!(
+        plain,
+        0,
+        "#[repr(C)]\nstruct Er { code: u32, flags: u32, record: *mut Er, address: *mut core::ffi::c_void, num: u32, info: [usize; 15] }\n#[repr(C)]\nstruct Ep { er: *mut Er, ctx: *mut core::ffi::c_void }\n#[link(name = \"kernel32\")]\nunsafe extern \"system\" {\n    fn AddVectoredExceptionHandler(first: u32, handler: unsafe extern \"system\" fn(*mut Ep) -> i32) -> *mut core::ffi::c_void;\n    fn ExitProcess(code: u32) -> !;\n}\nunsafe extern \"system\" fn veh(info: *mut Ep) -> i32 {\n    unsafe {\n        // Windows 异常记录直接提供故障地址，不依赖 CONTEXT 的架构布局。\n        let address = (*(*info).er).address as usize;\n        ExitProcess(0xEE00_0000u32 | ((address & 0x000F_FFFF) as u32))\n    }\n}\n#[inline(never)]\nunsafe fn install_veh() { unsafe { AddVectoredExceptionHandler(1, veh); } }"
+    );
     const VEH_ONE_PUSH: &str = "unsafe { install_veh(); }\n    let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new();\n    v.push(1);\n    v.len() as i32";
-    // 只校验第 0 个块（不跨块、不用 APTR[1]）。
-    const AUDIT_GUARD_K0: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe {\n        let p = (*core::ptr::addr_of!(APTR))[0] as *const u8;\n        let sz = (*core::ptr::addr_of!(ASIZE))[0];\n        let mut j = 0; let mut bad = -1;\n        while j < 32 {\n            if p.add(sz + j).read_volatile() != 0xA5 { bad = j as i32; break; }\n            j += 1;\n        }\n        if bad < 0 { 1 } else { 1000 + bad }\n    }";
+    // 只校验第 0 个块（不跨块、不读取第二条记录）。
+    const AUDIT_GUARD_K0: &str = "let mut v: alloc::vec::Vec<i32> = alloc::vec::Vec::new(); v.push(1); unsafe {\n        let p = HEAP.record(0).unwrap().pointer as *const u8;\n        let sz = HEAP.record(0).unwrap().size;\n        let mut j = 0; let mut bad = -1;\n        while j < 32 {\n            if p.add(sz + j).read_volatile() != 0xA5 { bad = j as i32; break; }\n            j += 1;\n        }\n        if bad < 0 { 1 } else { 1000 + bad }\n    }";
 
     let variants: [(&str, &str, &str, i32); 22] = [
-        ("probe_new_only", NEW_ONLY, NAIVE_ALLOC, 0),
-        ("probe_one_push", ONE_PUSH, NAIVE_ALLOC, 1),
-        ("probe_two_push", TWO_PUSH, NAIVE_ALLOC, 2),
-        ("probe_six_push", SIX_PUSH, NAIVE_ALLOC, 6),
-        ("probe_iter_enum", ITER_ENUM, NAIVE_ALLOC, 80),
-        ("probe_two_push_bump", TWO_PUSH, BUMP_ALLOC, 2),
-        ("probe_six_push_bump", SIX_PUSH, BUMP_ALLOC, 6),
+        ("probe_new_only", NEW_ONLY, ARENA_ALLOC, 0),
+        ("probe_one_push", ONE_PUSH, ARENA_ALLOC, 1),
+        ("probe_two_push", TWO_PUSH, ARENA_ALLOC, 2),
+        ("probe_six_push", SIX_PUSH, ARENA_ALLOC, 6),
+        ("probe_iter_enum", ITER_ENUM, ARENA_ALLOC, 80),
+        ("probe_two_push_offset", TWO_PUSH, OFFSET_ARENA_ALLOC, 2),
+        ("probe_six_push_offset", SIX_PUSH, OFFSET_ARENA_ALLOC, 6),
         ("probe_audit_one_i32", AUDIT_ONE_I32, AUDIT_ALLOC, 16),
         ("probe_audit_one_u8", AUDIT_ONE_U8, AUDIT_ALLOC, 8),
         ("probe_audit_grow2", AUDIT_GROW_2, AUDIT_ALLOC, 32),
         ("probe_audit_align4", AUDIT_ALIGN, AUDIT_ALLOC, 4),
         ("probe_oob_guard", AUDIT_POISON, AUDIT_ALLOC, 1),
-        // ↓ 隔离 `probe_oob_guard` 在本机就 AV 的原因（指针数组回读 / 计算地址读取）
-        ("probe_ptr_roundtrip", AUDIT_PTR_RT, AUDIT_ALLOC, 0),
+        // ↓ 隔离 `probe_oob_guard` 在本机就 AV 的原因（审计指针回读 / 计算地址读取）
+        ("probe_ptr_roundtrip", AUDIT_PTR_RT, AUDIT_ALLOC, 1),
         ("probe_read_at_ptr", AUDIT_READ_AT_PTR, AUDIT_ALLOC, 165),
         ("probe_guard_k0", AUDIT_GUARD_K0, AUDIT_ALLOC, 1),
         // ↓ 继续钉住 probe_read_at_ptr 的 AV：地址计算 vs 载入值流
@@ -4185,14 +4180,15 @@ fn e2e_alloc_step_probe() {
         ("probe_read_only", AUDIT_READ_ONLY, AUDIT_ALLOC, 165),
         // ↓ 裸分配 / 直接写 HEAP：把"分配路径"从"Vec 机制"里剥出来（CI 上 AMD 机型
         //   连 `audit_one_i32` 都崩，说明触发面比 Vec 更宽）。
-        ("probe_raw_alloc4", RAW4, NAIVE_ALLOC, 1),
-        ("probe_raw_alloc16", RAW16, NAIVE_ALLOC, 1),
-        ("probe_raw_alloc64", RAW64, NAIVE_ALLOC, 1),
-        ("probe_heap_write", HEAP_WRITE, NAIVE_ALLOC, 1),
+        ("probe_raw_alloc4", RAW4, ARENA_ALLOC, 1),
+        ("probe_raw_alloc16", RAW16, ARENA_ALLOC, 1),
+        ("probe_raw_alloc64", RAW64, ARENA_ALLOC, 1),
+        ("probe_heap_write", HEAP_WRITE, ARENA_ALLOC, 1),
         // VEH 版：在崩的机器上把 faulting RIP 带回来（0xEE0xxxxx|低20位 ⇒ 见 CI 日志）
         ("probe_veh_one_push", VEH_ONE_PUSH, VEH_ALLOC, 1),
     ];
 
+    let mut failures = Vec::new();
     for (name, body, extra, want) in variants {
         let case = Case {
             name,
@@ -4205,11 +4201,10 @@ fn e2e_alloc_step_probe() {
             expect_trap: false,
             known_failure: false,
             phase: "probe",
-            reason: "分配路径逐步探针（诊断用，不参与门禁）",
+            reason: "分配路径逐步回归，编译与执行结果均参与断言",
         };
-        // 诊断优先：任何结果都只打印，不让本测试红（真实门禁在 stage_a）
-        // v27 M1：trap（含 AV）现在由 `Err(TRAP_MARKER…)` 表达（进程异常终止），
-        // 不再落进 `Ok(码)`——所以 AV 从错误文本里认（消息里带 `0x…` NTSTATUS）。
+        // 先打印所有分支的诊断，再集中失败；不能在链接错误时仍让外层测试报告通过。
+        // trap（含 AV）由 Err(TRAP_MARKER…) 表达，不属于成功的退出码。
         let (verdict, detail) = match run_case(&case, &workdir) {
             Ok(code) if code == want => ("ok", format!("exit={code}")),
             Ok(code) => ("WRONG", format!("exit={code} (want {want})")),
@@ -4218,106 +4213,69 @@ fn e2e_alloc_step_probe() {
             Err(e) => ("ERR", format!("error: {e}")),
         };
         println!("PROBE {name:<22} {verdict:<5} {detail}");
+        if verdict != "ok" {
+            failures.push(format!("{name}: {detail}"));
+        }
     }
-
-    // 对照组（**已撤**）：曾想用"普通 rustc 编同一份源码"做后台无关对照，但
-    // rustc 对 `#![no_main]` 不把 `#[no_mangle] mainCRTStartup` 当入口（`--emit=link`
-    // 只产出 ~1.5 KB 空桩、退出码恒 0），对照组不成立，故不保留该路径。
+    assert!(
+        failures.is_empty(),
+        "分配路径回归失败：\n{}",
+        failures.join("\n")
+    );
     let _ = std::fs::remove_dir_all(&workdir);
 }
 
-/// WA-42 回归（2026-09-12 修复）：**宽聚合 payload 的 niche 枚举 `None` 构造
-/// 必须按 tag 标量宽度写入**。
-///
-/// 根因（本机确定性复现 WA-41 的定位结论，见 WORKAROUNDS WA-41/WA-42）：
-/// `Option<(NonNull<u8>, Layout)>` 的布局是 24 字节 `Memory` repr、niche 是
-/// offset 0 的 8 字节指针字段。枚举构造降级旧的 tag 宽度推导只覆盖
-/// `backend_repr = Scalar / ScalarPair`，`Memory` 落进 `_ => 4` 兜底 → 发
-/// `store i32 0`（`movl`）只写低 4 字节，**高 4 字节残留栈上旧值**（本机实测
-/// `0x00007ffd00000000`）→ 调用方 `finish_grow` 按 8 字节判空失败 → 误取
-/// `Some(野指针)` → `grow_impl_runtime` 的 `copy_nonoverlapping` 解引用 → AV
-/// （`Vec::new(); v.push(1)` 就崩，即 CI 上 `vec_push`/`vec_iter_enumerate`
-/// 机型相关 AV 的同一族缺陷）。
-///
-/// 断言取 **IR 级**而非行为级：残留字节取决于栈布局（本机 e2e 的 vec 用例
-/// 恰好残留 0 → 行为级断言在本机不复现），IR 里 `store i64` / `store i32`
-/// 与布局无关且确定 → 该测试是稳定回归门（修复前必红）。
+/// WA-42：先让 niche 指针的每个字节非零，再执行 SetDiscriminant。
+/// 检查所有指针字节被清零，不能依赖槽残留恰好为零，也不约束用几条 Store。
 #[test]
 fn niche_wide_payload_none_tag_store_uses_tag_width() {
     let dll = backend_dll();
     let workdir = std::env::temp_dir().join(format!("forge_rustc_wa42_{}", std::process::id()));
     std::fs::create_dir_all(&workdir).expect("create workdir");
     let src = workdir.join("wa42_niche.rs");
-    // wide_none：24 字节 payload + offset 0 的 8 字节指针 niche（Memory repr）。
-    // `#[inline(never)]` 保证它是独立函数、IR dump 可单独检索。
     std::fs::write(
         &src,
         r#"#![no_std]
 #![no_main]
+#![feature(core_intrinsics, custom_mir)]
+#![allow(internal_features)]
 use core::ptr::NonNull;
+use core::intrinsics::mir::*;
+type Wide = Option<(NonNull<u8>, usize, usize)>;
+#[custom_mir(dialect="runtime",phase="optimized")]
 #[inline(never)]
-#[unsafe(no_mangle)]
-pub fn wide_none() -> Option<(NonNull<u8>, usize, usize)> {
-    None
-}
+unsafe fn clear(p:*mut Wide) { mir! { { SetDiscriminant(*p,0); Return() } } }
 #[unsafe(no_mangle)]
 pub extern "C" fn mainCRTStartup() -> i32 {
-    match wide_none() {
-        None => 42,
-        Some(_) => 1,
+    let mut value: Wide = Some((unsafe { NonNull::new_unchecked(usize::MAX as *mut u8) }, 17, 23));
+    let tag = core::ptr::addr_of!(value.as_ref().unwrap().0).cast::<u8>();
+    unsafe { clear(&mut value); }
+    // repr(Rust) 不承诺 niche 地址为 offset 0；用 Some 时的实际字段地址定位。
+    for i in 0..core::mem::size_of::<usize>() {
+        if unsafe { tag.add(i).read_volatile() } != 0 { return 2; }
     }
+    if value.is_some() { return 1; }
+    42
 }
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {}
-}
+fn panic(_info: &core::panic::PanicInfo) -> ! { loop {} }
 "#,
     )
     .expect("write source");
     let exe = workdir.join("wa42_niche.exe");
     let out = Command::new("rustc")
-        .arg("-Zcodegen-backend=".to_string() + &dll.display().to_string())
+        .arg(format!("-Zcodegen-backend={}",dll.display()))
         .args(["-C", "panic=abort", "--edition", "2024"])
         .arg("-C")
-        .arg(
-            "link-args=/ENTRY:mainCRTStartup /SUBSYSTEM:CONSOLE \
-             /DEFAULTLIB:kernel32.lib /DEFAULTLIB:vcruntime.lib",
-        )
-        // IR dump 走 stderr：本测试直接检索它做与栈布局无关的形状断言。
-        .env("FORGE_TRACE_IR", "1")
-        .arg(&src)
-        .arg("-o")
-        .arg(&exe)
-        .output()
-        .expect("rustc spawn");
+        .arg("link-args=/ENTRY:mainCRTStartup /SUBSYSTEM:CONSOLE /DEFAULTLIB:kernel32.lib /DEFAULTLIB:vcruntime.lib")
+        .arg(&src).arg("-o").arg(&exe).output().expect("rustc spawn");
     assert!(
         out.status.success(),
-        "WA-42 用例编译失败:\n{}",
+        "WA-42 编译失败:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     let status = Command::new(&exe).status().expect("run exe");
-    assert_eq!(
-        status.code(),
-        Some(42),
-        "WA-42 用例运行错码（None 判别被栈残留污染）"
-    );
-
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let start = stderr
-        .find("=== IR dump: wide_none ===")
-        .expect("IR dump 缺 wide_none（FORGE_TRACE_IR 未生效？）");
-    // 从 dump 头**之后**找下一个 dump 头：直接对 `rest` 再 find 会命中 0 位置。
-    let rest = &stderr[start + "=== IR dump:".len()..];
-    let end = rest.find("[forge] === IR dump:").unwrap_or(rest.len());
-    let fn_ir = &rest[..end];
-    assert!(
-        fn_ir.contains("store i64 0, ptr"),
-        "WA-42 回归：wide_none 的 None tag 必须按 8 字节 tag 宽度写入（store i64）\n{fn_ir}"
-    );
-    assert!(
-        !fn_ir.contains("store i32 0, ptr"),
-        "WA-42 回归：wide_none 出现 4 字节 tag 写入（高 4 字节会残留栈垃圾 → 误判 Some）\n{fn_ir}"
-    );
+    assert_eq!(status.code(), Some(42), "WA-42：清零未覆盖完整 niche tag");
     let _ = std::fs::remove_dir_all(&workdir);
 }
 
@@ -4420,8 +4378,7 @@ fn e2e_cargo_template_workflow() {
 
     // 编译模板工程（build-std=core：系统 crate 用 LLVM，用户 crate 用 forge）
     // P0-22：工具链钉版与 CI 一致（.github/workflows/ci.yml 单点同步）——
-    // `+nightly` 显式 channel 不受 rustup override 影响，必须用钉版字面量；
-    // 本机可用 FORGE_E2E_NIGHTLY 覆盖（浮动 channel，见 e2e_toolchain）。
+    // 显式传递根配置，临时工程也与被测后端使用相同编译器。
     let toolchain = format!("+{}", e2e_toolchain());
     let build = Command::new("cargo")
         .current_dir(&hello_dir)
@@ -4530,8 +4487,12 @@ fn e2e_multi_object_cgu_units() {
     // alpha::fa(0..3)=1+3+5=9；SX(5).v()=7；fstr len=9；fslice len=2；sd.sp()=8 → 35
     let expected = 35;
 
-    let compile_run = |rustc_args: &[String], envs: &[(&str, &str)]| -> Result<i32, String> {
-        let out_exe = workdir.join("m6_multi_run.exe");
+    let compile_run = |mode: &str,
+                       rustc_args: &[String],
+                       envs: &[(&str, &str)]|
+     -> Result<i32, String> {
+        // 两次构建保留独立产物；Windows 在进程退出后仍可能短暂锁住刚运行的 EXE。
+        let out_exe = workdir.join(format!("m6_multi_{mode}.exe"));
         let mut cmd = Command::new("rustc");
         cmd.args(rustc_args)
             .arg("-C")
@@ -4575,7 +4536,7 @@ fn e2e_multi_object_cgu_units() {
     ];
 
     // 串行 T=1
-    let serial_exit = compile_run(&base_args, &[])
+    let serial_exit = compile_run("serial", &base_args, &[])
         .map_err(|e| format!("m6 multi-object (serial): {e}"))
         .expect("serial multi-object compile/run");
     assert_eq!(
@@ -4587,7 +4548,7 @@ fn e2e_multi_object_cgu_units() {
     let mut par_args = base_args.clone();
     par_args.push("-Z".to_string());
     par_args.push("threads=2".to_string());
-    let par_exit = compile_run(&par_args, &[("FORGE_CODEGEN_THREADS", "4")])
+    let par_exit = compile_run("parallel", &par_args, &[("FORGE_CODEGEN_THREADS", "4")])
         .map_err(|e| format!("m6 multi-object (parallel): {e}"))
         .expect("parallel multi-object compile/run");
     assert_eq!(

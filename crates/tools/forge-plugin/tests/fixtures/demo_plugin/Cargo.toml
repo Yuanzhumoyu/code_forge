@@ -7,13 +7,17 @@ publish = false
 [workspace]
 
 [lib]
-crate-type = ["dylib"]
+crate-type = ["cdylib"]
+
+[features]
+resource-tests = []
+compatibility-tests = ["forge-codegen/parallel"]
 
 [dependencies]
 forge-codegen = { path = "../../../../../backend/forge-codegen" }
 forge-dsl = { path = "../../../../../frontend/forge-dsl" }
 forge-isa-runtime = { path = "../../../../../foundation/forge-isa-runtime" }
-smallvec = "1.16.0"
+smallvec = "1.16.4"
 
 [build-dependencies]
 forge-isa-dsl = { path = "../../../../../frontend/forge-isa-dsl" }

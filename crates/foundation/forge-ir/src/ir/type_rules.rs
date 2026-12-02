@@ -1,35 +1,61 @@
 //! 逐指令**类型规则**的实现（规则本身声明在 `ops.toml` 的 `type_rule`）。
 //!
-//! 这里只放**不需要类型上下文**的形状规则（`verify.rs` 用它做校验、`builder.rs`
-//! 用它做 debug 断言——同一份实现，不是两份拷贝）：
+//! 这里只放可由类型分类视图判定的形状规则。`verify.rs` 用它校验指令，
+//! 比较构造器和文本解析也复用它检查操作数及推导谓词形状：
 //!
 //! - [`TypeRule::BinopSame`]：前两个值操作数同类型、且非聚合
 //! - [`TypeRule::Same3`]：三个操作数同类型
-//! - [`TypeRule::CmpInt`]/[`TypeRule::CmpFloat`]：同类型 + 类别
+//! - [`TypeRule::IntUnary`]/[`TypeRule::ByteReverse`]：同型整数，字节反转还要求整字节位宽
+//! - [`TypeRule::IntShift`]：两个整数，量可独立位宽，结果与源值同型
+//! - [`TypeRule::CmpInt`]/[`TypeRule::CmpFloat`]：同类型、类别及逐 lane 的 i1 结果
 //! - [`TypeRule::Select`]：cond 为 bool、两分支同类型、结果同分支类型
 //!
-//! 需要 `TypeContext` 的族（`Convert`/`Load`/`Store`/`Call*`）留在 `verify.rs`：
-//! 它们的判定依赖 `size_bytes`/指针/向量事实，builder 侧没有等价上下文。
+//! 需要对象布局、签名或指令附加信息的族（`Convert`/`Load`/`Store`/`Call*`）
+//! 留在 `verify.rs`，不由这里只含操作数与结果类型的接口判定。
 
 use crate::TypeId;
+use crate::ir::comparison::ComparisonShape;
 use crate::ir::opcode::{Opcode, TypeRule};
 
 /// 形状规则违规（与具体错误类型无关——由调用方决定报错还是 panic）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShapeViolation {
+    IntegerRequired {
+        found: TypeId,
+    },
+    WholeBytesRequired {
+        bits: u32,
+    },
     /// 两个（或三个）操作数类型不一致。
-    OperandTypeMismatch { expected: TypeId, found: TypeId },
+    OperandTypeMismatch {
+        expected: TypeId,
+        found: TypeId,
+    },
     /// 操作数是聚合类型（算术/比较不接受聚合）。
-    NotScalar { found: TypeId },
+    NotScalar {
+        found: TypeId,
+    },
     /// `select` 的条件不是 bool。
-    CondNotBool { found: TypeId },
+    CondNotBool {
+        found: TypeId,
+    },
     /// 结果类型与要求的不一致。
-    ResultTypeMismatch { expected: TypeId, found: TypeId },
+    ResultTypeMismatch {
+        expected: TypeId,
+        found: TypeId,
+    },
     /// 比较指令的操作数类别不对（`want_int` = 需要整型）。
-    CompareClass { want_int: bool },
+    CompareClass {
+        want_int: bool,
+    },
+    /// 比较结果必须逐 lane 对应操作数，元素始终是 i1。
+    CompareResult {
+        expected: ComparisonShape,
+        found: TypeId,
+    },
 }
 
-/// **类型分类视图**：形状规则需要的三类判定。
+/// **类型分类视图**：形状规则所需的类型类别和有效位宽。
 ///
 /// 引入它的原因（v27 M5 · 任意位宽整数）：`TypeId::is_int` 是**内建类型枚举**的固定表，
 /// 看不到 `int_ty(3)`/`int_ty(1024)` 这类任意位宽类型；有类型上下文时必须走
@@ -39,8 +65,12 @@ pub enum ShapeViolation {
 /// 三个实现：
 /// - `TypeStore`（及其 `&TypeStore`）：**权威**判定，支持任意位宽；
 /// - `Option<&TypeStore>`：`Some` ⇒ store；`None` ⇒ 内建兜底（verifier 在无 store 时）；
-/// - `()`：内建兜底（builder 的 debug 断言与单测）。
+/// - `()`：只识别内建标量的视图，供无类型表的调用者与单测使用。
 pub trait TypeClassView {
+    fn comparison_shape(&self, t: TypeId) -> (ComparisonShape, TypeId) {
+        (ComparisonShape::Scalar, t)
+    }
+    fn scalar_bits(&self, t: TypeId) -> Option<u32>;
     fn is_aggregate(&self, t: TypeId) -> bool;
     fn is_int(&self, t: TypeId) -> bool;
     fn is_float(&self, t: TypeId) -> bool;
@@ -49,6 +79,12 @@ pub trait TypeClassView {
 }
 
 impl TypeClassView for crate::ir::types::TypeStore {
+    fn comparison_shape(&self, t: TypeId) -> (ComparisonShape, TypeId) {
+        ComparisonShape::of(self, t)
+    }
+    fn scalar_bits(&self, t: TypeId) -> Option<u32> {
+        crate::ir::types::TypeStore::scalar_bits(self, t)
+    }
     fn is_aggregate(&self, t: TypeId) -> bool {
         crate::ir::types::TypeStore::is_aggregate(self, t)
     }
@@ -64,6 +100,12 @@ impl TypeClassView for crate::ir::types::TypeStore {
 }
 
 impl TypeClassView for &crate::ir::types::TypeStore {
+    fn comparison_shape(&self, t: TypeId) -> (ComparisonShape, TypeId) {
+        ComparisonShape::of(self, t)
+    }
+    fn scalar_bits(&self, t: TypeId) -> Option<u32> {
+        crate::ir::types::TypeStore::scalar_bits(self, t)
+    }
     fn is_aggregate(&self, t: TypeId) -> bool {
         crate::ir::types::TypeStore::is_aggregate(self, t)
     }
@@ -79,6 +121,16 @@ impl TypeClassView for &crate::ir::types::TypeStore {
 }
 
 impl TypeClassView for Option<&crate::ir::types::TypeStore> {
+    fn comparison_shape(&self, t: TypeId) -> (ComparisonShape, TypeId) {
+        self.map(|types| ComparisonShape::of(types, t))
+            .unwrap_or((ComparisonShape::Scalar, t))
+    }
+    fn scalar_bits(&self, t: TypeId) -> Option<u32> {
+        match self {
+            Some(store) => store.scalar_bits(t),
+            None => t.builtin_scalar_bits(),
+        }
+    }
     fn is_aggregate(&self, t: TypeId) -> bool {
         match self {
             Some(store) => crate::ir::types::TypeStore::is_aggregate(store, t),
@@ -106,6 +158,9 @@ impl TypeClassView for Option<&crate::ir::types::TypeStore> {
 }
 
 impl TypeClassView for () {
+    fn scalar_bits(&self, t: TypeId) -> Option<u32> {
+        t.builtin_scalar_bits()
+    }
     fn is_aggregate(&self, _t: TypeId) -> bool {
         false
     }
@@ -143,6 +198,42 @@ pub fn check_shape(
         }
     };
     match opcode.type_rule() {
+        TypeRule::IntShift => {
+            for ty in operand_tys.iter().take(2).flatten() {
+                if !view.is_int(*ty) {
+                    out.push(ShapeViolation::IntegerRequired { found: *ty });
+                }
+            }
+            if let (Some(src), Some(dst)) = (operand_tys.first().copied().flatten(), result_ty)
+                && src != dst
+            {
+                out.push(ShapeViolation::ResultTypeMismatch {
+                    expected: src,
+                    found: dst,
+                });
+            }
+        }
+        TypeRule::IntUnary | TypeRule::ByteReverse => {
+            if let Some(ty) = operand_tys.first().copied().flatten() {
+                if !view.is_int(ty) {
+                    out.push(ShapeViolation::IntegerRequired { found: ty });
+                }
+                if let Some(rt) = result_ty
+                    && rt != ty
+                {
+                    out.push(ShapeViolation::ResultTypeMismatch {
+                        expected: ty,
+                        found: rt,
+                    });
+                }
+                if opcode.type_rule() == TypeRule::ByteReverse
+                    && let Some(bits) = view.scalar_bits(ty)
+                    && !bits.is_multiple_of(8)
+                {
+                    out.push(ShapeViolation::WholeBytesRequired { bits });
+                }
+            }
+        }
         TypeRule::None
         | TypeRule::Convert
         | TypeRule::CmpxchgPair
@@ -206,6 +297,17 @@ pub fn check_shape(
                     });
                 }
                 let want_int = opcode.type_rule() == TypeRule::CmpInt;
+                let (shape, a) = view.comparison_shape(a);
+                let (_, b) = view.comparison_shape(b);
+                if let Some(result) = result_ty {
+                    let (result_shape, elem) = view.comparison_shape(result);
+                    if result_shape != shape || elem != TypeId::BOOL {
+                        out.push(ShapeViolation::CompareResult {
+                            expected: shape,
+                            found: result,
+                        });
+                    }
+                }
                 // **`icmp` 也允许比较指针**：`ptr < ptr`（切片迭代器的边界判断、
                 // 指针区间判定）在本 IR 里就是同宽无符号比较，后端按 GPR 比较即可。
                 // 此前只认 `is_int`（而 `TypeStore::is_int(ptr) == false`）⇒

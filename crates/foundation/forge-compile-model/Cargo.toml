@@ -1,0 +1,10 @@
+[package]
+name = "forge-compile-model"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Shared compiler request options without compiler implementation dependencies"
+
+[dependencies]
+forge-object-model = { path = "../forge-object-model" }

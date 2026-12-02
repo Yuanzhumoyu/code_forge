@@ -13,14 +13,135 @@
 //! ```
 //!
 //! 这一类"看起来成功、产物在别处"最容易浪费排查时间（所有反汇编对拍都会先卡在这里），
-//! 所以钉两条：
+//! 因此覆盖以下交付契约：
 //!
 //! 1. **`-o <具体文件>`** ⇒ 该文件存在、非空，且目录里**不留**我们自己的临时对象；
 //! 2. **`--out-dir`（没点名文件）** ⇒ 固定名 `forge_codegen_output.o` 仍在
 //!    （确定性与数据符号两类测试按这个前缀认产物）。
+//! 3. 多 CGU 与 global_asm 的组成对象全部进入请求输出；stdout 字节也能独立链接。
+//! 4. 同时请求 obj/link 时，链接结束后用户对象仍存在。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+// 两个方向的跨组成对象引用：Rust 调 asm，再由 asm 调 Rust；数据指针带非零 addend。
+// LLVM 调用者只链接用户指定的对象，不能碰巧从残留的 global_asm.o 中补齐符号。
+#[cfg(windows)]
+#[test]
+fn emitted_object_contains_assembly_and_survives_simultaneous_link() {
+    let dll = backend_dll();
+    let root = dll.parent().unwrap().parent().unwrap();
+    let dir = root.join("object-output-composed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("composed.rs");
+    std::fs::write(
+        &source,
+        r#"
+#![no_std]
+mod leaf {
+    #[unsafe(no_mangle)]
+    pub extern "C" fn rust_leaf() -> u64 { 41 }
+}
+unsafe extern "C" { fn asm_entry() -> u64; static asm_ptr: *const u64; }
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_entry() -> u64 { unsafe { asm_entry() } }
+#[unsafe(no_mangle)]
+pub extern "C" fn data_entry() -> u64 { unsafe { *asm_ptr } }
+core::arch::global_asm!(
+    ".text", ".globl asm_entry", "asm_entry:",
+    "sub rsp, 40", "call rust_leaf", "add rsp, 40", "add rax, 1", "ret",
+    ".data", ".p2align 3", "asm_values:", ".quad 13, 73",
+    ".globl asm_ptr", "asm_ptr:", ".quad asm_values + 8",
+);
+"#,
+    )
+    .unwrap();
+    let object = dir.join("complete.obj");
+    // -o 会让 rustc 把 CGU 数重置为 1；用 --emit=obj=路径，并验证实际的计划数，
+    // 防止只有一个 CGU 的夹具碰巧通过“合并所有对象”的断言。
+    let emit = format!("--emit=obj={}", object.display());
+    let stderr = compile(
+        &dll,
+        &source,
+        &["--crate-type=lib", "-C", "codegen-units=4", &emit],
+    );
+    assert!(stderr.contains("plan#1"), "夹具未生成多个 CGU：{stderr}");
+    let stdout = compile_output(
+        &dll,
+        &source,
+        &["--crate-type=lib", "-C", "codegen-units=4", "--emit=obj=-"],
+    );
+    assert!(String::from_utf8_lossy(&stdout.stderr).contains("plan#1"));
+    let stdout_obj = dir.join("stdout.obj");
+    // 按字节保存 stdout；若混入日志、编码转换或只输出首个 CGU，下面的独立链接会失败。
+    std::fs::write(&stdout_obj, stdout.stdout).unwrap();
+    let caller = dir.join("caller.rs");
+    std::fs::write(
+        &caller,
+        r#"
+#![no_std]
+#![no_main]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! { unsafe { ExitProcess(101) } }
+unsafe extern "system" { fn ExitProcess(code: u32) -> !; }
+unsafe extern "C" { fn rust_entry() -> u64; fn asm_entry() -> u64; fn data_entry() -> u64; }
+#[unsafe(no_mangle)]
+pub extern "C" fn mainCRTStartup() -> ! {
+    let ok = unsafe { rust_entry() == 42 && asm_entry() == 42 && data_entry() == 73 };
+    unsafe { ExitProcess(if ok { 42 } else { 1 }) }
+}
+"#,
+    )
+    .unwrap();
+    for (label, object) in [("file", &object), ("stdout", &stdout_obj)] {
+        let exe = dir.join(format!("caller-{label}.exe"));
+        let out = Command::new("rustc").arg(&caller).args(["--edition=2024", "-C", "panic=abort"])
+        .args(["-C", &format!("link-arg={}", object.display()), "-C",
+            "link-args=/ENTRY:mainCRTStartup /SUBSYSTEM:CONSOLE /DEFAULTLIB:kernel32.lib /DEFAULTLIB:vcruntime.lib"])
+        .arg("-o").arg(&exe).output().unwrap();
+        assert!(
+            out.status.success(),
+            "LLVM link failed: {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
+    }
+
+    // 同时链接时私有对象必须存活到链接结束，用户请求保留的对象不能被链接清理删除。
+    let linked = dir.join("both.exe");
+    let both_obj = dir.join("both.obj");
+    let combined_src = dir.join("both.rs");
+    let library = std::fs::read_to_string(&source).unwrap();
+    let caller_text = std::fs::read_to_string(&caller).unwrap();
+    // 独立混链已在上面验证；此处把定义放回当前 crate，让 --emit=obj,link 同时
+    // 消费同一份代码/汇编产物。两个 Forge 库的运行时归属由 link_runtime 测试覆盖。
+    // 同名 extern 声明与 Rust 定义不能同处一个命名空间，放入独立模块后保留导出名。
+    std::fs::write(
+        &combined_src,
+        format!(
+            "{caller_text}\nmod definitions {{ {} }}",
+            library.trim_start_matches("\n#![no_std]\n")
+        ),
+    )
+    .unwrap();
+    let emit = format!(
+        "--emit=obj={},link={}",
+        both_obj.display(),
+        linked.display()
+    );
+    compile(
+        &dll,
+        &combined_src,
+        &[
+            &emit,
+            "-C",
+            "link-args=/ENTRY:mainCRTStartup /SUBSYSTEM:CONSOLE /DEFAULTLIB:kernel32.lib /DEFAULTLIB:vcruntime.lib",
+        ],
+    );
+    assert!(both_obj.is_file());
+    assert_eq!(Command::new(&linked).status().unwrap().code(), Some(42));
+}
 
 const SRC: &str = r#"
 #![no_std]
@@ -51,7 +172,13 @@ fn backend_dll() -> PathBuf {
 
 /// 编一次对象，返回 rustc 的 stderr（失败时用于断言信息）。
 fn compile(dll: &Path, src: &Path, extra: &[&str]) -> String {
+    String::from_utf8_lossy(&compile_output(dll, src, extra).stderr).into_owned()
+}
+
+fn compile_output(dll: &Path, src: &Path, extra: &[&str]) -> std::process::Output {
     let out = Command::new("rustc")
+        .current_dir(src.parent().unwrap())
+        .env("FORGE_TRACE_CGU", "1")
         .arg(format!("-Zcodegen-backend={}", dll.display()))
         .args(["-Z", "threads=1"])
         .args(["-C", "panic=abort"])
@@ -62,8 +189,8 @@ fn compile(dll: &Path, src: &Path, extra: &[&str]) -> String {
         .output()
         .expect("启动 rustc");
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(out.status.success(), "编译失败：\n{stderr}");
-    stderr
+    assert!(out.status.success(), "编译失败：{}\n{stderr}", out.status);
+    out
 }
 
 #[test]

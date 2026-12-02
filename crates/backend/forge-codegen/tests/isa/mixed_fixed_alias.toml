@@ -1,0 +1,12 @@
+# FP 的等价视图来自不同类别和编码号，保存/恢复仍须选中真实整数编码。
+include = ["mixed_fixed.toml"]
+
+[reg.vec32]
+names = ["FrameAlias"]
+aliases = { FrameSpelling = 0 }
+base_index = 199
+storage = { file = "gpr32", index = 6 }
+
+[[override]]
+key = "machine.frame.saved"
+value = ["V1", "F0", "M1", "FrameAlias"]

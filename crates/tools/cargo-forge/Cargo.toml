@@ -13,5 +13,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+forge-test-model = { path = "../../foundation/forge-test-model" }
 
 # 主 workspace 成员（见根 Cargo.toml [workspace] members）

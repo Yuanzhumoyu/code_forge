@@ -48,7 +48,7 @@ fn test_clobber_use_owner_not_spilled() {
         smallvec::smallvec![OperandBind::use_(x0, 0)], // inst1: use（clobber 点）
         smallvec::smallvec![OperandBind::use_(x0, 0)], // inst2: use 结束
     ];
-    let clobber_map = vec![vec![], vec![(0u32, RegClass::GPR64)], vec![]]; // inst1 写死 RAX
+    let clobber_map = vec![vec![], vec![RegClobber::all(0, RegClass::GPR64)], vec![]]; // inst1 写死 RAX
     let alloc = BacktrackingAllocator::new();
     let result = alloc
         .allocate(&vcode, &config, &inst_ops, &clobber_map)
@@ -72,7 +72,7 @@ fn test_clobber_blocks_fresh_alloc() {
     let x0 = xgpr(0);
     let vcode = clobber_vcode();
     let inst_ops = vec![smallvec::smallvec![OperandBind::def(x0, 0)]]; // inst0: def
-    let clobber_map = vec![vec![(0u32, RegClass::GPR64)]]; // inst0 写死 RAX → def 无法分配
+    let clobber_map = vec![vec![RegClobber::all(0, RegClass::GPR64)]]; // inst0 写死 RAX → def 无法分配
     let alloc = BacktrackingAllocator::new();
     let result = alloc.allocate(&vcode, &config, &inst_ops, &clobber_map);
     // 2026-09 语义变更：def（写新值）在唯一寄存器被 clobber 时**spill 到栈**
@@ -89,12 +89,7 @@ fn test_clobber_blocks_fresh_alloc() {
     );
 }
 
-/// 对照：无 clobber 时 1 个 XReg 配唯一寄存器 RAX 成功且不 spill。
-/// **scratch 的号在任何类里都保留**（C4 根因的守卫，v23 M5）。
-///
-/// 溢出搬运用"号取自 scratch 池、类取值的类"的寄存器（x86: R10/R11 ⇒ 浮点 reload 实际
-/// 写 XMM10/XMM11）。若某个类的池能把**活值**分到这些号上，reload 就会踩掉活值。
-/// 这条用例把 scratch 号放进 GPR 池内，断言分配器**绝不**把它分给任何 vreg。
+/// 同文件 scratch 不能分配给普通活值；其他文件的同号寄存器不受影响。
 #[test]
 fn scratch_reg_numbers_are_never_allocated() {
     const SCRATCH: u32 = 3;
@@ -118,11 +113,20 @@ fn scratch_reg_numbers_are_never_allocated() {
             assert_ne!(
                 p.num,
                 SCRATCH,
-                "scratch 号 {SCRATCH} 被分给了 v{}——浮点 reload 会踩掉这里的活值",
+                "scratch 号 {SCRATCH} 被分给了 v{}——整数 reload 会踩掉这里的活值",
                 v.index()
             );
         }
     }
+}
+
+#[test]
+fn scratch_reservation_only_excludes_physical_aliases() {
+    let mut config = RegAllocConfig::new(8, 8, 7, Some(6));
+    config.scratch_regs = vec![PReg::new(3, RegClass::GPR(8))];
+    let state = super::state::BtState::new(&config, Default::default());
+    assert!(!state.is_candidate(PReg::new(3, RegClass::GPR64)));
+    assert!(state.is_candidate(PReg::new(3, RegClass::FPR64)));
 }
 
 #[test]
@@ -165,7 +169,7 @@ fn test_def_spill_on_settable_field_ok() {
     let x0 = xgpr(0);
     let vcode = clobber_vcode();
     let inst_ops = vec![smallvec::smallvec![OperandBind::def(x0, 0)]];
-    let clobber_map = vec![vec![(0u32, RegClass::GPR64)]];
+    let clobber_map = vec![vec![RegClobber::all(0, RegClass::GPR64)]];
     let alloc = BacktrackingAllocator::new();
     let result = alloc
         .allocate(&vcode, &config, &inst_ops, &clobber_map)
@@ -227,7 +231,7 @@ fn test_def_spill_on_fixed_field_errors() {
     vcode.switch_to_block(bid);
     vcode.push_inst(FixedFieldInst { id: 0 });
     let inst_ops = vec![smallvec::smallvec![OperandBind::def(x0, 0)]];
-    let clobber_map = vec![vec![(0u32, RegClass::GPR64)]];
+    let clobber_map = vec![vec![RegClobber::all(0, RegClass::GPR64)]];
     let alloc = BacktrackingAllocator::new();
     let err = alloc
         .allocate(&vcode, &config, &inst_ops, &clobber_map)

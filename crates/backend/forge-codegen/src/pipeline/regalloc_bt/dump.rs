@@ -12,19 +12,13 @@ use super::liverange::ProgPoint;
 use super::state::BtState;
 use crate::machine::inst::MachineInst;
 
-/// 打印一个函数的分配明细。`FORGE_DUMP_ALLOC_FILTER` 可按函数名子串过滤。
+/// 打印一个函数的分配明细；调用方已按请求的统一函数过滤器筛选。
 pub(super) fn dump_alloc<I: MachineInst>(
     func_name: &str,
     vcode: &crate::VCode<I>,
     inst_ops: &[smallvec::SmallVec<[crate::machine::lowering::OperandBind; 2]>],
     state: &BtState<'_>,
 ) {
-    if let Ok(filter) = std::env::var("FORGE_DUMP_ALLOC_FILTER")
-        && !filter.is_empty()
-        && !func_name.contains(&filter)
-    {
-        return;
-    }
     eprintln!("[alloc] === {func_name} ===");
     let mut gi = 0usize;
     for (block_idx, block) in vcode.blocks().enumerate() {

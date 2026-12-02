@@ -7,10 +7,24 @@ edition = "2024"
 description = "ISA-DSL generated-code runtime surface: machine traits, lowering data types, prelude"
 
 [dependencies]
+forge-compile-model = { path = "../forge-compile-model" }
 forge-ir = { path = "../../foundation/forge-ir" }
 # v23 M2：调用约定的**产物与类型视图**（`AbiPlan`/`TyView`）统一由 leaf crate 提供——
 # 运行时不再手抄一份镜像；形状**只有** `TyView` 一种（`TyView::from_ir_type` 是唯一的
 # IR → 视图投影，调用方与被调方共用）。它只依赖 serde + forge-ir，不带 toml/引擎。
 forge-abi-model = { path = "../forge-abi-model" }
-smallvec = "1.16.0"
+smallvec = "1.16.4"
 thiserror = "2.0.20"
+
+[target.'cfg(unix)'.dependencies]
+# mmap/off_t、页大小与保护常量由目标 libc 定义，不在运行时猜 Linux/64 位布局。
+libc = "0.2"
+# Wasmtime 已处理平台缓存及多核指令流水线一致性，不在运行时手写架构系统调用。
+wasmtime-jit-icache-coherence = "34.0.2"
+
+[target.'cfg(windows)'.dependencies]
+# 内存查询结构和系统调用签名由目标 SDK 绑定定义，避免手抄 32/64 位布局。
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Diagnostics_Debug", "Win32_System_Threading"] }
+
+[dev-dependencies]
+forge-test-model = { path = "../forge-test-model" }

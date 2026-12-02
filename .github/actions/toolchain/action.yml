@@ -1,0 +1,11 @@
+name: Repository Rust toolchain
+description: Install and verify the compiler and components declared by the repository
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Install and verify the pinned compiler
+      shell: bash
+      run: python verification/toolchain.py install --report target/toolchain-identity.json

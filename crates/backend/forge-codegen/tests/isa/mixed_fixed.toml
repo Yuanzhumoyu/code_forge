@@ -1,0 +1,169 @@
+# 独立外部谱：窄浮点、宽向量和掩码共存，编码号不等于 ABI 目录下标。
+[meta]
+name = "mixed_fixed"
+endian = "big"
+mode = 32
+[encoding]
+kind = "fixed"
+bits = 32
+[operand.r]
+kind = "reg"
+class = "gpr32"
+[operand.imm]
+kind = "imm"
+bits = 8
+signed = true
+[operand.f]
+kind = "reg"
+class = "fpr64"
+[operand.v]
+kind = "reg"
+class = "vec256"
+[operand.m]
+kind = "reg"
+class = "kreg8"
+[form.MEM]
+fields = ["opcode[7:0]", "rd[15:8]", "rs[18:16]", "imm[26:19]"]
+[form.RRI]
+fields = ["opcode[7:0]", "rd[10:8]", "rs[13:11]", "imm[23:16]"]
+[form.W]
+fields = ["opcode[31:0]"]
+[inst.RET]
+form = "W"
+opcode = 4
+roles = ["ret"]
+effect = ["Ret"]
+asm = "ret"
+[inst.ADDI]
+form = "RRI"
+opcode = 1
+roles = ["frame_alloc", "frame_free", "frame_set"]
+asm = "addi {dst:r:out}, {src:r}, {imm:imm}"
+[inst.LD]
+form = "RRI"
+opcode = 2
+roles = ["callee_load"]
+effect = ["Read"]
+asm = "ld {dst:r:out}, {src:r}, {imm:imm}"
+[inst.ST]
+form = "RRI"
+opcode = 3
+roles = ["callee_save"]
+effect = ["Write"]
+asm = "st {src:r}, {base:r}, {imm:imm}"
+[inst.LDF]
+form = "MEM"
+opcode = 5
+effect = ["Read"]
+asm = "ldf {dst:f:out}, {base:r}, {imm:imm}"
+[inst.STF]
+form = "MEM"
+opcode = 6
+effect = ["Write"]
+asm = "stf {src:f}, {base:r}, {imm:imm}"
+[inst.LDV]
+form = "MEM"
+opcode = 7
+effect = ["Read"]
+asm = "ldv {dst:v:out}, {base:r}, {imm:imm}"
+[inst.STV]
+form = "MEM"
+opcode = 8
+effect = ["Write"]
+asm = "stv {src:v}, {base:r}, {imm:imm}"
+[inst.LDM]
+form = "MEM"
+opcode = 9
+effect = ["Read"]
+asm = "ldm {dst:m:out}, {base:r}, {imm:imm}"
+[inst.STM]
+form = "MEM"
+opcode = 10
+effect = ["Write"]
+asm = "stm {src:m}, {base:r}, {imm:imm}"
+[machine]
+int_widths = [32]
+gpr = "gpr32"
+addr = "gpr32"
+value_gpr = "gpr32"
+fpr = "fpr32"
+value_fpr = "fpr32"
+scratch = ["A4", "A5"]
+fixed = ["A3", "A2"]
+link = "V1"
+[machine.frame]
+sp = "A7"
+fp = "A6"
+layout = "fp-inside"
+saved = ["V1", "F0", "M1", "A6"]
+call_push_bytes = 5
+alloc_neg = true
+address_scratch = "A3"
+address_add = "ADDI"
+[machine.frame.unwind]
+return_register = 974
+return_bytes = 32
+cfa_offset = 3
+[machine.frame.unwind.registers.gpr32]
+columns = { A0 = 100, A1 = 501, A2 = 900, A3 = 307, A4 = 46, A5 = 55, A6 = 706, A7 = 807 }
+register_bytes = 4
+[machine.frame.unwind.registers.fpr32]
+columns = { F0 = 941, F1 = 942 }
+register_bytes = 4
+[machine.frame.unwind.registers.vec256]
+columns = { V0 = 973, V1 = 974 }
+register_bytes = 32
+[machine.frame.unwind.registers.kreg8]
+columns = { M0 = 997, M1 = 998 }
+register_bytes = 1
+[machine.spill.gpr]
+class = "gpr32"
+base = "A6"
+load = "LD {0}, A6, {1}"
+store = "ST {0}, A6, {1}"
+[machine.spill.float]
+class = "fpr32"
+base = "A6"
+load = "LDF {0}, A6, {1}"
+store = "STF {0}, A6, {1}"
+[machine.spill.vector]
+class = "vec256"
+base = "A7"
+offset_base = "sp"
+align = 16
+load = "LDV {0}, A7, {1}"
+store = "STV {0}, A7, {1}"
+[machine.spill.mask]
+class = "kreg8"
+base = "A6"
+load = "LDM {0}, A6, {1}"
+store = "STM {0}, A6, {1}"
+[reg.gpr32]
+views = ["gpr8", "gpr16"]
+names = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7"]
+[reg.fpr8]
+storage = { file = "float", write = [0, 32] }
+names = ["B0", "B1"]
+base_index = 41
+[reg.fpr16]
+storage = { file = "float", write = [0, 32] }
+names = ["H0", "H1"]
+base_index = 41
+[reg.fpr32]
+storage = { file = "float", write = [0, 32] }
+names = ["F0", "F1"]
+base_index = 41
+alloc_count = 1
+aliases = { float_arg = 0 }
+# 指令编码载体与值视图异号；不得把值的 41 直接填入指令字段。
+[reg.fpr64]
+storage = { file = "float", write = [0, 64] }
+names = ["E0", "E1"]
+base_index = 201
+alloc_count = 0
+[reg.vec256]
+names = ["V0", "V1"]
+base_index = 73
+[reg.kreg8]
+names = ["M0", "M1"]
+base_index = 97

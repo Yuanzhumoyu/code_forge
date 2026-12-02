@@ -1,8 +1,9 @@
+#![cfg(feature = "jit")]
 #![cfg(windows)]
 //! M2：insertvalue 早期改写后，win64 16B 聚合按值返回。
 use forge_codegen::jit::{JitLoader, JitValue};
-use forge_codegen::pipeline::signature::{JitTarget, JitType};
 use forge_codegen::x86;
+use forge_codegen::{TargetSpec, pipeline::signature::JitType};
 use forge_ir::ir::builder::FunctionBuilder;
 use forge_ir::ir::types::{FunctionSignature, TypeContext};
 use forge_ir::{Module, TypeId};
@@ -15,7 +16,7 @@ struct Pair {
 }
 
 unsafe impl JitValue for Pair {
-    fn jit_type(_t: &JitTarget) -> JitType {
+    fn jit_type(_t: &TargetSpec) -> JitType {
         JitType::Struct {
             size: 16,
             align: 8,
@@ -48,7 +49,8 @@ fn byval_pair_return_insertvalue() {
     let f = jit
         .bind::<extern "C" fn(i64) -> Pair>("make_pair")
         .expect("bind");
-    let got = f.call(7);
+    // SAFETY: callee 初始化返回聚合的全部字段，与宿主布局一致。
+    let got = unsafe { f.call(7) };
     println!("ins_pass={got:?}");
     assert_eq!((got.a, got.b), (11, 7));
 }

@@ -24,21 +24,29 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use std::collections::BTreeSet;
 
+mod abi_moves;
 pub(crate) mod asm;
+mod asm_registers;
+mod fixed_sequence;
 /// TargetFrameLowering/TargetABI/emit（integration.rs 拆分）。
 pub(crate) mod frame;
+mod frame_address;
 pub(crate) mod integration;
+pub(crate) mod label_sequence;
 /// TargetLowering 生成（integration.rs 拆分；依赖 integration 的工具函数）。
 pub(crate) mod lowering;
 /// Reg 枚举 / MachineInst / Encoder / Decoder / Disasm / Assembler
 /// （integration.rs 拆分）。
 pub(crate) mod machine;
+mod machine_moves;
 /// 内存操作数文本模板（v16/S9）：`__render_mem`/`__mem` 从同一份模板派生。
 pub(crate) mod mem;
 /// 搬运族派生（v20 V8）：`data_width` + 操作数结构 → 方向/寄存器族/宽度。
 pub(crate) mod moves;
 /// 占位符注册表——lowering 模板 `{...}` token 的唯一事实源（第三轮重构）。
 pub(crate) mod placeholder;
+pub(crate) mod register_encoding;
+mod relocation;
 /// v18 S6：生成期自测（`#[cfg(test)] mod __spec_tests`）。
 pub(crate) mod spec;
 /// 变长（VEX/EVEX/前缀扫描）encode/decode——x86 专用机制，独立文件组织。
@@ -115,43 +123,6 @@ pub(crate) fn field_ctor_expr(slot: &OperandSlot, v: TokenStream) -> TokenStream
     }
 }
 
-/// 字段构造表达式（decode 宽度视图）：Reg 槽按固定宽度组/多态选择视图。
-/// `view` = 槽 class 组的固定宽度（Some）；None = 多态（按 __opsize 选
-/// gpr16/32/64——assemble 与 encode 已按实际寄存器宽度还原，decode 反向）。
-/// `pub(crate)`：变长模块（vlen.rs）复用。
-pub(crate) fn field_ctor_expr_view(
-    slot: &OperandSlot,
-    v: TokenStream,
-    view: Option<u16>,
-) -> TokenStream {
-    if slot.kind != OperandKind::Reg {
-        return v;
-    }
-    match view {
-        Some(_) => {
-            // 固定宽度组：from_index_grp(v, 组名)
-            let ctor = match slot.class.as_ref() {
-                Some(c) => quote! { #c },
-                // 槽 class 缺失（多类槽 gprx）→ 主 GPR 类常量（元数据派生；
-                // 历史实现写死 `GPR(8)`）。
-                None => quote! { __DEFAULT_GPR_CLASS },
-            };
-            quote! { <Reg as TryFrom<RegRef>>::try_from(RegRef::new(#ctor,#v)).unwrap() }
-        }
-        None => {
-            // 多类 GPR（宽度视图）：按 decode 扫描出的 `__opsize`（**字节**，
-            // 由 `[encoding].default_opsize` 提供缺省）选择视图——assemble/encode
-            // 侧已按实际寄存器宽度还原，decode 反向。
-            // v21 W1：`RegClass` 的 payload 是**位** ⇒ 这里把字节换算成位。
-            quote! {
-                <Reg as TryFrom<RegRef>>::try_from(RegRef::new(
-                    RegClass::GPR((__opsize as u16) * 8), #v
-                )).unwrap()
-            }
-        }
-    }
-}
-
 /// DSL 操作数名 → Rust 字段标识符（v18 S7d）。
 ///
 /// 名字全部来自 `asm` 内联声明里的名字——作者写什么，用户面就看到什么。
@@ -220,7 +191,7 @@ pub fn generate(model: &IsaModel) -> Result<TokenStream, String> {
 /// __spec_tests`（v18 S6）。夹具谱在 `tests/common/mod.rs` 里会被多个测试二进制
 /// 反复展开，故那里显式关掉、由专门的用例二进制打开（见 `isa_from_file!` 参数）。
 pub fn generate_with(model: &IsaModel, spec_tests: bool) -> Result<TokenStream, String> {
-    generate_with_parts(model, spec_tests, crate::Parts::all())
+    generate_with_parts(model, spec_tests, crate::Parts::all(), None, None, None)
 }
 
 /// [`generate_with`] 的**部件级**版本（v18 S7d）：`parts` 控制四块可选件是否发射。
@@ -230,6 +201,9 @@ pub fn generate_with_parts(
     model: &IsaModel,
     spec_tests: bool,
     parts: crate::Parts,
+    host_abi: Option<&str>,
+    default_abi_target: Option<&str>,
+    runtime_symbols: Option<&str>,
 ) -> Result<TokenStream, String> {
     // 只有 `prefix_scan`（x86 风格前缀链）走 `vlen.rs` 的定长切片路径；
     // `fixed` 与 `mixed` 都按位域编解码（`mixed` 逐指令取字长）。
@@ -240,6 +214,7 @@ pub fn generate_with_parts(
         model.inst_bytes()?;
     }
     let infos = collect_inst_infos(model)?;
+    let register_encoding = register_encoding::generate(model, &infos)?;
     let reg_tables = gen_reg_tables(model)?;
     let mem_support = gen_mem_support(model, &infos)?;
     let inst_enum = gen_inst_enum(&infos, model);
@@ -344,13 +319,14 @@ pub fn generate_with_parts(
     // 迭代 5：TargetMachine 集成层（MachineInst/Encoder/Decoder/ABI/
     // FrameLowering/Lowering/TargetMachine 组装）。
     let integration = if parts.tm {
-        integration::gen_integration(&infos, model)?
+        integration::gen_integration(&infos, model, host_abi, default_abi_target, runtime_symbols)?
     } else {
         quote! {}
     };
     Ok(quote! {
         // ── ISA-DSL 生成模块（迭代 2/3/3b：自包含 encode/decode/asm）──
         #reg_tables
+        #register_encoding
         #mem_support
         // v21 W6+：条件码映射（IR 条件枚举 ↔ 机器码）
         #cond_ty
@@ -552,6 +528,7 @@ pub(crate) fn collect_inst_infos<'a>(m: &'a IsaModel) -> Result<Vec<InstInfo<'a>
         let mut operands = Vec::new();
         // 注释插值用的操作数派生事实（与 `operands` 同源、同序）
         let mut doc_ops: Vec<crate::dsl::doc::DocOp> = Vec::new();
+        let mut encoded_index = 0;
         for (i, op) in uses.iter().enumerate() {
             let slot = m
                 .operand_slots
@@ -566,13 +543,20 @@ pub(crate) fn collect_inst_infos<'a>(m: &'a IsaModel) -> Result<Vec<InstInfo<'a>
             // ① **编码键名**（`fname`）：定宽 → 位域名（`operand_fields[i]`，查
             // `[conventions.bitfields]` 用）；变长 → 语义角色名（dest/src/cond/mem/imm/
             // target，查 modrm 角色与立即数编码表用）。**只用于编码**，改名会影响编码。
-            let fname = if fixed {
-                of.and_then(|f| f.get(i)).cloned().ok_or_else(|| {
-                    format!(
-                        "[inst.{}]: operand {} missing operand_fields entry",
-                        inst.name, i
-                    )
-                })?
+            let fname = if slot.is_marker() {
+                op.name.clone()
+            } else if fixed {
+                let name = of
+                    .and_then(|f| f.get(encoded_index))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "[inst.{}]: operand {} missing operand_fields entry",
+                            inst.name, i
+                        )
+                    })?;
+                encoded_index += 1;
+                name
             } else {
                 let mut name = semantic_operand_name(op, slot, i);
                 // 重名去重：src→src2/src3、dest→dest2、imm→imm2 …
@@ -767,7 +751,7 @@ pub(crate) fn parse_asm_decl(
     }
     let Some(list) = ops else {
         // 无操作数指令（ret/nop/…）不需要声明；有占位符却没声明 ⇒ 报错并**点名**那个占位符。
-        // v22：声明就地写在 `asm` 里（`{名字:槽[:角色]}` / `{@字段:槽}`），不再有 `ops` 键。
+        // v22：声明就地写在 `asm` 里（`{名字:槽[:角色]}` / `{名字:槽@字段}`），不再有 `ops` 键。
         if let Some(open) = asm.find('{') {
             let name = asm[open + 1..]
                 .split(['}', ':'])
@@ -776,7 +760,7 @@ pub(crate) fn parse_asm_decl(
                 .trim();
             return Err(format!(
                 "{}: asm 里的占位符 '{name}' 没有声明——v22 把声明就地写在 asm 里\
-                 （`{{名字:槽[:角色]}}` / `{{@字段:槽}}`）；无操作数指令（ret/nop…）不该有占位符",
+                 （`{{名字:槽[:角色]}}` / `{{名字:槽@字段}}`）；无操作数指令（ret/nop…）不该有占位符",
                 ctx()
             ));
         }
@@ -819,7 +803,9 @@ fn gen_reg_tables(model: &IsaModel) -> Result<TokenStream, String> {
             let reg_lit = syn::Ident::new(name, proc_macro2::Span::call_site());
 
             // TryFrom<RegClass> for Reg 的类型模式分支
-            let i = i as u32;
+            let i = (i as u32)
+                .checked_add(g.base_index.unwrap_or(0))
+                .ok_or("register encoding index overflow")?;
             reg_class_ref.push(quote! { #i => Ok(Reg::#reg_lit) });
 
             // FromStr for Reg 的模式分支
@@ -852,12 +838,15 @@ fn gen_reg_tables(model: &IsaModel) -> Result<TokenStream, String> {
             }
         }
 
-        try_ref.push(quote! {
-            RegRef{class,id} if class == #reg_class => match id {
-                #(#reg_class_ref,)*
-                _ => Err(format!("Invalid register id {} for class {}", id, class))
-            }
-        });
+        // 无汇编名的值视图使用声明的编码载体；不再按类别猜主文件。
+        for class in std::iter::once(reg_class).chain(&g.views) {
+            try_ref.push(quote! {
+                RegRef{class,id} if class == #class => match id {
+                    #(#reg_class_ref,)*
+                    _ => Err(format!("Invalid register id {} for class {}", id, class))
+                }
+            });
+        }
     }
 
     let lowercase = match case_insensitive_regs {
@@ -979,6 +968,8 @@ fn gen_inst_enum(infos: &[InstInfo], m: &IsaModel) -> TokenStream {
             #(#variants),*,
             /// 伪指令原始字节（`.byte`/`.align` 展开；encode 原样输出）。
             Raw(Vec<u8>),
+            /// 固定物理序列作为一条 VCode 指令分配，编码器后期连续展开。
+            FixedSequence(Box<crate::machine::fixed_sequence::FixedSequence<Inst>>),
         }
     }
 }
@@ -986,6 +977,7 @@ fn gen_inst_enum(infos: &[InstInfo], m: &IsaModel) -> TokenStream {
 // ─────────────────────────────── encode ───────────────────────────────
 
 fn gen_encode(infos: &[InstInfo], m: &IsaModel) -> Result<TokenStream, String> {
+    let sequence_encoding = fixed_sequence::encoding(infos, m);
     let little = m.meta.endian == Endian::Little;
     // 指令字长（字节，= ceil(位宽/8)）——**逐指令**取 ISA 数据（v18 S4：fixed 全 ISA
     // 同一个字长、mixed 逐指令 `width`），**无宽度白名单/上限**。
@@ -1019,6 +1011,10 @@ fn gen_encode(infos: &[InstInfo], m: &IsaModel) -> Result<TokenStream, String> {
         }
         // 操作数
         for (fname, fid, slot, _) in &info.operands {
+            if slot.is_marker() {
+                stmts.push(quote! { let _ = #fid; });
+                continue;
+            }
             let bf = get_bf(m, fname)?;
             // P0-16：立即数槽 encode 前范围检查——原实现 `value & mask`
             // 静默截断溢出（riscv imm12 传 -3000 → 掩码后错值，大帧栈错位）。
@@ -1040,12 +1036,16 @@ fn gen_encode(infos: &[InstInfo], m: &IsaModel) -> Result<TokenStream, String> {
             // （`slice` 是纯切片；`logical_imm` 走下面的非线性编码）。
             if let (Some(enc), Some(sfields)) = (slot.encode, &slot.fields) {
                 match enc {
-                    SlotEncode::Slice => {
+                    SlotEncode::Marker => unreachable!("marker has no bit fields"),
+                    SlotEncode::Slice | SlotEncode::ReverseUnsigned => {
                         // 源值单位（`unit`）在**切片路径**同样要生效：先除再切。此前这里直接
                         // `let __mv = *#fid as u64;` ⇒ 带单位的切片槽把**源值**写进字段。
                         // 对齐检查与单字段路径同口径：**只对 imm 槽查**（label 槽塞的是标签 id
                         // 占位，随后由 reloc patcher 改写，查整除只会误报）。
-                        if slot.unit() > 1 {
+                        if enc == SlotEncode::ReverseUnsigned {
+                            let limit = slot.imm_range().expect("validated reverse field").1;
+                            stmts.push(quote! { let __mv = (#limit - *#fid) as u64; });
+                        } else if slot.unit() > 1 {
                             let sh = proc_macro2::Literal::u32_unsuffixed(slot.unit_shift());
                             let unit_lit = proc_macro2::Literal::i64_suffixed(slot.unit());
                             if slot.kind == OperandKind::Imm {
@@ -1105,10 +1105,15 @@ fn gen_encode(infos: &[InstInfo], m: &IsaModel) -> Result<TokenStream, String> {
             }
             stmts.extend(place_ts(
                 if slot.kind == OperandKind::Reg {
-                    // 多宽度视图组（base_index=0 共享物理号）时 Reg 枚举判别值
-                    // 是全局序号，不是物理编号——编码必须用 to_index()
-                    //（如 X5/W5 判别值不同但物理号同为 5）
-                    quote! { <Reg as forge_ir::PhysReg>::to_index(*#fid) as u64 }
+                    if slot.registers.is_some() {
+                        let enc = register_encoding::encoder(slot);
+                        let name = &slot.name;
+                        quote! { #enc(*#fid).ok_or_else(|| format!(
+                            "{}: register {:?} is not accepted by operand {}", stringify!(#vn), #fid, #name
+                        ))? as u64 }
+                    } else {
+                        quote! { <Reg as forge_ir::PhysReg>::to_index(*#fid) as u64 }
+                    }
                 } else if slot.unit() > 1 {
                     // 源值单位（`unit`）：字段值 = 源值 / unit。
                     //
@@ -1163,12 +1168,18 @@ fn gen_encode(infos: &[InstInfo], m: &IsaModel) -> Result<TokenStream, String> {
         });
     }
     Ok(quote! {
+        #sequence_encoding
         /// 编码单条指令为字节（定宽：`ceil([encoding].bits / 8)` 字节，
         /// 字长任意；`[meta].endian` 决定内存字节序）。
         pub fn encode(inst: &Inst) -> Result<Vec<u8>, String> {
             match inst {
                 #(#arms,)*
                 Inst::Raw(bytes) => Ok(bytes.clone()),
+                Inst::FixedSequence(sequence) => {
+                    let mut bytes = Vec::new();
+                    for child in __resolve_sequence(sequence, encode)? { bytes.extend(encode(&child)?); }
+                    Ok(bytes)
+                },
             }
         }
     })
@@ -1456,7 +1467,7 @@ fn check_bit_trie_overlaps(nodes: &[BitTrieNode]) -> Result<(), String> {
 /// 与定宽 decode 的文档语义（叶优先 + 声明序）一致。
 ///
 /// 与变长（字节）decode 的 `emit_dec_trie` 不同：那里同一节点的掩码由
-/// `check_dec_trie_overlaps` 保证**互斥**，`else if` 链既安全又完整。
+/// `check_dec_trie_overlaps` 保证**互斥**，所以可用一层 `match` 只选一条边。
 fn emit_bit_trie(nodes: &[BitTrieNode], idx: usize) -> TokenStream {
     let node = &nodes[idx];
     let mut body = TokenStream::new();
@@ -1518,6 +1529,9 @@ fn gen_decode_group(
         // 误当"保留位"，于是 guard 要求它们为 0，而它们恰恰是操作数的一部分（实测
         // `TBZX[bit=63]` ⇒ bit31 = 1 ⇒ 解不回）。
         for (fname, _, slot, _) in &info.operands {
+            if slot.is_marker() {
+                continue;
+            }
             match (&slot.encode, &slot.fields) {
                 (Some(_), Some(sfields)) => {
                     for sname in sfields {
@@ -1535,6 +1549,13 @@ fn gen_decode_group(
         // 定宽解码是按掩码分组的 if 链 ✗ ⇒ 不能靠"构造时报错/返回 None" ✗（那会连坐同组
         // 的兄弟候选 ✗），必须写进**候选自己的条件**里 ✗。
         for (fname, _, slot, _) in &info.operands {
+            if slot.kind == OperandKind::Reg {
+                let raw = extract_ts(get_bf(m, fname)?);
+                let decoded = register_encoding::decode(slot, raw);
+                // 候选自己的准入条件；编码洞不应阻止后续候选继续匹配。
+                guard = quote! { (#guard) && (#decoded).is_some() };
+                continue;
+            }
             if slot.kind != OperandKind::Cond {
                 continue;
             }
@@ -1551,13 +1572,20 @@ fn gen_decode_group(
         let mut binds: Vec<TokenStream> = Vec::new();
         let mut ctor_fields: Vec<TokenStream> = Vec::new();
         for (fname, fid, slot, _) in &info.operands {
+            if slot.is_marker() {
+                // 裸字节只包含机器指令；符号来自独立重定位目录，不能从寄存器位猜测。
+                binds.push(quote! { let #fid = 0i64; });
+                ctor_fields.push(quote! { #fid });
+                continue;
+            }
             let bf = get_bf(m, fname)?;
             let raw = extract_ts(bf);
             // 多字段落点（`encode` + `fields`）：把各段拼回源值（与编码侧对称）。
             if let (Some(enc), Some(sfields)) = (slot.encode, &slot.fields) {
                 let signed = slot.signed.unwrap_or(false) || slot.kind == OperandKind::Label;
                 let expr: TokenStream = match enc {
-                    SlotEncode::Slice => {
+                    SlotEncode::Marker => unreachable!("marker has no bit fields"),
+                    SlotEncode::Slice | SlotEncode::ReverseUnsigned => {
                         let mut parts: Vec<TokenStream> = Vec::new();
                         let mut sh: u32 = 0;
                         for sname in sfields {
@@ -1574,7 +1602,10 @@ fn gen_decode_group(
                         // 被解成 `0`，生成期用例 `encode∘decode 字节不稳定`）。
                         // 用 `slot.width` 也不行：那只在"槽宽恰好等于切片总宽"时成立（ADR 是 21=21，
                         // 但这是巧合，不是契约）。
-                        let val = if signed {
+                        let val = if enc == SlotEncode::ReverseUnsigned {
+                            let limit = slot.imm_range().expect("validated reverse field").1;
+                            quote! { #limit - (#combined) as i64 }
+                        } else if signed {
                             sign_extend_ts(quote! { (#combined) as u64 }, sh)
                         } else {
                             quote! { (#combined) as i64 }
@@ -1603,7 +1634,10 @@ fn gen_decode_group(
                 continue;
             }
             let expr: TokenStream = match slot.kind {
-                OperandKind::Reg => field_ctor_expr(slot, quote! { #raw as u32 }),
+                OperandKind::Reg => {
+                    let decoded = register_encoding::decode(slot, raw);
+                    quote! { (#decoded).expect("register checked by candidate guard") }
+                }
                 // v21 W6+：条件码槽是 **IR 条件枚举**（`IntCC`/`FloatCC`/`FlagCC`）⇒
                 // 由机器码折回去（按槽的银行）。**没有 `ir` 对应的码**（x86 的 `al`/`nv`
                 // 之类）表达不了——解码器已在候选**守卫**里判掉它们，这里不可达。

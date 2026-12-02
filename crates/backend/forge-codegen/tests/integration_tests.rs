@@ -45,8 +45,18 @@ fn machine_inst_queries() {
     assert_eq!(inst.reg_field(1), 3);
     // set_reg_field 回填(regalloc 模拟)：class 携带分配宽度
     let mut m = inst.clone();
-    m.set_reg_field(0, 8, forge_ir::RegClass::GPR64);
-    m.set_reg_field(1, 9, forge_ir::RegClass::GPR64);
+    m.set_reg_field(
+        0,
+        forge_ir::PReg::new(8, forge_ir::RegClass::GPR64),
+        forge_ir::RegClass::GPR64,
+    )
+    .unwrap();
+    m.set_reg_field(
+        1,
+        forge_ir::PReg::new(9, forge_ir::RegClass::GPR64),
+        forge_ir::RegClass::GPR64,
+    )
+    .unwrap();
     match m {
         Inst::MovRRm { dst, src, .. } => {
             assert_eq!(dst.to_index(), 8);
@@ -69,7 +79,7 @@ fn encoder_decoder_via_tm() {
         dst: Reg::from_index(0, forge_ir::RegClass::GPR64),
         src: Reg::from_index(3, forge_ir::RegClass::GPR64),
     };
-    let mut sink = forge_codegen::CodeSink::default();
+    let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
     tm.encoder()
         .encode(&inst, &forge_codegen::AllocResult::new(), &mut sink)
         .expect("encode via TM");
@@ -194,15 +204,13 @@ fn lowering_unknown_op_unsupported() {
 fn frame_prologue_bytes() {
     let tm = forge_codegen::x86::TargetMachine::new();
     let fl = tm.frame_lowering();
-    let rm = forge_codegen::AllocResult::new();
-    let mut sink = forge_codegen::CodeSink::default();
+    let rm = fixed_allocation(&tm);
+    let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
     fl.emit_prologue(0, &rm, &mut sink).expect("prologue");
     // push rbp(55) + mov64rr rbp, rsp(48 89 e5)。**v20 A6 起不再静态发谱面表**：
-    // 逐个 `push` 的列表来自 `AllocResult::callee_saved_to_save`（约定数据），
-    // 这里用的是**空** AllocResult（`AllocResult::new()`）⇒ 没有要保存的寄存器，
-    // 于是只有建帧的两条。真正的管线还会把这几个"没推的槽"补进 `frame_alloc`
-    // 的字节数（见 `pipeline/emission.rs` 的 `cs_skipped`），所以直接调
-    // `emit_prologue(frame_size, …)` 时看到的 `sub rsp` 仍是 `frame_size`。
+    // 逐个保存的槽来自 `AllocResult::saved_registers`（约定数据），
+    // 这里仅提供固定 FP 保存槽，ABI 保存表为空，因此只有建帧的两条。
+    // 固定槽与 ABI 槽均须由布局阶段提供，发射器不再猜测缺失的保存空间。
     let bytes = sink.bytes();
     assert_eq!(
         bytes,
@@ -210,16 +218,31 @@ fn frame_prologue_bytes() {
             0x55, // push rbp
             0x48, 0x89, 0xE5, // mov64rr rbp, rsp
         ],
-        "prologue bytes (frame_size=0, 空 callee_saved_to_save): {bytes:02x?}"
+        "prologue bytes (frame_size=0, empty saved_registers): {bytes:02x?}"
     );
+}
+
+fn fixed_allocation(tm: &impl forge_codegen::TargetMachine) -> forge_codegen::AllocResult {
+    let mut allocation = forge_codegen::AllocResult::new();
+    allocation.fixed_saved_registers = tm
+        .frame_lowering()
+        .fixed_save_layout(
+            &tm.reg_info().register_topology(),
+            0,
+            forge_isa_runtime::machine::stack::StackBase::aligned(16)
+                .unwrap()
+                .subtract(tm.abi().frame_layout().call_push_bytes),
+        )
+        .unwrap();
+    allocation
 }
 
 #[test]
 fn frame_prologue_with_alloc() {
     let tm = forge_codegen::x86::TargetMachine::new();
     let fl = tm.frame_lowering();
-    let rm = forge_codegen::AllocResult::new();
-    let mut sink = forge_codegen::CodeSink::default();
+    let rm = fixed_allocation(&tm);
+    let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
     fl.emit_prologue(32, &rm, &mut sink).expect("prologue");
     let bytes = sink.bytes();
     // 末尾应有 @frame_alloc：sub rsp, 32 → 48 81 EC 20 00 00 00
@@ -236,19 +259,19 @@ fn frame_prologue_with_alloc() {
 fn frame_epilogue_bytes() {
     let tm = forge_codegen::x86::TargetMachine::new();
     let fl = tm.frame_lowering();
-    let rm = forge_codegen::AllocResult::new();
-    let mut sink = forge_codegen::CodeSink::default();
+    let rm = fixed_allocation(&tm);
+    let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
     fl.emit_epilogue(0, &rm, &mut sink).expect("epilogue");
     let bytes = sink.bytes();
     // mov64rr rsp, rbp(48 89 ec: reg=src: rbp=5、rm=dst: rsp=4 → 0xEC) +
-    // **sub rsp, 实际保存数×槽**（v20 A6：长度取 `callee_saved_to_save.len()` 的
+    // **sub rsp, 保存区字节数**（长度来自共享槽布局，包含对齐填充，
     // 运行时值；空 AllocResult ⇒ 0）+
     // （有要恢复的寄存器时）逆序 pop + pop rbp(5d) + ret(c3)
     assert_eq!(&bytes[0..3], &[0x48, 0x89, 0xEC], "mov64rr rsp, rbp");
     assert_eq!(
         &bytes[3..10],
         &[0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00],
-        "sub rsp, 0（空 callee_saved_to_save）"
+        "sub rsp, 0（空保存区）"
     );
     assert_eq!(bytes[bytes.len() - 2], 0x5D, "pop rbp");
     assert_eq!(bytes[bytes.len() - 1], 0xC3, "ret");
@@ -258,15 +281,25 @@ fn frame_epilogue_bytes() {
 fn frame_spill_bytes() {
     let tm = forge_codegen::x86::TargetMachine::new();
     let fl = tm.frame_lowering();
-    let mut sink = forge_codegen::CodeSink::default();
+    let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
     // spill store: mov [rbp-8], rax → 48 89 45 F8
-    fl.emit_spill_store(0, -8, 8, forge_ir::RegClass::GPR64, &mut sink)
-        .expect("spill store");
+    fl.emit_spill_store(
+        forge_ir::PReg::new(0, forge_ir::RegClass::GPR64),
+        forge_isa_runtime::machine::frame::FrameAddress::from_fp(-8),
+        8,
+        &mut sink,
+    )
+    .expect("spill store");
     assert_eq!(sink.bytes(), &[0x48, 0x89, 0x45, 0xF8], "mov [rbp-8], rax");
-    let mut sink2 = forge_codegen::CodeSink::default();
+    let mut sink2 = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
     // spill load: mov rax, [rbp-8] → 48 8B 45 F8
-    fl.emit_spill_load(0, -8, 8, forge_ir::RegClass::GPR64, &mut sink2)
-        .expect("spill load");
+    fl.emit_spill_load(
+        forge_ir::PReg::new(0, forge_ir::RegClass::GPR64),
+        forge_isa_runtime::machine::frame::FrameAddress::from_fp(-8),
+        8,
+        &mut sink2,
+    )
+    .expect("spill load");
     assert_eq!(sink2.bytes(), &[0x48, 0x8B, 0x45, 0xF8], "mov rax, [rbp-8]");
 }
 
@@ -276,21 +309,11 @@ fn frame_spill_bytes() {
 fn terminator_return_packet() {
     use forge_codegen::ir::{FunctionBuilder, FunctionSignature, TypeContext, TypeId};
     use forge_codegen::prelude::LowerCtx;
-    use forge_codegen::x86::Inst;
+    use forge_isa_runtime::machine::inst::OperandRole;
 
     let tm = forge_codegen::x86::TargetMachine::new();
     let mut ctx = LowerCtx::default();
-    // 直连 lowering（不经过编译管线）时，**约定级数据要自己填**：v20 A5-3 起
-    // 返回槽不再来自谱里的 `[abi].ret_regs`（已删除），而是 plan 或这份约定级返回槽。
-    // 管线（`compiler.rs`）在真实编译路径上会填好；这里按 x86 win64 的口径填 RAX（类内 0 号）。
-    ctx.conv.ret_gpr = Some((
-        <forge_codegen::x86::Reg as forge_ir::PhysReg>::from_index(
-            0,
-            tm.reg_info().value_gpr_class(),
-        )
-        .to_index(),
-        tm.reg_info().value_gpr_class(),
-    ));
+    // 直连 lowering 时也使用真实签名计划，不额外指定默认返回槽。
     let ret_val = ctx.alloc_xreg(forge_ir::RegClass::GPR64);
 
     // 终结符是一条指令（S4 主体）：经公开写入口建好 IR，再交给 lowering。
@@ -303,6 +326,17 @@ fn terminator_return_packet() {
     let v = fb.constant(7i32);
     fb.ret(&[v]);
     let func = fb.finish().expect("build");
+    ctx.conv.layout = Some(
+        forge_codegen::pipeline::abi_target::plan_for_function(
+            &tm,
+            &forge_abi::builtin::registry().unwrap(),
+            "win64",
+            &func,
+        )
+        .unwrap(),
+    );
+    ctx.type_store = Some(func.types.borrow());
+    ctx.set_value_desc(ret_val, TypeId::I32);
     let ret_value = func.dfg.term_return_values(entry).expect("ret 投影")[0];
     let mut vmap = forge_ir::entity::map::SecondaryMap::new();
     vmap.insert(ret_value, ret_val);
@@ -317,21 +351,44 @@ fn terminator_return_packet() {
             &mut ctx,
         )
         .expect("lower Return");
-    // MOV_RM8_R64(0x89: reg=src: val、rm=dst: RAX)——与 v11 一致：不生成 RET，
-    // return block 经 epilogue_jump 跳到 epilogue 统一恢复。
+    // 返回计划决定目的寄存器，对象描述决定搬运宽度；实际 RET 留给 epilogue。
+    // 不约束 MOV 的等价编码方向，也不把虚拟源绑定写死为某个指令字段。
     assert_eq!(
         pack.insts.len(),
         1,
         "Return → 1 条微指令（ret 在 epilogue）"
     );
-    assert!(matches!(pack.insts[0], Inst::MovRm8R64 { .. }));
-    // val → 字段 0(use)
+    let mut inst = pack.insts[0].clone();
+    let operands = inst.operands();
+    let destination = operands
+        .iter()
+        .find(|op| op.role == OperandRole::Def)
+        .unwrap();
+    assert_eq!(
+        inst.reg_field_physical(destination.field as usize),
+        Some(forge_ir::PReg::new(0, forge_ir::RegClass::GPR32))
+    );
+    let source = operands
+        .iter()
+        .find(|op| op.role == OperandRole::Use)
+        .unwrap();
     let m0 = &pack.inst_ops[0];
     assert_eq!(m0.len(), 1);
     assert_eq!(
         m0[0],
-        OperandBind::use_(ret_val, 0),
-        "MOV_RM8_R64 field0 = val(use)"
+        OperandBind::use_(ret_val, source.field),
+        "返回值必须绑定到搬运指令的源字段"
+    );
+    inst.set_reg_field(
+        source.field as usize,
+        forge_ir::PReg::new(3, forge_ir::RegClass::GPR64),
+        forge_ir::RegClass::GPR64,
+    )
+    .unwrap();
+    let bytes = forge_codegen::x86::encode(&inst).unwrap();
+    assert!(
+        bytes == [0x8b, 0xc3] || bytes == [0x89, 0xd8],
+        "I32 返回应编码为 mov eax, ebx，不能扩成指针宽度: {bytes:x?}"
     );
 }
 
@@ -418,7 +475,7 @@ fn lowering_arm64_neon_f32x4() {
             Inst::Fmul4s { .. } => assert_eq!(op, Opcode::Vmul),
             other => panic!("{op:?} 应落到 NEON 浮点指令，实际 {other:?}"),
         }
-        let mut sink = forge_codegen::CodeSink::default();
+        let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[0],
@@ -470,7 +527,7 @@ fn lowering_arm64_neon_i32x4_splat() {
             .unwrap_or_else(|e| panic!("{op:?} 应可降级：{e:?}"));
         let got = format!("{:?}", pack.insts[0]);
         assert!(got.starts_with(want), "{op:?} 应为 {want}，实际 {got}");
-        let mut sink = forge_codegen::CodeSink::default();
+        let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[0],
@@ -501,7 +558,7 @@ fn lowering_arm64_neon_i32x4_splat() {
             got.starts_with(want),
             "f64x2 {op:?} 应为 {want}，实际 {got}"
         );
-        let mut sink = forge_codegen::CodeSink::default();
+        let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[0],
@@ -569,7 +626,7 @@ fn lowering_arm64_neon_i32x4_splat() {
         let got = format!("{:?}", pack.insts[0]);
         assert!(got.starts_with(want), "splat 应为 {want}，实际 {got}");
         for (i, word) in words.iter().enumerate() {
-            let mut sink = forge_codegen::CodeSink::default();
+            let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
             tm.encoder()
                 .encode(
                     &pack.insts[i],
@@ -626,7 +683,7 @@ fn lowering_arm64_neon_div_neg_abs() {
             .unwrap_or_else(|e| panic!("{op:?} 应可降级：{e:?}"));
         let got = format!("{:?}", pack.insts[0]);
         assert!(got.starts_with(want), "{op:?} 应为 {want}，实际 {got}");
-        let mut sink = forge_codegen::CodeSink::default();
+        let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[0],
@@ -687,7 +744,7 @@ fn lowering_arm64_neon_vextract_i32x4() {
             got.starts_with("Umov4sL"),
             "lane {lane} 应为 UMOV，实际 {got}"
         );
-        let mut sink = forge_codegen::CodeSink::default();
+        let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[0],
@@ -751,7 +808,7 @@ fn lowering_arm64_neon_int_v128() {
         assert_eq!(pack.insts.len(), 1, "{op:?} → 单条微指令");
         let got = format!("{:?}", pack.insts[0]);
         assert!(got.starts_with(want), "{op:?} 应为 {want}，实际 {got}");
-        let mut sink = forge_codegen::CodeSink::default();
+        let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[0],
@@ -810,7 +867,7 @@ fn lowering_arm64_neon_bitwise_and_bitcast() {
         assert_eq!(pack.insts.len(), 1, "{op:?} → 单条微指令");
         let got = format!("{:?}", pack.insts[0]);
         assert!(got.starts_with(want), "{op:?} 应为 {want}，实际 {got}");
-        let mut sink = forge_codegen::CodeSink::default();
+        let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[0],
@@ -850,7 +907,7 @@ fn lowering_arm64_neon_bitwise_and_bitcast() {
         got.starts_with("Vorr16b"),
         "Vbitcast 应为 Vorr16b，实际 {got}"
     );
-    let mut sink = forge_codegen::CodeSink::default();
+    let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
     tm.encoder()
         .encode(
             &pack.insts[0],
@@ -955,7 +1012,7 @@ fn lowering_arm64_neon_vextract_f32_f64() {
             got0.starts_with(umov_prefix),
             "{out_ty:?} lane {lane} 应为 {umov_prefix}，实际 {got0}"
         );
-        let mut sink = forge_codegen::CodeSink::default();
+        let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[0],
@@ -968,7 +1025,7 @@ fn lowering_arm64_neon_vextract_f32_f64() {
             &umov_word.to_le_bytes(),
             "{out_ty:?} lane {lane} umov 编码不符 oracle"
         );
-        let mut sink2 = forge_codegen::CodeSink::default();
+        let mut sink2 = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[1],
@@ -1111,7 +1168,7 @@ fn lowering_arm64_neon_vinsert() {
             );
         }
         // 搬运（第 0 条）与 INS（最后一条）的编码都对照 oracle。
-        let mut sink = forge_codegen::CodeSink::default();
+        let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[0],
@@ -1125,7 +1182,7 @@ fn lowering_arm64_neon_vinsert() {
             "Vinsert 的 Q 搬运应为 orr v0.16b,v0.16b,v0.16b"
         );
         let last = pack.insts.len() - 1;
-        let mut sink2 = forge_codegen::CodeSink::default();
+        let mut sink2 = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
         tm.encoder()
             .encode(
                 &pack.insts[last],
@@ -1228,7 +1285,7 @@ fn lowering_arm64_neon_vconst() {
                 got.starts_with(prefix),
                 "Vconst 第 {i} 条应为 {prefix}，实际 {got}"
             );
-            let mut sink = forge_codegen::CodeSink::default();
+            let mut sink = forge_codegen::CodeSink::new(forge_ir::Endianness::Little);
             tm.encoder()
                 .encode(
                     &pack.insts[i],

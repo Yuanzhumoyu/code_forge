@@ -30,9 +30,9 @@ fn dl64() -> DataLayout {
     DataLayout::parse(DL64).expect("parse p:64")
 }
 
-/// `DataLayout` 未实现 `PartialEq`：按 Debug 文本比较（同一份字符串解析出的布局）。
+/// 布局按结构比较，HashMap 的 Debug 迭代顺序不是布局身份。
 fn dl_eq(a: &DataLayout, b: &DataLayout) -> bool {
-    format!("{a:?}") == format!("{b:?}")
+    a == b
 }
 
 /// ① 改布局不得丢已 intern 的类型与签名（旧实现整表重建 ⇒ 全丢）。

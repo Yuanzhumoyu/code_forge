@@ -115,6 +115,9 @@ pub struct ParamAttributes {
     pub sret: Option<TypeId>,
     /// Pass in register if possible.
     pub inreg: bool,
+    /// 整个值的载体必须全部在寄存器或全部在栈上，禁止寄存器／栈拆分。
+    /// 聚合仍按其目标类型布局传递，不能压平成独立形参。
+    pub consecutive: bool,
     /// The callee does not capture this pointer.
     pub nocapture: bool,
     /// The pointer is guaranteed non-null.
@@ -349,8 +352,8 @@ impl Function {
 
     /// 在**第 0 个位置**插入一个形参（签名 + entry 块参数 + Param 下标整体后移）。
     ///
-    /// sret 缓冲指针在 C ABI 上就是**首个**整数槽；IR 形参顺序必须与它一致，
-    /// 否则调用方与 callee 对“第 0 个整参”的理解相反（host 直接调用会 AV）。
+    /// 这里只维护 IR 参数索引，不指定物理寄存器。隐藏返回指针应同时携带 sret 属性，
+    /// 让 ABI 计划决定它的位置（例如 AArch64 x8，不占第一个用户参数 x0）。
     pub fn prepend_param(
         &mut self,
         ty: TypeId,
@@ -502,9 +505,15 @@ impl Function {
         immediates: SmallVec<[crate::Immediate; 4]>,
     ) {
         self.invalidate_analysis();
+        // CFG 改写（包括块参数拆肢）仍对应原分支的源码位置。先保存再替换，
+        // 避免 DFG 墓碑化旧终结符时丢失调试来源；其他语义附件不能盲目继承。
+        let location = self
+            .dfg
+            .block_terminator(block)
+            .and_then(|old| self.dfg.inst_data(old).loc.clone());
         // 按**旧**终结符指令的操作数精确摘除 use 项（含结果值防御性清理）
         if let Some(old) = self.dfg.block_terminator(block) {
-            self.use_lists.remove_inst(&self.dfg, old);
+            self.use_lists.remove_inst(old);
             for &r in self.dfg.inst_results(old) {
                 self.use_lists.remove_value(r);
             }
@@ -512,6 +521,7 @@ impl Function {
         self.dfg
             .set_terminator(block, opcode, operands.clone(), immediates);
         let inst = self.dfg.block_terminator(block).expect("刚写入终结符指令");
+        self.dfg.inst_mut(inst).loc = location;
         self.use_lists.record_inst(inst, &operands);
     }
 
@@ -525,6 +535,65 @@ impl Function {
     /// 幂等、O(1)。改控制流的写入口内部会调它（少一次重算）。
     pub fn invalidate_analysis(&mut self) {
         self.analysis.invalidate();
+    }
+
+    /// 创建完整函数块：DFG、布局与分析修订一起更新。
+    /// 不设置入口，不补终结符；用于优化器，避免只建 DFG 块导致发射遗漏标签。
+    pub fn append_block(&mut self, param_tys: &[TypeId]) -> (Block, Vec<Value>) {
+        let result = self.dfg.make_block_with_params(param_tys);
+        self.layout.push(result.0);
+        self.invalidate_analysis();
+        result
+    }
+
+    /// 在指定布局位置之前建块；调用者负责 CFG 边，块编号不代表执行顺序。
+    pub fn insert_block_before(
+        &mut self,
+        before: Block,
+        param_tys: &[TypeId],
+    ) -> (Block, Vec<Value>) {
+        let pos = self
+            .layout
+            .block_order
+            .iter()
+            .position(|&b| b == before)
+            .expect("insertion anchor must be in layout");
+        let result = self.dfg.make_block_with_params(param_tys);
+        self.layout.block_order.insert(pos, result.0);
+        self.invalidate_analysis();
+        result
+    }
+
+    /// 把 `inst` 及其后续指令、原终结符搬到新块；原块暂不带终结符。
+    ///
+    /// 供需要显式 CFG 的合法化使用。保留指令/结果句柄、metadata 和 use-lists，
+    /// 只改变归属；调用者必须为原块补跳转。不能复制终结符再手工修补 SSA。
+    pub fn split_block_before(&mut self, inst: Inst) -> Block {
+        let block = self.dfg.inst_data(inst).block;
+        let pos = self
+            .dfg
+            .block(block)
+            .inst_order
+            .iter()
+            .position(|&i| i == inst)
+            .expect("split point must be a non-terminator instruction in its block");
+        let next = self.dfg.make_block();
+        let layout_pos = self
+            .layout
+            .block_order
+            .iter()
+            .position(|&b| b == block)
+            .expect("split block must be in layout");
+        self.layout.block_order.insert(layout_pos + 1, next);
+        let tail = self.dfg.block_mut(block).inst_order.split_off(pos);
+        let term = self.dfg.block_mut(block).terminator.take();
+        for &i in tail.iter().chain(term.iter()) {
+            self.dfg.inst_mut(i).block = next;
+        }
+        self.dfg.block_mut(next).inst_order = tail;
+        self.dfg.block_mut(next).terminator = term;
+        self.invalidate_analysis();
+        next
     }
 
     /// 终结符被就地改写操作数后重登记其 use 项。
@@ -675,6 +744,16 @@ impl Function {
         };
         let kind = self.dfg.term_kind(block);
         let imms = &mut self.dfg.inst_mut(inst).immediates;
+        if kind == Some(TermKind::AsmBr) {
+            for imm in imms {
+                if let Immediate::Block(b) = imm
+                    && *b == old_target
+                {
+                    *b = new_target;
+                }
+            }
+            return;
+        }
         // case 表：immediates[3..] 每 3 个一组 (Int, Block, Uint)
         let case_count = match imms.get(2) {
             Some(Immediate::Uint(n)) => *n as usize,
@@ -715,75 +794,13 @@ impl Function {
         args: impl AsRef<[Value]>,
     ) {
         let new_args = args.as_ref();
-        match self.dfg.term_kind(block) {
-            Some(TermKind::Jump) => {
-                if let Some((t, _)) = self.dfg.term_jump(block)
-                    && t == target
-                {
-                    self.jump(block, t, new_args);
-                }
+        self.map_edge_args(block, |destination, old| {
+            if destination == target {
+                new_args.to_vec()
+            } else {
+                old.to_vec()
             }
-            Some(TermKind::Branch) => {
-                let Some((cond, t, targs, e, eargs)) = self.dfg.term_branch(block) else {
-                    return;
-                };
-                if t == target {
-                    let eargs = eargs.to_vec();
-                    self.branch(block, cond, t, new_args, e, &eargs);
-                } else if e == target {
-                    let targs = targs.to_vec();
-                    self.branch(block, cond, t, &targs, e, new_args);
-                }
-            }
-            Some(TermKind::Switch) => {
-                let Some(view) = self.dfg.term_switch(block) else {
-                    return;
-                };
-                let disc = view.discriminant;
-                let default_block = view.default_block;
-                let default_args: Vec<Value> = if default_block == target {
-                    new_args.to_vec()
-                } else {
-                    view.default_args.to_vec()
-                };
-                let mut cases: Vec<(i64, Block, Vec<Value>)> = view
-                    .cases
-                    .iter()
-                    .map(|c| {
-                        let a = if c.target == target {
-                            new_args.to_vec()
-                        } else {
-                            c.args.to_vec()
-                        };
-                        (c.value, c.target, a)
-                    })
-                    .collect();
-                let case_refs: Vec<(i64, Block, &[Value])> = cases
-                    .iter_mut()
-                    .map(|(v, b, a)| (*v, *b, a.as_slice()))
-                    .collect();
-                self.switch(block, disc, default_block, &default_args, &case_refs);
-            }
-            Some(TermKind::Invoke) => {
-                let Some((callee, iargs, ret_ty, n, nargs, u, uargs)) = self.dfg.term_invoke(block)
-                else {
-                    return;
-                };
-                let iargs = iargs.to_vec();
-                let nargs: Vec<Value> = if n == target {
-                    new_args.to_vec()
-                } else {
-                    nargs.to_vec()
-                };
-                let uargs: Vec<Value> = if u == target {
-                    new_args.to_vec()
-                } else {
-                    uargs.to_vec()
-                };
-                self.invoke(block, callee, &iargs, ret_ty, n, &nargs, u, &uargs);
-            }
-            _ => {}
-        }
+        });
     }
 
     /// 重登记该块终结符指令的 use 项（就地改写实参后用）。
@@ -837,22 +854,18 @@ impl Function {
     }
 
     pub fn replace_all_uses(&mut self, old: Value, new: Value) -> usize {
-        let uses: Vec<(Inst, u32)> = self
-            .use_lists
-            .uses(old)
-            .iter()
-            .map(|u| (u.user, u.operand_idx))
-            .collect();
-        let count = uses.len();
-        for (user, operand_idx) in uses {
-            if let Some(inst) = self.dfg.inst_mut_opt(user)
-                && let Some(slot) = inst.operands.get_mut(operand_idx as usize)
+        if old == new {
+            return 0;
+        }
+        // DFG 与使用链是独立字段；先按现有边更新操作数，再迁移值链，无需复制全部使用点。
+        for use_ in self.use_lists.uses(old) {
+            if let Some(inst) = self.dfg.inst_mut_opt(use_.user)
+                && let Some(slot) = inst.operands.get_mut(use_.operand_idx as usize)
             {
                 *slot = new;
             }
         }
-        self.use_lists.replace_all_uses(old, new);
-        count
+        self.use_lists.replace_all_uses(old, new)
     }
 
     /// 原子删除指令：use-lists 清理 + 墓碑化 + 结果值 VOID 化。
@@ -860,15 +873,15 @@ impl Function {
     pub fn kill_inst(&mut self, inst: Inst) {
         // 删的可能正是终结符指令（CFG 随之变化）⇒ 保守失效分析缓存
         self.invalidate_analysis();
-        self.use_lists.remove_inst(&self.dfg, inst);
+        self.use_lists.remove_inst(inst);
         for &r in self.dfg.inst_results(inst) {
             self.use_lists.remove_value(r);
         }
         self.dfg.remove_inst(inst);
     }
 
-    /// **就地墓碑化**：标墓碑 + 清空指令内容 + 结果值 VOID 化 + use-lists 重登记，
-    /// 但**保留块内顺序表条目**（与 [`Function::kill_inst`] 的区别）。
+    /// **就地墓碑化**：标墓碑 + 清空操作数、立即数和附件 + use-lists 重登记，
+    /// 但**保留结果身份、结果类型与块内顺序表条目**（与 [`Function::kill_inst`] 的区别）。
     ///
     /// 用于"指令槽位留着、内容作废"的重写场景（大聚合展开、`__cp`/`__tomb` 占位
     /// 替换）：占位条目仍在 `inst_order` 里，遍历方靠
@@ -964,11 +977,11 @@ impl Function {
 
     /// 就地改写某条指令的操作数后**重登记** use-lists。
     ///
-    /// 先按 `user == inst` 忘掉该指令的全部旧记录（`forget_inst`），再登记当前
-    /// 操作数——**必须在改写之后调用**（改写前用 `UseLists::remove_inst` 亦可，
-    /// 但那要求调用方记住顺序；本方法对顺序不敏感）。返回重登记的操作数个数。
+    /// 通过指令侧索引摘除旧边，再登记当前操作数，代价只与本条指令的操作数数相关。
+    /// 在改写之后调用；摘除旧边不读取 DFG，因此不会遗漏已被替换的操作数。
+    /// 返回重登记的操作数个数。
     pub fn refresh_inst_uses(&mut self, inst: Inst) -> usize {
-        self.use_lists.forget_inst(inst);
+        self.use_lists.remove_inst(inst);
         let operands = self.dfg.inst_data(inst).operands.clone();
         self.use_lists.record_inst(inst, &operands);
         operands.len()
@@ -980,6 +993,9 @@ impl Function {
     /// 参数（替代 block_param_coalesce 的手工逐前驱删除）。
     /// 被删除参数值的其它使用（非终结符）由调用方先 RAUW。
     pub fn remove_block_param(&mut self, block: Block, idx: usize) {
+        if idx >= self.dfg.block(block).param_values.len() {
+            return;
+        }
         // 1. 先收集前驱（不可变借用结束），再改终结符
         let preds: Vec<Block> = self.predecessors().get(block).cloned().unwrap_or_default();
         // 2. 清理前驱终结符传给该块的实参（删参数会移动后续槽位下标）
@@ -987,12 +1003,17 @@ impl Function {
             self.remove_terminator_arg(pred, block, idx);
         }
         // 3. 从块参数表删除
-        let bd = self.dfg.block_mut(block);
-        if idx < bd.params.len() {
+        let removed = {
+            let bd = self.dfg.block_mut(block);
             bd.params.remove(idx);
-        }
-        if idx < bd.param_values.len() {
-            bd.param_values.remove(idx);
+            bd.param_values.remove(idx)
+        };
+        self.dfg.set_value_type(removed, TypeId::VOID);
+        // 后续参数下标一起平移，仍存活的 SSA 定义必须对应新的参数表。
+        let values = self.dfg.block_param_values(block).to_vec();
+        for (index, value) in values.into_iter().enumerate() {
+            self.dfg
+                .set_value_def(value, ValueDef::Param(block, index as u16));
         }
     }
 
@@ -1088,77 +1109,13 @@ impl Function {
         idx: usize,
         new_args: &[Value],
     ) {
-        match self.dfg.term_kind(block) {
-            Some(TermKind::Jump) => {
-                if let Some((t, args)) = self.dfg.term_jump(block)
-                    && t == target
-                    && idx < args.len()
-                {
-                    let mut v = args.to_vec();
-                    v.splice(idx..idx + 1, new_args.iter().copied());
-                    self.jump(block, t, &v);
-                }
+        self.map_edge_args(block, |destination, args| {
+            let mut args = args.to_vec();
+            if destination == target && idx < args.len() {
+                args.splice(idx..idx + 1, new_args.iter().copied());
             }
-            Some(TermKind::Branch) => {
-                let Some((cond, t, targs, e, eargs)) = self.dfg.term_branch(block) else {
-                    return;
-                };
-                let mut new_targs = targs.to_vec();
-                let mut new_eargs = eargs.to_vec();
-                if t == target && idx < new_targs.len() {
-                    new_targs.splice(idx..idx + 1, new_args.iter().copied());
-                } else if e == target && idx < new_eargs.len() {
-                    new_eargs.splice(idx..idx + 1, new_args.iter().copied());
-                } else {
-                    return;
-                }
-                self.branch(block, cond, t, &new_targs, e, &new_eargs);
-            }
-            Some(TermKind::Switch) => {
-                let Some(view) = self.dfg.term_switch(block) else {
-                    return;
-                };
-                let disc = view.discriminant;
-                let default_block = view.default_block;
-                let mut default_args = view.default_args.to_vec();
-                if default_block == target && idx < default_args.len() {
-                    default_args.splice(idx..idx + 1, new_args.iter().copied());
-                }
-                let mut cases: Vec<(i64, Block, Vec<Value>)> = view
-                    .cases
-                    .iter()
-                    .map(|c| (c.value, c.target, c.args.to_vec()))
-                    .collect();
-                for (_, cb, a) in cases.iter_mut() {
-                    if *cb == target && idx < a.len() {
-                        a.splice(idx..idx + 1, new_args.iter().copied());
-                    }
-                }
-                let case_refs: Vec<(i64, Block, &[Value])> = cases
-                    .iter()
-                    .map(|(v, b, a)| (*v, *b, a.as_slice()))
-                    .collect();
-                self.switch(block, disc, default_block, &default_args, &case_refs);
-            }
-            Some(TermKind::Invoke) => {
-                let Some((callee, iargs, ret_ty, n, nargs, u, uargs)) = self.dfg.term_invoke(block)
-                else {
-                    return;
-                };
-                let iargs = iargs.to_vec();
-                let mut new_nargs = nargs.to_vec();
-                let mut new_uargs = uargs.to_vec();
-                if n == target && idx < new_nargs.len() {
-                    new_nargs.splice(idx..idx + 1, new_args.iter().copied());
-                } else if u == target && idx < new_uargs.len() {
-                    new_uargs.splice(idx..idx + 1, new_args.iter().copied());
-                } else {
-                    return;
-                }
-                self.invoke(block, callee, &iargs, ret_ty, n, &new_nargs, u, &new_uargs);
-            }
-            _ => {}
-        }
+            args
+        });
     }
 
     /// 从 `block` 终结符传给 `target` 的实参里删掉第 `idx` 个（并同步 arg-count）。
@@ -1166,78 +1123,13 @@ impl Function {
     /// 终结符是编码成指令的，删一个实参会移动后续下标 ⇒ 与其就地 splice，
     /// 不如**解码 → 改 → 按形式写回**：写入口顺带保证 use-def 新鲜。
     pub(crate) fn remove_terminator_arg(&mut self, block: Block, target: Block, idx: usize) {
-        match self.dfg.term_kind(block) {
-            Some(TermKind::Jump) => {
-                if let Some((t, args)) = self.dfg.term_jump(block)
-                    && t == target
-                    && idx < args.len()
-                {
-                    let mut new_args = args.to_vec();
-                    new_args.remove(idx);
-                    self.jump(block, t, &new_args);
-                }
+        self.map_edge_args(block, |destination, args| {
+            let mut args = args.to_vec();
+            if destination == target && idx < args.len() {
+                args.remove(idx);
             }
-            Some(TermKind::Branch) => {
-                let Some((cond, t, targs, e, eargs)) = self.dfg.term_branch(block) else {
-                    return;
-                };
-                let mut new_targs = targs.to_vec();
-                let mut new_eargs = eargs.to_vec();
-                if t == target && idx < new_targs.len() {
-                    new_targs.remove(idx);
-                } else if e == target && idx < new_eargs.len() {
-                    new_eargs.remove(idx);
-                } else {
-                    return;
-                }
-                self.branch(block, cond, t, &new_targs, e, &new_eargs);
-            }
-            Some(TermKind::Switch) => {
-                let Some(view) = self.dfg.term_switch(block) else {
-                    return;
-                };
-                let disc = view.discriminant;
-                let default_block = view.default_block;
-                let mut default_args = view.default_args.to_vec();
-                if default_block == target && idx < default_args.len() {
-                    default_args.remove(idx);
-                }
-                let mut cases: Vec<(i64, Block, Vec<Value>)> = view
-                    .cases
-                    .iter()
-                    .map(|c| {
-                        let mut a = c.args.to_vec();
-                        if c.target == target && idx < a.len() {
-                            a.remove(idx);
-                        }
-                        (c.value, c.target, a)
-                    })
-                    .collect();
-                let case_refs: Vec<(i64, Block, &[Value])> = cases
-                    .iter_mut()
-                    .map(|(v, b, a)| (*v, *b, a.as_slice()))
-                    .collect();
-                self.switch(block, disc, default_block, &default_args, &case_refs);
-            }
-            Some(TermKind::Invoke) => {
-                let Some((callee, iargs, ret_ty, n, nargs, u, uargs)) = self.dfg.term_invoke(block)
-                else {
-                    return;
-                };
-                let iargs = iargs.to_vec();
-                let mut nargs = nargs.to_vec();
-                let mut uargs = uargs.to_vec();
-                if n == target && idx < nargs.len() {
-                    nargs.remove(idx);
-                } else if u == target && idx < uargs.len() {
-                    uargs.remove(idx);
-                } else {
-                    return;
-                }
-                self.invoke(block, callee, &iargs, ret_ty, n, &nargs, u, &uargs);
-            }
-            _ => {}
-        }
+            args
+        });
     }
 
     /// 批量替换：把 `replacements`（old → new）一次性应用到所有指令操作数
@@ -1309,19 +1201,35 @@ impl Function {
 
 // Linkage, Visibility, ComdatKind, ComdatId, SymbolInfo, Alias are now in symbol.rs
 
+/// 初值文本的求值状态。核心不依赖解析器 AST，消费者也不得通过搜索文本猜测符号。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GlobalInitExpression {
+    /// 初值字节已经完整求值；文本仅用于保留源表达式的打印形式。
+    Evaluated(ImmStr),
+    /// 文本仅供打印；字节中的待链接字段由结构表达式定义，消费者不得重新解析文本。
+    LinkTime {
+        text: ImmStr,
+        relocations: Vec<crate::DataRelocation>,
+    },
+}
+
+impl GlobalInitExpression {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Evaluated(text) | Self::LinkTime { text, .. } => text,
+        }
+    }
+}
+
 /// 全局变量：名字 + 类型 + 可变性 + 初值或链接属性。
 #[derive(Clone, Debug)]
 pub struct GlobalVariable {
     pub name: ImmStr,
     pub ty: TypeId,
+    /// None 表示外部声明；零定义须提供完整的全零初值，不能用缺失初值代替。
     pub init: Option<Vec<u8>>,
-    /// 常量表达式 init 的**文本**（`ptrtoint (ptr @h to i32)`）——display 原样输出；
-    /// 字节 init（占位）与表达式并存（真实地址为链接期重定位，P1 文本层占位 0）。
-    ///
-    /// **v3 S7（`features=["text"]`）**：这里原本存解析层 AST（`ConstExpr`），使核心
-    /// 实体硬依赖文本层——关闭 `text` 后核心连编译都过不了。现在表达式由解析层在构建
-    /// 全局时渲染成文本，核心只当**不透明文本载荷**保管（与 `ifunc_params` 同一约定）。
-    pub init_expr_text: Option<ImmStr>,
+    /// 求值状态与打印文本一起保存、序列化；LinkTime 的占位字节不是可执行初值。
+    pub init_expression: Option<GlobalInitExpression>,
     /// Symbol information — linkage, visibility, section, comdat, TLS.
     pub symbol: SymbolInfo,
     pub is_constant: bool,
@@ -1366,7 +1274,7 @@ impl GlobalVariable {
             name: ImmStr::from(name),
             ty,
             init: None,
-            init_expr_text: None,
+            init_expression: None,
             symbol: SymbolInfo::new(),
             is_constant: true,
             alignment: 0,
@@ -1384,7 +1292,7 @@ impl GlobalVariable {
             name: ImmStr::from(name),
             ty,
             init: None,
-            init_expr_text: None,
+            init_expression: None,
             symbol: SymbolInfo::new(),
             is_constant: false,
             alignment: 0,
@@ -1454,49 +1362,95 @@ impl GlobalAlias {
 // ModuleSigs — 模块级签名表（类型化）
 // ============================================================
 
-/// 单个函数的「调用点规划需要的那部分签名事实」。
+/// 单个函数的完整声明快照，供调用点校验及规划共用。
 ///
-/// 调用点只带一个 `FuncRef`，判不出被调方是不是变参——这份事实来自被调方的签名。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+/// FuncRef 不包含类型与属性；这些事实必须从原始声明捕获，不能从实参反推。
+#[derive(Clone, Debug)]
 pub struct FuncSigEntry {
-    /// 是否变参（`declare i32 @printf(ptr, ...)` 的 `...`）。
-    pub variadic: bool,
-    /// 命名（固定）形参个数。
-    pub fixed_args: u32,
+    pub name: ImmStr,
+    /// 冻结的类型库；不能共享可变 TypeContext，否则请求建好后声明仍可变化。
+    pub types: std::sync::Arc<crate::TypeStore>,
+    pub signature: FunctionSignature,
+    pub calling_convention: CallConvId,
+    pub param_attrs: Vec<ParamAttributes>,
+    pub ret_attrs: Vec<ParamAttributes>,
 }
 
-/// **模块级签名表**：按 `FuncRef::index()` 对齐（第 i 项 = `funcs[i]`）。
-///
-/// 由 [`Module::signature_table`] 产出，交编译入口装到
-/// `LowerCtx::conv.module_sigs`；生成物在调用点只写一行
-/// `ctx.conv.variadic_of(__f)`（查表与越界兜底收在那个访问器里）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+impl FuncSigEntry {
+    pub fn from_function(function: &Function) -> Result<Self, IrError> {
+        let store = function.types.borrow();
+        let signature = store
+            .signature_opt(function.signature)
+            .ok_or_else(|| IrError::Semantic(format!("missing signature for {}", function.name)))?;
+        Ok(Self {
+            name: function.name.clone(),
+            types: store.arc(),
+            signature: signature.clone(),
+            calling_convention: function.calling_convention.clone(),
+            param_attrs: function.param_attrs.clone(),
+            ret_attrs: function.ret_attrs.clone(),
+        })
+    }
+}
+
+/// 按 FuncRef 对齐的完整声明快照，直接调用的校验与 ABI 规划使用同一份事实。
+/// 外部声明也须提供类型、约定和属性，不能仅凭参数个数证明接口一致。
+/// 同一模块只有一个数据布局；独立类型库可以有不同的 TypeId，不能有不同的布局。
+#[derive(Clone, Debug)]
 pub struct ModuleSigs {
+    data_layout: DataLayout,
+    target_triple: Option<TargetTriple>,
     entries: Vec<FuncSigEntry>,
 }
 
 impl ModuleSigs {
-    /// 从逐项事实构造。
-    pub fn new(entries: Vec<FuncSigEntry>) -> Self {
-        Self { entries }
-    }
-
-    /// 从 `(是否变参, 命名形参个数)` 对构造（测试与外部表迁移用）。
-    pub fn from_pairs(pairs: Vec<(bool, u32)>) -> Self {
-        Self {
-            entries: pairs
-                .into_iter()
-                .map(|(variadic, fixed_args)| FuncSigEntry {
-                    variadic,
-                    fixed_args,
-                })
-                .collect(),
+    /// 空表也需要显式目标布局，不从首个函数或宿主平台猜测。
+    pub fn new(
+        data_layout: DataLayout,
+        target_triple: Option<TargetTriple>,
+        entries: Vec<FuncSigEntry>,
+    ) -> Result<Self, IrError> {
+        data_layout.validate()?;
+        let signatures = Self {
+            data_layout,
+            target_triple,
+            entries,
+        };
+        for entry in &signatures.entries {
+            signatures.check_layout(&entry.name, &entry.types.data_layout)?;
         }
+        Ok(signatures)
     }
 
-    /// 追加一项（宿主逐个定义函数时用，如 JIT 的单函数入口）。
-    pub fn push(&mut self, entry: FuncSigEntry) {
+    /// 追加失败不消耗 FuncRef 编号，也不改变此前捕获的声明。
+    pub fn push(&mut self, entry: FuncSigEntry) -> Result<(), IrError> {
+        self.check_layout(&entry.name, &entry.types.data_layout)?;
         self.entries.push(entry);
+        Ok(())
+    }
+
+    pub fn data_layout(&self) -> &DataLayout {
+        &self.data_layout
+    }
+
+    /// ABI 环境和布局一起冻结；None 表示未声明，不能用宿主目标补全。
+    pub fn target_triple(&self) -> Option<&TargetTriple> {
+        self.target_triple.as_ref()
+    }
+
+    /// 独立编译模块成员时仍验证完整布局，即使函数没有调用或指针形参。
+    /// 只比较已用签名会漏掉函数体的全局访问、栈对齐和其他地址空间。
+    pub fn validate_function_layout(&self, function: &Function) -> Result<(), IrError> {
+        self.check_layout(&function.name, &function.types.borrow().data_layout)
+    }
+
+    fn check_layout(&self, name: &str, layout: &DataLayout) -> Result<(), IrError> {
+        if layout != &self.data_layout {
+            return Err(IrError::Semantic(format!(
+                "function '{name}' data layout differs from module signature context"
+            )));
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -1507,14 +1461,17 @@ impl ModuleSigs {
         self.entries.is_empty()
     }
 
-    /// 逐项事实（越界 = `None`）。
-    pub fn get(&self, index: usize) -> Option<FuncSigEntry> {
-        self.entries.get(index).copied()
+    pub fn get(&self, index: usize) -> Option<&FuncSigEntry> {
+        self.entries.get(index)
     }
 
-    /// 旧口径访问器：`(是否变参, 命名形参个数)`；越界 = `None`。
+    /// 生成物所需的变参投影；其余声明事实仍由编译入口校验。
     pub fn variadic_at(&self, index: usize) -> Option<(bool, u32)> {
-        self.get(index).map(|e| (e.variadic, e.fixed_args))
+        let entry = self.get(index)?;
+        Some((
+            entry.signature.variadic,
+            u32::try_from(entry.signature.params.len()).ok()?,
+        ))
     }
 
     pub fn entries(&self) -> &[FuncSigEntry] {
@@ -1662,24 +1619,19 @@ impl Module {
     /// （`CompileSession::with_module_sigs`），而不是让调用点去猜或让发射侧写死。
     ///
     /// 表**按 `FuncRef::index()` 对齐**（第 i 项 = `funcs[i]` 的签名事实）；签名句柄
-    /// 越界（坏 IR）时退化为 `(false, 0)`（= 按非变参处理，与不装表同行为）。
+    /// 越界（坏 IR）时返回错误，不能把缺失声明降级为非变参。
     ///
     /// 注意**读的是每个函数自己的类型上下文**（[`Function::types`]）：`signature` 是
     /// `SigRef`，它的下标属于持有它的那份 `TypeStore`——`Module::add_function` 只做入表，
     /// 不把签名并进模块 store，所以拿 `self.types` 去查 builder 建出来的函数会全部落空。
-    pub fn signature_table(&self) -> ModuleSigs {
-        ModuleSigs::new(
-            self.functions
-                .iter()
-                .map(|f| match f.types.borrow().signature_opt(f.signature) {
-                    Some(s) => FuncSigEntry {
-                        variadic: s.variadic,
-                        fixed_args: s.params.len() as u32,
-                    },
-                    None => FuncSigEntry::default(),
-                })
-                .collect(),
-        )
+    /// 独立类型库必须与模块数据布局相同；检查并冻结布局后再交给并行 worker 或插件。
+    pub fn signature_table(&self) -> Result<ModuleSigs, IrError> {
+        let entries = self
+            .functions
+            .iter()
+            .map(FuncSigEntry::from_function)
+            .collect::<Result<Vec<_>, _>>()?;
+        ModuleSigs::new(self.data_layout(), self.target_triple.clone(), entries)
     }
 
     // ============================================================
@@ -1758,6 +1710,11 @@ impl Module {
 
     /// 添加一个 comdat 组，返回 ComdatId。
     pub fn add_comdat(&mut self, name: &str, kind: ComdatKind) -> Result<ComdatId, IrError> {
+        // `$` 是文本语法的前缀，内部目录只保存身份名；程序化和文本入口共用索引。
+        let name = name.strip_prefix('$').unwrap_or(name);
+        if name.is_empty() {
+            return Err(IrError::Semantic("empty comdat identity".into()));
+        }
         if self.comdat_names.contains_key(name) {
             return Err(IrError::DuplicateSymbol(name.to_string()));
         }
@@ -1772,6 +1729,7 @@ impl Module {
 
     /// 按名查找 comdat。
     pub fn find_comdat(&self, name: &str) -> Option<ComdatId> {
+        let name = name.strip_prefix('$').unwrap_or(name);
         self.comdat_names.get(name).copied()
     }
 
@@ -1874,9 +1832,12 @@ mod tests {
         fb.ret(&[]);
         module.add_function(fb.finish().expect("void"));
 
+        let table = module.signature_table().unwrap();
         assert_eq!(
-            module.signature_table(),
-            ModuleSigs::from_pairs(vec![(false, 1), (true, 1), (false, 0)]),
+            (0..table.len())
+                .map(|i| table.variadic_at(i).unwrap())
+                .collect::<Vec<_>>(),
+            vec![(false, 1), (true, 1), (false, 0)],
             "表按 FuncRef 序对齐：(是否变参, 命名形参个数)"
         );
     }
@@ -2054,6 +2015,7 @@ mod tests {
                 file: Some(crate::util::imm_str::ImmStr::from("test.rs")),
                 line: Some(42),
                 column: Some(7),
+                scope: Some(37),
             });
         }
 

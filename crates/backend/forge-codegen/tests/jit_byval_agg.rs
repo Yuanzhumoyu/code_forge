@@ -1,8 +1,9 @@
+#![cfg(feature = "jit")]
 #![cfg(windows)]
 //! v32 M2-b 探针：win64 上 >8B 的 `#[repr(C)]` 聚合按值传入（机器 ABI 按引用）。
 use forge_codegen::jit::{JitLoader, JitValue};
-use forge_codegen::pipeline::signature::{JitTarget, JitType};
 use forge_codegen::x86;
+use forge_codegen::{TargetSpec, pipeline::signature::JitType};
 use forge_ir::ir::builder::FunctionBuilder;
 use forge_ir::ir::types::{FunctionSignature, TypeContext};
 use forge_ir::{Module, TypeId};
@@ -15,7 +16,7 @@ struct Pair {
 }
 
 unsafe impl JitValue for Pair {
-    fn jit_type(_target: &JitTarget) -> JitType {
+    fn jit_type(_target: &TargetSpec) -> JitType {
         JitType::Struct {
             size: 16,
             align: 8,
@@ -47,6 +48,7 @@ fn by_value_large_aggregate_win64() {
     let f = jit
         .bind::<extern "C" fn(Pair) -> i64>("sum_pair")
         .expect("bind");
-    assert_eq!(f.call(Pair { a: 1, b: 9 }), 10);
+    // SAFETY: Pair 的 repr(C) 布局与本用例 IR 对应，callee 只读取两个整数相加。
+    assert_eq!(unsafe { f.call(Pair { a: 1, b: 9 }) }, 10);
     println!("by_value_large_aggregate(Pair{{1,9}})=10");
 }

@@ -1,0 +1,139 @@
+# 物理身份从 40/70/90 起，编码值独立；地址为 32 位，数据含 8/16/32 位。
+[meta]
+name = "prefix_registers"
+mode = 32
+endian = "little"
+[encoding]
+kind = "prefix_scan"
+default_opsize = 32
+[reg.gpr32]
+base_index = 40
+names = ["A", "B", "C", "D", "E"]
+[reg.gpr16]
+base_index = 70
+names = ["a", "b", "c"]
+[reg.gpr8]
+base_index = 90
+names = ["byteA", "byteB"]
+[reg.fpr128]
+base_index = 110
+names = ["V0", "V1", "V2"]
+[reg.fpr512]
+base_index = 120
+names = ["Z0", "Z1", "Z2"]
+[reg.kreg64]
+base_index = 130
+names = ["Mask"]
+[operand.r]
+kind = "reg"
+class = ["gpr16", "gpr32"]
+registers = { A = 1, B = 9, C = 5, a = 1, b = 9, c = 5 }
+[operand.single]
+kind = "reg"
+class = "gpr32"
+registers = { A = 1, B = 9, E = 17 }
+[operand.other]
+kind = "reg"
+class = "gpr32"
+registers = { C = 2 }
+[operand.byte]
+kind = "reg"
+class = "gpr8"
+byte = true
+registers = { byteA = 4, byteB = 9 }
+[operand.v]
+kind = "reg"
+class = "fpr128"
+registers = { V0 = 1, V1 = 9, V2 = 2 }
+[operand.z]
+kind = "reg"
+class = "fpr512"
+registers = { Z0 = 17, Z1 = 25, Z2 = 18 }
+[operand.mask]
+kind = "reg"
+class = "kreg64"
+registers = { Mask = 3 }
+[operand.imm]
+kind = "imm"
+bits = 8
+[operand.mem]
+kind = "mem"
+class = ["gpr16", "gpr32"]
+registers = { A = 5, B = 9, C = 12, D = 4, a = 5, b = 9, c = 12 }
+text = ["[{base}+{index}*{scale}+{disp}]", "[{disp}]"]
+[conventions.modrm]
+force_disp_base = [5, 13]
+[[conventions.prefix_scan]]
+byte = 0x66
+effects = ["opsize16"]
+[[conventions.prefix_scan]]
+byte = 0x67
+effects = ["addr16"]
+[[conventions.prefix_scan]]
+range = "0x40..=0x4F"
+effects = ["rex"]
+[[conventions.prefix_scan]]
+byte = 0xD5
+effects = ["rex2"]
+[inst.MOVE]
+opcode = 0x89
+opsize = "dst"
+modrm = { reg = "src", rm = "dst" }
+asm = "move {dst:r:out}, {src:r}"
+[inst.SINGLE]
+opcode_reg = 0x50
+asm = "single {reg:single}"
+[inst.FIXED]
+opcode = 0x8D
+opsize = 32
+modrm = { reg = "dst", rm = "[address]" }
+asm = "fixed {dst:r:out}, [{address:r}]"
+[inst.FALLBACK]
+opcode_reg = 0x50
+asm = "fallback {reg:other}"
+[inst.BYTE]
+opcode = 0x88
+modrm = { reg = "src", rm = "dst" }
+asm = "byte {dst:byte:out}, {src:byte}"
+[inst.LOAD]
+opcode = 0x8B
+opsize = "dst"
+modrm = { reg = "dst", rm = "[address]" }
+asm = "load {dst:r:out}, {address:mem}"
+[inst.VECTOR]
+opcode = 0x58
+vex = { map = "1", pp = "0", w = "0", l = "0" }
+modrm = { reg = "dst", rm = "rhs" }
+asm = "vector {dst:v:out}, {lhs:v}, {rhs:v}"
+[inst.VLOAD]
+opcode = 0x10
+vex = { map = "1", pp = "0", w = "0", l = "0" }
+modrm = { reg = "dst", rm = "[address]" }
+asm = "vload {dst:v:out}, {address:mem}"
+[inst.VMEM]
+opcode = 0x59
+vex = { map = "1", pp = "0", w = "0", l = "0" }
+modrm = { reg = "dst", rm = "[address]" }
+imm = 8
+asm = "vmem {dst:v:out}, {lhs:v}, {address:mem}, {value:imm}"
+[inst.MEMIMM]
+opcode = 0x80
+modrm = { reg = 1, rm = "[address]" }
+imm = 8
+asm = "memimm {address:mem}, {value:imm}"
+[inst.WIDE]
+opcode = 0x58
+evex = { map = "1", pp = "0", w = "0", l = "2" }
+modrm = { reg = "dst", rm = "rhs" }
+asm = "wide {dst:z:out}, {lhs:z}, {rhs:z}, {mask:mask}"
+[inst.WMEM]
+opcode = 0x59
+evex = { map = "1", pp = "0", w = "0", l = "2" }
+modrm = { reg = "dst", rm = "[address]" }
+imm = 8
+asm = "wmem {dst:z:out}, {lhs:z}, {address:mem}, {mask:mask}, {value:imm}"
+[machine]
+int_widths = [8, 16, 32]
+gpr = "gpr32"
+addr = "gpr32"
+value_gpr = "gpr32"

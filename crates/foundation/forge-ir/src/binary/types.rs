@@ -247,13 +247,8 @@ fn encode_data_layout(out: &mut Vec<u8>, dl: &DataLayout) {
     }
 
     writer::put_varint(out, u64::from(dl.aggregate_align));
-    writer::put_varint(out, u64::from(dl.max_alignment));
     writer::put_varint(out, dl.native_integer_widths.len() as u64);
     for wdt in &dl.native_integer_widths {
-        writer::put_varint(out, u64::from(*wdt));
-    }
-    writer::put_varint(out, dl.native_vector_widths.len() as u64);
-    for wdt in &dl.native_vector_widths {
         writer::put_varint(out, u64::from(*wdt));
     }
     writer::put_varint(out, u64::from(dl.stack_align));
@@ -751,12 +746,6 @@ fn decode_data_layout(c: &mut Cursor<'_>) -> Result<DataLayout, IrError> {
         offset: at,
         msg: "聚合对齐超出 u32".to_string(),
     })?;
-    let at = c.offset();
-    let max_alignment = u32::try_from(c.read_varint()?).map_err(|_| IrError::BinaryDecode {
-        offset: at,
-        msg: "最大对齐超出 u32".to_string(),
-    })?;
-
     let n_at = c.offset();
     let n = c.read_usize()?;
     if n > c.remaining() {
@@ -772,29 +761,13 @@ fn decode_data_layout(c: &mut Cursor<'_>) -> Result<DataLayout, IrError> {
             }
         })?);
     }
-    let n_at = c.offset();
-    let n = c.read_usize()?;
-    if n > c.remaining() {
-        return err(n_at, format!("原生向量宽度表声明 {n} 项，剩余字节不足"));
-    }
-    let mut native_vector_widths = Vec::with_capacity(n);
-    for _ in 0..n {
-        let at = c.offset();
-        native_vector_widths.push(u32::try_from(c.read_varint()?).map_err(|_| {
-            IrError::BinaryDecode {
-                offset: at,
-                msg: "原生向量宽度超出 u32".to_string(),
-            }
-        })?);
-    }
-
     let at = c.offset();
     let stack_align = u32::try_from(c.read_varint()?).map_err(|_| IrError::BinaryDecode {
         offset: at,
         msg: "栈对齐超出 u32".to_string(),
     })?;
 
-    Ok(DataLayout {
+    let layout = DataLayout {
         endianness,
         mangling,
         pointer_layout,
@@ -802,9 +775,12 @@ fn decode_data_layout(c: &mut Cursor<'_>) -> Result<DataLayout, IrError> {
         float_alignments,
         vector_alignments,
         aggregate_align,
-        max_alignment,
         native_integer_widths,
-        native_vector_widths,
         stack_align,
-    })
+    };
+    layout.validate().map_err(|error| IrError::BinaryDecode {
+        offset: at,
+        msg: error.to_string(),
+    })?;
+    Ok(layout)
 }

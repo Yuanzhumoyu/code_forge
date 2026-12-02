@@ -6,7 +6,7 @@
 //!
 //! 模型范围：`[meta]` / `[reg.*]` / `[conventions.bitfields]`（+modrm）/
 //! `[operand.<名字>]` / `[form.<名>]`（语义键）/ `[inst.<名>]` /
-//! `[family.<名>]`（`body` + `rows`，唯一复用机制）/ `[[lower.<op>]]`（符号化操作数）/
+//! `[family.<名>]`（共享 `asm` 宏 + `rows`，唯一复用机制）/ `[[lower.<op>]]`（符号化操作数）/
 //! `[abi]` / `[emit]`；
 //! 代码生成见 `codegen`（自包含 encode/decode/asm + TargetMachine 集成层）。
 
@@ -22,13 +22,18 @@ pub(crate) mod match_tree;
 pub(crate) mod model;
 pub(crate) mod operand_decl;
 mod parse;
-mod pred;
+pub(crate) mod pred;
+mod prefix;
+pub(crate) mod register_alloc;
 pub(crate) mod shared;
 pub(crate) mod stream_decl;
+pub(crate) mod template_macro;
 pub(crate) mod validate;
 
 #[cfg(test)]
 mod diag_matrix_tests;
+#[cfg(test)]
+mod integer_caps_tests;
 #[cfg(test)]
 mod template_tests;
 #[cfg(test)]
@@ -36,6 +41,15 @@ mod tests;
 
 pub(crate) use model::IsaModel;
 pub(crate) use parse::parse;
+
+/// 测试与发行宏共用 include/override 组合；测试修改的是已合并源文本。
+#[cfg(test)]
+pub(crate) fn test_spec_source(name: &str) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../isa");
+    crate::loader::LoadedSpec::load(&root.join(name))
+        .expect("读取并组合发行谱")
+        .text
+}
 
 /// ISA-DSL 错误：解析（TOML 语法/结构）与语义校验。
 ///
@@ -122,9 +136,10 @@ pub(crate) fn parse_and_validate_projected(
     opts: &validate::ValidateOpts,
 ) -> Result<(IsaModel, validate::Projection), DslError> {
     let mut model = parse(source)?;
-    let idx = diag::DeclIndex::build(source);
+    let mut idx = diag::DeclIndex::build(source);
+    idx.register_families(&model, source);
     let mut diags = diag::Diags::new();
-    // v22：操作数声明与字段绑定**从 asm 模板就地抽取**（`{名字:槽[:角色]}` / `{@字段:槽}`）。
+    // v22：操作数声明与字段绑定**从 asm 模板就地抽取**（`{名字:槽[:角色]}` / `{名字:槽@字段}`）。
     // ——**必须最先做**：`segments` 降级（下一行）就要读 `inst.bind`/`inst.ops`（x86 的内存形态
     // 指令是段形态，读不到绑定就会退回"rm = 最后操作数"并按 reg 槽校验 ⇒ 误报）。
     if let Err(msg) = inline_ops::extract_inline_ops(&mut model) {

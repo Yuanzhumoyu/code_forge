@@ -72,18 +72,28 @@ swift_error = ["X21"]
 
 /// Swift 的钩子：`self` 进上下文槽并跨调用存活；`error` 是出参、不进保留集。
 struct SwiftHooks {
+    topology: forge_ir::RegTopology,
     self_reg: RegRef,
     error_reg: RegRef,
 }
 
 impl AbiHooks for SwiftHooks {
-    fn classify(&self, _rules: &AbiRules, ty: &TyView, dir: ClassDir) -> Option<ClassAction> {
+    fn classify(
+        &self,
+        _rules: &AbiRules,
+        ty: &TyView,
+        dir: ClassDir,
+        _attrs: &forge_abi::DeclAttrs,
+    ) -> Option<ClassAction> {
         // 语言专属返回类型：约定的口径是"errortype 在前端被标成 Other/8"，
         // 于是钩子能把它从普通指针里分出来，落到 X21。
         (dir == ClassDir::Ret && ty.size == 8 && ty.kind == TyKind::Other).then(|| {
             ClassAction::Direct {
                 pool: "swift_error".into(),
                 slots: SlotsSpec::Fixed(1),
+                on_exhaustion: forge_abi::rules::PoolExhaustion::Preserve,
+                start_align: Default::default(),
+                mapping: Default::default(),
             }
         })
     }
@@ -91,7 +101,8 @@ impl AbiHooks for SwiftHooks {
     fn adjust_plan(&self, plan: &mut AbiPlan) {
         // self（X20）：隐式上下文 ⇒ 上下文槽；跨调用存活 ⇒ 从破坏集里摘掉、进保留集。
         plan.hidden.context = Some(self.self_reg.clone());
-        plan.clobbers.retain(|r| r.index != self.self_reg.index);
+        plan.clobbers
+            .retain(|r| !self.topology.affects(r.physical(), self.self_reg.preg()));
         if !has(&plan.callee_saved.regs, self.self_reg.index) {
             plan.callee_saved.regs.push(self.self_reg.clone());
         }
@@ -99,8 +110,13 @@ impl AbiHooks for SwiftHooks {
         plan.callee_saved
             .regs
             .retain(|r| r.index != self.error_reg.index);
-        if !has(&plan.clobbers, self.error_reg.index) {
-            plan.clobbers.push(self.error_reg.clone());
+        if !plan
+            .clobbers
+            .iter()
+            .any(|r| self.topology.affects(r.physical(), self.error_reg.preg()))
+        {
+            plan.clobbers
+                .push(forge_abi::Clobber::whole(self.error_reg.preg()));
         }
         let note = plan.note.get_or_insert_with(String::new);
         if !note.is_empty() {
@@ -120,7 +136,8 @@ fn swift_registry(t: &impl AbiTarget) -> AbiRegistry {
         .expect("注册 swiftcc 绑定");
     registry.insert_hooks(
         "swiftcc",
-        Box::new(SwiftHooks {
+        std::sync::Arc::new(SwiftHooks {
+            topology: t.register_topology(),
             self_reg: reg(t, "X20"),
             error_reg: reg(t, "X21"),
         }),
@@ -150,7 +167,15 @@ fn swift_hooks_place_self_and_error() {
     assert_eq!(ctx.name, "X20", "Swift 的 self 在 X20");
     assert!(has(&plan.callee_saved.regs, x20), "self 必须跨调用存活");
     assert!(!has(&plan.callee_saved.regs, x21), "error 是出参，不保");
-    assert!(has(&plan.clobbers, x21), "error 必须算进破坏集");
+    assert!(
+        plan.clobbers
+            .iter()
+            .any(|r| target.register_topology().affects(
+                r.physical(),
+                forge_ir::PReg::new(target.reg_slot(x21), target.reg_class(x21))
+            )),
+        "error 必须算进破坏集"
+    );
     assert!(
         plan.note.as_deref().unwrap_or("").contains("swiftcc"),
         "注明出处"
@@ -204,13 +229,15 @@ ret_float = ["XMM0", "XMM1"]
 /// Go 的钩子：`g` 在 R14——它是**隐式上下文**（不是参数），且**在整个函数体里
 /// 必须可寻址**（GC 安全点），因此不能出现在破坏集里。
 struct GoHooks {
+    topology: forge_ir::RegTopology,
     g_reg: RegRef,
 }
 
 impl AbiHooks for GoHooks {
     fn adjust_plan(&self, plan: &mut AbiPlan) {
         plan.hidden.context = Some(self.g_reg.clone());
-        plan.clobbers.retain(|r| r.index != self.g_reg.index);
+        plan.clobbers
+            .retain(|r| !self.topology.affects(r.physical(), self.g_reg.preg()));
         if !has(&plan.callee_saved.regs, self.g_reg.index) {
             plan.callee_saved.regs.push(self.g_reg.clone());
         }
@@ -233,7 +260,8 @@ fn go_hooks_keep_the_g_register_alive() {
         .expect("注册 goconv 绑定");
     reg.insert_hooks(
         "goconv",
-        Box::new(GoHooks {
+        std::sync::Arc::new(GoHooks {
+            topology: target.register_topology(),
             g_reg: reg_of(&target, "R14"),
         }),
     );
@@ -253,7 +281,16 @@ fn go_hooks_keep_the_g_register_alive() {
         Some("R14"),
         "g 是隐式上下文（数据里没有这个槽）"
     );
-    assert!(!has(&plan.clobbers, r14), "g 不能被算作调用点可破坏");
+    assert!(
+        !plan
+            .clobbers
+            .iter()
+            .any(|r| target.register_topology().affects(
+                r.physical(),
+                forge_ir::PReg::new(target.reg_slot(r14), target.reg_class(r14))
+            )),
+        "g 不能被算作调用点可破坏"
+    );
     assert!(has(&plan.callee_saved.regs, r14), "g 必须跨调用存活");
     // 数据侧那半：绑定里**没有** `cs_gpr` 池 ⇒ 引擎本来一个保留寄存器都不给
     //（Go 的"无 callee-saved"）。这说明**保留语义可以是语言规则**，不必写进谱与池。

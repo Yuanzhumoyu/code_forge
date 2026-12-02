@@ -34,6 +34,17 @@ pub struct FloatFmt {
 }
 
 impl FloatFmt {
+    /// 外部类型／ABI 描述的入口校验；先在宽整数中计算，避免畸形格式回绕。
+    /// 这是 IR 格式表示的边界，不是某个后端的硬件支持列表。
+    pub const fn checked_total_bits(self) -> Option<u16> {
+        let bits = 1 + self.exp_bits as u32 + self.mant_bits as u32;
+        if self.exp_bits < 2 || self.mant_bits == 0 || bits > u16::MAX as u32 {
+            None
+        } else {
+            Some(bits as u16)
+        }
+    }
+
     /// 总位宽 = 1（符号位）+ 阶码 + 尾数。
     pub const fn total_bits(self) -> u16 {
         1 + self.exp_bits as u16 + self.mant_bits
@@ -595,7 +606,7 @@ impl TypeStore {
         if let Some(first) = bad.first() {
             return Err(format!("{first}（共 {} 处悬空引用）", bad.len()));
         }
-        Ok(())
+        self.validate_layouts().map_err(|error| error.to_string())
     }
 
     /// 遍历命名 struct（display 输出 `%struct.X = type {...}` 定义行）。
@@ -927,82 +938,31 @@ impl TypeStore {
         }
     }
 
-    fn align_to(offset: u32, align: u32) -> u32 {
-        offset.div_ceil(align) * align
+    /// 类型大小（字节）；聚合按目标 ABI 的布局规则计算。
+    /// 调用者须先校验目标布局和类型表；解析不可信输入请用可失败的 layout。
+    pub fn size_bytes(&self, id: TypeId) -> u32 {
+        super::type_layout::LayoutQuery::new(self)
+            .get(id)
+            .expect("validated type layout")
+            .size
     }
 
-    /// 类型大小（字节）；聚合按目标 ABI 的布局规则计算。
-    pub fn size_bytes(&self, id: TypeId) -> u32 {
-        let entry = self.get(id);
-        match entry {
-            TypeEntry::Int { bits } => (*bits).div_ceil(8),
-            TypeEntry::Float { fmt } => fmt.total_bits().div_ceil(8) as u32,
-            TypeEntry::Vector { elem, len } => self.size_bytes(*elem) * len,
-            TypeEntry::ScalableVector { elem, min_len } => {
-                // Minimum compile-time size: one lane * min_len
-                self.size_bytes(*elem) * min_len
-            }
-            TypeEntry::Array { elem, len } => self.size_bytes(*elem) * (*len as u32),
-            TypeEntry::Struct {
-                fields, is_packed, ..
-            } => {
-                if *is_packed {
-                    fields.iter().map(|f| self.size_bytes(f.ty)).sum()
-                } else {
-                    let mut offset = 0u32;
-                    let mut max_align = 1u32;
-                    for f in fields {
-                        let align = self.alignment(f.ty);
-                        let size = self.size_bytes(f.ty);
-                        max_align = max_align.max(align);
-                        offset = Self::align_to(offset, align);
-                        offset += size;
-                    }
-                    Self::align_to(offset, max_align)
-                }
-            }
-            TypeEntry::Pointer { addr_space } => self.data_layout.pointer_size(*addr_space),
-            TypeEntry::Function { .. } => self.data_layout.pointer_size(0),
-            TypeEntry::Token => 0,
-            TypeEntry::Metadata => 0,
-            TypeEntry::Opaque => 0,
-        }
+    /// 连续对象的步长（字节）。标量的访问大小与分配步长不同，例如 i24 的
+    /// 3 字节访存不能覆盖尾填充，但在 4 字节对齐数组中相邻元素间隔是 4。
+    pub fn allocation_size(&self, id: TypeId) -> u32 {
+        super::type_layout::LayoutQuery::new(self)
+            .get(id)
+            .expect("validated type layout")
+            .allocation_size
     }
 
     /// 类型的自然对齐（字节）。
+    /// 与 size_bytes 一样只用于已校验输入；不在每次标量查询中扫描布局表。
     pub fn alignment(&self, id: TypeId) -> u32 {
-        let entry = self.get(id);
-        match entry {
-            TypeEntry::Int { bits } => self.data_layout.integer_align(*bits),
-            TypeEntry::Float { fmt } => self.data_layout.float_align(fmt.total_bits()),
-            TypeEntry::Vector { elem: _, len: _ } => {
-                let total_bits = self.size_bytes(id) * 8;
-                self.data_layout.vector_align(total_bits)
-            }
-            TypeEntry::ScalableVector { elem, .. } => self.alignment(*elem),
-            TypeEntry::Array { elem, .. } => self.alignment(*elem),
-            TypeEntry::Struct {
-                fields, is_packed, ..
-            } => {
-                if *is_packed {
-                    1
-                } else if self.data_layout.aggregate_align > 0 {
-                    self.data_layout.aggregate_align
-                } else {
-                    fields
-                        .iter()
-                        .map(|f| self.alignment(f.ty))
-                        .max()
-                        .unwrap_or(1)
-                        .min(self.data_layout.max_alignment)
-                }
-            }
-            TypeEntry::Pointer { addr_space } => self.data_layout.pointer_align(*addr_space),
-            TypeEntry::Function { .. } => self.data_layout.pointer_size(0),
-            TypeEntry::Token => 1,
-            TypeEntry::Metadata => 1,
-            TypeEntry::Opaque => 1,
-        }
+        super::type_layout::LayoutQuery::new(self)
+            .get(id)
+            .expect("validated type layout")
+            .align
     }
 
     /// 获取向量类型的 lane 数量。
@@ -1033,28 +993,17 @@ impl TypeStore {
 
     /// 聚合类型（struct/array）第 `idx` 个元素/字段的字节偏移（内存布局，
     /// 与 `size_bytes` 同源：非 packed struct 逐字段对齐，packed/数组连续）。
-    /// struct 越界返回 None；数组按 element_size × idx。
+    /// struct 越界返回 None；数组按 allocation_size(element) × idx。
     pub fn field_offset(&self, id: TypeId, idx: u32) -> Option<u32> {
         match self.get(id) {
-            TypeEntry::Struct {
-                fields, is_packed, ..
-            } => {
-                let mut offset = 0u32;
-                for (i, f) in fields.iter().enumerate() {
-                    if i as u32 == idx {
-                        return Some(offset);
-                    }
-                    if *is_packed {
-                        offset += self.size_bytes(f.ty);
-                    } else {
-                        offset = Self::align_to(offset, self.alignment(f.ty));
-                        offset += self.size_bytes(f.ty);
-                    }
-                }
-                None
-            }
+            TypeEntry::Struct { .. } => self
+                .layout(id)
+                .ok()?
+                .field_offsets
+                .get(idx as usize)
+                .copied(),
             TypeEntry::Array { elem, .. } => {
-                let elem_size = self.size_bytes(*elem);
+                let elem_size = self.layout(*elem).ok()?.allocation_size;
                 elem_size.checked_mul(idx)
             }
             _ => None,

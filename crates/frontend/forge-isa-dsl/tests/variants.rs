@@ -3,7 +3,7 @@
 //! 判据（计划 §5 V5，G4「一份源谱 → 多个位宽变体」）：
 //!
 //! 1. **默认档不受影响**：不传 `params` 时不过滤、不替换——同一份谱的指令清单
-//!    与"没有变体机制"时逐项相同（这里用 `riscv64.toml` 的 116/110 钉住）；
+//!    与"没有变体机制"时逐项相同；
 //! 2. **参数必须在 `[meta].variants` 里声明且落在声明域内**（拼错参数名 = 报错，
 //!    不静默无事发生——否则用户会以为"投影生效了"）；
 //! 3. `only_variants` 命中 ⇒ 声明消失，且**引用了被投影掉指令的 `[[lower.<op>]]`
@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use forge_isa_dsl::report;
+mod common;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -42,18 +43,43 @@ fn diags(isa: &str, params: &[&str]) -> Vec<report::DiagLine> {
     report::validate_file_opts(&path, &opts).0
 }
 
-/// ① 默认档：三份发行谱不传 `params` 时**零投影**（不丢、不替换）。
+/// 根谱默认选择必须与显式选择相同；没有默认值的谱仍保留零投影行为。
 #[test]
-fn default_has_no_projection() {
-    for isa in ["x86.toml", "arm64.toml", "riscv64.toml"] {
+fn defaults_match_explicit_root_selection() {
+    for (path, spec) in common::shipped_specs() {
+        let isa = path.file_name().unwrap().to_str().unwrap();
+        let table: toml::Table = toml::from_str(&spec.text).unwrap();
+        let defaults: std::collections::BTreeMap<String, i64> = table
+            .get("meta")
+            .and_then(|meta| meta.get("variant_defaults"))
+            .and_then(toml::Value::as_table)
+            .map(|values| {
+                values
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.as_integer().unwrap()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let (isa_sum, rows, p) = insts(isa, &[]);
-        assert!(
-            p.params.is_empty(),
-            "{isa} 默认档不该有参数：{:?}",
-            p.params
-        );
-        assert!(p.dropped_insts.is_empty(), "{isa} 默认档不该丢指令");
-        assert!(p.dropped_decls.is_empty(), "{isa} 默认档不该丢声明");
+        assert_eq!(p.params, defaults, "{isa} 必须使用根谱声明的默认选择");
+        if defaults.is_empty() {
+            assert!(p.dropped_insts.is_empty(), "{isa} 默认档不该丢指令");
+            assert!(p.dropped_decls.is_empty(), "{isa} 默认档不该丢声明");
+        } else {
+            let arguments: Vec<_> = defaults
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
+            let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
+            let (_, explicit, projection) = insts(isa, &arguments);
+            assert_eq!(
+                rows.iter().map(|r| &r.name).collect::<Vec<_>>(),
+                explicit.iter().map(|r| &r.name).collect::<Vec<_>>()
+            );
+            assert_eq!(p.dropped_insts, projection.dropped_insts);
+            assert_eq!(p.dropped_decls, projection.dropped_decls);
+            assert_eq!(p.lowering_count, projection.lowering_count);
+        }
         assert_eq!(p.inst_count, rows.len(), "{isa} 报告条数须与清单一致");
         assert_eq!(
             isa_sum.instructions,
@@ -90,7 +116,7 @@ fn undeclared_or_out_of_domain_param_is_an_error() {
     );
 }
 
-/// ③ 发行谱投影账目快照：RV32 视角 = 173 → 140 条指令，且连带丢 16 条 lowering。
+/// ③ 发行谱投影账目快照：指令数读取同一份 pins；精确核对被移除的 RV64 指令。
 ///
 /// 数字随 riscv64 谱增长而变（更新前先跑 `forge-isa insts isa/riscv64.toml --params xlen=32`
 /// 看账目，人工核对后被投影掉的是不是**真的都是 RV64 专属**）：
@@ -111,12 +137,14 @@ fn riscv_rv32_projection_snapshot() {
     let (_, rows, p) = insts("riscv64.toml", &["xlen=32"]);
     assert_eq!(
         p.dropped_insts.len(),
-        33,
-        "丢掉 33 条 RV64 专属指令（含 16 条 L/LU 浮点转换与 LWU/ADDIW、W 立即数移位）"
+        45,
+        "仅排除 RV64 的宽整数、GPR 双精度位搬移和双字原子，RV32D 浮点必须保留"
     );
     for name in [
         "LD",
         "SD", // 64 位访存（帧/ABI 结构件的引用虽被整节丢掉，指令本身仍按 xlen 过滤）
+        "FMV_D_X",
+        "FMV_X_D", // D 浮点仍存在，但与64位GPR的单指令位搬移只属于RV64。
         "LWU",
         "ADDIW", // v20 V9 补的 RV64 载入/算术
         "ADDW",
@@ -148,6 +176,16 @@ fn riscv_rv32_projection_snapshot() {
         "FCVT_D_L_RNE",
         "FCVT_D_LU",
         "FCVT_D_LU_RNE",
+        "AMOADD_D",
+        "AMOSWAP_D",
+        "LR_D",
+        "LR_D_AQ",
+        "LR_D_RL",
+        "LR_D_AQ_RL",
+        "SC_D",
+        "SC_D_AQ",
+        "SC_D_RL",
+        "SC_D_AQ_RL",
     ] {
         assert!(
             p.dropped_insts.contains(&name.to_string()),
@@ -164,9 +202,9 @@ fn riscv_rv32_projection_snapshot() {
     assert_eq!(
         p.inst_count,
         pin_usize("projection.rv32.riscv64"),
-        "RV32 投影剩 141 条"
+        "RV32 投影指令数应与已审查快照一致"
     );
-    assert_eq!(rows.len(), 141);
+    assert_eq!(rows.len(), p.inst_count);
     // 96 → 100（2026-10-01）：riscv 补了 `Fload`/`Fstore` 各两条（单/双精度）lowering，
     // 它们的 `when` 只按宽度分派、引用的 `FLW`/`FSW` 与 `FLD`/`FSD` 在 RV32 视角下都还在。
     // 100 → 108（同日）：再补浮点算术 `Fadd`/`Fsub`/`Fmul`/`Fdiv` 各两条（单/双精度），
@@ -177,11 +215,53 @@ fn riscv_rv32_projection_snapshot() {
     // 各 2 条（`lbu`/`lhu`/`sb`/`sh` 都在 RV32 视角里），投影后照样留下。
     // 111 → 113（2026-11-01，v31）：补 `Ptrtoint`/`Inttoptr` 两条直拷规则；
     // 64 位指针转换在 RV32 投影里不消失（引用的是 `MOV_RM8_R64`/`MV`，不是被投影的指令）。
-    assert_eq!(p.lowering_count, 113, "RV32 投影的 lowering 剩 113 条");
+    // 2026-11-06 复核：移除错误的原子 RMW/CAS 模板，展开后默认少 8 条、RV32 少 7 条。
+    // RMW 的 dispatch 会展开多个宽度；被删除的模板中有一条原先已被 RV32 投影排除。
+    // FLEN 改为 64 不应删掉 RV32D 的单/双精度指令，也不代表 RV32 已能端到端执行。
+    for name in [
+        "FLW",
+        "FSW",
+        "FLD",
+        "FSD",
+        "FSGNJ_D",
+        "FSGNJN_D",
+        "FSGNJX_D",
+        "FMADD_S",
+        "FMADD_D",
+        "FMADD_S_RM",
+        "FMADD_D_RM",
+        "AMOSWAP_W",
+        "LR_W",
+        "LR_W_AQ",
+        "LR_W_RL",
+        "LR_W_AQ_RL",
+        "SC_W",
+        "SC_W_AQ",
+        "SC_W_RL",
+        "SC_W_AQ_RL",
+    ] {
+        assert!(rows.iter().any(|r| r.name == name), "RV32D 必须保留 {name}");
+    }
+    // OutgoingArgAddr 用 ADDI 形成目标 SP 地址，在 RV32/RV64 中都保留。
+    // 2026-11-07：扩展/截断合并后两种投影均减少四条规则。这里仍是只读清单，
+    // 并未将机器寄存器容量、移位编码或 ABI 改为 RV32，不能作为执行能力证明。
+    // 六条检查算术规则删除，其中三条原先会因引用 RV64 W 指令而被投影删除。
+    // 位操作移入通用合法化：默认档删 7 条，RV32 档删 4 条；其余 3 条原先已被投影排除。
+    // 旋转再移出两条，两种投影都不再保留独立 lowering。
+    // 2026-11-08：浮点转整数删去六条默认规则，其中四条曾留在 RV32；
+    // Iadd/Isub/Imul 不再用 W 变体分派，删除三条原本只在 RV64 的规则。
+    // 2026-11-13 复核已有原子访存：Load/Store 各四档共八条，RV32 留下各三档。
+    // 64 位档引用 LD/SD，随指令投影删除；其余六条仍带 FENCE，不授予 RV32 执行能力。
+    // FMA 和窄原子规则保留；引用双字原子的规则与 LD/SD 规则一起按目标投影删除。
+    // 当前完整组合还包含此前新增的十四条浮点／原子规则；两种调用各增加一条。
+    assert_eq!(
+        p.lowering_count, 109,
+        "保留 RV32D、W 原子及两种声明调用规则"
+    );
     let dropped: usize = p.dropped_decls.iter().map(|(_, n)| n).sum();
     assert_eq!(
-        dropped, 21,
-        "逐节丢弃合计 21 项（v20 A4 起序/尾声不再由谱写）：{:#?}",
+        dropped, 16,
+        "逐节丢弃 GPR spill 一项及十五条引用 RV64 专属指令的规则：{:#?}",
         p.dropped_decls
     );
     for what in ["[machine.spill.gpr]", "[[lower.<op>]]"] {
@@ -191,36 +271,41 @@ fn riscv_rv32_projection_snapshot() {
             p.dropped_decls
         );
     }
-    // 默认档对照：同一份谱不传参数 = 174/141（投影是纯 opt-in）。
+    // 除法的宽/窄 dispatch 共删除八条规则，其中四条原先已被 RV32 排除。
+    // 该轮默认档为 99、RV32 为 90；上述转换和算术迁移后为 90／86。
     let (_, def_rows, def_p) = insts("riscv64.toml", &[]);
     assert_eq!(def_rows.len(), pin_usize("projection.native.riscv64"));
-    assert_eq!(def_p.lowering_count, 133);
+    // 新增的符号、平方根和精度转换共十条；它们都属于 F/D，RV32D 同样保留。
+    // 当前默认档与 RV32 相差四条普通／原子 LD/SD 规则。
+    assert_eq!(def_p.lowering_count, 124);
 }
 
 /// ④ 级联的**边界**：未被投影的指令其 lowering 规则必须留下（不许多丢）。
 #[test]
 fn cascade_keeps_unrelated_lowering() {
     let (_, _, p) = insts("riscv64.toml", &["xlen=32"]);
-    // RV64 的 64 位 Iadd/Isub/Imul/Load/Store 与帧件的通用规则都不该因投影消失过头：
-    // 140 - 105 = 35 条全是"点了被投影掉的引用名"的规则（2026-10-07 起含
-    // `Fptosi`/`Fptoui` 点 `FCVT_L_D`/`FCVT_LU_D` 的两条）。
-    // 140 - 111 = 29（M6-104 新增的窄宽度访存规则不被投影掉）。
-    // v31：基数 140 → 142（`Ptrtoint`/`Inttoptr` 两条也保留），差值仍是 29。
+    let (_, _, native) = insts("riscv64.toml", &[]);
+    // 与同一份谱的实际默认档比较，不能沿用旧基数把已删除的规则算成投影损失。
+    // 仅删除引用 RV64 专属指令的十四条规则；窄原子及 F/D 规则不能被 XLEN 误删。
     assert_eq!(
-        142 - p.lowering_count,
-        29,
-        "只该丢那 29 条：{:#?}",
+        native.lowering_count - p.lowering_count,
+        15,
+        "只删除依赖 RV64 专属指令的规则：{:#?}",
         p.dropped_decls
     );
 }
 
-/// ⑤ 只对**调用方传了的参数**做排除：传 `xlen=64` 时 W 族指令照常在（原生 173 条）。
+/// ⑤ 只对**调用方传了的参数**做排除：传 `xlen=64` 时原生指令集完整保留。
 #[test]
 fn only_supplied_params_gate() {
     let (_, rows, p) = insts("riscv64.toml", &["xlen=64"]);
-    assert_eq!(rows.len(), 174, "xlen=64 是原生视角，一条都不该丢");
+    assert_eq!(
+        rows.len(),
+        pin_usize("projection.native.riscv64"),
+        "xlen=64 是原生视角，一条都不该丢"
+    );
     assert!(p.dropped_insts.is_empty());
-    assert_eq!(p.lowering_count, 133);
+    assert_eq!(p.lowering_count, 124);
 }
 
 /// ⑥ `{参数名}` 替换：`asm` 与 `[[lower.<op>]].insts` 里的 `{参数名}` 换成本次取值。
@@ -248,9 +333,9 @@ class = "gpr8"
 
 [form.RR]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[10:8]:rd",
-  "u3[7:5]:rs1",
+  "opcode[15:12]",
+  "rd[10:8]",
+  "rs1[7:5]",
 ]
 
 [inst.ADD]
@@ -315,8 +400,8 @@ class = "gpr8"
 
 [form.RR]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[10:8]:rd",
+  "opcode[15:12]",
+  "rd[10:8]",
 ]
 
 [inst.ADD]

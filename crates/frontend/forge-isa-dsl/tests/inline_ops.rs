@@ -1,13 +1,7 @@
-//! **v22 内联操作数声明**：`{名字:槽[:角色]}` 声明、`{@字段:槽[:角色]}` 绑定字段（2026-10）。
-//!
-//! 口径（与 `docs/reference/isa-dsl.md` 的「操作数声明」一节同源）：
-//!
-//! - 声明写进 `asm` 模板本身，**出现序 = 编码序**（取代旧 `ops` 键的数组序）；
-//! - `{@字段:槽}` **作用于紧随其后的那个操作数声明**，自身不打印；槽/角色必须一致；
-//! - 抽取结果必须与旧写法**逐字段等价**（本文件第一条用例把它钉成"生成物面等价"）。
-//!
-//! 迁移期两种写法并存；同一条指令同时用 `ops` 与内联声明 ⇒ 报错。
+//! 内联操作数声明与字段绑定：类型、角色、编码目标在一个占位符中表达。
+//! 验证显式绑定与位置绑定等价、错误诊断、顺序标记和模板引用。
 use forge_isa_dsl::report;
+mod common;
 
 /// 内联写法的**位置回退**基线（模板只写 `{名字:槽}`，不写 `@字段`——字段靠同名/位置绑定）。
 fn spec_positional() -> String {
@@ -33,16 +27,16 @@ signed = true
 
 [form.RR]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[11:8]:rd",
-  "u3[7:5]:rs1",
+  "opcode[15:12]",
+  "rd:u3[11:8]",
+  "rs1[7:5]",
 ]
 
 [form.RI]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[11:8]:rd",
-  "u5[4:0]:imm",
+  "opcode[15:12]",
+  "rd:u3[11:8]",
+  "imm[4:0]",
 ]
 
 [inst.ADD]
@@ -96,34 +90,34 @@ signed = true
 
 [form.RR]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[11:8]:rd",
-  "u3[7:5]:rs1",
+  "opcode[15:12]",
+  "rd:u3[11:8]",
+  "rs1[7:5]",
 ]
 
 [form.RI]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[11:8]:rd",
-  "u5[4:0]:imm",
+  "opcode[15:12]",
+  "rd:u3[11:8]",
+  "imm[4:0]",
 ]
 
 [inst.ADD]
 form = "RR"
 opcode = 1
-asm = "add {@rd:g:out}{dst:g:out}, {@rs1:g}{src:g}"
+asm = "add {dst:g:out@rd}, {src:g@rs1}"
 effect = ["Pure"]
 
 [inst.MOVI]
 form = "RI"
 opcode = 3
-asm = "movi {@rd:g:out}{dst:g:out}, {@imm:imm5}{imm:imm5}"
+asm = "movi {dst:g:out@rd}, {imm:imm5@imm}"
 effect = ["Pure"]
 
 [inst.BRZ]
 form = "RI"
 opcode = 4
-asm = "brz {@rd:g}{src:g}, {@imm:imm5}{target:imm5}"
+asm = "brz {src:g@rd}, {target:imm5@imm}"
 effect = ["Branch"]
 
 [inst.NOP]
@@ -153,7 +147,7 @@ fn inline_form_matches_legacy_report() {
     for (a, b) in legacy.iter().zip(inline.iter()) {
         assert_eq!(a.name, b.name);
         // 「操作数表」比到 `→ 字段` **之前**：v22 ③ 起这一列还带**绑定来源**，而来源允许不同
-        //（旧写法显式写 `bind`、新写法写 `{@字段:槽}`，结果相同、来源标注不同——正是要显示的东西）。
+        //（旧写法显式写 `bind`、新写法写 `{名字:槽@字段}`，结果相同、来源标注不同——正是要显示的东西）。
         let strip = |v: &Vec<String>| -> Vec<String> {
             v.iter()
                 .map(|s| s.split(" → ").next().unwrap_or(s).to_string())
@@ -184,32 +178,29 @@ fn inline_form_matches_legacy_report() {
     }
 }
 
-/// 绑定占位符的槽必须与它绑定的操作数一致。
+/// 旧独立绑定占位符不再接受，并给出新写法。
 #[test]
-fn binding_slot_mismatch_fails_closed() {
-    let bad = spec_inline().replace("{@rs1:g}{src:g}", "{@rs1:imm5}{src:g}");
+fn detached_binding_is_rejected_with_migration_hint() {
+    let bad = spec_inline().replace("{src:g@rs1}", "{@rs1:imm5}{src:g}");
     let msg = errs(&bad);
     assert!(
-        msg.contains("rs1") && msg.contains("槽必须一致"),
-        "错误应点名字段与规则：{msg}"
+        msg.contains("独立绑定占位符已删除") && msg.contains("@字段"),
+        "错误应给出迁移提示：{msg}"
     );
 }
 
-/// 绑定占位符后面必须紧跟操作数声明。
+/// 声明中的绑定字段不能为空。
 #[test]
-fn binding_without_following_operand_fails_closed() {
-    let bad = spec_inline().replace("{@rs1:g}{src:g}", "{src:g}{@rs1:g}");
+fn empty_binding_fails_closed() {
+    let bad = spec_inline().replace("{src:g@rs1}", "{src:g@}");
     let msg = errs(&bad);
-    assert!(
-        msg.contains("后面没有操作数声明"),
-        "错误应说明绑定必须紧挨操作数：{msg}"
-    );
+    assert!(msg.contains("非法声明"), "错误应说明声明不合法：{msg}");
 }
 
 /// 不存在的字段名（form 里没有）也要报错——绑定是显式的，不许静默回退。
 #[test]
 fn binding_to_undeclared_field_fails_closed() {
-    let bad = spec_inline().replace("{@rs1:g}{src:g}", "{@nope:g}{src:g}");
+    let bad = spec_inline().replace("{src:g@rs1}", "{src:g@nope}");
     let msg = errs(&bad);
     assert!(msg.contains("nope"), "错误应点名该字段：{msg}");
 }
@@ -218,8 +209,8 @@ fn binding_to_undeclared_field_fails_closed() {
 #[test]
 fn ops_key_is_gone_and_reports_unknown_field() {
     let bad = spec_inline().replace(
-        r#"asm = "add {@rd:g:out}{dst:g:out}, {@rs1:g}{src:g}""#,
-        "ops = [\"dst:g:out\", \"src:g\"]\nasm = \"add {@rd:g:out}{dst:g:out}, {@rs1:g}{src:g}\"",
+        r#"asm = "add {dst:g:out@rd}, {src:g@rs1}""#,
+        "ops = [\"dst:g:out\", \"src:g\"]\nasm = \"add {dst:g:out@rd}, {src:g@rs1}\"",
     );
     let msg = errs(&bad);
     assert!(
@@ -232,8 +223,8 @@ fn ops_key_is_gone_and_reports_unknown_field() {
 #[test]
 fn templates_must_declare_the_same_operands_fails_closed() {
     let bad = spec_inline().replace(
-        r#"asm = "add {@rd:g:out}{dst:g:out}, {@rs1:g}{src:g}""#,
-        "asm = [\"add {@rd:g:out}{dst:g:out}, {@rs1:g}{src:g}\", \"add {@rs1:g}{src:g}, {@rd:g:out}{dst:g:out}\"]",
+        r#"asm = "add {dst:g:out@rd}, {src:g@rs1}""#,
+        "asm = [\"add {dst:g:out@rd}, {src:g@rs1}\", \"add {src:g@rs1}, {dst:g:out@rd}\"]",
     );
     let msg = errs(&bad);
     assert!(
@@ -242,13 +233,12 @@ fn templates_must_declare_the_same_operands_fails_closed() {
     );
 }
 
-/// 发行谱（仍在旧写法上，迁移期）不得因本特性回归。
+/// 每份完整发行谱都必须保留合法的操作数声明，包括共享片段中的定义。
 #[test]
 fn shipped_specs_still_parse() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for isa in ["x86.toml", "riscv64.toml", "arm64.toml"] {
-        let src = std::fs::read_to_string(root.join("isa").join(isa)).expect("读谱");
-        report::insts(&src).unwrap_or_else(|e| panic!("{isa} 应仍能解析：{e:?}"));
+    for (path, spec) in common::shipped_specs() {
+        report::insts(&spec.text)
+            .unwrap_or_else(|e| panic!("{} 应仍能解析：{e:?}", path.display()));
     }
 }
 
@@ -274,12 +264,12 @@ kind = "reg"
 class = "gpr"
 
 [form.F]
-fields = ["u4[15:12]:opcode", "u3[11:8]:rd", "u3[7:5]:rs1"]
+fields = ["opcode[15:12]", "rd:u3[11:8]", "rs1[7:5]"]
 
 [inst.REV]
 form = "F"
 opcode = 1
-asm = "rev {@rs1:g}{src:g#1}, {@rd:g:out}{dst:g:out#0}"
+asm = "rev {src:g@rs1#1}, {dst:g:out@rd#0}"
 effect = ["Pure"]
 "##;
     let (_m, rows) = report::insts(src).expect("带 #序号 的谱应能解析");
@@ -317,7 +307,7 @@ kind = "reg"
 class = "gpr"
 
 [form.F]
-fields = ["u4[15:12]:opcode", "u3[11:8]:rd", "u3[7:5]:rs1"]
+fields = ["opcode[15:12]", "rd:u3[11:8]", "rs1[7:5]"]
 
 [inst.HALF]
 form = "F"
@@ -329,4 +319,33 @@ asm = "half {a:g#0}, {b:g}"
         msg.contains("要么都写") || msg.contains("#序号"),
         "部分标注应报错：{msg}"
     );
+}
+
+/// 编号解析必须完整消费文本；溢出不能悄悄当成未标注。
+#[test]
+fn malformed_declaration_suffixes_fail_closed() {
+    for suffix in [
+        "@",
+        "@@rs1",
+        "@[rs1",
+        "@[]",
+        "@rs1:in",
+        "#",
+        "#x",
+        "#4294967296",
+    ] {
+        let bad = spec_inline().replace("{src:g@rs1}", &format!("{{src:g{suffix}}}"));
+        assert!(errs(&bad).contains("非法声明"), "应拒绝后缀：{suffix}");
+    }
+}
+
+/// 别名模板可引用已有声明，不会产生额外操作数。
+#[test]
+fn alias_templates_reuse_operand_declarations() {
+    let source = spec_inline().replace(
+        r#"asm = "add {dst:g:out@rd}, {src:g@rs1}""#,
+        r#"asm = ["add {dst:g:out@rd}, {src:g@rs1}", "plus {dst}, {src}"]"#,
+    );
+    let (_, rows) = report::insts(&source).expect("别名引用合法");
+    assert_eq!(rows.iter().find(|r| r.name == "ADD").unwrap().ops.len(), 2);
 }

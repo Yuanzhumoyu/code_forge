@@ -187,7 +187,20 @@ fn reference_module() -> Module {
     m.add_global(g).expect("加入全局");
 
     let mut g1 = GlobalVariable::constant("g1", TypeId::PTR);
-    g1.init_expr_text = Some(ImmStr::from("ptr @g0"));
+    g1.init = Some(vec![0; m.types.size_bytes(TypeId::PTR) as usize]);
+    g1.init_expression = Some(forge_ir::ir::function::GlobalInitExpression::LinkTime {
+        text: ImmStr::from("ptr @g0"),
+        relocations: vec![forge_ir::DataRelocation {
+            offset: 0,
+            value: forge_ir::DataExpression {
+                bits: m.types.size_bytes(TypeId::PTR) * 8,
+                kind: forge_ir::DataExpressionKind::Symbol {
+                    name: "g0".into(),
+                    addr_space: 0,
+                },
+            },
+        }],
+    });
     m.add_global(g1).expect("加入全局");
 
     let mut g2 = GlobalVariable::mutable("ifunc_g", TypeId::I32);
@@ -267,7 +280,7 @@ fn full_module_roundtrips() {
         assert_eq!(got.name.as_str(), orig.name.as_str());
         assert_eq!(got.ty, orig.ty);
         assert_eq!(got.init, orig.init);
-        assert_eq!(got.init_expr_text, orig.init_expr_text);
+        assert_eq!(got.init_expression, orig.init_expression);
         assert_eq!(got.alignment, orig.alignment);
         assert_eq!(got.addr_space, orig.addr_space);
         assert_eq!(got.is_constant, orig.is_constant);
@@ -368,10 +381,14 @@ fn is_negative(name: &str, src: &str) -> bool {
         && (has_asm_run || is_split)
 }
 
+#[path = "common/layout_rejections.rs"]
+mod layout_rejections;
+
 #[test]
 fn llvm_corpus_binary_roundtrip_is_text_identical() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/llvm_assembler_cases");
     let mut checked = 0usize;
+    let mut layout_rejected = 0usize;
     let mut total_bytes = 0usize;
     let mut total_src = 0usize;
     let mut max_bytes = 0usize;
@@ -389,7 +406,12 @@ fn llvm_corpus_binary_roundtrip_is_text_identical() {
             continue;
         }
         let src = src.split(";---").next().unwrap_or(&src).to_string();
-        let Ok(module) = parse_module(&src) else {
+        let parsed = parse_module(&src);
+        if layout_rejections::assert_rejected(&name, &parsed) {
+            layout_rejected += 1;
+            continue;
+        }
+        let Ok(module) = parsed else {
             continue; // 正向但当前语法层不支持的用例（既有基线里已知）
         };
         let before = format!("{module}");
@@ -452,7 +474,12 @@ fn llvm_corpus_binary_roundtrip_is_text_identical() {
             .join("\n")
     );
     // 基线（2026-09-19 实测）：189 个正向用例可解析 ⇒ 全部往返文本一致
-    assert!(checked >= 189, "往返覆盖数偏低：{checked}");
+    // 保留原覆盖下限；从往返转为明确拒绝的布局必须逐文件匹配原因，不能任意跳过。
+    assert_eq!(layout_rejected, layout_rejections::CASES.len());
+    assert!(
+        checked + layout_rejected >= 189,
+        "往返覆盖数偏低：{checked}"
+    );
     // 尺寸基线：只打印，不设阈值（压缩/演进时重新采集）。
     // 同时给"字节流 vs 源码文本"的比值——二进制缓存是否划算的直接依据。
     eprintln!(
@@ -649,4 +676,19 @@ fn unknown_comdat_kind_is_rejected() {
     ]);
     let e = decode_err(&stream);
     assert!(msg_of(&e).contains("comdat kind"), "{e:?}");
+}
+
+#[test]
+fn unknown_global_initializer_state_is_rejected() {
+    // 独立构造 GLOBALS 前缀：1 个全局、名字索引 0、i8、无字节初值、未知状态。
+    // 不复用写侧 enum 编码，防止写读两侧同时漏校验。
+    let mut globals = vec![1, 0];
+    put_varint(&mut globals, TypeId::I8.index() as u64);
+    globals.extend_from_slice(&[0, 99]);
+    let stream = build_stream(&[
+        (SectionId::Compat.as_u8(), vec![0]),
+        (SectionId::Strings.as_u8(), vec![1, 1, b'g']),
+        (SectionId::Globals.as_u8(), globals),
+    ]);
+    assert!(msg_of(&decode_err(&stream)).contains("未知全局初值表达式 tag 99"));
 }

@@ -1,161 +1,44 @@
-//! JIT 类型化调用的签名面（v30 M4）。
+//! JIT 绑定的目标类型与函数签名描述。
 //!
-//! [`JitSignature`] 是**编译期**的签名声明：`JitLoader::get::<F>` 用
-//! `F::params()` / `F::ret()` 与产物携带的 [`JitSignatureInfo`] 逐项比对，
-//! 不匹配就 fail-closed。它只覆盖"确定能安全表达"的形态：
-//!
-//! - 调用约定只接受 `extern "C"`（编译产物按平台 C ABI 发射）；
-//! - 参数/返回限标量（`u8/i8/u16/i16/u32/i32/u64/i64/f32/f64`）与**瘦指针**
-//!   （`*const T`/`*mut T`）；
-//! - 变参、`i128`、向量、聚合一律走 `JitLoader::get_unchecked`（显式 unsafe）。
-//!
-//! **为什么是 `unsafe trait`**：实现者断言"这个 Rust 类型与对应 ABI 形态同构"；
-//! 只应由本模块的宏为 `extern "C" fn` 生成实现，宿主不要自行实现。
+//! ABI 描述只用于拒绝不匹配签名，不证明任意机器码满足 Rust 的内存和值有效性规则。
+//! bool、char、NonNull 和用户枚举等约束由 unsafe 执行点的调用者承担。
 
-use forge_ir::TypeId;
-
-/// 可作 JIT 形参的标量/瘦指针。
-///
-/// # Safety
-///
-/// 实现者必须保证该 Rust 类型按平台 C ABI 传递时与 [`Self::IR`] 描述的类型同构。
-pub unsafe trait JitParam: 'static {
-    /// 对应的 IR 类型。
-    const IR: TypeId;
-}
-
-macro_rules! scalar_params {
-    ($($t:ty => $id:ident),* $(,)?) => {
-        $(
-            unsafe impl JitParam for $t {
-                const IR: TypeId = TypeId::$id;
-            }
-        )*
-    };
-}
-
-scalar_params! {
-    u8 => I8, i8 => I8,
-    u16 => I16, i16 => I16,
-    u32 => I32, i32 => I32,
-    u64 => I64, i64 => I64,
-    f32 => F32, f64 => F64,
-}
-
-unsafe impl<T: 'static> JitParam for *const T {
-    const IR: TypeId = TypeId::PTR;
-}
-
-unsafe impl<T: 'static> JitParam for *mut T {
-    const IR: TypeId = TypeId::PTR;
-}
-
-/// 可作 JIT 返回值的类型（`()` = void）。
-///
-/// # Safety
-///
-/// 与 [`JitParam`] 同：必须与 IR 返回类型按平台 C ABI 同构。
-pub unsafe trait JitReturn: 'static {
-    /// 对应 IR 返回类型；`None` = void。
-    fn ir() -> Option<TypeId>;
-}
-
-unsafe impl JitReturn for () {
-    fn ir() -> Option<TypeId> {
-        None
-    }
-}
-
-macro_rules! scalar_returns {
-    ($($t:ty),* $(,)?) => {
-        $(
-            unsafe impl JitReturn for $t {
-                fn ir() -> Option<TypeId> {
-                    Some(<$t as JitParam>::IR)
-                }
-            }
-        )*
-    };
-}
-
-scalar_returns!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
-
-unsafe impl<T: 'static> JitReturn for *const T {
-    fn ir() -> Option<TypeId> {
-        Some(TypeId::PTR)
-    }
-}
-
-unsafe impl<T: 'static> JitReturn for *mut T {
-    fn ir() -> Option<TypeId> {
-        Some(TypeId::PTR)
-    }
-}
-
-/// `extern "C" fn` 的签名描述（0–6 个标量/瘦指针参数）。
-///
-/// # Safety
-///
-/// 实现者必须保证 `params()`/`ret()` 与 `Self` 的 ABI 形态逐项一致。
-pub unsafe trait JitSignature: Copy + 'static {
-    /// 形参 IR 类型（顺序即 ABI 位置序）。
-    fn params() -> Vec<TypeId>;
-    /// 返回 IR 类型；`None` = void。
-    fn ret() -> Option<TypeId>;
-}
-
-unsafe impl<R: JitReturn> JitSignature for extern "C" fn() -> R {
-    fn params() -> Vec<TypeId> {
-        Vec::new()
-    }
-    fn ret() -> Option<TypeId> {
-        R::ir()
-    }
-}
-
-macro_rules! fn_signatures {
-    ($($p:ident),+) => {
-        unsafe impl<$($p: JitParam,)+ R: JitReturn> JitSignature for extern "C" fn($($p),+) -> R {
-            fn params() -> Vec<TypeId> {
-                vec![$($p::IR),+]
-            }
-            fn ret() -> Option<TypeId> {
-                R::ir()
-            }
-        }
-    };
-}
-
-fn_signatures!(A);
-fn_signatures!(A, B);
-fn_signatures!(A, B, C);
-fn_signatures!(A, B, C, D);
-fn_signatures!(A, B, C, D, E);
-fn_signatures!(A, B, C, D, E, F);
-
-// ============================================================
-// v32：目标感知的类型面（`bind` 用）
-// ============================================================
-
-use crate::pipeline::signature::{JitSigShape, JitTarget, JitType};
+use crate::{
+    TargetSpec,
+    pipeline::signature::{JitSigShape, JitType},
+};
 use std::ptr::NonNull;
 
 /// Rust 类型 → 目标无关的 [`JitType`] 描述。
 ///
-/// 与 v30 的 [`JitParam::IR`] 不同：这里**没有** `const`，`usize`/指针等按
-/// [`JitTarget`] 解析（产物自己的指针位宽），不读宿主 `cfg`。
+/// `usize`/指针等按
+/// [`TargetSpec`] 解析（产物自己的指针位宽），不读宿主 `cfg`。
 ///
 /// # Safety
 /// 实现者必须保证该 Rust 类型按平台 C ABI 传递时与返回的 `JitType` 同构。
+///
+/// 原始指针的 Option 还需区分 None 和 Some(null)，不能声明为单指针 ABI：
+///
+/// ```compile_fail,E0277
+/// use forge_codegen::jit::JitValue;
+/// fn requires_value<T: JitValue>() {}
+/// requires_value::<Option<*const u8>>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// use forge_codegen::jit::JitValue;
+/// fn requires_value<T: JitValue>() {}
+/// requires_value::<Option<*mut u8>>();
+/// ```
 pub unsafe trait JitValue: 'static {
-    fn jit_type(target: &JitTarget) -> JitType;
+    fn jit_type(target: &TargetSpec) -> JitType;
 }
 
 macro_rules! scalar_values {
     ($($t:ty => $val:expr),* $(,)?) => {
         $(
             unsafe impl JitValue for $t {
-                fn jit_type(_target: &JitTarget) -> JitType {
+                fn jit_type(_target: &TargetSpec) -> JitType {
                     $val
                 }
             }
@@ -169,24 +52,24 @@ scalar_values! {
     u32 => JitType::Int { bits: 32 }, i32 => JitType::Int { bits: 32 },
     u64 => JitType::Int { bits: 64 }, i64 => JitType::Int { bits: 64 },
     u128 => JitType::Int { bits: 128 }, i128 => JitType::Int { bits: 128 },
-    f32 => JitType::Float { bits: 32 }, f64 => JitType::Float { bits: 64 },
+    f32 => JitType::Float { format: forge_ir::ir::types::FloatFmt::F32 }, f64 => JitType::Float { format: forge_ir::ir::types::FloatFmt::F64 },
     char => JitType::Int { bits: 32 },
     bool => JitType::Bool,
     () => JitType::Void,
 }
 
 unsafe impl JitValue for usize {
-    fn jit_type(target: &JitTarget) -> JitType {
+    fn jit_type(target: &TargetSpec) -> JitType {
         JitType::Int {
-            bits: target.pointer_bits,
+            bits: target.pointer_bits(),
         }
     }
 }
 
 unsafe impl JitValue for isize {
-    fn jit_type(target: &JitTarget) -> JitType {
+    fn jit_type(target: &TargetSpec) -> JitType {
         JitType::Int {
-            bits: target.pointer_bits,
+            bits: target.pointer_bits(),
         }
     }
 }
@@ -195,7 +78,7 @@ macro_rules! pointer_values {
     ($($t:ty),* $(,)?) => {
         $(
             unsafe impl<T: 'static> JitValue for $t {
-                fn jit_type(_target: &JitTarget) -> JitType {
+                fn jit_type(_target: &TargetSpec) -> JitType {
                     JitType::Ptr { addr_space: 0 }
                 }
             }
@@ -203,19 +86,14 @@ macro_rules! pointer_values {
     };
 }
 
-pointer_values!(
-    *const T,
-    *mut T,
-    NonNull<T>,
-    Option<NonNull<T>>,
-    Option<*const T>,
-    Option<*mut T>
-);
+// Option<NonNull<T>> 有 Rust 保证的空指针表示；Option<*const/mut T> 还须
+// 区分 None 与 Some(null)，没有单指针 ABI 保证，故不提供映射。
+pointer_values!(*const T, *mut T, NonNull<T>, Option<NonNull<T>>);
 
 macro_rules! fn_value {
     ($($p:ident),*) => {
         unsafe impl<$($p: JitValue,)* R: JitValue> JitValue for extern "C" fn($($p),*) -> R {
-            fn jit_type(target: &JitTarget) -> JitType {
+            fn jit_type(target: &TargetSpec) -> JitType {
                 let mut rets = Vec::new();
                 if !matches!(R::jit_type(target), JitType::Void) {
                     rets.push(R::jit_type(target));
@@ -248,71 +126,20 @@ fn_value!(A, B, C, D, E, F, G, H, I, J, K, L, M, N);
 fn_value!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O);
 fn_value!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P);
 
-/// `bind` 用的签名声明（与 v30 的 [`JitSignature`] 分开：后者继续服务旧 `get`）。
+/// `bind` 使用的函数指针签名声明。
 ///
 /// # Safety
-/// 实现者必须保证 `source`/`abi` 与 `Self` 的 ABI 形态逐项一致。
+/// Self 必须是平台 C 函数指针类型，`source` 须准确描述各参数与返回值。
+/// 物理 ABI 由绑定层使用编译请求的布局、机器和规则统一规划，不能由实现者另猜。
+/// 该约定不意味着生成代码可安全执行，也不意味着任意返回位模式都有效。
 pub unsafe trait JitCallSignature: Copy + 'static {
-    fn source(target: &JitTarget) -> JitSigShape;
-    fn abi(target: &JitTarget) -> JitSigShape;
-}
-
-/// 形参 ABI：win64 的 i128 按引用传（ptr）；win64 上 >8B 聚合也按引用传；
-/// 其余沿用 `to_abi`。
-fn abi_param(t: JitType) -> JitType {
-    if matches!(t, JitType::Int { bits: 128 }) {
-        return JitType::Ptr { addr_space: 0 };
-    }
-    if cfg!(windows)
-        && matches!(
-            t,
-            JitType::Struct { size, .. } | JitType::Union { size, .. } if size > 8
-        )
-    {
-        return JitType::Ptr { addr_space: 0 };
-    }
-    t.to_abi()
-}
-
-/// 返回 ABI：win64 的 i128 走 XMM0（`<2 x i64>` 向量）；其余沿用 `to_abi`。
-fn abi_return(t: JitType) -> JitType {
-    if matches!(t, JitType::Int { bits: 128 }) {
-        JitType::Vector {
-            elem: Box::new(JitType::Int { bits: 64 }),
-            lanes: 2,
-        }
-    } else {
-        t.to_abi()
-    }
-}
-
-/// 把 source 形状投影成 ABI 形状；win64 上 >8B 聚合返回走隐藏 sret 指针：
-/// ABI 参数**最前面**多一个 ptr，返回值清空（与 host `extern "C" fn()->T` 一致）。
-fn abi_shape(src: JitSigShape) -> JitSigShape {
-    let sret = cfg!(windows)
-        && src.returns.len() == 1
-        && matches!(
-            src.returns[0],
-            JitType::Struct { size, .. } | JitType::Union { size, .. } if size > 8
-        );
-    let mut params: Vec<JitType> = src.params.into_iter().map(abi_param).collect();
-    let returns = if sret {
-        params.insert(0, JitType::Ptr { addr_space: 0 });
-        Vec::new()
-    } else {
-        src.returns.into_iter().map(abi_return).collect()
-    };
-    JitSigShape {
-        params,
-        returns,
-        variadic: src.variadic,
-    }
+    fn source(target: &TargetSpec) -> JitSigShape;
 }
 
 macro_rules! call_signature {
     ($($p:ident),*) => {
         unsafe impl<$($p: JitValue,)* R: JitValue> JitCallSignature for extern "C" fn($($p),*) -> R {
-            fn source(target: &JitTarget) -> JitSigShape {
+            fn source(target: &TargetSpec) -> JitSigShape {
                 let mut returns = Vec::new();
                 if !matches!(R::jit_type(target), JitType::Void) {
                     returns.push(R::jit_type(target));
@@ -324,9 +151,6 @@ macro_rules! call_signature {
                 }
             }
 
-            fn abi(target: &JitTarget) -> JitSigShape {
-                abi_shape(Self::source(target))
-            }
         }
     };
 }
@@ -353,7 +177,7 @@ call_signature!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P);
 // 固定前缀参与 source/ABI 校验；`...` 由调用者与 Rust 变参类型保证。
 
 unsafe impl<R: JitValue> JitValue for unsafe extern "C" fn(...) -> R {
-    fn jit_type(target: &JitTarget) -> JitType {
+    fn jit_type(target: &TargetSpec) -> JitType {
         let mut rets = Vec::new();
         if !matches!(R::jit_type(target), JitType::Void) {
             rets.push(R::jit_type(target));
@@ -371,7 +195,7 @@ macro_rules! variadic_value {
         unsafe impl<$($p: JitValue,)* R: JitValue> JitValue
             for unsafe extern "C" fn($($p),*, ...) -> R
         {
-            fn jit_type(target: &JitTarget) -> JitType {
+            fn jit_type(target: &TargetSpec) -> JitType {
                 let mut rets = Vec::new();
                 if !matches!(R::jit_type(target), JitType::Void) {
                     rets.push(R::jit_type(target));
@@ -403,7 +227,7 @@ variadic_value!(A, B, C, D, E, F, G, H, I, J, K, L, M, N);
 variadic_value!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O);
 
 unsafe impl<R: JitValue> JitCallSignature for unsafe extern "C" fn(...) -> R {
-    fn source(target: &JitTarget) -> JitSigShape {
+    fn source(target: &TargetSpec) -> JitSigShape {
         let mut returns = Vec::new();
         if !matches!(R::jit_type(target), JitType::Void) {
             returns.push(R::jit_type(target));
@@ -414,10 +238,6 @@ unsafe impl<R: JitValue> JitCallSignature for unsafe extern "C" fn(...) -> R {
             variadic: true,
         }
     }
-
-    fn abi(target: &JitTarget) -> JitSigShape {
-        abi_shape(Self::source(target))
-    }
 }
 
 macro_rules! variadic_call_signature {
@@ -425,7 +245,7 @@ macro_rules! variadic_call_signature {
         unsafe impl<$($p: JitValue,)* R: JitValue> JitCallSignature
             for unsafe extern "C" fn($($p),*, ...) -> R
         {
-            fn source(target: &JitTarget) -> JitSigShape {
+            fn source(target: &TargetSpec) -> JitSigShape {
                 let mut returns = Vec::new();
                 if !matches!(R::jit_type(target), JitType::Void) {
                     returns.push(R::jit_type(target));
@@ -437,9 +257,6 @@ macro_rules! variadic_call_signature {
                 }
             }
 
-            fn abi(target: &JitTarget) -> JitSigShape {
-                abi_shape(Self::source(target))
-            }
         }
     };
 }
@@ -464,13 +281,17 @@ variadic_call_signature!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O);
 mod v32_tests {
     use super::*;
 
-    fn t32() -> JitTarget {
-        JitTarget {
-            arch: "x86".to_string(),
-            pointer_bits: 32,
-            int_widths: vec![8, 16, 32],
-            endian: forge_ir::Endianness::Little,
-        }
+    fn t32() -> TargetSpec {
+        let mut layout = forge_ir::DataLayout::default();
+        layout.pointer_layout.insert(0, (4, 4));
+        TargetSpec::new(
+            "x86".into(),
+            None,
+            layout,
+            vec![8, 16, 32],
+            crate::TargetFeatures::new(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -507,16 +328,10 @@ mod v32_tests {
     }
 
     #[test]
-    fn i128_abi_projects_byref_param_and_xmm_return() {
-        let abi = <extern "C" fn(i128) -> i128 as JitCallSignature>::abi(&t32());
-        assert_eq!(abi.params, vec![JitType::Ptr { addr_space: 0 }]);
-        assert_eq!(
-            abi.returns,
-            vec![JitType::Vector {
-                elem: Box::new(JitType::Int { bits: 64 }),
-                lanes: 2,
-            }]
-        );
+    fn wide_source_does_not_guess_registers_from_pointer_width() {
+        let source = <extern "C" fn(i128) -> i128 as JitCallSignature>::source(&t32());
+        assert_eq!(source.params, vec![JitType::Int { bits: 128 }]);
+        assert_eq!(source.returns, source.params);
     }
 
     #[test]
@@ -555,7 +370,12 @@ mod v32_tests {
         let union = JitType::Union {
             size: 8,
             align: 8,
-            fields: vec![JitType::Int { bits: 64 }, JitType::Float { bits: 64 }],
+            fields: vec![
+                JitType::Int { bits: 64 },
+                JitType::Float {
+                    format: forge_ir::ir::types::FloatFmt::F64,
+                },
+            ],
         };
         assert!(matches!(union.to_abi(), JitType::UnsupportedAbi(_)));
     }

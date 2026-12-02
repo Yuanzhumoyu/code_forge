@@ -9,12 +9,14 @@
 //!
 //! ```text
 //! 生成物 lowering（调用点）
-//!   │  CallRequest { conv, args, rets, variadic }      ← 本模块（中性 POD）
+//!   │  CallRequest { conv, pointer, args, attrs, rets, variadic } ← 本模块（中性 POD）
 //!   ▼
-//! plan_call(isa, &req)                                 ← 注册表
-//!   │  宿主注册的 CallPlanner（闭包捕获自己的 TargetMachine）
+//! ctx.call_plan(args, results)                        ← 先复用当前物化计划
+//!   │  缺少计划时校验真实对象布局，再构造 CallRequest
+//! ctx.conv.plan_call(&req)                            ← 请求拥有的 planner
+//!   │  CallPlanner 捕获请求的 TargetMachine 与 ABI 数据快照
 //!   ▼
-//! forge-abi 引擎：Signature → AbiPlan → CallLayout
+//! forge-abi 引擎：Signature → AbiPlan（生成物直接消费）
 //! ```
 //!
 //! ## 两条人体工学纪律（v20，2026-09-30）
@@ -24,31 +26,34 @@
 //!    以后再加字段（比如"按调用的 `CallConvId`"）也不用改所有调用方。
 //! 2. **失败必须带诊断**（[`CallPlanError`]）：早期版本返回 `Option`，把引擎的
 //!    `PoolExhausted`/`MissingPool`/能力缺口原因**丢掉了**，用户只看到一句"布局不可得"。
-//!    现在失败要么是"这台 ISA 没装 planner"（[`CallPlanError::NoPlanner`]），要么是
+//!    现在失败要么是"此上下文没提供 planner"（[`CallPlanError::NoPlanner`]），要么是
 //!    "算了但不行"（[`CallPlanError::Failed`]，正文来自宿主/引擎）。
 //!
 //! 分层纪律：本 crate **不依赖 forge-abi**（[`TyView`] 是纯数据，见
 //! [`call_layout`](crate::machine::call_layout)），把形状摊成 `forge_abi::TyView` 与跑引擎
-//! 都是**宿主**的事（`forge-codegen` 在 `pipeline_hooks::ensure_registered` 里注册）。
+//! 都是**宿主**的事。planner 随请求传入，不存在按 ISA 名覆盖的全局注册表。
 
-use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock, RwLock};
 
 use forge_abi_model::AbiPlan;
+use forge_abi_model::DeclAttrs;
 use forge_abi_model::TyView;
 
 /// **一次调用的形状描述**（调用点能提供的全部信息）。
 ///
 /// 为什么是一个结构体而不是四个位置参数：三个形状类参数（`args`/`rets`/`variadic`）彼此
 /// 没有类型区分，位置写反了编译器不会拦；builder 让调用点写成
-/// `CallRequest::new(conv).args(a).rets(r).variadic(2)`，读起来就是意图。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// `CallRequest::new(conv, pointer_layout).args(a).rets(r).variadic(2)`，读起来就是意图。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallRequest {
+    /// 指针布局来自目标 TypeStore，不能从当前实参或机器整数寄存器推断。
+    pub pointer: TyView,
     /// 宿主注册表里的约定名（`AbiRules::name`）。
     pub conv: String,
     /// 实参形状（顺序 = 位置）。
     pub args: Vec<TyView>,
+    /// 按实参索引排列的声明属性；缺项视为默认。隐藏结果指针等语义不能由 ptr 类型推断。
+    pub attrs: Vec<DeclAttrs>,
     /// **全部**返回值的形状（空 = void；多个 = 多值返回，每个值各自占一个返回寄存器）。
     pub rets: Vec<TyView>,
     /// **被调方是不是变参、命名了几个**（`None` = 非变参 / 调用点不知道）。
@@ -60,10 +65,14 @@ pub struct CallRequest {
 
 impl CallRequest {
     /// 一份"非变参、无参无返回"的请求（builder 起点）。
-    pub fn new(conv: impl Into<String>) -> Self {
+    pub fn new(conv: impl Into<String>, pointer: TyView) -> Self {
         Self {
             conv: conv.into(),
-            ..Self::default()
+            pointer,
+            args: Vec::new(),
+            attrs: Vec::new(),
+            rets: Vec::new(),
+            variadic: None,
         }
     }
 
@@ -87,6 +96,12 @@ impl CallRequest {
         self
     }
 
+    /// 为实参附加声明属性，顺序与 args 一致，不包括间接调用的目标地址。
+    pub fn attrs(mut self, attrs: impl IntoIterator<Item = DeclAttrs>) -> Self {
+        self.attrs = attrs.into_iter().collect();
+        self
+    }
+
     /// 标记"被调方是变参、命名 `named` 个"（未命名的按约定规则落位）。
     pub fn variadic(mut self, named: u32) -> Self {
         self.variadic = Some((true, named));
@@ -101,9 +116,8 @@ impl CallRequest {
 /// 原样来自宿主/引擎，用户据此就能定位（与 `forge-isa abi check` 的口径一致）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallPlanError {
-    /// 这台 ISA 没有注册 planner——宿主没接
-    /// [`register_call_planner`]，也没走 `forge_codegen::pipeline_hooks::ensure_registered`。
-    NoPlanner { isa: String },
+    /// LowerCtx 尚未绑定本请求的 planner，禁止回退到进程状态。
+    NoPlanner,
     /// planner 算了但没算出布局（约定未注册 / 池不够 / 能力缺口…），`why` 是原文。
     Failed { conv: String, why: String },
 }
@@ -111,11 +125,9 @@ pub enum CallPlanError {
 impl fmt::Display for CallPlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoPlanner { isa } => write!(
+            Self::NoPlanner => write!(
                 f,
-                "ISA `{isa}` 没有注册调用点 planner（宿主应调用 \
-                 forge_isa_runtime::machine::call_plan::register_call_planner，\
-                 或走宿主侧的 pipeline_hooks::ensure_registered）"
+                "调用上下文没有 planner；宿主应通过 CompileContext 传入请求的机器与 ABI 快照"
             ),
             Self::Failed { conv, why } => write!(
                 f,
@@ -145,35 +157,8 @@ where
     }
 }
 
-static PLANNERS: OnceLock<RwLock<HashMap<String, Arc<dyn CallPlanner>>>> = OnceLock::new();
-
-fn planners() -> &'static RwLock<HashMap<String, Arc<dyn CallPlanner>>> {
-    PLANNERS.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-/// 为某个 ISA 名（`IsaInfo::name()`）注册调用点布局钩子。重复注册同名 ISA ⇒ 后者生效。
-pub fn register_call_planner(isa: &str, planner: Arc<dyn CallPlanner>) {
-    if let Ok(mut map) = planners().write() {
-        map.insert(isa.to_string(), planner);
+impl fmt::Debug for dyn CallPlanner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CallPlanner(request)")
     }
-}
-
-/// 该 ISA 是否注册过调用点布局钩子。
-pub fn has_call_planner(isa: &str) -> bool {
-    planners()
-        .read()
-        .map(|m| m.contains_key(isa))
-        .unwrap_or(false)
-}
-
-/// 查一份调用点布局（生成物 lowering 的入口）。
-pub fn plan_call(isa: &str, req: &CallRequest) -> Result<AbiPlan, CallPlanError> {
-    let planner = planners()
-        .read()
-        .ok()
-        .and_then(|m| m.get(isa).cloned())
-        .ok_or_else(|| CallPlanError::NoPlanner {
-            isa: isa.to_string(),
-        })?;
-    planner.plan_call(req)
 }

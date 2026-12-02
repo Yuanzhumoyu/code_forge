@@ -28,6 +28,8 @@ pub mod schema;
 pub mod spec_migrate;
 
 pub use dsl::DslError;
+/// 可用谓词属性的唯一目录，供工具和生成物守卫共享，避免另抄名称表。
+pub use dsl::pred::PRED_ATTRS;
 pub use gen_file::{
     MacroArgs, expand_file_emitted, generated_dir, generated_file_name, parse_macro_args,
     pregenerate_host,
@@ -137,9 +139,16 @@ pub struct ExpandOptions {
     pub parts: Parts,
     /// **变体参数**（v19 V5，只读投影）：`params = { xlen = 32 }`。
     ///
-    /// 空 = 不过滤（默认行为逐字节不变）。**参与文件名哈希**——同一份谱的不同变体
+    /// 调用方的显式选择覆盖根谱 `variant_defaults`；两者均为空时不做投影。
+    /// **参与文件名哈希**——同一份谱的不同变体
     /// 必须落到不同生成物文件（S10d 的不变量）。
     pub params: std::collections::BTreeMap<String, i64>,
+    /// 后端宿主参照工厂的 Rust 路径。只生成直接委托，不添加全局注册步骤。
+    pub host_abi: Option<String>,
+    /// 默认 ABI 环境工厂；与宿主执行参照独立。
+    pub default_abi_target: Option<String>,
+    /// 运行时符号工厂的 Rust 路径；返回带资源所有者的不可变地址表。
+    pub runtime_symbols: Option<String>,
 }
 
 impl ExpandOptions {
@@ -150,6 +159,9 @@ impl ExpandOptions {
             name: None,
             parts: Parts::all(),
             params: std::collections::BTreeMap::new(),
+            host_abi: None,
+            default_abi_target: None,
+            runtime_symbols: None,
         }
     }
 }
@@ -162,7 +174,7 @@ pub fn expand_file(path: &str, opts: &ExpandOptions) -> Result<proc_macro2::Toke
     let (_, resolved) = read_isa_file(path)?;
     let spec = loader::LoadedSpec::load(&resolved)?;
     let mod_name = resolve_mod_name(path, opts);
-    let ts = expand_loaded(&spec, &mod_name, opts.spec_tests, opts.parts, &opts.params)?;
+    let ts = expand_loaded(&spec, &mod_name, opts)?;
     dump_generated(path, &ts);
     Ok(ts)
 }
@@ -287,23 +299,21 @@ fn expand_source(
     spec_tests: bool,
 ) -> Result<proc_macro2::TokenStream, String> {
     let spec = loader::LoadedSpec::from_text(source.to_string(), isa_path);
-    expand_loaded(
-        &spec,
-        mod_name,
+    let opts = ExpandOptions {
         spec_tests,
-        Parts::all(),
-        &std::collections::BTreeMap::new(),
-    )
+        ..ExpandOptions::new()
+    };
+    expand_loaded(&spec, mod_name, &opts)
 }
 
 /// 展开**已加载**的谱（`include` 已合并、诊断带来源文件）。
 fn expand_loaded(
     spec: &loader::LoadedSpec,
     mod_name: &syn::Ident,
-    spec_tests: bool,
-    parts: Parts,
-    params: &std::collections::BTreeMap<String, i64>,
+    opts: &ExpandOptions,
 ) -> Result<proc_macro2::TokenStream, String> {
+    let spec_tests = opts.spec_tests;
+    let parts = opts.parts;
     // 生成期自测要用 encode/decode/asm——部件受限时明确报错，
     // 而不是悄悄生成一份编译不过的自测。（`tm` 不在其中，见 `supports_spec_tests`。）
     if spec_tests && !parts.supports_spec_tests() {
@@ -313,15 +323,56 @@ fn expand_loaded(
             parts.names()
         ));
     }
+    // 工厂属于承载后端的 crate，不属于运行时；提前校验，完成公共路径改写后引入。
+    let host_factory = match opts.host_abi.as_deref() {
+        Some(path) => {
+            if !parts.tm {
+                return Err("host_abi requires the tm part".into());
+            }
+            let path: syn::Path =
+                syn::parse_str(path).map_err(|error| format!("host_abi factory path: {error}"))?;
+            quote::quote! { use #path as __forge_host_abi_factory; }
+        }
+        None => quote::quote! {},
+    };
+    let runtime_factory = match opts.runtime_symbols.as_deref() {
+        Some(path) => {
+            if !parts.tm {
+                return Err("runtime_symbols requires the tm part".into());
+            }
+            let path: syn::Path = syn::parse_str(path)
+                .map_err(|error| format!("runtime_symbols factory path: {error}"))?;
+            quote::quote! { use #path as __forge_runtime_symbols_factory; }
+        }
+        None => quote::quote! {},
+    };
+    let default_target_factory = match opts.default_abi_target.as_deref() {
+        Some(path) => {
+            if !parts.tm {
+                return Err("default_abi_target requires the tm part".into());
+            }
+            let path: syn::Path = syn::parse_str(path)
+                .map_err(|error| format!("default_abi_target factory path: {error}"))?;
+            quote::quote! { use #path as __forge_default_abi_target_factory; }
+        }
+        None => quote::quote! {},
+    };
     // 诊断一次列全（S1）：每行都带可点击的 `路径:行:列: 码:`（按来源文件映射）。
     let vopts = dsl::validate::ValidateOpts {
         strict_overlap: false,
-        params: params.clone(),
+        params: opts.params.clone(),
     };
     let model =
         dsl::parse_and_validate_opts(&spec.text, &vopts).map_err(|e| render_error_for(spec, &e))?;
-    let inner = dsl::codegen::generate_with_parts(&model, spec_tests, parts)
-        .map_err(|e| anchor_msg_for(spec, &e))?;
+    let inner = dsl::codegen::generate_with_parts(
+        &model,
+        spec_tests,
+        parts,
+        opts.host_abi.as_deref(),
+        opts.default_abi_target.as_deref(),
+        opts.runtime_symbols.as_deref(),
+    )
+    .map_err(|e| anchor_msg_for(spec, &e))?;
     // 短名折叠（S8c，纯等价）→ **固定根改写**（v19 V1b：一律指运行时 crate）。
     let inner = rewrite_path_roots(fold_short_forms(inner));
     let helpers = rewrite_path_roots(short_form_helpers());
@@ -340,6 +391,9 @@ fn expand_loaded(
     Ok(quote::quote! {
         pub mod #mod_name {
             #(const _: &[u8] = include_bytes!(#deps);)*
+            #host_factory
+            #default_target_factory
+            #runtime_factory
             #helpers
             #inner
         }

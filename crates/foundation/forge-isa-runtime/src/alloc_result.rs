@@ -56,7 +56,7 @@ pub struct AllocResult {
     ///
     /// 序言/尾声（`TargetFrameLowering::emit_prologue/epilogue`）只拿到本结构体、
     /// 拿不到 `LowerCtx`，所以"保存谁 / 栈区多大 / 参数落在哪"必须挂在这里才能读到。
-    /// `None` = 管线没接上（或该 ISA/约定算不出计划）⇒ 走既有 `[abi]` 路径。
+    /// 活跃入口参数缺少计划时必须报错，不能恢复按寄存器名字猜测的路径。
     pub call_layout: Option<forge_abi_model::AbiPlan>,
     /// **密集**的 XReg → 溢出槽映射（下标 = `XReg::index()`；`None` = 没溢出）。
     /// 同 `assignments`：热路径查询，走 [`AllocResult::spill_slot`]/[`AllocResult::is_spilled`]。
@@ -71,17 +71,11 @@ pub struct AllocResult {
     pub edits: Vec<Vec<SpillEdit>>,
     /// 函数参数 XReg 列表（用于 prologue 中从 ABI 寄存器复制参数）。
     ///
-    /// v23 M5（消平行数组）：原先与它**平行**的四个数组（`param_is_float`/`param_by_ref`/
-    /// `param_is_32`）已删除——那三个都是**从 vreg 自身可推**的事实
-    /// （`v.class().is_fp()`、`is_fp() && v.bytes() > 16`、`v.bytes() == 4`），
-    /// 生成物现在直接算；其中 `param_is_32` 连读点都没有（纯死数组）。
+    /// 虚拟类描述分配池；实际参数对象大小来自 param_bytes，源位置来自 call_layout。
+    /// 类别和宽度阈值不能推导按值／间接传参方式。
     pub param_vregs: Vec<XReg>,
-    /// 是否 sret 返回（宽向量 >16 字节）——首 int 槽被 sret 指针占用，
-    /// @move_args 收参 __gi 从 1 起（Windows x64 隐藏 sret 参数约定）。
-    pub sret: bool,
     /// 栈参数区字节数（shadow space + 第 5+ 参数槽，见 LowerCtx.
-    /// max_stack_arg_bytes）：move_args 收栈参数时计算 spill 槽地址
-    ///（sp_base = -(frame) - callee_saved + stack_arg_bytes）需用它。
+    /// max_stack_arg_bytes）。不含 spill 区起点的对齐填充；搬运坐标读取 frame_info。
     pub stack_arg_bytes: u32,
     /// **rbp 之下**、spill 基点用的字节数（v27 M6-95，与 `frame_layout_info` 同源）。
     ///
@@ -93,20 +87,16 @@ pub struct AllocResult {
     /// **寄存器保存区**在帧内的偏移（相对帧基址；`None` = 本函数没有，v20 变参 V3）。
     /// 序言按 `call_layout.va.save` 的槽表把参数寄存器存到 `[帧基址 + 本偏移 + 槽偏移]`。
     pub va_save_off: Option<i64>,
-    /// **保存区占用的帧顶字节数**（v20 V7）：形状要求"保存区与栈实参连续"时 = 保存区字节数，
-    /// 保存区放在 `[入口 sp - va_top, 入口 sp)`，帧里其余东西（ra/fp、callee-saved）整体下移
-    /// 这一个量——生成物按它给自己的存取偏移减掉；0 = 历史布局（逐字节不变）。
-    pub va_top: u32,
     /// 每个参数的 **IR 类型字节数**（与 param_vregs 对齐）——由 `CompileState`
-    /// 在分配后按值描述填充。用途：`@move_args` 的 by-ref 宽向量收参
-    /// 必须按**真实字节宽**分派 32B/64B load 变体——寄存器类宽对 >128 位向量
-    /// 恒为 `VEC(32)`（`reg_class_for`），无法区分 V256(32B)/V512(64B)，旧实现
-    /// 因此让 64B 分支永不可达 → V512 只 load 32B（lane8..15 丢失，WA-37 D5）。
-    /// 0 = 未知（保守按 32B 处理）。**这一条不可从 vreg 推**（IR 类型不在 vreg 里），
-    /// 因此保留。
+    /// 在分配后按值描述填充。直接收参保留这些字节，间接收参要求精确读取，不能以
+    /// 指针宽度、载体容量或固定向量档位代替。0 = 未知，活跃收参必须拒绝；
+    /// 从更宽对象读取会越界，从更窄对象读取会丢失高位。IR 类型不在 vreg 里，
+    /// 因而不能仅从 vreg 还原这一事实。
     pub param_bytes: Vec<u16>,
-    /// 需要在序言中保存的 callee-saved 物理寄存器（按 push 顺序）
-    pub callee_saved_to_save: Vec<PReg>,
+    /// ABI 保存义务的完整槽布局；管线在分配前生成，序言与尾声只消费坐标。
+    pub saved_registers: crate::machine::saved_registers::SavedRegisters,
+    /// 序言固定保存区；坐标相对入口 SP，不能和建立 FP 后的 ABI 槽混用。
+    pub fixed_saved_registers: crate::machine::saved_registers::SavedRegisters,
     /// 帧布局信息
     pub frame_info: FrameInfo,
 }
@@ -114,20 +104,50 @@ pub struct AllocResult {
 /// 栈帧上的溢出槽。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpillSlot {
-    /// 相对帧基准（FP 或 SP）的字节偏移（负数表示低于帧指针）
+    /// 相对 spill 区最低地址的非负字节偏移；不是相对 FP 或 SP 的最终地址。
     pub offset: i32,
-    /// 槽大小（字节）— 宽度感知，不再固定 8 字节
-    pub size: u8,
+    /// 后端搬运要求的槽容量（字节），可以大于值宽，也可以超过 255 字节。
+    pub size: u32,
 }
 
-/// 帧布局信息（由分配器计算，frame lowering 阶段可使用）。
+/// 分配器给出区域大小和对齐；整帧布局补充区域相对最终 SP 的起点。
 #[derive(Clone, Copy, Debug)]
 pub struct FrameInfo {
-    /// 溢出区域总大小（已对齐，字节）
+    /// 溢出区域已用字节数，含槽间填充；尾部不额外向某个架构的对齐值取整。
     pub spill_area_size: u32,
+    /// 所有实际槽的对齐要求的最小公倍数；空区为 1。
+    pub spill_area_align: u32,
+    /// spill 区最低地址距最终 SP 的字节数，由整帧布局在 outgoing 区之后对齐。
+    pub spill_base_offset: u32,
     /// 单条指令最多需要的同时 scratch 寄存器数
     /// 用于 frame lowering 验证 scratch 池足够
     pub max_concurrent_spills: usize,
+}
+
+impl FrameInfo {
+    /// 序言收参与逐指令 spill 共用坐标转换。最终 SP 就在 spill 区下方，
+    /// 只有 FP 口径需要扣除帧大小及外置保存区；SP 口径不能再次扣除 push 字节。
+    pub fn spill_address(
+        &self,
+        slot_offset: i32,
+        frame_size: u32,
+        external_saves: i64,
+    ) -> Result<crate::machine::frame::FrameAddress, IrError> {
+        if slot_offset < 0 || external_saves < 0 {
+            return Err(IrError::Semantic("invalid spill coordinate".into()));
+        }
+        let sp_offset = i64::from(self.spill_base_offset) + i64::from(slot_offset);
+        let fp_offset = (sp_offset - i64::from(frame_size))
+            .checked_sub(external_saves)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| IrError::Semantic("spill coordinate exceeds frame range".into()))?;
+        let sp_offset = i32::try_from(sp_offset)
+            .map_err(|_| IrError::Semantic("spill coordinate exceeds frame range".into()))?;
+        Ok(crate::machine::frame::FrameAddress {
+            sp: Some(i64::from(sp_offset)),
+            fp: Some(i64::from(fp_offset)),
+        })
+    }
 }
 
 impl Default for AllocResult {
@@ -139,15 +159,16 @@ impl Default for AllocResult {
             peak_live: 0,
             edits: Vec::new(),
             param_vregs: Vec::new(),
-            sret: false,
             stack_arg_bytes: 0,
             callee_saved_bytes: 0,
             va_save_off: None,
-            va_top: 0,
             param_bytes: Vec::new(),
-            callee_saved_to_save: Vec::new(),
+            saved_registers: Default::default(),
+            fixed_saved_registers: Default::default(),
             frame_info: FrameInfo {
                 spill_area_size: 0,
+                spill_area_align: 1,
+                spill_base_offset: 0,
                 max_concurrent_spills: 0,
             },
         }
@@ -325,5 +346,33 @@ mod tests {
         assert!(r.assignments.is_empty());
         assert_eq!(r.frame_info.spill_area_size, 0);
         assert_eq!(r.frame_info.max_concurrent_spills, 0);
+    }
+
+    #[test]
+    fn spill_coordinates_preserve_the_same_address_with_external_saves() {
+        // outgoing 长度不是 spill 对齐的倍数，区域起点包含显式填充。
+        // 在不同地址宽度和内／外置保存区下，两种基址必须访问同一字节。
+        for pointer_bytes in [1, 2, 4, 8] {
+            for external_saves in [0, 3 * pointer_bytes] {
+                let frame = FrameInfo {
+                    spill_base_offset: 16,
+                    ..AllocResult::default().frame_info
+                };
+                let frame_size = 64;
+                let fp = 200i64;
+                let sp = fp - external_saves - i64::from(frame_size);
+                for slot in [0, 1, 7, 16] {
+                    let address = frame
+                        .spill_address(slot, frame_size, external_saves)
+                        .unwrap();
+                    assert_eq!(sp + address.sp.unwrap(), fp + address.fp.unwrap());
+                    assert_eq!(address.sp, Some(i64::from(16 + slot)));
+                }
+            }
+        }
+        let frame = AllocResult::default().frame_info;
+        assert!(frame.spill_address(-1, 0, 0).is_err());
+        assert!(frame.spill_address(0, u32::MAX, 0).is_err());
+        assert!(frame.spill_address(0, 1, i64::MAX).is_err());
     }
 }

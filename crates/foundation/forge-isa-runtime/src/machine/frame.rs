@@ -6,21 +6,122 @@
 use crate::{AllocResult, CodeSink, IrError};
 use forge_ir::RegClass; // AllocResult = AllocResult (type alias)
 
+/// 同一栈字节相对各个已建立基址的坐标。未知基址为 None，后端不能猜测它。
+/// 宿主 i64 只承载有符号字节距离，不代表目标的指针宽度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameAddress {
+    pub sp: Option<i64>,
+    pub fp: Option<i64>,
+}
+
+impl FrameAddress {
+    pub const fn from_sp(offset: i64) -> Self {
+        Self {
+            sp: Some(offset),
+            fp: None,
+        }
+    }
+
+    pub const fn from_fp(offset: i64) -> Self {
+        Self {
+            sp: None,
+            fp: Some(offset),
+        }
+    }
+}
+
+/// 私有溢出槽的存储契约；容量与地址对齐是两个独立的字节量。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpillLayout {
+    pub size: u32,
+    pub align: u32,
+}
+
+impl SpillLayout {
+    pub fn validate(self, value_bytes: u16) -> Result<Self, IrError> {
+        if value_bytes == 0
+            || self.size < u32::from(value_bytes)
+            || self.align == 0
+            || self.size > i32::MAX as u32
+            || self.align > i32::MAX as u32
+        {
+            return Err(IrError::Semantic("invalid backend spill layout".into()));
+        }
+        Ok(self)
+    }
+
+    /// 同一值在不同物理落点搬运时，槽须容纳所有实现，且满足每一个对齐要求。
+    pub fn merge(self, other: Self) -> Result<Self, IrError> {
+        self.validate(1)?;
+        other.validate(1)?;
+        let (mut a, mut b) = (self.align, other.align);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let align = (self.align / a)
+            .checked_mul(other.align)
+            .ok_or_else(|| IrError::Semantic("spill alignment overflow".into()))?;
+        Self {
+            size: self.size.max(other.size),
+            align,
+        }
+        .validate(1)
+    }
+}
+
 /// 函数级栈帧管理。
 pub trait TargetFrameLowering: Send + Sync + 'static {
     type Inst: super::inst::MachineInst;
 
-    /// 是否需要独立的尾声标签（传统架构为 true，WASM 等栈机为 false）。
+    /// true：Return 跳到函数末尾的共享尾声；false：每个 Return 块就地发射完整尾声。
     fn needs_epilogue_label(&self) -> bool {
         true
     }
 
-    /// 函数在对象文件中的对齐要求（字节）。
+    /// 函数入口对齐要求（字节、非零）；编译时与 ISA 编码边界取最小公倍数，
+    /// 同时约束 JIT 与对象输出。对象编码器不能表示时应拒绝，不能降低对齐。
     fn function_alignment(&self) -> u32 {
         1
     }
 
+    /// 精确保存该物理视图所需的槽对齐；有对齐要求的后端必须声明要求。
+    fn saved_register_alignment(&self, _reg: forge_ir::PReg) -> Result<u32, IrError> {
+        Ok(1)
+    }
+
+    /// 序言自身会改写、必须先保存的物理视图，按从栈顶向下的顺序声明。
+    /// 与 ABI 的 callee-saved 分开：FP 建立之前只能使用入口 SP 坐标。
+    /// 大小来自各视图，对齐来自实际搬运能力，不由指针宽度推算。
+    fn fixed_saved_registers(&self) -> Vec<forge_ir::PReg> {
+        Vec::new()
+    }
+
+    fn fixed_save_layout(
+        &self,
+        topology: &forge_ir::RegTopology,
+        prefix: u32,
+        entry: super::stack::StackBase,
+    ) -> Result<super::saved_registers::SavedRegisters, IrError> {
+        super::saved_registers::SavedRegisters::layout(
+            self.fixed_saved_registers(),
+            topology,
+            prefix,
+            entry,
+            |reg| self.saved_register_alignment(reg),
+        )
+    }
+
+    /// 返回该值类可搬运落点共用的私有槽布局；全部可分配位置与 spill scratch
+    /// 必须可搬运，保留但可作为 ABI 源的落点也须纳入布局。特殊保留视图可以
+    /// 不可搬运，若 ABI 实际指定它则在搬运时拒绝。None 表示缺少完整分配能力；
+    /// 实际需要溢出时分配器必须报错，不能猜主 GPR 的宽度。
+    fn spill_layout(&self, _class: RegClass) -> Result<Option<SpillLayout>, IrError> {
+        Ok(None)
+    }
+
     /// 发射函数序言：保存帧指针、callee-saved 寄存器、分配栈帧。
+    /// 成功时提交完整序列；失败时 sink 的字节、标签、重定位与 CFI 均保持不变。
+    /// 手写后端可使用 CodeSink::transaction，DSL 后端自动生成这一边界。
     fn emit_prologue(
         &self,
         frame_size: u32,
@@ -29,6 +130,7 @@ pub trait TargetFrameLowering: Send + Sync + 'static {
     ) -> Result<(), IrError>;
 
     /// 发射函数尾声：恢复 callee-saved 寄存器、释放栈帧、返回。
+    /// 与序言相同的原子追加契约；失败不能破坏已发射函数体或当前 CFI 状态。
     fn emit_epilogue(
         &self,
         frame_size: u32,
@@ -37,6 +139,7 @@ pub trait TargetFrameLowering: Send + Sync + 'static {
     ) -> Result<(), IrError>;
 
     /// Emit a jump to the epilogue label (used at end of return blocks).
+    /// 编码失败时不得残留字节或未解析标签引用。
     fn emit_epilogue_jump(
         &self,
         _encoder: &std::sync::Arc<dyn super::encoder::TargetEncoder<Inst = Self::Inst>>,
@@ -52,43 +155,21 @@ pub trait TargetFrameLowering: Send + Sync + 'static {
         ))
     }
 
-    /// 溢出槽偏移以**哪个寄存器**为基（v27 M6-106）。
+    /// 从私有溢出槽加载到指定物理视图。
     ///
-    /// - `false`（缺省）= 帧指针口径：发射侧传入的偏移就是「相对 fp」的有符号字节数
-    ///   （历史口径，imm9/有符号 imm12 形态能直接表达）。
-    /// - `true` = 栈指针口径：发射侧改传「相对 sp」的偏移（fp-inside 布局下 =
-    ///   `frame + fp_offset`，恒非负、按槽宽对齐）——模板必须用**无符号 scaled
-    ///   imm12** 形态（如 A64 `LDRX {0}, SP, {1}`），这是大帧（> ±256B）能继续
-    ///   溢出的唯一办法。
-    ///
-    /// 生成物按 `[machine.spill.*].offset_base = "sp"` 覆盖（按寄存器类分派，因为
-    /// 不同类的模板可以选不同基准）。
-    fn spill_offset_from_sp(&self, _class: RegClass) -> bool {
-        false
-    }
-
-    /// Emit a spill load: load a spilled value from stack into `dst_reg`.
-    ///
-    /// ## `class` 与 `width` 回答的是**两个不同的问题**（v23 M5 明确，别合并）
-    ///
-    /// - `class` = 该值所在的**寄存器类**：决定用哪一族搬运指令 —— FPR/VEC ⇒ 浮点/向量
-    ///   模板、GPR ⇒ 通用模板、KReg ⇒ 本仓没有掩码溢出模板，**显式 fail-closed**
-    ///   （不静默退回 GPR）。原来这里是 `is_fp: bool`，FPR/VEC 与 KReg 在同一个 `false`
-    ///   上撞车，掩码值会静默走通用寄存器搬运。
-    /// - `width` = 该值在栈槽里占的**字节数**：决定同一族内取哪一档模板
-    ///   （生成物按 `width <= 浮点值池` / `width == 16/32/64` 分派，见 WA-46）。
-    ///
-    /// 二者**不能互相替代**：`class.bytes()` 是**寄存器类**的宽度（池宽），`width` 是
-    /// **值**的宽度——同一个 `FPR(8)` 池的寄存器可装 f32(4B) 或 f64(8B)，同一个
-    /// `GPR(8)` 池的寄存器可装 i32(4B) 或 i64(8B)。所以调用点两样都要给，且必须同源：
-    /// **类取值的类**（`xreg.class()`，不是分配到的池类 `preg.class`）、
-    /// **宽度取值的字节数**（`xreg.bytes()`）。
+    /// `reg` 是真实物理视图；`width` 是需要保留的值字节数，不能超过视图容量。
+    /// 例如 FPR128 可保存 4、8 或 16 字节，但 FPR64 不可用 width=16 冒充宽寄存器。
+    /// DSL 依据拓扑查找模板载体及指令编码视图，FPR/VEC/KReg 不隐含共享文件。
+    /// 私有槽内可选择较宽搬运，但必须符合 `spill_layout(class)` 的容量与对齐契约；
+    /// 保存义务和变参区必须使用精确宽度以免覆盖相邻槽。
+    /// `address` 同时传入所有可用基址坐标，由后端按实际偏移选择并发射。
+    /// None 表示基址未建立，不能将另一坐标的数值原样挪用。公共布局须覆盖
+    /// 所有可能选中的候选；独立基址查询已删除，避免查询与发射选出不同模板。
     fn emit_spill_load(
         &self,
-        _dst_reg: u32,
-        _offset: i32,
+        _reg: forge_ir::PReg,
+        _address: FrameAddress,
         _width: u16,
-        _class: RegClass,
         _sink: &mut CodeSink,
     ) -> Result<(), IrError> {
         // 这份谱没覆盖这个帧操作 ⇒ **能力缺口**（进台账，可搜索、可豁免），不是"未实现"。
@@ -98,14 +179,12 @@ pub trait TargetFrameLowering: Send + Sync + 'static {
         ))
     }
 
-    /// Emit a spill store: store `src_reg` to spilled stack slot.
-    /// `width` / `class` 语义同 [`Self::emit_spill_load`]。
+    /// 将指定物理视图保存到私有溢出槽，地址／宽度契约同 [`Self::emit_spill_load`]。
     fn emit_spill_store(
         &self,
-        _src_reg: u32,
-        _offset: i32,
+        _reg: forge_ir::PReg,
+        _address: FrameAddress,
         _width: u16,
-        _class: RegClass,
         _sink: &mut CodeSink,
     ) -> Result<(), IrError> {
         // 这份谱没覆盖这个帧操作 ⇒ **能力缺口**（进台账，可搜索、可豁免），不是"未实现"。
@@ -113,5 +192,36 @@ pub trait TargetFrameLowering: Send + Sync + 'static {
             "FRAME_SPILL_STORE",
             "TargetFrameLowering::emit_spill_store must be overridden per ISA",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SpillLayout;
+
+    #[test]
+    fn common_layout_keeps_capacity_and_all_alignment_factors() {
+        let a = SpillLayout { size: 7, align: 6 };
+        let b = SpillLayout {
+            size: 513,
+            align: 10,
+        };
+        assert_eq!(
+            a.merge(b).unwrap(),
+            SpillLayout {
+                size: 513,
+                align: 30
+            }
+        );
+        assert_eq!(a.merge(b).unwrap(), b.merge(a).unwrap());
+        assert!(SpillLayout { size: 1, align: 0 }.validate(1).is_err());
+        assert!(a.validate(8).is_err());
+        assert!(
+            a.merge(SpillLayout {
+                size: 1,
+                align: i32::MAX as u32
+            })
+            .is_err()
+        );
     }
 }

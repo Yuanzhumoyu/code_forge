@@ -1,0 +1,31 @@
+# 八位地址边界仍走同一生成器，不在 Rust 中按 ISA 名称分支。
+include = ["frame_addr32.toml"]
+
+[[override]]
+key = "machine.int_widths"
+value = [8]
+
+[[override]]
+key = "meta.name"
+value = "frame_addr8"
+[[override]]
+key = "meta.mode"
+value = 8
+[[override]]
+key = "reg"
+value = { gpr8 = { names = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7"] } }
+[[override]]
+key = "operand.r.class"
+value = "gpr8"
+[[override]]
+key = "machine.gpr"
+value = "gpr8"
+[[override]]
+key = "machine.addr"
+value = "gpr8"
+[[override]]
+key = "machine.value_gpr"
+value = "gpr8"
+[[override]]
+key = "machine.spill.gpr.class"
+value = "gpr8"

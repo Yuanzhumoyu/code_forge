@@ -166,20 +166,9 @@ fn build_use_counts(func: &Function) -> SecondaryMap<Value, usize> {
 /// Store/Call/CallIndirect，漏了 AtomicRmw/Cmpxchg（有结果）→ 结果未用
 /// 即被删除，**原子副作用丢失**；也漏了可 fault 的 load（改变崩溃语义）。
 fn has_side_effects(opcode: &Opcode) -> bool {
-    matches!(
-        opcode,
-        Opcode::Store
-            | Opcode::Fstore
-            | Opcode::Call
-            | Opcode::CallIndirect
-            | Opcode::AtomicRmw
-            | Opcode::Cmpxchg
-            // Load 恒视为潜在副作用（可 fault）——保守：只有 volatile 显式
-            // 处理（见主循环），普通 load 无 use 时删除安全（值未用、不写
-            // 内存），但 NOTRAP 保证外的 load 保守保留。
-            | Opcode::Load
-            | Opcode::Fload
-    )
+    // opcode 表是副作用的唯一来源；维护白名单会漏掉新加入的原子 load。
+    // 普通 load 继续保留既有 may-fault 策略。
+    opcode.has_side_effect() || matches!(opcode, Opcode::Load | Opcode::Fload)
 }
 
 /// 阶段 2: 消除不可达基本块。
@@ -201,23 +190,8 @@ pub(crate) fn eliminate_dead_blocks(func: &mut Function) -> usize {
             continue;
         }
 
-        // 后继按投影读（形态与旧 match 等价：Return/Unreachable/Resume 无后继）
-        if let Some((_, then_block, _, else_block, _)) = func.dfg.term_branch(block_id) {
-            stack.push(then_block);
-            stack.push(else_block);
-        } else if let Some((target, _)) = func.dfg.term_jump(block_id) {
-            stack.push(target);
-        } else if let Some((_, _, _, normal_block, _, unwind_block, _)) =
-            func.dfg.term_invoke(block_id)
-        {
-            stack.push(normal_block);
-            stack.push(unwind_block);
-        } else if let Some(view) = func.dfg.term_switch(block_id) {
-            stack.push(view.default_block);
-            for case in &view.cases {
-                stack.push(case.target);
-            }
-        }
+        // CFG 是后继的唯一来源；逐个枚举终结符会漏掉汇编等新增出口。
+        stack.extend(func.dfg.block_successors(block_id));
     }
 
     let mut removed = 0;
@@ -230,7 +204,11 @@ pub(crate) fn eliminate_dead_blocks(func: &mut Function) -> usize {
                 || func.dfg.term_kind(block_id) != Some(TermKind::Unreachable));
         if stale {
             removed += 1;
-            func.dfg.block_mut(Block::new(i as u32)).inst_order.clear();
+            // 只清 inst_order 会留下仍在 DFG/use-list 内的活指令和悬空定义。
+            let insts = func.dfg.block(block_id).inst_order.clone();
+            for inst in insts {
+                func.kill_inst(inst);
+            }
             func.unreachable(block_id);
         }
     }

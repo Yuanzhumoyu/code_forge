@@ -14,7 +14,7 @@
 #   会被 `class_for_type` 值池门**编译期拒绝**（Unsupported）；本 ISA 未声明
 #   任何浮点寄存器组，故 f32/f64/v64/v128/v256 同样被拒（值池门判据 =
 #   寄存器文件存在性 + 池宽，不只是比宽度），不再按 8 字节池生成不存在的类
-# - 栈槽单位 / 帧指针保存槽 → 1 字节（`slot_bytes` / `fp_overhead_bytes`）
+# - 栈槽单位 → 1 字节（`slot_bytes`）；固定保存量来自声明的物理视图
 # - decode 缺省 opsize → 8 位（`[meta].default_opsize = 8`，生成代码里的
 #   `__opsize` 单位是**字节** = 1）
 #
@@ -70,44 +70,44 @@ bits = 8
 
 [form.R]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
-  "u3[16:14]:rs2",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
+  "rs2[16:14]",
 ]
 
 [form.RR]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
 ]
 
 [form.RI]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
-  "u8[23:16]:imm8",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
+  "imm8[23:16]",
 ]
 
 [form.RI2]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u8[23:16]:imm8",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "imm8[23:16]",
 ]
 
 [form.B]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[13:11]:rs1",
-  "u8[23:16]:imm8",
+  "opcode[7:0]",
+  "rs1[13:11]",
+  "imm8[23:16]",
 ]
 
 [form.W]
 fields = [
-  "u32[31:0]:opcode",
+  "opcode[31:0]",
 ]
 
 # ─────────────────────────── 指令 ───────────────────────────
@@ -190,12 +190,12 @@ asm = "nop"
 # 1 字节寄存器 → 槽单位 / 栈对齐 / 帧保存槽全 = 8 位（不写死 x86 的 64/128）
 slot = 8
 align = 8
-fp_save = 8
 
 # 返回寄存器 A0；Return/调用方返回值移动目标
 
 
 [machine]
+int_widths = [8]
 addr = "gpr8"
 value_gpr = "gpr8"
 # 机器事实（v20 A5-3 起是正式位置，旧 `[abi]` 同名键已删除）：
@@ -207,8 +207,8 @@ fixed = ["A6", "A7"]
 [machine.frame]
 sp = "A7"
 fp = "A6"
-# fp 保存槽 = 1 字节（不是 x86 的 8）
-fp_push_bytes = 1
+# 本夹具不建立 FP，因此不声明固定保存义务
+saved = []
 
 [machine.text]
 align_pad = 0

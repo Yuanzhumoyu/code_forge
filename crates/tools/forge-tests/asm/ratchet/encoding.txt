@@ -10,8 +10,8 @@ variants = 0
 known = 0
 [isa riscv64]
 cases = 1251
-checked = 1111
-unparsed = 140
+checked = 1113
+unparsed = 138
 dropped = 1
 variants = 0
 known = 0

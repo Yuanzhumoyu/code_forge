@@ -1,13 +1,11 @@
-//! 肢发射器：**没有槽**，只负责"在锚点之前插入窄指令"与"就地改写"。
+//! 肢发射器：即时登记指令及使用关系，按锚点批量提交块内顺序。
 //!
-//! 两条纪律都是实测换来的：
-//!
-//! 1. `make_inst` 把新指令追加到**块尾**（在终结符之后）⇒ 必须搬回锚点前，否则 isel
-//!    根本看不到它们（症状：vcode 里插入的 `load/store` 全部消失）；
-//! 2. 就地清空/改写操作数后**必须** `refresh_inst_uses`，否则驱动的 use-list 一致性检查
-//!    会报 `inst i3 operand 0 (value v22) not found in use-lists`。
+//! 指令句柄稳定，顺序编辑不应对每条新增指令扫描整个块。新增指令先按发射顺序
+//! 挂到锚点上，每轮结束时统一展开；下一轮和后续管线看到的仍是 `inst_order`。
+//! 就地改写操作数必须刷新使用关系；提前返回时也提交已生成指令的顺序。
 
 use super::*;
+use forge_ir::entity::map::SecondaryMap;
 
 /// 肢/指令发射器。
 pub(super) struct LimbEmitter<'a> {
@@ -16,6 +14,10 @@ pub(super) struct LimbEmitter<'a> {
     pub(super) created: usize,
     /// 新增常量数（`ChangeSet::new_consts`）。
     pub(super) consts: usize,
+    /// 锚点之前的新增指令，允许新增指令本身成为后续发射的锚点。
+    pending: SecondaryMap<Inst, Vec<Inst>>,
+    /// 受影响的块及其新增条目数，用于一次性预留最终顺序的容量。
+    pending_blocks: SecondaryMap<Block, usize>,
 }
 
 impl<'a> LimbEmitter<'a> {
@@ -24,6 +26,8 @@ impl<'a> LimbEmitter<'a> {
             func,
             created: 0,
             consts: 0,
+            pending: SecondaryMap::new(),
+            pending_blocks: SecondaryMap::new(),
         }
     }
 
@@ -56,23 +60,40 @@ impl<'a> LimbEmitter<'a> {
         v
     }
 
-    /// 把刚追加到块尾的指令搬到 `anchor` 之前（保持块内顺序）。
+    /// 将刚追加的指令挂到锚点前，使用关系仍即时可见。
     fn place_before(&mut self, anchor: Inst, inst: Inst) {
+        // 展开后的算术、地址计算和私有槽访问仍属于原源码位置。
+        // 值范围、别名及访存约束不能一并复制；实际子访问由 mem 单独继承。
+        self.func.dfg.inst_mut(inst).loc = self.func.dfg.inst_data(anchor).loc.clone();
         let block = self.func.dfg.inst_data(anchor).block;
-        let pos = self
-            .func
-            .dfg
-            .block(block)
-            .inst_order
-            .iter()
-            .position(|x| *x == anchor)
-            .expect("锚点必须是非终结符且在块内");
         let last = {
             let order = &mut self.func.dfg.block_mut(block).inst_order;
             order.pop().expect("刚插入的指令必在块尾")
         };
         debug_assert_eq!(last, inst, "块尾必须就是刚插入的那条");
-        self.func.dfg.block_mut(block).inst_order.insert(pos, last);
+        self.pending.get_mut_or_default(anchor).push(last);
+        *self.pending_blocks.get_mut_or_default(block) += 1;
+    }
+
+    /// 每个受影响的块只重建一次顺序，代价与原条目数和新增条目数之和成正比。
+    pub(super) fn commit(&mut self) {
+        for (block, &added) in self.pending_blocks.iter() {
+            let mut stack = std::mem::take(&mut self.func.dfg.block_mut(block).inst_order);
+            let mut order = Vec::with_capacity(stack.len() + added);
+            stack.reverse();
+            while let Some(inst) = stack.pop() {
+                if let Some(before) = self.pending.remove(inst) {
+                    // 显式栈支持嵌套锚点；不随展开深度消耗调用栈。
+                    stack.push(inst);
+                    stack.extend(before.into_iter().rev());
+                } else {
+                    order.push(inst);
+                }
+            }
+            self.func.dfg.block_mut(block).inst_order = order;
+        }
+        self.pending_blocks.clear();
+        assert!(self.pending.is_empty(), "发射锚点必须在所属块的顺序中");
     }
 
     /// 在 `anchor` 之前插入一条 `store`（无结果）。
@@ -103,11 +124,7 @@ impl<'a> LimbEmitter<'a> {
     }
 
     /// 把指令变成 `Nop` 墓碑（调用方保证此时已无使用者）。
-    ///
-    /// v31：必须走 [`Function::tombstone_inst`] 的**规范形态**（`tombstone` 标志 +
-    /// 清附件 + use-lists 重登记）。旧实现只改 opcode/清 results，`tombstone` 标志仍为
-    /// false，于是残留值在 Verifier 眼里是"活指令的结果越界"而不是"已删指令的死值"
-    /// （`ValueDefMismatch` / `TombstoneNotCanonical`）。
+    /// 保留结果身份和顺序条目，使尚未提交的新增指令仍能定位原锚点。
     pub(super) fn kill(&mut self, inst: Inst) {
         self.func.tombstone_inst(inst);
     }
@@ -128,8 +145,14 @@ impl<'a> LimbEmitter<'a> {
     ///
     /// **必须**是 PTR 类型：用 `i64` 常量去和 `ptr` 相加会生成 `add ptr, i64`（类型混用），
     /// 实测会让地址算错（症状是"高半读到 0"）。
-    pub(super) fn iconst_ptr_in(&mut self, anchor: Inst, value: u64, w: u32) -> Value {
-        let bits = self.limb_bits(w);
+    pub(super) fn iconst_ptr_in(&mut self, anchor: Inst, value: u64) -> Value {
+        // 指针宽度与整数肢宽独立，例如 32 位地址配 64 位整数运算。
+        let bits = self
+            .func
+            .types
+            .borrow()
+            .scalar_bits(TypeId::PTR)
+            .expect("pointer width");
         let cid = self.func.constants.intern_int(value as i128, bits);
         self.consts += 1;
         self.emit_before(
@@ -146,7 +169,7 @@ impl<'a> LimbEmitter<'a> {
         self.emit_before(anchor, Opcode::Iadd, &[a, b], &[], TypeId::PTR)
     }
 
-    /// 把 `i1` 值零扩展成 `i<W>`（比较标志走 i64 通道用）。
+    /// 把 `i1` 值零扩展成 `i<W>`，供比较标志在目标计算肢中组合。
     pub(super) fn zext_bool(&mut self, anchor: Inst, v: Value, w: u32) -> Value {
         let ty = self.limb_ty(w);
         self.emit_before(anchor, Opcode::Uextend, &[v], &[], ty)
@@ -170,7 +193,113 @@ impl<'a> LimbEmitter<'a> {
     }
 }
 
+impl Drop for LimbEmitter<'_> {
+    fn drop(&mut self) {
+        // 改写失败不回滚 DFG；已登记的指令必须同时保留在块顺序中。
+        self.commit();
+    }
+}
+
 /// `W` 位的全 1 掩码（`W ≤ 64`）。
 pub(super) fn mask_of(w: u32) -> u64 {
     if w >= 64 { u64::MAX } else { (1u64 << w) - 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn definition(f: &Function, value: Value) -> Inst {
+        let ValueDef::Inst(inst, _) = f.dfg.value_data(value).def else {
+            panic!("发射结果必须有指令定义");
+        };
+        inst
+    }
+
+    /// 非顺序锚点、多块、嵌套锚点及墓碑都保留逐次插入的顺序语义。
+    #[test]
+    fn batch_order_preserves_anchors_dependencies_and_locations() {
+        let types = TypeContext::new();
+        let ty = types.int_ty(32);
+        let mut b = FunctionBuilder::new(
+            "batch_order",
+            types,
+            FunctionSignature::new(&[(TypeId::PTR, "out")], &[]),
+        );
+        let (entry, p) = b.create_entry_block();
+        let a = b.const_int(1, ty);
+        let c = b.const_int(2, ty);
+        let next = b.create_block();
+        b.jump(next, &[]);
+        b.switch_to_block(next);
+        let d = b.const_int(3, ty);
+        b.ret(&[]);
+        let mut f = b.finish().unwrap();
+        let (a, c, d) = (definition(&f, a), definition(&f, c), definition(&f, d));
+        let location = forge_ir::analysis::debug_info::SourceLocation::new("batch.rs", 9, 4);
+        for inst in [a, c, d] {
+            f.dfg.inst_mut(inst).loc = Some(location.clone());
+        }
+        let mut e = LimbEmitter::new(&mut f);
+        let x = e.iconst_in(c, 10, 32);
+        let y = e.iconst_in(a, 20, 32);
+        let z = e.iconst_in(d, 30, 32);
+        let x_inst = definition(e.func, x);
+        let nested = e.iconst_in(x_inst, 40, 32);
+        let sum = e.emit_before(c, Opcode::Iadd, &[x, y], &[], ty);
+        let store = e.emit_before_store(c, sum, p[0]);
+        // 使用关系不等待提交；墓碑保留锚点，不能丢失挂在它前面的指令。
+        assert_eq!(e.func.use_lists.use_count(sum), 1);
+        e.kill(a);
+        let expected = vec![
+            definition(e.func, y),
+            a,
+            definition(e.func, nested),
+            x_inst,
+            definition(e.func, sum),
+            store,
+            c,
+        ];
+        let next_expected = vec![definition(e.func, z), d];
+        e.commit();
+        assert_eq!(e.func.dfg.block(entry).inst_order, expected);
+        assert_eq!(e.func.dfg.block(next).inst_order, next_expected);
+        let extra = e.iconst_in(c, 50, 32);
+        let extra = definition(e.func, extra);
+        e.commit();
+        assert_eq!(
+            e.func.dfg.block(entry).inst_order[expected.len() - 1],
+            extra
+        );
+        assert_eq!(e.func.dfg.block(entry).inst_order.last(), Some(&c));
+        drop(e);
+        for inst in expected.into_iter().filter(|&inst| inst != a) {
+            assert_eq!(f.dfg.inst_data(inst).loc.as_ref(), Some(&location));
+        }
+        Verifier::with_ctx(f.types.clone()).verify(&f).unwrap();
+    }
+
+    #[test]
+    fn failed_rewrite_preserves_order_of_registered_instructions() {
+        fn fail(f: &mut Function, at: Inst) -> Result<(), IrError> {
+            let mut e = LimbEmitter::new(f);
+            let value = e.iconst_in(at, 1, 32);
+            e.emit_before(at, Opcode::Iadd, &[value, value], &[], TypeId::I32);
+            Err(IrError::Internal("验证提前返回时的顺序提交".into()))
+        }
+        let mut b = FunctionBuilder::new(
+            "failed_rewrite",
+            TypeContext::new(),
+            FunctionSignature::new(&[], &[]),
+        );
+        let entry = b.create_block_here();
+        let anchor = b.const_int(2, TypeId::I32);
+        b.ret(&[]);
+        let mut f = b.finish().unwrap();
+        let anchor = definition(&f, anchor);
+        assert!(fail(&mut f, anchor).is_err());
+        assert_eq!(f.dfg.block(entry).inst_order.len(), 3);
+        assert_eq!(f.dfg.block(entry).inst_order.last(), Some(&anchor));
+        Verifier::with_ctx(f.types.clone()).verify(&f).unwrap();
+    }
 }

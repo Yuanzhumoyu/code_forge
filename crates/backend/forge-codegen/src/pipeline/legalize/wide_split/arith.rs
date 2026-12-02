@@ -1,7 +1,7 @@
 //! 算术与位运算的肢级改写：`Iconst` / `Iadd` / `Isub` / 位运算 / `Select` /
-//! `Ireduce` / `Sextend` / `Zextend`。
+//! `Ireduce` / `Sextend` / `Uextend`。
 //!
-//! 全部按"n 肢循环"写：`n = 2` 时即经典的两字（i128）形态。
+//! 全部按 n 肢循环处理：两肢表示 2W 位，例如 W=16 时的 i32、W=32 时的 i64。
 
 use super::*;
 
@@ -11,7 +11,7 @@ pub(super) fn top_valid_bits(bits: u32, w: u32) -> u32 {
     if r == 0 { w } else { r }
 }
 
-/// 顶肢规范化：位宽不是字宽整数倍时，清掉顶肢的无效应位。
+/// 顶肢规范化：位宽不是字宽整数倍时，清掉顶肢的无效位。
 ///
 /// **为什么必要**：`Iadd`/`Ishl`/`Imul` 的进位或溢出会写进顶肢的高位，那些位不属于这个
 /// 宽值；不清掉的话，后续比较/移位会把垃圾当真值。
@@ -92,7 +92,7 @@ pub(super) fn add_sub(
         let s = e.emit_before(anchor, op, &[a[k], b[k]], &[], ty);
         // add: 进位 = s < a[k]；sub: 借位 = a[k] < b[k]
         let (x, y) = if add { (s, a[k]) } else { (a[k], b[k]) };
-        let c = e.emit_before(
+        let mut c = e.emit_before(
             anchor,
             Opcode::Icmp,
             &[x, y],
@@ -103,13 +103,25 @@ pub(super) fn add_sub(
             None => s,
             Some(prev) => {
                 let cz = e.emit_before(anchor, Opcode::Uextend, &[prev], &[], ty);
-                e.emit_before(anchor, op, &[s, cz], &[], ty)
+                let result = e.emit_before(anchor, op, &[s, cz], &[], ty);
+                // 本肢 a±b 与随后 ±carry_in 都可能回绕。仅保留第一次的标志
+                // 会在全 1 加进位、或零减借位时截断链，第三肢起得到错误结果。
+                let (x, y) = if add { (result, s) } else { (s, cz) };
+                let propagated = e.emit_before(
+                    anchor,
+                    Opcode::Icmp,
+                    &[x, y],
+                    &[Immediate::IntCC(IntCC::Ult)],
+                    TypeId::BOOL,
+                );
+                c = e.emit_before(anchor, Opcode::Bor, &[c, propagated], &[], TypeId::BOOL);
+                result
             }
         };
         out.push(with_carry);
         carry = Some(c);
     }
-    // 顶肢规范化（进位可能落到无效应位）
+    // 顶肢规范化（进位可能落到无效位）
     let valid = top_valid_bits(bits, w);
     if valid < w {
         let top = out[n - 1];
@@ -153,6 +165,39 @@ pub(super) fn select_wide(
     for k in 0..n {
         out.push(e.select(anchor, cond, a[k], b[k], ty));
     }
+    out
+}
+
+/// 多肢整数之间的扩展/截断。源顶肢可能不足 W 位，符号必须从原整数最高位取得，
+/// 不能用补零载体的最高位；目标顶肢始终清除不属于结果的位。
+pub(super) fn resize_limbs(
+    e: &mut LimbEmitter<'_>,
+    anchor: Inst,
+    values: &Limbs,
+    w: u32,
+    from: u32,
+    to: u32,
+    signed: bool,
+) -> Limbs {
+    let count = limb_count(to, w);
+    let mut out: Limbs = values.iter().take(count).copied().collect();
+    if to > from {
+        let fill = if signed {
+            let valid = top_valid_bits(from, w);
+            let ty = e.limb_ty(w);
+            let top = out.last_mut().unwrap();
+            let shift = e.iconst_in(anchor, u64::from(w - valid), w);
+            let left = e.emit_before(anchor, Opcode::Ishl, &[*top, shift], &[], ty);
+            *top = e.emit_before(anchor, Opcode::Sshr, &[left, shift], &[], ty);
+            let shift = e.iconst_in(anchor, u64::from(w - 1), w);
+            e.emit_before(anchor, Opcode::Sshr, &[*top, shift], &[], ty)
+        } else {
+            e.iconst_in(anchor, 0, w)
+        };
+        out.resize(count, fill);
+    }
+    let top = out.last_mut().unwrap();
+    *top = normalize_top(e, anchor, *top, top_valid_bits(to, w), w);
     out
 }
 

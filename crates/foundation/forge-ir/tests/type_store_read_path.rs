@@ -259,30 +259,23 @@ fn snapshots(src: &str) -> usize {
 /// 写）之后取**一次**快照，把各 arm 需要的类型事实读成 `Copy` 局部量；快照不跨越会
 /// intern 字符串的 arm（跨越会触发整表 COW 克隆）。
 ///
-/// **A/B 实测**（同夹具同解析器，仅差这次结构改造）：
-///
-/// | 形态（32 条指令） | 改前 | 改后 |
-/// | --- | --- | --- |
-/// | 局部值（公共路径） | 129 | 129（无回归） |
-/// | 浮点位模式 `fadd float … 0x3F800000` | 161 | **129**（每条 −1） |
-/// | 向量字面量 `store <4 x i32> <…>` | 224 | **192**（每条 −1） |
+/// 比较相同输入规模的公共路径与位模式路径，并钉住每新增一条指令的快照增量。
+/// 模块级最终布局校验会额外取一次快照；不能把历史总数当成操作数读段的预算，
+/// 但任何逐操作数的重复读取仍会改变这里独立测量的斜率。
 #[test]
 fn operand_reads_share_one_snapshot() {
-    assert_eq!(
-        snapshots(&src_locals(32)),
-        129,
-        "公共路径基线（改前同为 129）"
-    );
-    assert_eq!(
-        snapshots(&src_floatbits(32)),
-        129,
-        "位模式操作数应与局部值取锁数相同（改前 161：多一次逐操作数取锁）"
-    );
-    assert_eq!(
-        snapshots(&src_vec(32)),
-        192,
-        "向量字面量 = 基线 + 每指令 1 次（lane 编码 helper）；改前 224"
-    );
+    let counts = [1, 16, 32].map(|instructions| {
+        let locals = snapshots(&src_locals(instructions));
+        let bits = snapshots(&src_floatbits(instructions));
+        assert_eq!(bits, locals, "位模式与局部值操作数应共用读段预算");
+        (instructions, locals, snapshots(&src_vec(instructions)))
+    });
+    for pair in counts.windows(2) {
+        let (before, local_before, vector_before) = pair[0];
+        let (after, local_after, vector_after) = pair[1];
+        assert_eq!(local_after - local_before, 4 * (after - before));
+        assert_eq!(vector_after - vector_before, 6 * (after - before));
+    }
 }
 
 // ── 锁 → 快照（v3 S3）：新语义的守卫 ──

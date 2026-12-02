@@ -14,9 +14,8 @@
 //!
 //! ## 归属与链接
 //!
-//! 产物作为 `CompiledModule::global_asm_object` 报给 rustc（rustc 侧 `link.rs`
-//! 会把每个模块的这个对象加进链接命令——见 `rustc_codegen_ssa/back/link.rs`），
-//! 因此 global_asm 里定义的符号对 Rust 侧 `extern "C"` 声明可见。
+//! 汇编对象先作为组成对象登记，交付阶段合入普通 CGU 对象，再交给 rustc。
+//! 因而单独 --emit=obj 与后续链接都包含汇编符号及其重定位。
 //!
 //! ## 支持面（其余 fail-closed，点名缺口 ID）
 //!
@@ -84,9 +83,13 @@ pub(crate) fn scalar_text(signed: bool, bits: u128, width: u32) -> String {
 }
 
 impl GlobalAsmText {
-    /// `isa_name` 决定要不要发语法指示（x86 的 `asm!` 家族默认 Intel 语法）。
-    pub fn new(isa_name: &str) -> Self {
-        let is_x86 = isa_name.starts_with("x86");
+    /// 委托 rustc 汇编时，语法由 rustc 已解析的目标架构决定，不能从插件名称猜测。
+    /// x86 的 32／64 位形式共用 Intel 默认语法；其他架构不添加该专属指示。
+    pub fn new(arch: &rustc_target::spec::Arch) -> Self {
+        let is_x86 = matches!(
+            arch,
+            rustc_target::spec::Arch::X86 | rustc_target::spec::Arch::X86_64
+        );
         let mut text = String::new();
         if is_x86 {
             // rustc 的 x86 `asm!`/`global_asm!` 默认 Intel 语法（`.att_syntax` 需显式）。
@@ -108,7 +111,12 @@ impl GlobalAsmText {
     }
 
     /// 展开一个 `global_asm!` 项（`MonoItem::GlobalAsm(ItemId)` 携带的 id）。
-    pub fn push_item<'tcx>(&mut self, tcx: TyCtxt<'tcx>, item_id: ItemId) -> Result<(), String> {
+    pub fn push_item<'tcx>(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        item_id: ItemId,
+        traces: &crate::trace::TraceSnapshot,
+    ) -> Result<(), String> {
         let item = tcx.hir_item(item_id);
         let ItemKind::GlobalAsm { asm, .. } = item.kind else {
             return Err(format!(
@@ -126,7 +134,7 @@ impl GlobalAsmText {
                     let (op, _span) = &asm.operands[*operand_idx];
                     // 字面量（const/sym）与寄存器：**同一份**格式化逻辑见 `operand_text`
                     // （避免 global_asm 与内联 asm 两处漂移）。
-                    match Self::operand_text(tcx, op)? {
+                    match Self::operand_text(tcx, op, traces)? {
                         Some(text) => self.text.push_str(&text),
                         None => {
                             return Err(format!(
@@ -152,25 +160,32 @@ impl GlobalAsmText {
     pub(crate) fn operand_text<'tcx>(
         tcx: TyCtxt<'tcx>,
         op: &rustc_hir::InlineAsmOperand<'tcx>,
+        traces: &crate::trace::TraceSnapshot,
     ) -> Result<Option<String>, String> {
         match op {
             InlineAsmOperand::Const { anon_const } => {
                 Ok(Some(const_text(tcx, anon_const.def_id.to_def_id())?))
             }
-            InlineAsmOperand::SymFn { expr } => Ok(Some(Self::sym_fn_text(tcx, **expr)?)),
+            InlineAsmOperand::SymFn { expr } => Ok(Some(Self::sym_fn_text(tcx, **expr, traces)?)),
             InlineAsmOperand::SymStatic { def_id, .. } => {
                 let inst = rustc_middle::ty::Instance::new_raw(
                     *def_id,
                     rustc_middle::ty::GenericArgs::empty(),
                 );
-                Ok(Some(crate::lower::symbol_name_for_instance(tcx, &inst)))
+                Ok(Some(crate::lower::symbol_name_for_instance(
+                    tcx, &inst, traces,
+                )))
             }
             _ => Ok(None),
         }
     }
 
     /// `sym` 占位符里的**函数**表达式 → 符号名（自由函数版，供 [`operand_text`] 用）。
-    fn sym_fn_text<'tcx>(tcx: TyCtxt<'tcx>, expr: rustc_hir::Expr<'tcx>) -> Result<String, String> {
+    fn sym_fn_text<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        expr: rustc_hir::Expr<'tcx>,
+        traces: &crate::trace::TraceSnapshot,
+    ) -> Result<String, String> {
         use rustc_middle::ty::{self, TyKind};
         let ty = tcx.typeck(expr.hir_id.owner).node_type(expr.hir_id);
         let TyKind::FnDef(def_id, args) = *ty.kind() else {
@@ -182,7 +197,10 @@ impl GlobalAsmText {
                 .ok()
                 .flatten();
         let instance = resolved.unwrap_or_else(|| ty::Instance::new_raw(def_id, args));
-        Ok(crate::lower::symbol_name_for_instance(tcx, &instance))
+        let instance = crate::abi::body_instance(tcx, instance);
+        Ok(crate::lower::symbol_name_for_instance(
+            tcx, &instance, traces,
+        ))
     }
 
     /// 把文本汇编成对象文件（`<outdir>/forge_global_asm.o`）。
@@ -190,9 +208,8 @@ impl GlobalAsmText {
     /// 走"另起 rustc（LLVM 默认后端）"这条路：包装成 `global_asm!` 从 stdin 喂进去，
     /// `--emit obj` 出对象。**必须清掉 `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`**：
     /// 否则子 rustc 会再次加载本后端（`-Zcodegen-backend=<本 dylib>`）⇒ 递归。
-    /// **宿主平台**汇编（不给子 rustc 传 `--target`：默认即宿主；本后端目前也只在
-    /// 宿主平台工作——跨目标要连同目标面一起做，见方案 M4）。
-    pub fn assemble(&self, outdir: &Path) -> Result<PathBuf, String> {
+    /// 子 rustc 必须消费调用方目标；否则交叉编译会混入宿主架构/格式的对象。
+    pub fn assemble(&self, outdir: &Path, target: &str) -> Result<PathBuf, String> {
         if self.is_empty() {
             return Err("global_asm 文本为空——不应调用 assemble".to_string());
         }
@@ -221,6 +238,7 @@ impl GlobalAsmText {
         );
 
         let mut child = Command::new("rustc")
+            .args(["--target", target])
             .args(["--crate-type", "staticlib", "--emit", "obj", "-o"])
             .arg(&obj)
             .args([

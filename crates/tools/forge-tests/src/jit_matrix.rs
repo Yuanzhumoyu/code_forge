@@ -1,18 +1,22 @@
 //! 架构无关 JIT 集成测试矩阵（IR 级，防重复编写）。
 //!
-//! 每个用例 = (名字, 所需 IR op 集合, 执行函数)。执行函数用注入的
-//! `TargetMachine` 编译 + JIT 运行并返回结果；能力集（`Capabilities`）决定
-//! 哪些用例可跑——所需 op 未实现 → `Skip`（不失败），实现后自动转绿。
-//! ISA 差异只存在于薄 runner（`isa/<name>/` 绑定机器 + 能力集），用例本身
+//! 每个用例通过注入的 TargetMachine 实际编译，编译器的 Unsupported 表达能力缺口；
+//! 不在编译前按 op 名单推断支持。真实执行、仅编译、能力缺口与缺少工具分别报告。
+//! ISA 差异只存在于薄 runner（`isa/<name>/` 绑定机器及执行器），用例本身
 //! 零 ISA 引用（grep 保证）。
 //!
 //! 用例移植自旧 `forge-tests/src/isa/x86_64/jit.rs`（v11 时代随语法层删除；
 //! 断言语义保持，作为回归网）。
 
+use crate::exec::executor::NativeExecutor;
 use code_forge::backend::TargetMachine;
-use code_forge::backend::{CompileSession, CompiledFunction};
-use code_forge::mem::ExecutableMemory;
+use code_forge::backend::{CompileSession, CompiledArtifact};
 use code_forge::prelude::*;
+pub use forge_test_model::{CaseResult, MatrixReport, Outcome};
+mod error;
+mod execution;
+use error::CaseError;
+pub use execution::Execution;
 
 /// 无参构建：`fn(&mut FunctionBuilder) -> Value`（返回单个值）。
 pub type BuildFn = fn(&mut FunctionBuilder) -> Value;
@@ -20,9 +24,10 @@ pub type BuildFn = fn(&mut FunctionBuilder) -> Value;
 pub type BuildBlockFn = fn(&mut FunctionBuilder);
 /// 带参构建：`fn(&mut FunctionBuilder, &[Value]) -> Value`。
 pub type BuildArgsFn = fn(&mut FunctionBuilder, &[Value]) -> Value;
-/// 模块构建：`fn(&mut Module) -> FuncRef`（返回 main 函数引用；约定 main
-/// 名为 "main"，runner 经 JitLoader::compile_module 编译后取之执行）。
-pub type BuildModuleFn = fn(&mut Module) -> FuncRef;
+/// 模块构建：首个参数为入口模块，第二个参数接收完整的外部提供者模块。
+/// 返回入口模块的无参整数／指针标量入口引用；所有模块编译后共同链接，
+/// 函数地址由执行地址空间解析，不能借用构建进程里的函数指针。
+pub type BuildModuleFn = fn(&mut Module, &mut Vec<Module>) -> FuncRef;
 
 /// 用例种类（决定如何执行与断言）。
 pub enum CaseKind {
@@ -36,14 +41,14 @@ pub enum CaseKind {
     Bool(BuildFn, bool),
     /// 无返回值块，返回 i32，断言等于期望值。
     Block(BuildBlockFn, i32),
-    /// 带 ≤4 个 i64 参数，返回 i64，断言等于期望值。
+    /// 带 i64 参数，返回 i64；实际通道容量由执行器核验。
     Args {
         params: &'static [(TypeId, &'static str)],
         args: &'static [u64],
         build: BuildArgsFn,
         expected: i64,
     },
-    /// 带 ≤4 个 f64 参数（XMM 传参），返回 i64，断言等于期望值。
+    /// 带 f64 参数（按所选 ABI 传参），返回 i64；实际通道容量由执行器核验。
     F64Args {
         params: &'static [(TypeId, &'static str)],
         args: &'static [u64], // f64 位模式
@@ -52,120 +57,83 @@ pub enum CaseKind {
     },
     /// 编译级验证（不执行；如浮点参数收参的编译）。
     CompileOnly(BuildFn),
-    /// 多函数模块（跨函数 Call）：构建 Module，JIT 编译后执行 main。
+    /// 完整模块集合：入口和提供者分别编译，共同链接后执行标量入口。
     Module(BuildModuleFn, i64),
 }
 
 /// 矩阵用例。
 pub struct Case {
     pub name: &'static str,
-    /// 所需 IR op 名（能力集门控；空 = 无 op 依赖）。
-    pub ops: &'static [&'static str],
+    /// 仅声明实际执行条件；IR 指令支持由编译器检查，不在此重复列举。
+    pub requirements: &'static [Requirement],
     pub kind: CaseKind,
 }
 
-/// ISA 能力集：支持哪些 IR op（+ AVX 检测由 runner 提供）。
-#[derive(Default, Clone)]
-pub struct Capabilities {
-    pub ops: std::collections::HashSet<&'static str>,
+pub enum Requirement {
+    /// 嵌入本进程回调地址的用例不能移交另一地址空间。
+    HostAddressSpace,
+    /// 显式扩展用例的 CPU 条件；名称由后端拥有，通用层不维护扩展名单。
+    Feature(&'static str),
 }
 
-impl Capabilities {
-    /// **宿主管线自己处理的 op**（不靠 ISA 的 `[[lower.<op>]]` 规则）：`VaStart`/`VaArg` 由管线按
-    /// 约定数据展开成显式 IR（v20 V6），所以**每台机器都有**——不再由各 runner 的 `CAPS_EXTRA`
-    /// 逐台声明（那样等于把"变参能不能跑"重新绑回 ISA）。
-    pub const HOST_PIPELINE_OPS: &'static [&'static str] = &["VaStart", "VaArg"];
-
-    pub fn new(supported: &[&'static str]) -> Self {
-        let mut ops: std::collections::HashSet<&'static str> = supported.iter().copied().collect();
-        ops.extend(Self::HOST_PIPELINE_OPS.iter().copied());
-        Self { ops }
-    }
-    /// 用例所需的 op 是否全部支持。
-    pub fn supports(&self, ops: &[&'static str]) -> bool {
-        ops.iter().all(|o| self.ops.contains(o))
-    }
-}
-
-/// 运行器：机器工厂 + 能力集 + 可选执行器。
-/// `exec` 为 None → 本机 ExecutableMemory（x86_64 快路径）；
-/// Some(executor) → 按架构执行（riscv64 走 QEMU）。
+/// 实际编译及执行实例；不从生成的 lowering op 清单推断全管线能力。
 pub struct Runner<M: TargetMachine> {
     pub machine: fn() -> M,
-    pub caps: Capabilities,
-    pub exec: Option<Box<dyn crate::exec::executor::Executor>>,
+    /// 编译请求必须与执行目标的 CPU 特性一致；支持某个 IR op 不代表所有 CPU 均可执行。
+    pub options: code_forge::backend::CompileOptions,
+    pub execution: Execution,
 }
 
-/// 用例结果。
-pub enum Outcome {
-    Pass,
-    /// 所需 op 未实现（能力集外）——不算失败。
-    Skip(&'static str),
-    /// 执行失败或断言不符。
-    Fail(String),
-}
-
-/// 把矩阵结果落成 `FORGE_JIT_EVENTS` 事件（`code_forge::backend::jit_event`）：
-/// 摘要一行 + 每条 Skip/Fail 一行（含原因）。libtest 会吞掉**通过**测试的输出，
-/// 于是"跳过了哪些用例、为什么跳过"在 CI 日志里完全不可见（与 AVX-512 门控
-/// 用例同类问题）——事件是唯一可核对的通道。
-pub fn emit_events(isa: &str, results: &[(String, Outcome)]) {
-    let (mut pass, mut skip) = (0usize, 0usize);
-    let mut fails: Vec<String> = Vec::new();
-    for (name, outcome) in results {
-        match outcome {
-            Outcome::Pass => pass += 1,
-            Outcome::Skip(why) => {
-                skip += 1;
-                code_forge::backend::jit_event("MATRIX-SKIP", &format!("{isa} {name} ({why})"));
-            }
-            Outcome::Fail(e) => fails.push(format!("{name}: {e}")),
-        }
-    }
-    for f in &fails {
-        code_forge::backend::jit_event("MATRIX-FAIL", &format!("{isa} {f}"));
-    }
-    code_forge::backend::jit_event(
-        "MATRIX-SUMMARY",
-        &format!("{isa} pass={pass} skip={skip} fail={}", fails.len()),
+/// 输出完整逐项证据后再断言，失败也能留下已完成的矩阵记录。
+pub fn report_execution(matrix: &str, cases: Vec<CaseResult>) {
+    let report = MatrixReport::new(matrix, cases).expect("valid matrix evidence");
+    eprintln!("{}", report.event_line().expect("encode matrix evidence"));
+    let counts = report.counts();
+    assert_eq!(counts.failed, 0, "{report:?}");
+    assert!(
+        counts.executed > 0,
+        "矩阵没有实际执行，编译成功不能代替执行：{report:?}"
     );
 }
 
 /// 执行单个用例（Result 内部实现；`?` 传播执行/断言错误）。
-fn run_case_impl<M: TargetMachine + Clone>(r: &Runner<M>, c: &Case) -> Result<i64, String> {
+fn run_case_impl<M: TargetMachine>(r: &Runner<M>, c: &Case) -> Result<i64, CaseError> {
     match &c.kind {
         CaseKind::I32(build, expected) => {
             let v = run_i32(r, c.name, *build)?;
             if v != *expected {
-                return Err(format!("{}: got {v}, expected {expected}", c.name));
+                return Err(format!("{}: got {v}, expected {expected}", c.name).into());
             }
             Ok(v as i64)
         }
         CaseKind::I64(build, expected) => {
             let v = run_i64(r, c.name, *build)?;
             if v != *expected {
-                return Err(format!("{}: got {v}, expected {expected}", c.name));
+                return Err(format!("{}: got {v}, expected {expected}", c.name).into());
             }
             Ok(v)
         }
         CaseKind::F64(build, expected) => {
             let v = run_f64(r, c.name, *build)?;
-            if (v - expected).abs() > 1e-6 {
-                return Err(format!("{}: got {v}, expected {expected}", c.name));
+            // NaN 与任何有限期望的差仍是 NaN，单独用 > 会错误放行。
+            if v != *expected
+                && !(v.is_finite() && expected.is_finite() && (v - expected).abs() <= 1e-6)
+            {
+                return Err(format!("{}: got {v}, expected {expected}", c.name).into());
             }
             Ok(v as i64)
         }
         CaseKind::Bool(build, expected) => {
             let v = run_bool(r, c.name, *build)?;
             if v != *expected {
-                return Err(format!("{}: got {v}, expected {expected}", c.name));
+                return Err(format!("{}: got {v}, expected {expected}", c.name).into());
             }
             Ok(v as i64)
         }
         CaseKind::Block(build, expected) => {
             let v = run_block(r, c.name, *build)?;
             if v != *expected {
-                return Err(format!("{}: got {v}, expected {expected}", c.name));
+                return Err(format!("{}: got {v}, expected {expected}", c.name).into());
             }
             Ok(v as i64)
         }
@@ -177,7 +145,7 @@ fn run_case_impl<M: TargetMachine + Clone>(r: &Runner<M>, c: &Case) -> Result<i6
         } => {
             let v = run_args_i64(r, c.name, params, args, *build)?;
             if v != *expected {
-                return Err(format!("{}: got {v}, expected {expected}", c.name));
+                return Err(format!("{}: got {v}, expected {expected}", c.name).into());
             }
             Ok(v)
         }
@@ -189,7 +157,7 @@ fn run_case_impl<M: TargetMachine + Clone>(r: &Runner<M>, c: &Case) -> Result<i6
         } => {
             let v = run_args_f64(r, c.name, params, args, *build)?;
             if v != *expected {
-                return Err(format!("{}: got {v}, expected {expected}", c.name));
+                return Err(format!("{}: got {v}, expected {expected}", c.name).into());
             }
             Ok(v)
         }
@@ -198,177 +166,137 @@ fn run_case_impl<M: TargetMachine + Clone>(r: &Runner<M>, c: &Case) -> Result<i6
             Ok(0i64)
         }
         CaseKind::Module(build, expected) => {
-            let v = run_module(r, c.name, *build)?;
+            let v = run_module(r, *build)?;
             if v != *expected {
-                return Err(format!("{}: got {v}, expected {expected}", c.name));
+                return Err(format!("{}: got {v}, expected {expected}", c.name).into());
             }
             Ok(v)
         }
     }
 }
 
-/// 执行单个用例（能力集门控 → Skip）。
-pub fn run_case<M: TargetMachine + Clone>(r: &Runner<M>, c: &Case) -> Outcome {
-    if !r.caps.supports(c.ops) {
-        return Outcome::Skip("capability");
+/// 能力与执行通道分别检查；不支持某值域是通道事实，不是 ISA 整数宽度。
+pub fn run_case<M: TargetMachine>(r: &Runner<M>, c: &Case) -> Outcome {
+    // 编译器/执行器 panic 是该用例的失败；继续收集其他用例，不能截断整个报告。
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Err(outcome) = r.execution.check((r.machine)(), c) {
+            return outcome;
+        }
+        match run_case_impl(r, c) {
+            Ok(_) if matches!(c.kind, CaseKind::CompileOnly(_)) => Outcome::Compiled,
+            Ok(_) => Outcome::Executed,
+            Err(error) => error.outcome(),
+        }
+    })) {
+        Ok(outcome) => outcome,
+        Err(panic) => Outcome::Failed {
+            reason: panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_else(|| "用例 panic，载荷不是文本".into()),
+        },
     }
-    match run_case_impl(r, c) {
-        Ok(_) => Outcome::Pass,
-        Err(e) => Outcome::Fail(e),
-    }
-}
-
-/// 期望值是否可被 QEMU 退出码表示。sifive_test 退出码 **16 位有符号**
-///（±32767 内；Windows 保留 16 位退出码，负值经符号扩展还原）。大值
-/// 用例（i32::MAX/MIN、0x1234 等）超 16 位 → runner 过滤为 Skip
-/// （CompileOnly 仍由 forge-codegen 的 tm_tests 覆盖）。
-pub fn expected_fits_u8(c: &Case) -> bool {
-    let v = match &c.kind {
-        CaseKind::I32(_, e) => *e as i64,
-        CaseKind::I64(_, e) => *e,
-        CaseKind::Bool(_, _) => return true,
-        CaseKind::Block(_, e) => *e as i64,
-        CaseKind::Args { expected, .. } => *expected,
-        CaseKind::F64Args { expected, .. } => *expected,
-        CaseKind::F64(_, _) => return false, // riscv 无浮点
-        CaseKind::CompileOnly(_) => return true,
-        CaseKind::Module(_, e) => *e,
-    };
-    (-32767..=32767).contains(&v)
-}
-
-/// 运行全部用例，可附加**值域过滤**（过滤为 Skip("value-range")）。
-pub fn run_all_filtered<M: TargetMachine + Clone>(
-    r: &Runner<M>,
-    filter: impl Fn(&Case) -> bool,
-) -> Vec<(String, Outcome)> {
-    CASES
-        .iter()
-        .map(|c| {
-            let outcome = if !filter(c) {
-                Outcome::Skip("value-range")
-            } else {
-                run_case(r, c)
-            };
-            (c.name.to_string(), outcome)
-        })
-        .collect()
 }
 
 // ───────────────────────── 执行原语（机器注入）─────────────────────────
 
 fn compile_ir<M: TargetMachine>(
     r: &Runner<M>,
-    name: &str,
     func: &Function,
-) -> Result<CompiledFunction, String> {
+) -> Result<CompiledArtifact, CaseError> {
     CompileSession::new((r.machine)())
+        .with_options(r.options.clone())
         .compile(func)
-        .map_err(|e| format!("{name}: compile: {e:?}"))
+        .map_err(CaseError::from)
 }
 
-/// 统一执行：有注入执行器 → 走它；否则本机 ExecutableMemory。
+fn native_context<M: TargetMachine>(
+    r: &Runner<M>,
+) -> std::sync::Arc<code_forge::backend::CompileContext<M>> {
+    std::sync::Arc::new(code_forge::backend::CompileContext::new(
+        std::sync::Arc::new((r.machine)()),
+        r.options.clone(),
+    ))
+}
+
+/// 外部执行器和本机执行都消费同一份完整产物。
 fn exec_code<M: TargetMachine>(
     r: &Runner<M>,
-    name: &str,
-    compiled: &CompiledFunction,
+    _name: &str,
+    compiled: &CompiledArtifact,
     args: &[u64],
-) -> Result<u64, String> {
-    if let Some(ex) = &r.exec {
-        return Ok(ex.exec(compiled, args));
+) -> Result<u64, CaseError> {
+    if let Some(ex) = r.execution.executor() {
+        return ex.exec(compiled, args).map_err(Into::into);
     }
-    let mem = ExecutableMemory::new(&compiled.code).map_err(|e| format!("{name}: alloc: {e}"))?;
-    unsafe {
-        let f: extern "C" fn() -> i64 = mem.get_fn(0).unwrap();
-        let _ = args;
-        Ok(f() as u64)
-    }
+    NativeExecutor::execute(native_context(r), compiled, args).map_err(Into::into)
 }
 
-fn run_i32<M: TargetMachine>(r: &Runner<M>, name: &str, build: BuildFn) -> Result<i32, String> {
+fn run_i32<M: TargetMachine>(r: &Runner<M>, name: &str, build: BuildFn) -> Result<i32, CaseError> {
     let sig = FunctionSignature::new(&[], &[TypeId::I32]);
     let mut b = FunctionBuilder::new(name, TypeContext::new(), sig);
     b.create_block_here();
     let v = build(&mut b);
     b.ret(&[v]);
     let func = b.finish().expect("build");
-    let compiled = compile_ir(r, name, &func)?;
-    if r.exec.is_some() {
-        // 注入执行器（riscv QEMU）：返回值低 32 位
-        return Ok(exec_code(r, name, &compiled, &[])? as u32 as i32);
-    }
-    let mem = ExecutableMemory::new(&compiled.code).map_err(|e| format!("{name}: alloc: {e}"))?;
-    let f: extern "C" fn() -> i32 = unsafe { mem.get_fn(0).unwrap() };
-    Ok(f())
+    let compiled = compile_ir(r, &func)?;
+    Ok(exec_code(r, name, &compiled, &[])? as u32 as i32)
 }
 
-fn run_i64<M: TargetMachine>(r: &Runner<M>, name: &str, build: BuildFn) -> Result<i64, String> {
+fn run_i64<M: TargetMachine>(r: &Runner<M>, name: &str, build: BuildFn) -> Result<i64, CaseError> {
     let sig = FunctionSignature::new(&[], &[TypeId::I64]);
     let mut b = FunctionBuilder::new(name, TypeContext::new(), sig);
     b.create_block_here();
     let v = build(&mut b);
     b.ret(&[v]);
     let func = b.finish().expect("build");
-    let compiled = compile_ir(r, name, &func)?;
-    if r.exec.is_some() {
-        return Ok(exec_code(r, name, &compiled, &[])? as i64);
-    }
-    let mem = ExecutableMemory::new(&compiled.code).map_err(|e| format!("{name}: alloc: {e}"))?;
-    let f: extern "C" fn() -> i64 = unsafe { mem.get_fn(0).unwrap() };
-    Ok(f())
+    let compiled = compile_ir(r, &func)?;
+    Ok(exec_code(r, name, &compiled, &[])? as i64)
 }
 
-fn run_f64<M: TargetMachine>(r: &Runner<M>, name: &str, build: BuildFn) -> Result<f64, String> {
+fn run_f64<M: TargetMachine>(r: &Runner<M>, name: &str, build: BuildFn) -> Result<f64, CaseError> {
     let sig = FunctionSignature::new(&[], &[TypeId::F64]);
     let mut b = FunctionBuilder::new(name, TypeContext::new(), sig);
     b.create_block_here();
     let v = build(&mut b);
     b.ret(&[v]);
     let func = b.finish().expect("build");
-    let compiled = compile_ir(r, name, &func)?;
-    if r.exec.is_some() {
-        // QEMU 整数退出码无法表达 f64 —— 该路径不应在 riscv 使用（能力集门控）
-        return Err(format!(
-            "{name}: f64 exec not supported by injected executor"
-        ));
+    let compiled = compile_ir(r, &func)?;
+    if let Some(executor) = r.execution.executor() {
+        return executor.exec_f64(&compiled).map_err(Into::into);
     }
-    let mem = ExecutableMemory::new(&compiled.code).map_err(|e| format!("{name}: alloc: {e}"))?;
-    let f: extern "C" fn() -> f64 = unsafe { mem.get_fn(0).unwrap() };
-    Ok(f())
+    NativeExecutor::execute_f64(native_context(r), &compiled).map_err(Into::into)
 }
 
-fn run_bool<M: TargetMachine>(r: &Runner<M>, name: &str, build: BuildFn) -> Result<bool, String> {
+fn run_bool<M: TargetMachine>(
+    r: &Runner<M>,
+    name: &str,
+    build: BuildFn,
+) -> Result<bool, CaseError> {
     let sig = FunctionSignature::new(&[], &[TypeId::I8]);
     let mut b = FunctionBuilder::new(name, TypeContext::new(), sig);
     b.create_block_here();
     let v = build(&mut b);
+    // 测试的 C ABI 返回 u8；逻辑标志仍为 i1，必须显式扩展，不能靠机器寄存器同宽绕过 IR 类型。
+    let v = b.uextend(v, TypeId::I8);
     b.ret(&[v]);
     let func = b.finish().expect("build");
-    let compiled = compile_ir(r, name, &func)?;
-    if r.exec.is_some() {
-        return Ok(exec_code(r, name, &compiled, &[])? != 0);
-    }
-    let mem = ExecutableMemory::new(&compiled.code).map_err(|e| format!("{name}: alloc: {e}"))?;
-    let f: extern "C" fn() -> u8 = unsafe { mem.get_fn(0).unwrap() };
-    Ok(f() != 0)
+    let compiled = compile_ir(r, &func)?;
+    Ok(exec_code(r, name, &compiled, &[])? != 0)
 }
 
 fn run_block<M: TargetMachine>(
     r: &Runner<M>,
     name: &str,
     build: BuildBlockFn,
-) -> Result<i32, String> {
+) -> Result<i32, CaseError> {
     let sig = FunctionSignature::new(&[], &[TypeId::I32]);
     let mut b = FunctionBuilder::new(name, TypeContext::new(), sig);
     build(&mut b);
     let func = b.finish().expect("build");
-    let compiled = compile_ir(r, name, &func)?;
-    if r.exec.is_some() {
-        return Ok(exec_code(r, name, &compiled, &[])? as u32 as i32);
-    }
-    let mem = ExecutableMemory::new(&compiled.code).map_err(|e| format!("{name}: alloc: {e}"))?;
-    let f: extern "C" fn() -> i32 = unsafe { mem.get_fn(0).unwrap() };
-    Ok(f())
+    let compiled = compile_ir(r, &func)?;
+    Ok(exec_code(r, name, &compiled, &[])? as u32 as i32)
 }
 
 fn run_args_i64<M: TargetMachine>(
@@ -377,7 +305,7 @@ fn run_args_i64<M: TargetMachine>(
     params: &[(TypeId, &'static str)],
     args: &[u64],
     build: BuildArgsFn,
-) -> Result<i64, String> {
+) -> Result<i64, CaseError> {
     assert_eq!(params.len(), args.len(), "{name}: params/args mismatch");
     let sig = FunctionSignature::new(params, &[TypeId::I64]);
     let mut b = FunctionBuilder::new(name, TypeContext::new(), sig);
@@ -386,44 +314,17 @@ fn run_args_i64<M: TargetMachine>(
     let v = build(&mut b, &p);
     b.ret(&[v]);
     let func = b.finish().expect("build");
-    let compiled = compile_ir(r, name, &func)?;
-    if r.exec.is_some() {
-        let a: Vec<u64> = args.to_vec();
-        return Ok(exec_code(r, name, &compiled, &a)? as i64);
-    }
-    let mem = ExecutableMemory::new(&compiled.code).map_err(|e| format!("{name}: alloc: {e}"))?;
-    let a: Vec<i64> = args.iter().map(|&x| x as i64).collect();
-    unsafe {
-        match a.len() {
-            1 => {
-                let f: extern "C" fn(i64) -> i64 = mem.get_fn(0).unwrap();
-                Ok(f(a[0]))
-            }
-            2 => {
-                let f: extern "C" fn(i64, i64) -> i64 = mem.get_fn(0).unwrap();
-                Ok(f(a[0], a[1]))
-            }
-            3 => {
-                let f: extern "C" fn(i64, i64, i64) -> i64 = mem.get_fn(0).unwrap();
-                Ok(f(a[0], a[1], a[2]))
-            }
-            4 => {
-                let f: extern "C" fn(i64, i64, i64, i64) -> i64 = mem.get_fn(0).unwrap();
-                Ok(f(a[0], a[1], a[2], a[3]))
-            }
-            n => Err(format!("{name}: unsupported arg count {n}")),
-        }
-    }
+    let compiled = compile_ir(r, &func)?;
+    Ok(exec_code(r, name, &compiled, args)? as i64)
 }
 
-/// 带 ≤4 个 f64 参数（XMM0-3 传参），返回 i64。args 为 f64 位模式。
 fn run_args_f64<M: TargetMachine>(
     r: &Runner<M>,
     name: &str,
     params: &[(TypeId, &'static str)],
     args: &[u64],
     build: BuildArgsFn,
-) -> Result<i64, String> {
+) -> Result<i64, CaseError> {
     assert_eq!(params.len(), args.len(), "{name}: params/args mismatch");
     let sig = FunctionSignature::new(params, &[TypeId::I64]);
     let mut b = FunctionBuilder::new(name, TypeContext::new(), sig);
@@ -432,116 +333,73 @@ fn run_args_f64<M: TargetMachine>(
     let v = build(&mut b, &p);
     b.ret(&[v]);
     let func = b.finish().expect("build");
-    let compiled = compile_ir(r, name, &func)?;
-    if let Some(ex) = &r.exec {
-        // 注入执行器（QEMU）：浮点参数按 ABI 进浮点参数寄存器，由执行器负责装载
-        // （riscv LP64D = fa0..fa3，见 `Executor::exec_f64_args`）。执行器没实现
-        // 这条 ⇒ 明确报"未实现"，不静默 Skip（Skip 会掩盖真实缺口）。
+    let compiled = compile_ir(r, &func)?;
+    if let Some(ex) = r.execution.executor() {
         return ex
             .exec_f64_args(&compiled, args)
             .map(|v| v as i64)
-            .map_err(|e| format!("{name}: {e}"));
+            .map_err(Into::into);
     }
-    let mem = ExecutableMemory::new(&compiled.code).map_err(|e| format!("{name}: alloc: {e}"))?;
-    let a: Vec<f64> = args.iter().map(|&x| f64::from_bits(x)).collect();
-    unsafe {
-        match a.len() {
-            1 => {
-                let f: extern "C" fn(f64) -> i64 = mem.get_fn(0).unwrap();
-                Ok(f(a[0]))
-            }
-            2 => {
-                let f: extern "C" fn(f64, f64) -> i64 = mem.get_fn(0).unwrap();
-                Ok(f(a[0], a[1]))
-            }
-            3 => {
-                let f: extern "C" fn(f64, f64, f64) -> i64 = mem.get_fn(0).unwrap();
-                Ok(f(a[0], a[1], a[2]))
-            }
-            4 => {
-                let f: extern "C" fn(f64, f64, f64, f64) -> i64 = mem.get_fn(0).unwrap();
-                Ok(f(a[0], a[1], a[2], a[3]))
-            }
-            n => Err(format!("{name}: unsupported arg count {n}")),
-        }
-    }
+    NativeExecutor::execute_f64_args(native_context(r), &compiled, args)
+        .map(|v| v as i64)
+        .map_err(Into::into)
 }
 
-fn compile_only<M: TargetMachine>(r: &Runner<M>, name: &str, build: BuildFn) -> Result<(), String> {
+fn compile_only<M: TargetMachine>(
+    r: &Runner<M>,
+    name: &str,
+    build: BuildFn,
+) -> Result<(), CaseError> {
     let sig = FunctionSignature::new(&[], &[TypeId::I32]);
     let mut b = FunctionBuilder::new(name, TypeContext::new(), sig);
     b.create_block_here();
     let v = build(&mut b);
     b.ret(&[v]);
     let func = b.finish().expect("build");
-    compile_ir(r, name, &func)?;
+    compile_ir(r, &func)?;
     Ok(())
 }
 
-/// 模块编译 + 执行 main（跨函数 Call 路径）。
-/// 注入执行器（riscv QEMU）→ exec_module（多函数打包）；否则本机 JIT。
-fn run_module<M: TargetMachine + Clone>(
-    r: &Runner<M>,
-    name: &str,
-    build: BuildModuleFn,
-) -> Result<i64, String> {
+/// 模块集合编译并执行入口；注入执行器和本机执行共用相同的完整产物集合。
+/// 提供者独立编译，入口优化不能把外部函数指针替换成某个宿主地址。
+fn run_module<M: TargetMachine>(r: &Runner<M>, build: BuildModuleFn) -> Result<i64, CaseError> {
     let mut module = Module::new();
-    let main_ref = build(&mut module);
-    // 注入执行器（riscv QEMU）：编译所有函数 → exec_module
-    if let Some(ex) = &r.exec {
-        let funcs: Vec<(String, CompiledFunction)> = (0..module.function_count())
-            .map(|i| {
-                let fr = FuncRef::new(i as u32);
-                let func = module.get_function(fr);
-                let compiled = CompileSession::for_module((r.machine)(), &module)
-                    .compile(func)
-                    .map_err(|e| format!("{name}: compile fn{}: {e:?}", i))?;
-                Ok((func.name.as_str().to_string(), compiled))
-            })
-            .collect::<Result<_, String>>()?;
-        // globals：名字 + init 字节（QEMU 裸机打包布局数据段）
-        let globals: Vec<(String, Vec<u8>)> = module
-            .iter_globals()
-            .map(|(_, gv)| {
-                let init = gv
-                    .init
-                    .clone()
-                    .unwrap_or_else(|| vec![0u8; module.types.borrow().size_bytes(gv.ty) as usize]);
-                (gv.name.as_str().to_string(), init)
-            })
-            .collect();
-        let main_name = module.get_function(main_ref).name.as_str().to_string();
-        return Ok(ex.exec_module(&funcs, &globals, &main_name, &[]) as i64);
+    let mut providers = Vec::new();
+    let main_ref = build(&mut module, &mut providers);
+    let context = std::sync::Arc::new(code_forge::backend::CompileContext::new(
+        std::sync::Arc::new((r.machine)()),
+        r.options.clone(),
+    ));
+    let compiled = std::iter::once(&module)
+        .chain(&providers)
+        .map(|module| CompileSession::from_context(context.clone()).compile_module(module))
+        .collect::<Result<Vec<_>, _>>()?;
+    let modules: Vec<_> = compiled.iter().collect();
+    let main_name = module.get_function(main_ref).name.as_str();
+    if let Some(ex) = r.execution.executor() {
+        return ex
+            .exec_modules(&modules, 0, main_name, &[])
+            .map(|v| v as i64)
+            .map_err(Into::into);
     }
-    let mut jit = code_forge::jit::JitLoader::new((r.machine)());
-    jit.compile_module(&module)
-        .map_err(|e| format!("{name}: module compile: {e:?}"))?;
-    let main_name = module.get_function(main_ref).name.clone();
-    let f: extern "C" fn() -> i64 = jit
-        .get(main_name.as_str())
-        .map_err(|e| format!("{name}: get: {e:?}"))?;
-    Ok(f())
+    NativeExecutor::execute_modules(context, &modules, 0, main_name, &[])
+        .map(|v| v as i64)
+        .map_err(Into::into)
 }
 
 // ───────────────────────── 用例注册表 ─────────────────────────
 
-/// 外部辅助函数（CallIndirect 用例的目标；函数指针经 static 无捕获引用）。
-extern "C" fn ext_add42(x: i64) -> i64 {
-    x + 42
-}
-static EXT_ADD42: extern "C" fn(i64) -> i64 = ext_add42;
-
-/// 全部用例（架构无关）。所需 op 见 `ops`——能力集未覆盖时自动 Skip。
+/// 全部用例均尝试真实编译；仅执行环境和返回通道可在编译前报告缺测。
 pub const CASES: &[Case] = &[
     // ── 常量与算术（Iadd/Isub/Imul/Iconst）──
     Case {
         name: "const_42",
-        ops: &["Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(|b| b.constant(42i32), 42),
     },
     Case {
         name: "add",
-        ops: &["Iadd"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(20i32);
@@ -553,7 +411,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sub",
-        ops: &["Isub"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(84i32);
@@ -565,7 +423,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "mul",
-        ops: &["Imul"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(6i32);
@@ -577,7 +435,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "mul_add",
-        ops: &["Imul", "Iadd"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(5i32);
@@ -591,7 +449,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "shift_add",
-        ops: &["Ishl", "Iadd"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(20i32);
@@ -605,7 +463,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "multi_ops",
-        ops: &["Iadd", "Imul", "Isub"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(6i32);
@@ -619,7 +477,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "chained_arithmetic",
-        ops: &["Iadd", "Imul"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let x = b.constant(2i32);
@@ -634,7 +492,7 @@ pub const CASES: &[Case] = &[
     // ── 位运算（Band/Bor/Bxor/Bnot）──
     Case {
         name: "and",
-        ops: &["Band"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(0xFFi32);
@@ -646,7 +504,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "or",
-        ops: &["Bor"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(40i32);
@@ -658,7 +516,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "xor",
-        ops: &["Bxor"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(63i32);
@@ -670,7 +528,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "not",
-        ops: &["Bnot"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.constant(!42i64);
@@ -681,7 +539,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "bitwise_chain",
-        ops: &["Band", "Bor"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let x = b.constant(0x0Fi32);
@@ -696,7 +554,7 @@ pub const CASES: &[Case] = &[
     // ── 移位（Ishl/Ushr/Sshr）──
     Case {
         name: "shl",
-        ops: &["Ishl"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(21i32);
@@ -708,7 +566,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "shr",
-        ops: &["Ushr"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(168i32);
@@ -720,7 +578,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sshr",
-        ops: &["Sshr"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(-84i32);
@@ -732,7 +590,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "shift_chain",
-        ops: &["Ishl", "Ushr"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(84i32);
@@ -747,7 +605,7 @@ pub const CASES: &[Case] = &[
     // ── 除法/取模（Sdiv/Srem/Udiv/Urem）──
     Case {
         name: "sdiv",
-        ops: &["Sdiv"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(84i32);
@@ -759,7 +617,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sdiv_10_3",
-        ops: &["Sdiv"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(10i32);
@@ -771,13 +629,14 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sdiv_var_module",
-        ops: &["Sdiv", "Store", "Load", "StackAddr", "Module"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // 复刻 mini_c 变量除法：x=100; y=7; return x/y;
                 // mini_c 的 alloc_slot 每次新建地址，但 load 复用 store 的地址
                 // Value（SSA 共享——store 不消费地址 value，load 复用）。
-                let sig = FunctionSignature::new(&[], &[TypeId::I32]);
+                // 模块执行通道要求 i64 入口；被测除法及栈槽仍使用 i32。
+                let sig = FunctionSignature::new(&[], &[TypeId::I64]);
                 let mut b = FunctionBuilder::new("main", TypeContext::new(), sig);
                 b.create_block_here();
                 let base1 = b.stack_addr(0);
@@ -793,6 +652,7 @@ pub const CASES: &[Case] = &[
                 let lx = b.load(p1, TypeId::I32);
                 let ly = b.load(p2, TypeId::I32);
                 let r = b.sdiv(lx, ly);
+                let r = b.sextend(r, TypeId::I64);
                 b.ret(&[r]);
                 m.add_function(b.finish().expect("main"))
             },
@@ -801,7 +661,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "udiv",
-        ops: &["Udiv"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(126i32);
@@ -813,7 +673,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "srem",
-        ops: &["Srem"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(100i32);
@@ -825,7 +685,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "urem",
-        ops: &["Urem"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(100i32);
@@ -838,7 +698,7 @@ pub const CASES: &[Case] = &[
     // ── 比较（Icmp + 条件码；bool 经 icmp）──
     Case {
         name: "icmp_eq",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(42i32);
@@ -850,7 +710,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "icmp_ne",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(42i32);
@@ -862,7 +722,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "icmp_sgt",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(50i32);
@@ -874,7 +734,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "icmp_slt",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(42i32);
@@ -886,7 +746,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "icmp_sle",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(42i32);
@@ -898,7 +758,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "icmp_ult",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(1i32);
@@ -910,7 +770,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "icmp_ugt",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(2i32);
@@ -922,7 +782,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "icmp_uge",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(42i32);
@@ -934,7 +794,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "icmp_ule",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(42i32);
@@ -947,7 +807,7 @@ pub const CASES: &[Case] = &[
     // ── 符号扩展（Sextend）──
     Case {
         name: "sextend_negative",
-        ops: &["Sextend"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.constant(-42i32);
@@ -958,7 +818,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sextend_minus_one",
-        ops: &["Sextend"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.constant(-1i32);
@@ -969,7 +829,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sextend_positive",
-        ops: &["Sextend"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.constant(42i32);
@@ -981,7 +841,7 @@ pub const CASES: &[Case] = &[
     // ── 内存（StackAddr/Load/Store）──
     Case {
         name: "stack_load_store",
-        ops: &["StackAddr", "Load", "Store"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let addr = b.stack_addr(0);
@@ -996,7 +856,7 @@ pub const CASES: &[Case] = &[
     // `LDRX/STRX + SP` 大偏移档（v27 M6-106）只有真执行才证明地址算对。
     Case {
         name: "deep_frame_many_slots",
-        ops: &["StackAddr", "Load", "Store", "Iadd"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let mut acc = b.constant(0i32);
@@ -1024,7 +884,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "narrow_i8_store_load",
-        ops: &["StackAddr", "Load", "Store", "Ireduce", "Uextend"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let addr = b.stack_addr(0);
@@ -1041,7 +901,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "narrow_i16_store_load",
-        ops: &["StackAddr", "Load", "Store", "Ireduce", "Sextend"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let addr = b.stack_addr(0);
@@ -1056,7 +916,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "bool_i1_store_load",
-        ops: &["StackAddr", "Load", "Store", "Ireduce", "Uextend"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let addr = b.stack_addr(0);
@@ -1072,7 +932,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "cross_block_store_load",
-        ops: &["StackAddr", "Load", "Store"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let addr = b.stack_addr(0);
@@ -1090,7 +950,7 @@ pub const CASES: &[Case] = &[
     // 源槽，实证 mini_c 全量崩溃）。
     Case {
         name: "stack_addr_iadd_offset_store_load",
-        ops: &["StackAddr", "Load", "Store", "Iadd"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let base = b.stack_addr(0);
@@ -1106,7 +966,7 @@ pub const CASES: &[Case] = &[
     // ── 控制流（Branch/Jump/Block 参数）──
     Case {
         name: "conditional_branch",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Block(
             |b| {
                 b.create_block_here();
@@ -1126,7 +986,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "conditional_branch_else",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Block(
             |b| {
                 b.create_block_here();
@@ -1146,7 +1006,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "simple_loop",
-        ops: &["Iadd", "Icmp"],
+        requirements: &[],
         kind: CaseKind::Block(
             |b| {
                 // 1+2+…+10 = 55；block 参数承载循环变量（phi 语义）
@@ -1173,7 +1033,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "if_else_chain",
-        ops: &["Icmp", "Iadd"],
+        requirements: &[],
         kind: CaseKind::Block(
             |b| {
                 let entry = b.create_block();
@@ -1201,17 +1061,19 @@ pub const CASES: &[Case] = &[
     // 寄存器压力高于常量场景；验证 phi 传参在 regalloc 后仍正确）──
     Case {
         name: "multi_pred_dynamic_phi",
-        ops: &["Iadd", "Icmp"],
-        kind: CaseKind::Block(
-            |b| {
-                let entry = b.create_block();
+        requirements: &[],
+        kind: CaseKind::Args {
+            params: &[(TypeId::I64, "a"), (TypeId::I64, "b")],
+            args: &[10, 20],
+            build: |b, params| {
+                let entry = b.current_block();
                 let then = b.create_block();
                 let els = b.create_block();
                 let (end, phi) = b.create_block_with_params(&[(TypeId::I64, "phi")]);
                 b.switch_to_block(entry);
-                // 用动态值做条件（10 > 20 恒假 → 走 else 传 20）
-                let ten = b.constant(10i64);
-                let twenty = b.constant(20i64);
+                // Args 使用 i64 签名并由执行器传入实参，比较和 phi 都消费运行时值。
+                // 原 Block 夹具声明 i32 返回却返回 i64，而且所谓动态输入实际为常量。
+                let [ten, twenty] = [params[0], params[1]];
                 let zero = b.constant(0i64);
                 let c = b.icmp(IntCC::Sgt, ten, twenty);
                 b.branch(c, then, &[], els, &[]);
@@ -1220,16 +1082,15 @@ pub const CASES: &[Case] = &[
                 b.switch_to_block(els);
                 b.jump(end, &[twenty]);
                 b.switch_to_block(end);
-                let r = b.iadd(phi[0], zero);
-                b.ret(&[r]);
+                b.iadd(phi[0], zero)
             },
-            20,
-        ),
+            expected: 20,
+        },
     },
     // ── 参数（≤4 i64）──
     Case {
         name: "param_one_identity",
-        ops: &["Iconst"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[42],
@@ -1239,7 +1100,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "param_one_add_const",
-        ops: &["Iadd"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[40],
@@ -1252,7 +1113,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "param_two_add",
-        ops: &["Iadd"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a"), (TypeId::I64, "b")],
             args: &[20, 22],
@@ -1262,7 +1123,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "param_two_mul",
-        ops: &["Imul"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a"), (TypeId::I64, "b")],
             args: &[6, 7],
@@ -1272,7 +1133,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "param_two_sub",
-        ops: &["Isub"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a"), (TypeId::I64, "b")],
             args: &[84, 42],
@@ -1282,7 +1143,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "param_two_bitwise",
-        ops: &["Bxor"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a"), (TypeId::I64, "b")],
             args: &[63, 21],
@@ -1292,7 +1153,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "param_two_div",
-        ops: &["Sdiv"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a"), (TypeId::I64, "b")],
             args: &[84, 2],
@@ -1302,7 +1163,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "param_three_add",
-        ops: &["Iadd"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a"), (TypeId::I64, "b"), (TypeId::I64, "c")],
             args: &[10, 12, 20],
@@ -1315,7 +1176,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "param_four_add",
-        ops: &["Iadd"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[
                 (TypeId::I64, "a"),
@@ -1332,19 +1193,20 @@ pub const CASES: &[Case] = &[
             expected: 42,
         },
     },
-    // ── 混宽整数二元运算（`TypeId::upcast`：I64 ⊕ I32 → I64）──
-    // 机器指令只有一个操作宽度，必须取**结果**宽度（= upcast，两操作数中较宽者）。
+    // ── 不同来源宽度的整数运算：显式扩展后执行同类型运算 ──
+    // IR 整数无隐式符号扩展，先 Sextend 保留窄值符号；机器运算使用扩展后的宽度。
     // 取窄操作数宽度会发 32 位运算清零结果高半——实参高半非 0（0x2_0000_0000）
     // 即暴露，与栈地址是否在 4 GiB 之上无关（确定性守卫）。
-    // 窄常量在 64 位寄存器中按类型符号扩展（Iconst 语义），故 -4/-1 参与 64 位运算取值正确。
+    // -4/-1 的符号扩展来自显式 IR，不能依赖 Iconst 所选寄存器的高位。
     Case {
         name: "iadd_i64_i32_mixed_width",
-        ops: &["Iadd"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0x2_0000_0000],
             build: |b, p| {
                 let off = b.constant(-4i32);
+                let off = b.sextend(off, TypeId::I64);
                 b.iadd(p[0], off)
             },
             expected: 0x1_FFFF_FFFC,
@@ -1352,12 +1214,13 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "isub_i64_i32_mixed_width",
-        ops: &["Isub"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0x2_0000_0000],
             build: |b, p| {
                 let off = b.constant(4i32);
+                let off = b.sextend(off, TypeId::I64);
                 b.isub(p[0], off)
             },
             expected: 0x1_FFFF_FFFC,
@@ -1365,12 +1228,13 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "bor_i64_i32_mixed_width",
-        ops: &["Bor"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0x2_0000_0000],
             build: |b, p| {
                 let m = b.constant(42i32);
+                let m = b.sextend(m, TypeId::I64);
                 b.bor(p[0], m)
             },
             expected: 0x2_0000_002A,
@@ -1378,12 +1242,13 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "bxor_i64_i32_mixed_width",
-        ops: &["Bxor"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0x2_0000_0000],
             build: |b, p| {
                 let m = b.constant(42i32);
+                let m = b.sextend(m, TypeId::I64);
                 b.bxor(p[0], m)
             },
             expected: 0x2_0000_002A,
@@ -1391,12 +1256,13 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "band_i64_i32_mixed_width",
-        ops: &["Band"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0x2_0000_00FF],
             build: |b, p| {
                 let m = b.constant(-1i32); // 全 1 掩码：符号扩展后 64 位恒等
+                let m = b.sextend(m, TypeId::I64);
                 b.band(p[0], m)
             },
             expected: 0x2_0000_00FF,
@@ -1407,43 +1273,47 @@ pub const CASES: &[Case] = &[
     // 会与 `iconst_i32(0)` 判等为真，即空指针检查失效。
     Case {
         name: "icmp_eq_i64_i32_mixed_width",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0x2_0000_0000],
             build: |b, p| {
                 let z = b.constant(0i32);
+                let z = b.sextend(z, TypeId::I64);
                 let c = b.icmp(IntCC::Eq, p[0], z);
-                b.sextend(c, TypeId::I64)
+                b.uextend(c, TypeId::I64)
             },
             expected: 0,
         },
     },
     Case {
         name: "icmp_ne_i64_i32_mixed_width",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0x2_0000_0000],
             build: |b, p| {
                 let z = b.constant(0i32);
+                let z = b.sextend(z, TypeId::I64);
                 let c = b.icmp(IntCC::Ne, p[0], z);
-                b.sextend(c, TypeId::I64)
+                // i1 的符号扩展会将 true 变成 -1；0/1 比较结果用零扩展。
+                b.uextend(c, TypeId::I64)
             },
             expected: 1,
         },
     },
     Case {
         name: "icmp_slt_i64_i32_mixed_width",
-        ops: &["Icmp"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0x2_0000_0000],
             build: |b, p| {
                 let one = b.constant(1i32);
+                let one = b.sextend(one, TypeId::I64);
                 // 0x2_0000_0000 < 1 为假；32 位比较只看低半（0 < 1）会误判为真
                 let c = b.icmp(IntCC::Slt, p[0], one);
-                b.sextend(c, TypeId::I64)
+                b.uextend(c, TypeId::I64)
             },
             expected: 0,
         },
@@ -1451,38 +1321,38 @@ pub const CASES: &[Case] = &[
     // ── 返回值形状 ──
     Case {
         name: "return_negative",
-        ops: &["Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(|b| b.constant(-42i32), -42),
     },
     Case {
         name: "return_zero",
-        ops: &["Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(|b| b.constant(0i32), 0),
     },
     Case {
         name: "return_minus_one",
-        ops: &["Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(|b| b.constant(-1i32), -1),
     },
     Case {
         name: "return_large_positive",
-        ops: &["Iconst"],
+        requirements: &[],
         kind: CaseKind::I64(|b| b.constant(3_000_000_000i64), 3_000_000_000),
     },
     Case {
         name: "return_max_i32",
-        ops: &["Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(|b| b.constant(i32::MAX), i32::MAX),
     },
     Case {
         name: "return_min_i32",
-        ops: &["Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(|b| b.constant(i32::MIN), i32::MIN),
     },
     // ── 布尔逻辑（经 icmp + band/bor/bnot）──
     Case {
         name: "bool_and",
-        ops: &["Icmp", "Band"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let t = b.constant(true);
@@ -1497,7 +1367,7 @@ pub const CASES: &[Case] = &[
     // ── spill 高压（12 常量求和）──
     Case {
         name: "spill_high_pressure",
-        ops: &["Iadd", "Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let mut acc = b.constant(0i32);
@@ -1513,14 +1383,14 @@ pub const CASES: &[Case] = &[
     // ── 多返回值（本机 ABI：首值 RAX；当前 runner 只取首值）──
     Case {
         name: "multi_return_first",
-        ops: &["Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(|b| b.constant(42i32), 42),
     },
     // ══════════════════ 迭代 6 续：整数全量（when 谓词接线）══════════════════
     // ── Select(cond, a, b) ──
     Case {
         name: "select_true",
-        ops: &["Select", "Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let c = b.constant(true);
@@ -1533,7 +1403,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "select_false",
-        ops: &["Select", "Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let c = b.constant(false);
@@ -1546,7 +1416,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "select_icmp_cond",
-        ops: &["Select", "Icmp"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a"), (TypeId::I64, "b"), (TypeId::I64, "c")],
             args: &[1, 42, 0],
@@ -1561,7 +1431,7 @@ pub const CASES: &[Case] = &[
     // ── Uextend（when 分派：le 8 / le 16 / default）+ Ireduce ──
     Case {
         name: "uextend_i8_to_i64",
-        ops: &["Uextend", "Ireduce"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0xFFFFFFFFFFFFFF80],
@@ -1574,7 +1444,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "uextend_i16_to_i64",
-        ops: &["Uextend", "Ireduce"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0xFFFFFFFFFFFF1234],
@@ -1587,7 +1457,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "ireduce_trunc_i64_to_i32",
-        ops: &["Uextend", "Ireduce"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a")],
             args: &[0xFFFFFFFF00001234],
@@ -1601,7 +1471,7 @@ pub const CASES: &[Case] = &[
     // ── 旋转（ROL/ROR，CL 隐式计数）──
     Case {
         name: "rotl_i32",
-        ops: &["Rotl"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let v = b.constant(0x12345678i32);
@@ -1613,7 +1483,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "rotr_i32",
-        ops: &["Rotr"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let v = b.constant(0x12345678i32);
@@ -1625,7 +1495,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "rotl_i64",
-        ops: &["Rotl"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.constant(0x1122334455667788i64);
@@ -1638,7 +1508,7 @@ pub const CASES: &[Case] = &[
     // ── 极值（cmp + cmov）──
     Case {
         name: "smin",
-        ops: &["Smin"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(-5i32);
@@ -1650,7 +1520,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "smax",
-        ops: &["Smax"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(-5i32);
@@ -1662,7 +1532,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "umin",
-        ops: &["Umin"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(-1i32); // 0xFFFFFFFF（无符号大）
@@ -1674,7 +1544,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "umax",
-        ops: &["Umax"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(-1i32);
@@ -1686,7 +1556,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "smin_args",
-        ops: &["Smin"],
+        requirements: &[],
         kind: CaseKind::Args {
             params: &[(TypeId::I64, "a"), (TypeId::I64, "b")],
             args: &[0xFFFFFFFFFFFFFFD6, 42], // -42, 42
@@ -1697,7 +1567,7 @@ pub const CASES: &[Case] = &[
     // ── Abs（neg + cmovl）──
     Case {
         name: "abs_negative",
-        ops: &["Abs"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let v = b.constant(-42i32);
@@ -1708,7 +1578,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "abs_positive",
-        ops: &["Abs"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let v = b.constant(42i32);
@@ -1719,7 +1589,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "abs_min_int",
-        ops: &["Abs"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let v = b.constant(i32::MIN);
@@ -1731,7 +1601,7 @@ pub const CASES: &[Case] = &[
     // ── Clz/Ctz/Popcnt/Bswap ──
     Case {
         name: "clz_one",
-        ops: &["Clz"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.constant(1i64);
@@ -1742,7 +1612,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "clz_msb",
-        ops: &["Clz"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.constant(i64::MIN);
@@ -1753,7 +1623,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "ctz_msb",
-        ops: &["Ctz"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.constant(i64::MIN);
@@ -1764,7 +1634,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "ctz_one",
-        ops: &["Ctz"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.constant(1i64);
@@ -1775,7 +1645,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "popcnt_byte_pattern",
-        ops: &["Popcnt"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.constant(0x0F0F0F0F0F0F0F0Fi64);
@@ -1786,7 +1656,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "bswap_i64",
-        ops: &["Bswap"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.constant(0x0000000011223344i64);
@@ -1798,7 +1668,7 @@ pub const CASES: &[Case] = &[
     // ── 空指针判断 / Freeze ──
     Case {
         name: "is_null_stack",
-        ops: &["IsNull", "StackAddr"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let addr = b.stack_addr(0);
@@ -1809,7 +1679,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "is_not_null_stack",
-        ops: &["IsNotNull", "StackAddr"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let addr = b.stack_addr(0);
@@ -1820,7 +1690,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "freeze",
-        ops: &["Freeze"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let v = b.constant(42i32);
@@ -1832,7 +1702,7 @@ pub const CASES: &[Case] = &[
     // ── Trap（UD2；编译级验证，不执行）──
     Case {
         name: "trap_compile",
-        ops: &["Trap"],
+        requirements: &[],
         kind: CaseKind::CompileOnly(|b| {
             // compile_only 已 create_block_here（勿重复建块——空块无终结符）
             let v = b.constant(0i32);
@@ -1844,7 +1714,7 @@ pub const CASES: &[Case] = &[
     // ── Fence（MFENCE；无数据依赖，结果=常量）──
     Case {
         name: "fence_seqcst",
-        ops: &["Fence"],
+        requirements: &[],
         kind: CaseKind::Block(
             |b| {
                 b.create_block_here();
@@ -1858,7 +1728,7 @@ pub const CASES: &[Case] = &[
     // ── Alloca：栈槽地址 + 存取 ──
     Case {
         name: "alloca_store_load",
-        ops: &["Alloca", "Store", "Load", "Iconst"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let ptr = b.alloca(TypeId::I32, 1);
@@ -1869,10 +1739,45 @@ pub const CASES: &[Case] = &[
             42,
         ),
     },
+    Case {
+        name: "alloca_overaligned_objects",
+        requirements: &[],
+        kind: CaseKind::I64(
+            |b| {
+                let a = b.alloca_aligned(TypeId::I8, 17, 64);
+                let c = b.alloca_aligned(TypeId::I8, 3, 32);
+                let sixteen = b.const_int(16, TypeId::I64);
+                let last = b.gep(a, &[sixteen], TypeId::I8);
+                let one = b.const_int(41, TypeId::I8);
+                let two = b.const_int(42, TypeId::I8);
+                let three = b.const_int(43, TypeId::I8);
+                b.store(one, a);
+                b.store(two, last);
+                b.store(three, c);
+                let x = b.load(a, TypeId::I8);
+                let y = b.load(last, TypeId::I8);
+                let z = b.load(c, TypeId::I8);
+                let x = b.uextend(x, TypeId::I64);
+                let y = b.uextend(y, TypeId::I64);
+                let z = b.uextend(z, TypeId::I64);
+                let sum = b.iadd(x, y);
+                let sum = b.iadd(sum, z);
+                let ai = b.ptrtoint(a, TypeId::I64);
+                let ci = b.ptrtoint(c, TypeId::I64);
+                let am = b.const_int(63, TypeId::I64);
+                let cm = b.const_int(31, TypeId::I64);
+                let ar = b.band(ai, am);
+                let cr = b.band(ci, cm);
+                let sum = b.iadd(sum, ar);
+                b.iadd(sum, cr)
+            },
+            126,
+        ),
+    },
     // ── 溢出 6 条（{out2} 多结果接线；flag 用例返回 BOOL）──
     Case {
         name: "sadd_overflow_ok_value",
-        ops: &["SaddOverflow"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(30i32);
@@ -1885,7 +1790,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sadd_overflow_flag",
-        ops: &["SaddOverflow"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(i32::MAX);
@@ -1898,7 +1803,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "uadd_overflow_ok_value",
-        ops: &["UaddOverflow"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(20i32);
@@ -1911,7 +1816,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "uadd_overflow_flag",
-        ops: &["UaddOverflow"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(-1i32);
@@ -1924,7 +1829,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "ssub_overflow_ok_value",
-        ops: &["SsubOverflow"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(-42i32);
@@ -1937,7 +1842,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "ssub_overflow_flag",
-        ops: &["SsubOverflow"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(i32::MIN);
@@ -1950,7 +1855,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "usub_overflow_flag",
-        ops: &["UsubOverflow"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(0i32);
@@ -1963,7 +1868,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "smul_overflow_ok_value",
-        ops: &["SmulOverflow"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(6i32);
@@ -1976,7 +1881,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "smul_overflow_flag",
-        ops: &["SmulOverflow"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(i32::MAX);
@@ -1989,7 +1894,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "umul_overflow_ok_value",
-        ops: &["UmulOverflow"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(6i32);
@@ -2002,7 +1907,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "umul_overflow_flag",
-        ops: &["UmulOverflow"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.constant(-1i32);
@@ -2016,7 +1921,7 @@ pub const CASES: &[Case] = &[
     // ── 饱和（SaddSat i32/i64、UaddSat、UsubSat）──
     Case {
         name: "sadd_sat_i32_max",
-        ops: &["SaddSat"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(i32::MAX);
@@ -2028,7 +1933,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sadd_sat_i32_min",
-        ops: &["SaddSat"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(i32::MIN);
@@ -2040,7 +1945,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sadd_sat_i32_ok",
-        ops: &["SaddSat"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(20i32);
@@ -2052,7 +1957,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sadd_sat_i64_max",
-        ops: &["SaddSat"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.constant(i64::MAX);
@@ -2064,7 +1969,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "uadd_sat_max",
-        ops: &["UaddSat"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(-1i32);
@@ -2076,7 +1981,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "uadd_sat_ok",
-        ops: &["UaddSat"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(20i32);
@@ -2088,7 +1993,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "usub_sat_zero",
-        ops: &["UsubSat"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(0i32);
@@ -2100,7 +2005,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "usub_sat_ok",
-        ops: &["UsubSat"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(50i32);
@@ -2113,7 +2018,7 @@ pub const CASES: &[Case] = &[
     // ── Bitreverse（Hacker's Delight 64 位）──
     Case {
         name: "bitreverse_one",
-        ops: &["Bitreverse"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.constant(1i64);
@@ -2124,7 +2029,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "bitreverse_msb",
-        ops: &["Bitreverse"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.constant(i64::MIN);
@@ -2137,12 +2042,12 @@ pub const CASES: &[Case] = &[
     // ── 算术（F64；Fconst 位模式常量）──
     Case {
         name: "fconst_only",
-        ops: &["Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(|b| b.const_float(1.5f64.to_bits(), TypeId::F64), 1.5),
     },
     Case {
         name: "fadd_const",
-        ops: &["Fadd", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(1.5f64.to_bits(), TypeId::F64);
@@ -2154,7 +2059,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fsub_const",
-        ops: &["Fsub", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(5.0f64.to_bits(), TypeId::F64);
@@ -2166,7 +2071,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fmul_const",
-        ops: &["Fmul", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(3.0f64.to_bits(), TypeId::F64);
@@ -2178,7 +2083,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fdiv_const",
-        ops: &["Fdiv", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(7.5f64.to_bits(), TypeId::F64);
@@ -2190,7 +2095,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fadd_f32",
-        ops: &["Fadd", "Fpext", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(1.5f32.to_bits() as u64, TypeId::F32);
@@ -2204,7 +2109,7 @@ pub const CASES: &[Case] = &[
     // ── Fneg / Fabs / Fsqrt ──
     Case {
         name: "fneg_const",
-        ops: &["Fneg", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.const_float(2.5f64.to_bits(), TypeId::F64);
@@ -2215,7 +2120,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fabs_negative",
-        ops: &["Fabs", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.const_float((-3.5f64).to_bits(), TypeId::F64);
@@ -2226,7 +2131,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fsqrt_const",
-        ops: &["Fsqrt", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.const_float(16.0f64.to_bits(), TypeId::F64);
@@ -2238,7 +2143,7 @@ pub const CASES: &[Case] = &[
     // ── Fmin / Fmax ──
     Case {
         name: "fmin_const",
-        ops: &["Fmin", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(1.5f64.to_bits(), TypeId::F64);
@@ -2250,7 +2155,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fmax_const",
-        ops: &["Fmax", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(1.5f64.to_bits(), TypeId::F64);
@@ -2263,7 +2168,7 @@ pub const CASES: &[Case] = &[
     // ── 舍入 ──
     Case {
         name: "ffloor_const",
-        ops: &["Ffloor", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.const_float(2.7f64.to_bits(), TypeId::F64);
@@ -2274,7 +2179,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fceil_const",
-        ops: &["Fceil", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.const_float(2.3f64.to_bits(), TypeId::F64);
@@ -2285,7 +2190,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "ftrunc_const",
-        ops: &["Ftrunc", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.const_float(2.7f64.to_bits(), TypeId::F64);
@@ -2296,7 +2201,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "ftrunc_negative",
-        ops: &["Ftrunc", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.const_float((-2.7f64).to_bits(), TypeId::F64);
@@ -2307,7 +2212,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fround_half_even",
-        ops: &["Fround", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.const_float(2.5f64.to_bits(), TypeId::F64);
@@ -2319,7 +2224,7 @@ pub const CASES: &[Case] = &[
     // ── Fpext / Fptrunc ──
     Case {
         name: "fpext_f32_to_f64",
-        ops: &["Fpext", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.const_float(2.5f32.to_bits() as u64, TypeId::F32);
@@ -2330,7 +2235,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fptrunc_f64_to_f32",
-        ops: &["Fptrunc", "Fpext", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.const_float(2.5f64.to_bits(), TypeId::F64);
@@ -2343,7 +2248,7 @@ pub const CASES: &[Case] = &[
     // ── Fcmp（返回 BOOL）──
     Case {
         name: "fcmp_eq",
-        ops: &["Fcmp", "Fconst"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.const_float(1.5f64.to_bits(), TypeId::F64);
@@ -2355,7 +2260,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcmp_lt",
-        ops: &["Fcmp", "Fconst"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.const_float(1.5f64.to_bits(), TypeId::F64);
@@ -2367,7 +2272,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcmp_gt_false",
-        ops: &["Fcmp", "Fconst"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.const_float(1.5f64.to_bits(), TypeId::F64);
@@ -2379,7 +2284,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcmp_ne",
-        ops: &["Fcmp", "Fconst"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.const_float(1.5f64.to_bits(), TypeId::F64);
@@ -2391,7 +2296,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcmp_ule",
-        ops: &["Fcmp", "Fconst"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.const_float(1.5f64.to_bits(), TypeId::F64);
@@ -2403,7 +2308,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcmp_oge_equal",
-        ops: &["Fcmp", "Fconst"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.const_float(2.5f64.to_bits(), TypeId::F64);
@@ -2415,7 +2320,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcmp_ordered_nan",
-        ops: &["Fcmp", "Fconst"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let nan = b.const_float(f64::NAN.to_bits(), TypeId::F64);
@@ -2427,7 +2332,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcmp_unordered_nan",
-        ops: &["Fcmp", "Fconst"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let nan = b.const_float(f64::NAN.to_bits(), TypeId::F64);
@@ -2439,7 +2344,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcmp_f32_lt",
-        ops: &["Fcmp", "Fconst"],
+        requirements: &[],
         kind: CaseKind::Bool(
             |b| {
                 let a = b.const_float(1.5f32.to_bits() as u64, TypeId::F32);
@@ -2452,7 +2357,7 @@ pub const CASES: &[Case] = &[
     // ── Fload / Fstore（alloca 槽 + 浮点内存标量）──
     Case {
         name: "fload_fstore",
-        ops: &["Fload", "Fstore", "Alloca", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let ptr = b.alloca(TypeId::F64, 1);
@@ -2465,7 +2370,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fload_fstore_f32",
-        ops: &["Fload", "Fstore", "Alloca", "Fpext", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let ptr = b.alloca(TypeId::F32, 1);
@@ -2480,7 +2385,7 @@ pub const CASES: &[Case] = &[
     // ── 转换 ──
     Case {
         name: "sitofp_i32_f64",
-        ops: &["Sitofp"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.constant(42i32);
@@ -2491,7 +2396,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sitofp_i64_f64_neg",
-        ops: &["Sitofp"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.constant(-42i64);
@@ -2502,7 +2407,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "sitofp_i32_f32",
-        ops: &["Sitofp", "Fpext"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.constant(42i32);
@@ -2515,7 +2420,7 @@ pub const CASES: &[Case] = &[
     // Fcopysign：经 Fptosi 转成 i64 后才能落进 i8 值域（F64 直出型会被 value-range 跳过）。
     Case {
         name: "fcopysign_neg_to_pos_i64",
-        ops: &["Fcopysign", "Fconst", "Fptosi"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.const_float((-3.5f64).to_bits(), TypeId::F64);
@@ -2528,7 +2433,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcopysign_pos_to_neg_i64",
-        ops: &["Fcopysign", "Fconst", "Fptosi"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.const_float(3.5f64.to_bits(), TypeId::F64);
@@ -2541,7 +2446,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fptosi_f64_i32",
-        ops: &["Fptosi", "Fconst"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let v = b.const_float(42.7f64.to_bits(), TypeId::F64);
@@ -2552,7 +2457,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fptosi_f64_i64_neg",
-        ops: &["Fptosi", "Fconst"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.const_float((-42.7f64).to_bits(), TypeId::F64);
@@ -2561,9 +2466,45 @@ pub const CASES: &[Case] = &[
             -42,
         ),
     },
+    // 特殊值必须经过转换合法化，结果限制在退出码值域以便跨 ISA 真执行。
+    Case {
+        name: "fptosi_sat_positive_infinity",
+        requirements: &[],
+        kind: CaseKind::I32(
+            |b| {
+                let v = b.const_float(f64::INFINITY.to_bits(), TypeId::F64);
+                let saturated = b.fptosi_sat(v, TypeId::I8);
+                b.sextend(saturated, TypeId::I32)
+            },
+            127,
+        ),
+    },
+    Case {
+        name: "fptoui_sat_negative_infinity",
+        requirements: &[],
+        kind: CaseKind::I32(
+            |b| {
+                let v = b.const_float(f64::NEG_INFINITY.to_bits(), TypeId::F64);
+                let saturated = b.fptoui_sat(v, TypeId::I8);
+                b.uextend(saturated, TypeId::I32)
+            },
+            0,
+        ),
+    },
+    Case {
+        name: "fptosi_sat_nan",
+        requirements: &[],
+        kind: CaseKind::I32(
+            |b| {
+                let v = b.const_float(f64::NAN.to_bits(), TypeId::F64);
+                b.fptosi_sat(v, TypeId::I32)
+            },
+            0,
+        ),
+    },
     Case {
         name: "fptoui_f64_u32",
-        ops: &["Fptoui", "Fconst"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let v = b.const_float(42.7f64.to_bits(), TypeId::F64);
@@ -2574,7 +2515,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "uitofp_u32_f64",
-        ops: &["Uitofp"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let v = b.constant(42i32);
@@ -2586,7 +2527,7 @@ pub const CASES: &[Case] = &[
     // ── Fma / Fcopysign ──
     Case {
         name: "fma_const",
-        ops: &["Fma", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(2.0f64.to_bits(), TypeId::F64);
@@ -2601,7 +2542,7 @@ pub const CASES: &[Case] = &[
     // 验证 树型匹配 预扫命中 + consumed 跳过 + lower_pattern 分发。
     Case {
         name: "fma_fadd_fmul_pattern_f64",
-        ops: &["Fadd", "Fmul", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(2.0f64.to_bits(), TypeId::F64);
@@ -2615,7 +2556,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fma_fadd_fmul_pattern_f32",
-        ops: &["Fadd", "Fmul", "Fpext", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(2.0f32.to_bits() as u64, TypeId::F32);
@@ -2630,7 +2571,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcopysign_neg_to_pos",
-        ops: &["Fcopysign", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float((-3.5f64).to_bits(), TypeId::F64);
@@ -2642,7 +2583,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "fcopysign_pos_to_neg",
-        ops: &["Fcopysign", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(3.5f64.to_bits(), TypeId::F64);
@@ -2655,7 +2596,7 @@ pub const CASES: &[Case] = &[
     // ── 浮点参数（XMM0-3 收参 + 浮点运算 + 转整数返回）──
     Case {
         name: "float_args_two",
-        ops: &["Fadd", "Fptosi"],
+        requirements: &[],
         kind: CaseKind::F64Args {
             params: &[(TypeId::F64, "a"), (TypeId::F64, "b")],
             args: &[1.5f64.to_bits(), 2.25f64.to_bits()],
@@ -2668,7 +2609,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "float_args_four_xmm3",
-        ops: &["Fadd", "Fptosi"],
+        requirements: &[],
         kind: CaseKind::F64Args {
             params: &[
                 (TypeId::F64, "a"),
@@ -2694,9 +2635,9 @@ pub const CASES: &[Case] = &[
     // ══════════════════ 迭代 8（Phase 5）：跨函数 Call ══════════════════
     Case {
         name: "call_cross_function",
-        ops: &["Call", "Iadd"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // callee: (i64, i64) -> i64 { a + b }
                 let sig_c = FunctionSignature::new(
                     &[(TypeId::I64, "a"), (TypeId::I64, "b")],
@@ -2724,9 +2665,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "call_recursive_fib",
-        ops: &["Call", "Iadd", "Icmp", "Module"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // 递归 fib：先 add 占位拿 FuncRef，再 replace 真实体（自调用）。
                 // fib: (i32 n) -> i32 { if n<=1 { n } else { fib(n-1)+fib(n-2) } }
                 let sig_f = FunctionSignature::new(&[(TypeId::I32, "n")], &[TypeId::I32]);
@@ -2760,13 +2701,14 @@ pub const CASES: &[Case] = &[
                 bf.ret(&[sum]);
                 m.replace_function(fib_ref, bf.finish().expect("fib"));
 
-                // main: () -> i32 { fib(5) }
-                let sig_m = FunctionSignature::new(&[], &[TypeId::I32]);
+                // main: () -> i64 { (i64)fib(5) }；递归本体保持 i32。
+                let sig_m = FunctionSignature::new(&[], &[TypeId::I64]);
                 let mut bm = FunctionBuilder::new("main", TypeContext::new(), sig_m);
                 bm.create_block_here();
                 let five = bm.constant(5i32);
                 let r = bm.call(fib_ref, &[five], &[TypeId::I32]);
-                bm.ret(&r);
+                let r = bm.sextend(r[0], TypeId::I64);
+                bm.ret(&[r]);
                 m.add_function(bm.finish().expect("main"))
             },
             5,
@@ -2774,17 +2716,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "call_recursive_fib_slot",
-        ops: &[
-            "Call",
-            "Iadd",
-            "Icmp",
-            "Store",
-            "Load",
-            "StackAddr",
-            "Module",
-        ],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // 模拟 mini_c 的 fib：参数经栈槽 + 双递归。
                 // fib: (i32 n) -> i32 { if n<=1 { n } else { fib(n-1)+fib(n-2) } }
                 let sig_f = FunctionSignature::new(&[(TypeId::I32, "n")], &[TypeId::I32]);
@@ -2826,13 +2760,14 @@ pub const CASES: &[Case] = &[
                 bf.ret(&[sum]);
                 m.replace_function(fib_ref, bf.finish().expect("fib"));
 
-                // main: () -> i32 { fib(3) }
-                let sig_m = FunctionSignature::new(&[], &[TypeId::I32]);
+                // main: () -> i64 { (i64)fib(3) }；递归及栈槽保持 i32。
+                let sig_m = FunctionSignature::new(&[], &[TypeId::I64]);
                 let mut bm = FunctionBuilder::new("main", TypeContext::new(), sig_m);
                 bm.create_block_here();
                 let three = bm.constant(3i32);
                 let r = bm.call(fib_ref, &[three], &[TypeId::I32]);
-                bm.ret(&r);
+                let r = bm.sextend(r[0], TypeId::I64);
+                bm.ret(&[r]);
                 m.add_function(bm.finish().expect("main"))
             },
             2,
@@ -2840,9 +2775,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "call_chain_three_functions",
-        ops: &["Call", "Iadd", "Imul"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // add2: i64 -> i64 { x + 2 }
                 let sig_a = FunctionSignature::new(&[(TypeId::I64, "x")], &[TypeId::I64]);
                 let mut ba = FunctionBuilder::new("add2", TypeContext::new(), sig_a);
@@ -2876,9 +2811,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "call_float_roundtrip",
-        ops: &["Call", "Fadd", "Fptosi", "Fconst"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // callee: (f64, f64) -> f64 { a + b }
                 let sig_c = FunctionSignature::new(
                     &[(TypeId::F64, "a"), (TypeId::F64, "b")],
@@ -2907,19 +2842,31 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "call_indirect_external",
-        ops: &["CallIndirect"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
-                // main: () -> i64 { call_indirect(ext_add42, 20) } = 62
-                let addr = EXT_ADD42 as *const () as i64;
-                let sig_main = FunctionSignature::new(&[], &[TypeId::I64]);
-                let mut bmain = FunctionBuilder::new("main", TypeContext::new(), sig_main);
-                bmain.create_block_here();
-                let ptr = bmain.constant(addr);
-                let arg = bmain.constant(20i64);
-                let r = bmain.call_indirect(ptr, &[arg], &[TypeId::I64]);
-                bmain.ret(&r);
-                m.add_function(bmain.finish().expect("main"))
+            |m, providers| {
+                // 外部提供者返回自己的私有函数地址；入口编译时看不到函数体，
+                // 只能在实际执行地址空间中取得指针，再完成真正的间接调用。
+                *m = text::parse_module(
+                    "declare ptr @callback_address()\n\
+                     define i64 @main() { entry:\n\
+                         %callback = call ptr @callback_address()\n\
+                         %result = call i64 %callback(i64 20)\n\
+                         ret i64 %result\n\
+                     }",
+                )
+                .unwrap();
+                providers.push(
+                    text::parse_module(
+                        "define private i64 @add42(i64 %x) { entry:\n\
+                             %result = add i64 %x, 42\n\
+                             ret i64 %result\n\
+                         }\n\
+                         define ptr @callback_address() { entry: ret ptr @add42 }",
+                    )
+                    .unwrap(),
+                );
+                m.find_function("main").unwrap()
             },
             62,
         ),
@@ -2928,7 +2875,7 @@ pub const CASES: &[Case] = &[
     // 用例返回标量：向量运算 → vextract lane → fpext/fptosi。
     Case {
         name: "vadd_f32_lane0",
-        ops: &["Vadd", "Vconst", "Vextract", "Fpext"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_vector(vec![1.0f32, 2.0, 3.0, 4.0]);
@@ -2943,7 +2890,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vsub_f32_lane2",
-        ops: &["Vsub", "Vconst", "Vextract", "Fpext"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_vector(vec![1.0f32, 2.0, 3.0, 4.0]);
@@ -2958,7 +2905,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vmul_f32_lane1",
-        ops: &["Vmul", "Vconst", "Vextract", "Fpext"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_vector(vec![1.0f32, 2.0, 3.0, 4.0]);
@@ -2973,7 +2920,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vdiv_f32_lane3",
-        ops: &["Vdiv", "Vconst", "Vextract", "Fpext"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_vector(vec![1.0f32, 2.0, 3.0, 4.0]);
@@ -2988,7 +2935,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vadd_i32_lane0",
-        ops: &["Vadd", "Vconst", "Vextract"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.const_vector(vec![1i32, 2, 3, 4]);
@@ -3003,7 +2950,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vneg_f32_lane0",
-        ops: &["Vneg", "Vconst", "Vextract", "Fpext"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_vector(vec![1.0f32, 2.0, 3.0, 4.0]);
@@ -3017,7 +2964,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vabs_f32_lane0",
-        ops: &["Vabs", "Vconst", "Vextract", "Fpext"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_vector(vec![-1.5f32, 2.0, 3.0, 4.0]);
@@ -3031,7 +2978,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vbroadcast_f32_lane2",
-        ops: &["Vbroadcast", "Vextract", "Fpext", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let vt = b.type_ctx().vector_ty(TypeId::F32, 4);
@@ -3046,7 +2993,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vextract_i32_lane1",
-        ops: &["Vconst", "Vextract"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.const_vector(vec![1i32, 2, 3, 4]);
@@ -3059,7 +3006,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vinsert_f32_lane0",
-        ops: &["Vinsert", "Vconst", "Vextract", "Fpext", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_vector(vec![1.0f32, 2.0, 3.0, 4.0]);
@@ -3075,7 +3022,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vbitcast_f32_to_i32",
-        ops: &["Vbitcast", "Vconst", "Vextract"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.const_vector(vec![1.0f32, 2.0, 3.0, 4.0]);
@@ -3090,11 +3037,10 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "shuffle_f32_lane2",
-        ops: &["ShuffleVector", "Vconst", "Vextract", "Fpext"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
-                // SHUFPS 固定源：lane0/1 ← a、lane2/3 ← b。mask [0,1,4,5]
-                // → [a0, a1, b0, b1] = [1, 2, 5, 6]
+                // 掩码索引两源拼接空间：[0,1,4,5] → [a0,a1,b0,b1]。
                 let a = b.const_vector(vec![1.0f32, 2.0, 3.0, 4.0]);
                 let c = b.const_vector(vec![5.0f32, 6.0, 7.0, 8.0]);
                 let s = b.shuffle_vector(a, c, &[0, 1, 4, 5]);
@@ -3107,7 +3053,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "vadd_f32_v256",
-        ops: &["Vadd", "Vconst", "Vextract", "Fpext", "Vsplit", "AVX"],
+        // 这是固定向量 IR 语义；目标可选原生向量或标量化，不能要求其他 ISA 提供 AVX。
+        // 原生宽向量仍受编译器的目标档位／宿主能力门约束，不在用例中重复判定。
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 // 高半 lane0 = 5 + 50 = 55
@@ -3125,7 +3073,7 @@ pub const CASES: &[Case] = &[
     // ══════════════════ 迭代 10（Phase 7 收尾）：缺口补齐 ══════════════════
     Case {
         name: "ssub_sat_i32_ok",
-        ops: &["SsubSat"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(20i32);
@@ -3137,7 +3085,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "ssub_sat_i32_underflow",
-        ops: &["SsubSat"],
+        requirements: &[],
         kind: CaseKind::I32(
             |b| {
                 let a = b.constant(i32::MIN);
@@ -3149,7 +3097,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "ssub_sat_i64_overflow",
-        ops: &["SsubSat"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let a = b.constant(i64::MAX);
@@ -3161,7 +3109,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "ptrtoint_roundtrip",
-        ops: &["Ptrtoint", "Inttoptr"],
+        requirements: &[],
         kind: CaseKind::I64(
             |b| {
                 let v = b.constant(0x12345678i64);
@@ -3173,19 +3121,19 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "undef_zero",
-        ops: &["Undef"],
+        requirements: &[],
         kind: CaseKind::I64(|b| b.undef(TypeId::I64), 0),
     },
     Case {
         name: "poison_zero",
-        ops: &["Poison"],
+        requirements: &[],
         kind: CaseKind::I32(|b| b.poison(TypeId::I32), 0),
     },
     Case {
         name: "globaladdr_load",
-        ops: &["GlobalAddr", "Load"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // 全局 i64 = 42；main 经 global_addr + load 读取并返回
                 let g = m
                     .add_global(
@@ -3206,9 +3154,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "globaladdr_store_load",
-        ops: &["GlobalAddr", "Store", "Load"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // 全局 i64 初始 7；main 写入 100 后读回
                 let g = m
                     .add_global(
@@ -3231,7 +3179,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "frem_f64",
-        ops: &["Frem", "Fconst"],
+        requirements: &[],
         kind: CaseKind::F64(
             |b| {
                 let a = b.const_float(10.5f64.to_bits(), TypeId::F64);
@@ -3243,9 +3191,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "atomic_rmw_add",
-        ops: &["AtomicRmw", "GlobalAddr", "Load"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 let g = m
                     .add_global(
                         GlobalVariable::mutable("g_atomic_add", TypeId::I64)
@@ -3272,9 +3220,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "atomic_rmw_sub",
-        ops: &["AtomicRmw", "GlobalAddr", "Load"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 let g = m
                     .add_global(
                         GlobalVariable::mutable("g_atomic_sub", TypeId::I64)
@@ -3301,9 +3249,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "atomic_rmw_xchg",
-        ops: &["AtomicRmw", "GlobalAddr", "Load"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 let g = m
                     .add_global(
                         GlobalVariable::mutable("g_atomic_xchg", TypeId::I64)
@@ -3330,9 +3278,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "cmpxchg_success",
-        ops: &["Cmpxchg", "GlobalAddr", "Load"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 let g = m
                     .add_global(
                         GlobalVariable::mutable("g_cmpxchg", TypeId::I64)
@@ -3362,9 +3310,9 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "cmpxchg_fail_keeps_old",
-        ops: &["Cmpxchg", "GlobalAddr", "Load"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 let g = m
                     .add_global(
                         GlobalVariable::mutable("g_cmpxchg2", TypeId::I64)
@@ -3394,16 +3342,17 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "gep_array_index",
-        ops: &["GetElementPtr", "GlobalAddr", "Load"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // 全局 i64 数组 [10,20,30,40]；gep i64, ptr, 2 → load = 30
                 let mut bytes = Vec::new();
                 for v in [10i64, 20, 30, 40] {
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
+                let array_ty = m.types.borrow_mut().array_ty(TypeId::I64, 4);
                 let g = m
-                    .add_global(GlobalVariable::mutable("g_arr", TypeId::I64).with_init(bytes))
+                    .add_global(GlobalVariable::mutable("g_arr", array_ty).with_init(bytes))
                     .expect("global");
                 let sig = FunctionSignature::new(&[], &[TypeId::I64]);
                 let mut b = FunctionBuilder::new("main", TypeContext::new(), sig);
@@ -3420,16 +3369,17 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "gep_dynamic_index",
-        ops: &["GetElementPtr", "GlobalAddr", "Load", "Iadd"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // 动态索引：gep i64, ptr, (1+1) → load = 30
                 let mut bytes = Vec::new();
                 for v in [10i64, 20, 30, 40] {
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
+                let array_ty = m.types.borrow_mut().array_ty(TypeId::I64, 4);
                 let g = m
-                    .add_global(GlobalVariable::mutable("g_arr2", TypeId::I64).with_init(bytes))
+                    .add_global(GlobalVariable::mutable("g_arr2", array_ty).with_init(bytes))
                     .expect("global");
                 let sig = FunctionSignature::new(&[], &[TypeId::I64]);
                 let mut b = FunctionBuilder::new("main", TypeContext::new(), sig);
@@ -3448,7 +3398,7 @@ pub const CASES: &[Case] = &[
     },
     Case {
         name: "nop_in_block",
-        ops: &["Nop"],
+        requirements: &[],
         kind: CaseKind::Block(
             |b| {
                 b.create_block_here();
@@ -3462,22 +3412,20 @@ pub const CASES: &[Case] = &[
     // ══════════════ 变参（v20 V2–V6）：管线按约定数据展开 ══════════════
     //
     // `VaStart`/`VaArg` 由**管线**展开成显式 IR（v20 V6）——它们不属于任何 ISA 的能力，
-    // 所以能力集里由 `Capabilities::HOST_PIPELINE_OPS` 无条件提供（不再逐 runner 声明）。
-    // 用例本身**零 ISA 引用**：同一份用例在 x86（win64/sysv64）与 riscv64（lp64d）上都真跑，
-    // 全靠各自约定的形状数据。
+    // 是否可执行直接由编译与执行验证，不需要各 runner 另行声明 VaStart/VaArg。
+    // 同一份用例按所选调用约定的形状数据编译，执行结果按矩阵逐项记录。
     //
-    // ① 只有整数：**x86 真跑**；riscv 因"调用方写栈实参"的能力缺口而 Skip（见下）。
+    // ① 只有整数。
     //    被调方：`va_start` 物化 `va_list` 对象 → 两次 `va_arg(i64)`。
     //    调用方（非变参 `main`）多传两个实参 ⇒ 未命名实参按被调方语义进传出区
-    //    （靠**模块级签名表**：这正是 `JitLoader::compile_module` 必须装表的那条路径）。
+    //    （靠 CompileSession 捕获的模块级签名表）。
     //
-    //    （调用方写传出区要 `stack_arg_store`：x86 是 Reg+Mem 形状、riscv 是 S 形式——生成器
-    //     两种形状都支持，见 `pipeline`/`move_args` 的 `StackMemShape`。）
+    //    传出区写入由原 ABI 计划驱动的 Store 物化，位置不在发射时重算。
     Case {
         name: "variadic_va_arg_int_only",
-        ops: &["VaStart", "VaArg", "Call", "Imul", "Iadd"],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // callee(fmt: i64, ...) -> i64：a = va_arg(i64); b = va_arg(i64); ret a*10 + b
                 let sig_c = FunctionSignature::new(&[(TypeId::I64, "fmt")], &[TypeId::I64])
                     .with_variadic(true);
@@ -3506,17 +3454,13 @@ pub const CASES: &[Case] = &[
             47,
         ),
     },
-    // ② 整数 + 浮点（需要 `Fptosi`/`Fconst`）：**两台机器都真跑**——用例本身不做浮点算术
-    //    （`ops` 里曾多写一个 `Fadd`，而 riscv 谱没有它 ⇒ 用例被误判成"能力不足"而 Skip；
-    //    用例实际只在调用点传 `2.5`、被调方 `va_arg(f64)` 之后 `fptosi`）。
+    // ② 整数 + 浮点：调用点传 2.5，被调方 va_arg(f64) 之后 fptosi。
     //    被调方：`va_start` 物化 `va_list` 对象 → 两次 `va_arg(i64)` + 一次 `va_arg(f64)`。
     Case {
         name: "variadic_va_arg_int_and_float",
-        ops: &[
-            "VaStart", "VaArg", "Call", "Imul", "Iadd", "Fptosi", "Fconst",
-        ],
+        requirements: &[],
         kind: CaseKind::Module(
-            |m| {
+            |m, _providers| {
                 // callee(fmt: i64, ...) -> i64：
                 //   a = va_arg(i64); b = va_arg(i64); d = va_arg(f64)
                 //   ret a*10 + b + (i64)d
@@ -3553,10 +3497,13 @@ pub const CASES: &[Case] = &[
     },
 ];
 
-/// 运行全部用例，返回 (名字, 结果)。
-pub fn run_all<M: TargetMachine + Clone>(r: &Runner<M>) -> Vec<(String, Outcome)> {
+/// 运行全部用例，逐项保留执行状态；不支持或缺工具不能从报告中消失。
+pub fn run_all<M: TargetMachine>(r: &Runner<M>) -> Vec<CaseResult> {
     CASES
         .iter()
-        .map(|c| (c.name.to_string(), run_case(r, c)))
+        .map(|c| CaseResult {
+            name: c.name.to_string(),
+            outcome: run_case(r, c),
+        })
         .collect()
 }

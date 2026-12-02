@@ -3,12 +3,12 @@
 //! 取代各 ISA 模块中重复的 `run()` / `run_f64()` / `run_test_i32()` helper，
 //! 供 `exec!` / `exec_f64!` / `exec_args!` 宏与各 ISA 测试模块复用。
 //!
-//! 本机（x86_64）执行路径：`CompileSession` → `ExecutableMemory` →
-//! extern "C" 调用；带参数路径经 `executor::NativeExecutor`（≤4 整型参数）。
+//! 本机（x86_64）执行路径：完整 `CompiledArtifact` → `NativeExecutor` →
+//! JIT 链接与编译生成的类型适配器。
 
 use crate::exec::executor::Executor;
-use code_forge::backend::{CompileSession, CompiledFunction};
-use code_forge::mem::ExecutableMemory;
+use crate::exec::executor::NativeExecutor;
+use code_forge::backend::{CompileSession, CompiledArtifact};
 use code_forge::prelude::*;
 
 /// 构建无参函数（body 返回单个值）。
@@ -38,7 +38,7 @@ pub fn build_func_args(
 }
 
 /// 用 x86 后端编译。
-pub fn compile_x86_64(name: &str, func: &Function) -> CompiledFunction {
+pub fn compile_x86_64(name: &str, func: &Function) -> CompiledArtifact {
     code_forge::backend::x86::ensure_registered();
     CompileSession::new(code_forge::backend::x86::TargetMachine::new())
         .compile(func)
@@ -50,7 +50,7 @@ pub fn compile<M: code_forge::backend::TargetMachine>(
     name: &str,
     machine: impl Fn() -> M,
     func: &Function,
-) -> CompiledFunction {
+) -> CompiledArtifact {
     CompileSession::new(machine())
         .compile(func)
         .unwrap_or_else(|e| panic!("{name}: compile: {e:?}"))
@@ -65,57 +65,47 @@ pub fn compile_ok<M: code_forge::backend::TargetMachine>(
 ) {
     let func = build_func(name, ret, build);
     let compiled = compile(name, machine, &func);
-    assert!(!compiled.code.is_empty(), "{name}: empty code");
+    assert!(!compiled.function.code.is_empty(), "{name}: empty code");
 }
 
 /// 本机执行：无参返回 i32。
 pub fn run_i32(name: &str, build: fn(&mut FunctionBuilder) -> Value) -> i32 {
     let func = build_func(name, TypeId::I32, build);
     let compiled = compile_x86_64(name, &func);
-    assert!(!compiled.code.is_empty(), "{name}: empty code");
-    let mem = ExecutableMemory::new(&compiled.code).expect("ExecutableMemory::new");
-    let f: extern "C" fn() -> i32 = unsafe { mem.get_fn(0).unwrap() };
-    f()
+    assert!(!compiled.function.code.is_empty(), "{name}: empty code");
+    NativeExecutor.exec(&compiled, &[]).unwrap() as u32 as i32
 }
 
 /// 本机执行：无参返回 i64。
 pub fn run_i64(name: &str, build: fn(&mut FunctionBuilder) -> Value) -> i64 {
     let func = build_func(name, TypeId::I64, build);
     let compiled = compile_x86_64(name, &func);
-    assert!(!compiled.code.is_empty(), "{name}: empty code");
-    let mem = ExecutableMemory::new(&compiled.code).expect("ExecutableMemory::new");
-    let f: extern "C" fn() -> i64 = unsafe { mem.get_fn(0).unwrap() };
-    f()
+    assert!(!compiled.function.code.is_empty(), "{name}: empty code");
+    NativeExecutor.exec(&compiled, &[]).unwrap() as i64
 }
 
 /// 本机执行：无参返回 f64。
 pub fn run_f64(name: &str, build: fn(&mut FunctionBuilder) -> Value) -> f64 {
     let func = build_func(name, TypeId::F64, build);
     let compiled = compile_x86_64(name, &func);
-    assert!(!compiled.code.is_empty(), "{name}: empty code");
-    let mem = ExecutableMemory::new(&compiled.code).expect("ExecutableMemory::new");
-    let f: extern "C" fn() -> f64 = unsafe { mem.get_fn(0).unwrap() };
-    f()
+    assert!(!compiled.function.code.is_empty(), "{name}: empty code");
+    NativeExecutor.exec_f64(&compiled).unwrap()
 }
 
 /// 本机执行：无参返回 f32（第四十五轮——jit.rs 转发用）。
 pub fn run_f32(name: &str, build: fn(&mut FunctionBuilder) -> Value) -> f32 {
     let func = build_func(name, TypeId::F32, build);
     let compiled = compile_x86_64(name, &func);
-    assert!(!compiled.code.is_empty(), "{name}: empty code");
-    let mem = ExecutableMemory::new(&compiled.code).expect("ExecutableMemory::new");
-    let f: extern "C" fn() -> f32 = unsafe { mem.get_fn(0).unwrap() };
-    f()
+    assert!(!compiled.function.code.is_empty(), "{name}: empty code");
+    NativeExecutor.exec_f32(&compiled).unwrap()
 }
 
 /// 本机执行：无参返回 i1（转 bool——jit.rs 转发用）。
 pub fn run_bool(name: &str, build: fn(&mut FunctionBuilder) -> Value) -> bool {
     let func = build_func(name, TypeId::I8, build);
     let compiled = compile_x86_64(name, &func);
-    assert!(!compiled.code.is_empty(), "{name}: empty code");
-    let mem = ExecutableMemory::new(&compiled.code).expect("ExecutableMemory::new");
-    let f: extern "C" fn() -> u8 = unsafe { mem.get_fn(0).unwrap() };
-    f() != 0
+    assert!(!compiled.function.code.is_empty(), "{name}: empty code");
+    NativeExecutor.exec(&compiled, &[]).unwrap() != 0
 }
 
 /// 本机执行：无参无返回值（构建块无 ret——jit.rs 转发用）。
@@ -125,10 +115,8 @@ pub fn run_block(name: &str, build: fn(&mut FunctionBuilder)) -> i32 {
     build(&mut b);
     let func = b.finish().expect("build");
     let compiled = compile_x86_64(name, &func);
-    assert!(!compiled.code.is_empty(), "{name}: empty code");
-    let mem = ExecutableMemory::new(&compiled.code).expect("ExecutableMemory::new");
-    let f: extern "C" fn() -> i32 = unsafe { mem.get_fn(0).unwrap() };
-    f()
+    assert!(!compiled.function.code.is_empty(), "{name}: empty code");
+    NativeExecutor.exec(&compiled, &[]).unwrap() as u32 as i32
 }
 
 /// 本机执行：带整型参数返回 i64（≤4 参数，经 NativeExecutor）。
@@ -147,5 +135,7 @@ pub fn run_args_i64(
     );
     let func = build_func_args(name, params, TypeId::I64, build);
     let compiled = compile_x86_64(name, &func);
-    crate::exec::executor::NativeExecutor.exec(&compiled, args) as i64
+    crate::exec::executor::NativeExecutor
+        .exec(&compiled, args)
+        .unwrap() as i64
 }

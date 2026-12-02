@@ -22,28 +22,13 @@
 //! └─────────────────┘  └──────────────────┘
 //! ```
 //!
-//! ## Quick Start
-//!
-//! ```ignore
-//! use code_forge::backend::jit::JitLoader;
-//! use code_forge::ir::*;
-//!
-//! code_forge::backend::x86::ensure_registered();
-//! let mut jit = JitLoader::new(code_forge::backend::x86::TargetMachine::new());
-//! jit.add_function("add", &FunctionSignature::new(
-//!     &[(TypeId::I32, "a"), (TypeId::I32, "b")], &[TypeId::I32]
-//! ), |b| {
-//!     let (entry, params) = b.create_block_here_with(&[
-//!         (TypeId::I32, "a"), (TypeId::I32, "b")
-//!     ]);
-//!     b.switch_to_block(entry);
-//!     let sum = b.iadd(params[0], params[1]);
-//!     b.ret(&[sum]);
-//! })?;
-//!
-//! let add: extern "C" fn(i32, i32) -> i32 = jit.get_fn("add")?;
-//! assert_eq!(unsafe { add(3, 4) }, 7);
-//! ```
+
+// README 本文就是文档测试的输入，避免另抄一个已更新的示例掩盖首页失效。
+// 首页明确选择 x86_64 后端；只有对应宿主才纳入执行，专用门禁另要求非零测试数。
+#![cfg_attr(
+    all(feature = "jit", target_arch = "x86_64"),
+    doc = include_str!("../README.md")
+)]
 
 // ============================================================
 // Re-export all forge-* crates
@@ -63,7 +48,9 @@ pub use forge_codegen::EncodeError;
 pub use forge_codegen::RelocPatcher;
 #[cfg(feature = "jit")]
 pub use forge_codegen::jit;
-pub use forge_codegen::{AllocResult, CompiledFunction, RelocKind, Relocation};
+pub use forge_codegen::{
+    AddressBase, AllocResult, CompiledFunction, RelocKind, Relocation, RelocationTarget, SymbolRef,
+};
 
 // Optional tools
 #[cfg(feature = "object-file")]

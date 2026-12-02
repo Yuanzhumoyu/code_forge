@@ -1,0 +1,19 @@
+include = ["operand_registers.toml"]
+
+[[override]]
+key = "meta.name"
+value = "operand_registers_mixed"
+[[override]]
+key = "meta.endian"
+value = "big"
+[[override]]
+key = "encoding.kind"
+value = "mixed"
+
+[encoding]
+widths = [8, 16]
+[inst.LONG]
+form = "R"
+width = 16
+opcode = 4
+asm = "long {reg:value}"

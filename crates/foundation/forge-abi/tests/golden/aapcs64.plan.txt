@@ -1,37 +1,41 @@
 # arm64 / aapcs64
 ## void0
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
 ret void
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## i64
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
 arg a size=8 -> reg X0
 ret reg X0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## i32_i32
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
 arg a size=4 -> reg X0
 arg b size=4 -> reg X1
 ret reg X0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## i64_x6
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
 arg a size=8 -> reg X0
 arg b size=8 -> reg X1
@@ -40,13 +44,14 @@ arg d size=8 -> reg X3
 arg e size=8 -> reg X4
 arg f size=8 -> reg X5
 ret reg X0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## i64_x8
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
 arg a size=8 -> reg X0
 arg b size=8 -> reg X1
@@ -57,140 +62,162 @@ arg f size=8 -> reg X5
 arg g size=8 -> reg X6
 arg h size=8 -> reg X7
 ret void
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## f64
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
-arg x size=8 -> reg V0
-ret reg V0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+arg x size=8 -> reg Q0
+ret reg Q0
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## f64_x4
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
-arg a size=8 -> reg V0
-arg b size=8 -> reg V1
-arg c size=8 -> reg V2
-arg d size=8 -> reg V3
-ret reg V0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+arg a size=8 -> reg Q0
+arg b size=8 -> reg Q1
+arg c size=8 -> reg Q2
+arg d size=8 -> reg Q3
+ret reg Q0
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## ptr
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
 arg p size=8 -> reg X0
 ret reg X0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## vec16
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
-arg v size=16 -> reg V0
-ret reg V0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+arg v size=16 -> reg Q0
+ret reg Q0
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## vec32
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=32 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=32 byval_area=0 red_zone=None
 variadic false position by_class
 arg v size=32 -> stack off=0 size=32 align=32
 ret indirect size=32 align=32
-hidden sret=X8 context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=X8 context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## agg_ii
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
 arg s size=16 -> pair X0:X1
 ret pair X0:X1
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## agg_ii_f64
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
 arg s size=16 -> pair X0:X1
-arg x size=8 -> reg V0
+arg x size=8 -> reg Q0
 ret void
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## agg24
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=24 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=24 red_zone=None
 variadic false position by_class
-arg s size=24 -> indirect ptr=X0 at=Some(0) on_stack=true
+arg s size=24 -> indirect pointer=(reg X0) copy_offset=Some(0)
 ret indirect size=24 align=1
-hidden sret=X8 context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=X8 context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## hfa1
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
-arg s size=4 -> reg V0
-ret reg V0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+arg s size=4 -> reg Q0
+ret reg Q0
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## hfa2
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
-arg s size=8 -> pair V0:V1
-ret pair V0:V1
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+arg s size=8 -> pair Q0:Q1
+ret pair Q0:Q1
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## hfa4
-ERR Unsupported
+conv aapcs64
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
+variadic false position by_class
+arg s size=16 -> group [Q0 Q1 Q2 Q3]
+ret group Q0:Q1:Q2:Q3
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
+widen_to_bits 32
 ## agg_mixed_float
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
-arg s size=12 -> pair X0:X1
+arg s size=16 -> pair X0:X1
 ret void
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## mixed_wide_ret
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic false position by_class
 arg a size=8 -> reg X0
-arg x size=8 -> reg V0
+arg x size=8 -> reg Q0
 ret indirect size=24 align=1
-hidden sret=X8 context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=X8 context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## i64_x9
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=8 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=8 byval_area=0 red_zone=None
 variadic false position by_class
 arg a0 size=8 -> reg X0
 arg a1 size=8 -> reg X1
@@ -202,22 +229,24 @@ arg a6 size=8 -> reg X6
 arg a7 size=8 -> reg X7
 arg a8 size=8 -> stack off=0 size=8 align=8
 ret reg X0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 widen_to_bits 32
 ## va2p1
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic true position by_class
 arg fmt size=8 -> reg X0
 arg n size=4 -> reg X1
-arg x size=8 -> reg V0
+arg x size=8 -> reg Q0
 ret reg X0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 va_area aapcs64_struct size=32 align=8 stack_only=false
+va_start int_slots=2 float_slots=0 stack_bytes=0
 va_save_contiguous true
 va_field __stack @0 +8
 va_field __gr_top @8 +8
@@ -233,29 +262,34 @@ va_save_slot X4 @32 +8
 va_save_slot X5 @40 +8
 va_save_slot X6 @48 +8
 va_save_slot X7 @56 +8
-va_save_slot V0 @64 +16
-va_save_slot V1 @80 +16
-va_save_slot V2 @96 +16
-va_save_slot V3 @112 +16
-va_save_slot V4 @128 +16
-va_save_slot V5 @144 +16
-va_save_slot V6 @160 +16
-va_save_slot V7 @176 +16
+va_save_slot Q0 @64 +16
+va_save_slot Q1 @80 +16
+va_save_slot Q2 @96 +16
+va_save_slot Q3 @112 +16
+va_save_slot Q4 @128 +16
+va_save_slot Q5 @144 +16
+va_save_slot Q6 @160 +16
+va_save_slot Q7 @176 +16
+va_aggregate homogeneous max=4 vector_bytes=[8, 16] placement=LeastSignificant indirect_above=16
+va_passing int Inline align=Capped { max: 16 } slot_placement=LeastSignificant overflow_placement=LeastSignificant
 va_rule int cursor=3 base=1 overflow=0 limit=0 signed=true step=8 ov_step=8 origin=0 counts_down=true
+va_passing float Inline align=Slot slot_placement=LeastSignificant overflow_placement=LeastSignificant
 va_rule float cursor=4 base=2 overflow=0 limit=0 signed=true step=16 ov_step=8 origin=0 counts_down=true
 widen_to_bits 32
 ## va0p3
 conv aapcs64
-stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None frame_pad=0
+revision forge-aapcs64-6
+stack align=16 slot=8 shadow=0 first_arg_off=0 arg_area=0 byval_area=0 red_zone=None
 variadic true position by_class
 arg a size=8 -> reg X0
-arg b size=8 -> reg V0
+arg b size=8 -> reg Q0
 arg c size=8 -> reg X1
 ret reg X0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved StoreToFrame [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
-clobbers [X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 V0 V1 V2 V3 V4 V5 V6 V7 V16 V17 V18 V19 V20 V21 V22 V23 V24 V25 V26 V27 V28 V29 V30 V31]
+hidden sret=- context=-
+callee_saved [X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 V8 V9 V10 V11 V12 V13 V14 V15] fp=false link=true
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):3[0..64] GPR(64):4[0..64] GPR(64):5[0..64] GPR(64):6[0..64] GPR(64):7[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] GPR(64):12[0..64] GPR(64):13[0..64] GPR(64):14[0..64] GPR(64):15[0..64] GPR(64):16[0..64] GPR(64):17[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128] FPR(128):6[0..128] FPR(128):7[0..128] FPR(128):16[0..128] FPR(128):17[0..128] FPR(128):18[0..128] FPR(128):19[0..128] FPR(128):20[0..128] FPR(128):21[0..128] FPR(128):22[0..128] FPR(128):23[0..128] FPR(128):24[0..128] FPR(128):25[0..128] FPR(128):26[0..128] FPR(128):27[0..128] FPR(128):28[0..128] FPR(128):29[0..128] FPR(128):30[0..128] FPR(128):31[0..128]]
 va_area aapcs64_struct size=32 align=8 stack_only=false
+va_start int_slots=0 float_slots=0 stack_bytes=0
 va_save_contiguous true
 va_field __stack @0 +8
 va_field __gr_top @8 +8
@@ -271,14 +305,17 @@ va_save_slot X4 @32 +8
 va_save_slot X5 @40 +8
 va_save_slot X6 @48 +8
 va_save_slot X7 @56 +8
-va_save_slot V0 @64 +16
-va_save_slot V1 @80 +16
-va_save_slot V2 @96 +16
-va_save_slot V3 @112 +16
-va_save_slot V4 @128 +16
-va_save_slot V5 @144 +16
-va_save_slot V6 @160 +16
-va_save_slot V7 @176 +16
+va_save_slot Q0 @64 +16
+va_save_slot Q1 @80 +16
+va_save_slot Q2 @96 +16
+va_save_slot Q3 @112 +16
+va_save_slot Q4 @128 +16
+va_save_slot Q5 @144 +16
+va_save_slot Q6 @160 +16
+va_save_slot Q7 @176 +16
+va_aggregate homogeneous max=4 vector_bytes=[8, 16] placement=LeastSignificant indirect_above=16
+va_passing int Inline align=Capped { max: 16 } slot_placement=LeastSignificant overflow_placement=LeastSignificant
 va_rule int cursor=3 base=1 overflow=0 limit=0 signed=true step=8 ov_step=8 origin=0 counts_down=true
+va_passing float Inline align=Slot slot_placement=LeastSignificant overflow_placement=LeastSignificant
 va_rule float cursor=4 base=2 overflow=0 limit=0 signed=true step=16 ov_step=8 origin=0 counts_down=true
 widen_to_bits 32

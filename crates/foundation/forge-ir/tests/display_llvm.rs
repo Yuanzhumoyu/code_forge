@@ -14,6 +14,87 @@ use forge_ir::ir::types::{FunctionSignature, TypeContext};
 use forge_ir::text::parser::parse_module;
 use forge_ir::verify::{Verifier, VerifyError};
 
+/// TypeId 是所属类型库的索引，驻留顺序不能充当跨模块等价证明。
+/// 逐层比较结构与布局，避免只打印命名结构的名字而漏掉字段变化。
+fn type_eq(a: &TypeContext, at: forge_ir::TypeId, b: &TypeContext, bt: forge_ir::TypeId) -> bool {
+    use forge_ir::ir::types::TypeEntry as T;
+    let a = a.borrow();
+    let b = b.borrow();
+    let mut pending = vec![(at, bt)];
+    let mut seen = std::collections::HashSet::new();
+    while let Some((at, bt)) = pending.pop() {
+        if !seen.insert((at, bt)) {
+            continue;
+        }
+        if a.layout(at).unwrap() != b.layout(bt).unwrap() {
+            return false;
+        }
+        match (a.get(at), b.get(bt)) {
+            (T::Vector { elem: ae, len: an }, T::Vector { elem: be, len: bn }) if an == bn => {
+                pending.push((*ae, *be))
+            }
+            (
+                T::ScalableVector {
+                    elem: ae,
+                    min_len: an,
+                },
+                T::ScalableVector {
+                    elem: be,
+                    min_len: bn,
+                },
+            ) if an == bn => pending.push((*ae, *be)),
+            (T::Array { elem: ae, len: an }, T::Array { elem: be, len: bn }) if an == bn => {
+                pending.push((*ae, *be))
+            }
+            (
+                T::Struct {
+                    name: an,
+                    fields: af,
+                    is_packed: ap,
+                },
+                T::Struct {
+                    name: bn,
+                    fields: bf,
+                    is_packed: bp,
+                },
+            ) => {
+                if ap != bp
+                    || af.len() != bf.len()
+                    || an.map(|n| a.lookup_str(n)) != bn.map(|n| b.lookup_str(n))
+                {
+                    return false;
+                }
+                pending.extend(af.iter().zip(bf).map(|(a, b)| (a.ty, b.ty)));
+            }
+            (
+                T::Function {
+                    params: ap,
+                    rets: ar,
+                    is_vararg: av,
+                },
+                T::Function {
+                    params: bp,
+                    rets: br,
+                    is_vararg: bv,
+                },
+            ) => {
+                if av != bv || ap.len() != bp.len() || ar.len() != br.len() {
+                    return false;
+                }
+                pending.extend(
+                    ap.iter()
+                        .zip(bp)
+                        .chain(ar.iter().zip(br))
+                        .map(|(a, b)| (*a, *b)),
+                );
+            }
+            (a, b) if a == b => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// parse₁ → display → parse₂，断言两次 forge IR 结构等价。
 fn assert_roundtrip(src: &str) {
     let m1 = parse_module(src).unwrap_or_else(|e| panic!("parse1 failed for:\n{src}\n{e}"));
@@ -25,6 +106,7 @@ fn assert_roundtrip(src: &str) {
 /// 两个常量池中的 ConstId 按值语义比较（bits/big/vector/聚合内容，而非索引）。
 fn const_eq(f1: &Function, a: &Immediate, f2: &Function, b: &Immediate) -> bool {
     match (a, b) {
+        (Immediate::Type(a), Immediate::Type(b)) => type_eq(&f1.types, *a, &f2.types, *b),
         (Immediate::Const(c1), Immediate::Const(c2)) => {
             // 聚合常量按值比较（句柄是池索引，跨模块可能不同）
             fn agg_eq(
@@ -35,7 +117,8 @@ fn const_eq(f1: &Function, a: &Immediate, f2: &Function, b: &Immediate) -> bool 
             ) -> bool {
                 match (f1.constants.agg(a), f2.constants.agg(b)) {
                     (Some(ga), Some(gb))
-                        if ga.ty == gb.ty && ga.children.len() == gb.children.len() =>
+                        if type_eq(&f1.types, ga.ty, &f2.types, gb.ty)
+                            && ga.children.len() == gb.children.len() =>
                     {
                         ga.children.iter().zip(&gb.children).all(|(ca, cb)| {
                             const_eq(f1, &Immediate::Const(*ca), f2, &Immediate::Const(*cb))
@@ -91,11 +174,16 @@ fn assert_inst_eq(
             i1.opcode
         );
     }
-    // 结果类型（TypeId 索引在预填充 TypeStore 中一致）
+    assert_eq!(i1.results.len(), i2.results.len(), "result count:\n{text}");
+    // 动态类型和属性类型的驻留顺序可以改变，必须比较实际类型。
     for (r1, r2) in i1.results.iter().zip(i2.results.iter()) {
-        assert_eq!(
-            f1.dfg.value_type(*r1),
-            f2.dfg.value_type(*r2),
+        assert!(
+            type_eq(
+                &f1.types,
+                f1.dfg.value_type(*r1).unwrap(),
+                &f2.types,
+                f2.dfg.value_type(*r2).unwrap()
+            ),
             "result type of {:?}:\n{text}",
             i1.opcode
         );
@@ -149,16 +237,15 @@ fn term_shape(dfg: &forge_ir::DataFlowGraph, block: forge_ir::Block) -> String {
             )
         }
         Some(K::Invoke) => {
-            let (c, args, ret_ty, n, nargs, u, uargs) = dfg.term_invoke(block).expect("invoke");
+            let (c, args, _, n, nargs, u, uargs) = dfg.term_invoke(block).expect("invoke");
             format!(
-                "invoke @{}({}) -> b{}({}) unwind b{}({}) ty{}",
+                "invoke @{}({}) -> b{}({}) unwind b{}({})",
                 c.index(),
                 v(args),
                 b(n),
                 v(nargs),
                 b(u),
-                v(uargs),
-                ret_ty.index()
+                v(uargs)
             )
         }
         Some(K::Resume) => format!(
@@ -168,6 +255,18 @@ fn term_shape(dfg: &forge_ir::DataFlowGraph, block: forge_ir::Block) -> String {
                 .index()
         ),
         Some(K::Unreachable) => "unreachable".to_string(),
+        Some(K::AsmBr) => {
+            let view = dfg.term_asm_br(block).unwrap();
+            format!(
+                "asm_br {:?} {} {:?}",
+                view.inputs,
+                view.fallthrough,
+                view.edges
+                    .iter()
+                    .map(|e| (e.name, e.target, e.args))
+                    .collect::<Vec<_>>()
+            )
+        }
     }
 }
 
@@ -180,13 +279,26 @@ fn assert_block_eq(
     i2: usize,
     text: &str,
 ) {
-    assert_eq!(b1.inst_order.len(), b2.inst_order.len(), "inst count blk");
+    assert_eq!(
+        b1.inst_order.len(),
+        b2.inst_order.len(),
+        "inst count blk: {text}"
+    );
     for (a, c) in b1.inst_order.iter().zip(b2.inst_order.iter()) {
         let ia = &f1.dfg.inst_data(*a);
         let ic = &f2.dfg.inst_data(*c);
         assert_inst_eq(f1, ia, f2, ic, text);
     }
     // 终结符（含块参数）整体比较：比**语义形态**，不比指令句柄
+    if let (Some(a), Some(b)) = (
+        f1.dfg.term_invoke(forge_ir::Block::new(i1 as u32)),
+        f2.dfg.term_invoke(forge_ir::Block::new(i2 as u32)),
+    ) {
+        assert!(
+            type_eq(&f1.types, a.2, &f2.types, b.2),
+            "invoke result type:\n{text}"
+        );
+    }
     assert_eq!(
         term_shape(&f1.dfg, forge_ir::Block::new(i1 as u32)),
         term_shape(&f2.dfg, forge_ir::Block::new(i2 as u32)),
@@ -1042,7 +1154,7 @@ fn roundtrip_global_func_attrs() {
     assert_roundtrip(
         "@g = dso_local unnamed_addr global i32 42, align 4
 @h = private global i32 0, section \".data\", align 8
-@c = constant [4 x i8] c\"abc\"
+@c = constant [4 x i8] c\"abc\\00\"
 declare dso_local i32 @ext(i32 %x)
 define dso_local i32 @f(i32 %a) {
   %entry:
@@ -1202,7 +1314,7 @@ fn roundtrip_global_linkage_and_string() {
     assert_roundtrip(
         "@a = private global i32 42
 @b = internal global [4 x i8] c\"abc\\00\"
-@c = global [8 x i8] c\"\\01\\FF\\00\\10Hi!\"
+@c = global [8 x i8] c\"\\01\\FF\\00\\10Hi!\\00\"
 define i32 @main() {
   %entry:
     %p = load i32, ptr @a
@@ -1318,7 +1430,7 @@ fn roundtrip_const_expr_globals() {
 @i2p = global ptr inttoptr (i64 42 to ptr)
 @bc = global ptr bitcast (ptr @h to ptr)
 @gp = global ptr getelementptr (i32, ptr @h, i64 2)
-@gp2 = global ptr getelementptr (i32, ptr @h, i32 1, i64 3)
+@gp2 = global ptr getelementptr ([4 x i32], ptr @h, i32 1, i64 3)
 @nested = global i32 ptrtoint (bitcast (ptr @h to ptr) to i32)
 define i32 @main() {
   %entry:

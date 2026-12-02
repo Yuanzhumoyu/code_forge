@@ -4,12 +4,18 @@
 
 use crate::{OptimizationPass, PassResult};
 use forge_ir::IrError;
-use forge_ir::entity::map::SecondaryMap;
 use forge_ir::*;
 use std::collections::HashSet;
 
 #[derive(Default)]
 pub struct LicmPass;
+
+/// 修改 IR 前收集的循环快照；None 写范围表示整个循环存在未知内存效果。
+struct LoopMemory {
+    preheader: Block,
+    body: HashSet<Block>,
+    writes: Vec<Option<MemoryRegion>>,
+}
 
 impl LicmPass {
     pub fn new() -> Self {
@@ -45,19 +51,22 @@ pub fn hoist_loop_invariants(func: &mut Function) -> Result<PassResult, IrError>
     let alias = AliasAnalysis::new();
     // 使用函数上的惰性分析缓存（licm 只移动指令、不改变块结构，支配树/
     // 循环森林无需重建）；无循环或循环体过小时快速返回。
-    let loops: Vec<(Block, Block, HashSet<Block>, Vec<MemoryLocation>)> = func
+    let loops: Vec<LoopMemory> = func
         .loop_forest()
         .all_loops()
         .iter()
         .filter(|li| li.blocks.len() > 1)
-        // P1-2/P1-3：外提目标 = preheader（若有——header 唯一循环外 pred，
-        // 每迭代只执行一次的真正不变量位置）；无 preheader 时回退 header
-        //（旧行为；insert_preheader pass 正规化后可全量走 preheader）。
+        // 只移至 preheader（每次进入循环执行一次）；没有 preheader 就跳过，
+        // 由 insert_preheader 先规范化，不能回退到仍会反复执行的 header。
         .filter_map(|li| {
             let body: HashSet<Block> = li.blocks.iter().copied().collect();
             let preheader = li.preheader?;
-            let write_locs = collect_loop_writes(func, &body, &alias);
-            Some((li.header, preheader, body, write_locs))
+            let writes = collect_loop_writes(func, &body, &alias);
+            Some(LoopMemory {
+                preheader,
+                body,
+                writes,
+            })
         })
         .collect();
     if loops.is_empty() {
@@ -66,21 +75,19 @@ pub fn hoist_loop_invariants(func: &mut Function) -> Result<PassResult, IrError>
 
     // v27 KD-03 残余：**块参数实参不得外提**（详见 `collect_terminator_args` 的注释）。
     let term_args = collect_terminator_args(func);
-    for (_header, target, body, write_locs) in loops {
-        let outside_values = collect_values_outside(func, &body);
-        let invariants = mark_invariants(
-            func,
-            &body,
-            &outside_values,
-            &alias,
-            &write_locs,
-            &term_args,
-        );
+    for LoopMemory {
+        preheader,
+        body,
+        writes,
+    } in loops
+    {
+        let outside_values = collect_values_outside(func, &body, preheader);
+        let invariants = mark_invariants(func, &body, &outside_values, &alias, &writes, &term_args);
         if invariants.is_empty() {
             continue;
         }
 
-        let count = hoist_to_header(func, target, &invariants);
+        let count = hoist_to_header(func, preheader, &invariants);
         if count > 0 {
             result.instructions_removed += count;
             result.changed = true;
@@ -93,28 +100,33 @@ pub fn hoist_loop_invariants(func: &mut Function) -> Result<PassResult, IrError>
     Ok(result)
 }
 
-/// P1-5：循环体内全部 may-write 的位置（调用 → Unknown，与任何 load MayAlias）。
+/// 所有写入与顺序屏障；None 明确表示未知效果，不丢弃无法解析的访问。
 fn collect_loop_writes(
     func: &Function,
     body: &HashSet<Block>,
     alias: &AliasAnalysis,
-) -> Vec<MemoryLocation> {
+) -> Vec<Option<MemoryRegion>> {
     let mut writes = Vec::new();
     for bi in 0..func.dfg.block_count() {
         let bid = Block::new(bi as u32);
         if !body.contains(&bid) {
             continue;
         }
-        for &inst_id in &func.dfg.block(Block::new(bi as u32)).inst_order {
+        // AsmBr 等终结符也能改内存；只扫描普通指令会错误外提跨汇编的读取。
+        for inst_id in func
+            .dfg
+            .block(bid)
+            .inst_order
+            .iter()
+            .copied()
+            .chain(func.dfg.block_terminator(bid))
+        {
             let inst = &func.dfg.inst_data(inst_id);
-            match inst.opcode {
-                Opcode::Call | Opcode::CallIndirect => writes.push(MemoryLocation::Unknown),
-                Opcode::Store | Opcode::Fstore | Opcode::AtomicRmw | Opcode::Cmpxchg => {
-                    if let Some(loc) = alias.location_of_access(func, inst) {
-                        writes.push(loc);
-                    }
-                }
-                _ => {}
+            let effects = MemoryEffects::of(inst);
+            if effects.ordered {
+                writes.push(None);
+            } else if effects.writes {
+                writes.push(alias.access(func, inst).map(|access| access.region));
             }
         }
     }
@@ -153,35 +165,16 @@ fn collect_terminator_args(func: &Function) -> HashSet<Value> {
     args
 }
 
-/// 循环体内是否有**任何**内存写或调用（不依赖别名分析的完备性）。
-fn body_has_mem_write(func: &Function, body: &HashSet<Block>) -> bool {
-    for bi in 0..func.dfg.block_count() {
-        let bid = Block::new(bi as u32);
-        if !body.contains(&bid) {
-            continue;
-        }
-        for &inst_id in &func.dfg.block(bid).inst_order {
-            if matches!(
-                func.dfg.inst_data(inst_id).opcode,
-                Opcode::Store
-                    | Opcode::Fstore
-                    | Opcode::Call
-                    | Opcode::CallIndirect
-                    | Opcode::AtomicRmw
-                    | Opcode::Cmpxchg
-            ) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn collect_values_outside(func: &Function, body: &HashSet<Block>) -> HashSet<Value> {
+fn collect_values_outside(
+    func: &Function,
+    body: &HashSet<Block>,
+    preheader: Block,
+) -> HashSet<Value> {
     let mut values = HashSet::new();
+    let dom = func.dominator_tree();
     for bi in 0..func.dfg.block_count() {
         let bid = Block::new(bi as u32);
-        if body.contains(&bid) {
+        if body.contains(&bid) || !dom.dominates(bid, preheader) {
             continue;
         }
         let block = &func.dfg.block(Block::new(bi as u32));
@@ -190,9 +183,7 @@ fn collect_values_outside(func: &Function, body: &HashSet<Block>) -> HashSet<Val
         }
         for &inst_id in &block.inst_order {
             let inst = &func.dfg.inst_data(inst_id);
-            if let Some(v) = inst.results.first().copied() {
-                values.insert(v);
-            }
+            values.extend(inst.results.iter().copied());
         }
     }
     values
@@ -203,8 +194,7 @@ fn mark_invariants(
     body: &HashSet<Block>,
     outside: &HashSet<Value>,
     alias: &AliasAnalysis,
-    // 保留形参：万一将来需要精确别名判定（当前保守规则不看它，见下）。
-    _write_locs: &[MemoryLocation],
+    write_locs: &[Option<MemoryRegion>],
     // 块参数实参（见 `collect_terminator_args`）：这些值**不许外提**。
     term_args: &HashSet<Value>,
 ) -> HashSet<(Block, Inst)> {
@@ -251,24 +241,22 @@ fn mark_invariants(
                 // （每迭代读同一位置 → 提前到 preheader 只读一次等价）。
                 // volatile / 原子 load 保留可观察语义，不外提。
                 if crate::scalar::cse::is_load_op(&inst.opcode) {
-                    if inst.mem_flags.is_volatile() {
+                    // 外提可能让零次迭代路径执行读取，必须有不陷阱保证。
+                    if MemoryEffects::of(inst).ordered
+                        || !inst
+                            .mem_flags
+                            .contains(forge_ir::ir::mem_flags::MemFlags::NOTRAP)
+                    {
                         continue;
                     }
-                    // **保守要求：循环体内一处内存写/调用都没有**。
-                    //
-                    // 为什么不用 `write_locs` 判：那些位置来自别名分析的
-                    // `location_of_access`，它对"经派生地址写的栈槽"可能返回 `None`
-                    // ⇒ 该写**根本没进** `write_locs`，于是循环变量的 load 被外提到
-                    // preheader ⇒ **循环不再前进**（每轮读旧值）。
-                    // v27 M6 实测：`while i <= 4 { acc += sq(i + seed()); i += 1 }`
-                    // 在优化档下得到垃圾退出码 / AV；`FORGE_OPT_SKIP=licm` 即恢复 30。
-                    //
-                    // 直接扫循环体指令，不依赖别名分析的完备性。收益本来集中在
-                    // "只读循环"（对大数组求和等），那时这里也是 false。
-                    if body_has_mem_write(func, body) {
+                    let Some(access) = alias.access(func, inst) else {
                         continue;
-                    }
-                    if alias.location_of_access(func, inst).is_none() {
+                    };
+                    if write_locs.iter().any(|write| {
+                        write.is_none_or(|region| {
+                            access.region.alias(region) != AliasResult::NoAlias
+                        })
+                    }) {
                         continue;
                     }
                 } else if has_side_effects(&inst.opcode) {
@@ -278,7 +266,7 @@ fn mark_invariants(
                 // 跨块活跃"会踩中发射侧的栈帧缺陷——**spill 槽 0 落在 `rsp - 8`**
                 // （`callee_saved_bytes` 误把帧指针保存槽算进 rbp 之下），循环内的 `call`
                 // 把返回地址压进槽 0，之后 reload 当基址用 ⇒ AV。根因已在发射侧修掉
-                //（`emission.rs` 的 sp_base 扣除 `frame_pointer_overhead`），外提回归默认；
+                // （帧区域布局明确区分固定保存、ABI 保存与局部/spill），外提回归默认；
                 // 端到端守卫 = e2e `opt_loop_call_inline`（O2、循环内有调用、真执行 30）。
                 if inst
                     .operands
@@ -297,125 +285,64 @@ fn mark_invariants(
     inv_insts
 }
 
-/// Pre-collected invariant instruction IDs (avoids borrow conflicts with DFG).
-struct InvariantData {
-    inst_id: Inst,
-    old_results: Vec<Value>,
-}
-
 fn hoist_to_header(
     func: &mut Function,
     header: Block,
     invariants: &HashSet<(Block, Inst)>,
 ) -> usize {
-    // Phase 1: Collect invariant instruction IDs (immutable borrows)
-    let mut hoist_data: Vec<InvariantData> = Vec::new();
-    for bi in 0..func.dfg.block_count() {
-        let bid = Block::new(bi as u32);
-        let inst_order = func.dfg.block(Block::new(bi as u32)).inst_order.clone();
-        for &inst_id in &inst_order {
-            if !invariants.contains(&(bid, inst_id)) {
-                continue;
+    // 块编号不是依赖顺序。按候选的 def-use 边作稳定拓扑排序，只移动原指令，
+    // 保留 Value/Inst 身份、位置和 use-list，避免克隆与 RAUW。
+    let mut ids: Vec<_> = invariants.iter().map(|(_, id)| *id).collect();
+    ids.sort_by_key(|id| id.index());
+    let indices: std::collections::HashMap<_, _> =
+        ids.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let mut indegree = vec![0usize; ids.len()];
+    let mut users = vec![Vec::new(); ids.len()];
+    for (i, id) in ids.iter().enumerate() {
+        for operand in &func.dfg.inst_data(*id).operands {
+            if let Some(ValueDef::Inst(def, _)) = func.dfg.value_def(*operand)
+                && let Some(&dependency) = indices.get(def)
+            {
+                indegree[i] += 1;
+                users[dependency].push(i);
             }
-            let inst = &func.dfg.inst_data(inst_id);
-            if inst.results.is_empty() {
-                continue;
-            }
-            hoist_data.push(InvariantData {
-                inst_id,
-                old_results: inst.results.to_vec(),
-            });
         }
     }
-
-    // 诊断：`FORGE_LICM_ONLY=stack_addr|iconst|load` 只外提该类指令（隔离"第二因"）。
-    // **必须在 Phase 1 之后、克隆/RAUW/kill 之前过滤**：否则未克隆的原指令仍会在
-    // Phase 4 被 kill ⇒ 定义消失（本轮实测：过滤放在克隆循环里 ⇒ 校验失败）。
-    if let Ok(only) = std::env::var("FORGE_LICM_ONLY") {
-        hoist_data.retain(|hd| {
-            let op = func.dfg.inst_data(hd.inst_id).opcode;
-            match only.as_str() {
-                "stack_addr" => op == Opcode::StackAddr,
-                "iconst" => op == Opcode::Iconst,
-                "load" => crate::scalar::cse::is_load_op(&op),
-                _ => false,
+    let mut ready: std::collections::VecDeque<_> =
+        (0..ids.len()).filter(|i| indegree[*i] == 0).collect();
+    let mut ordered = Vec::with_capacity(ids.len());
+    while let Some(i) = ready.pop_front() {
+        ordered.push(ids[i]);
+        for &user in &users[i] {
+            indegree[user] -= 1;
+            if indegree[user] == 0 {
+                ready.push_back(user);
             }
-        });
+        }
     }
-
-    if hoist_data.is_empty() {
+    if ordered.len() != ids.len() {
         return 0;
     }
-
-    // Phase 2: Clone invariants to header（保留全字段：flags/mem_flags/metadata/loc），
-    // 自动维护 val_remap（链式克隆把先前 hoist 的值重定向）
-    let mut val_remap: SecondaryMap<Value, Value> = SecondaryMap::new();
-    let mut count = 0;
-
-    for hd in &hoist_data {
-        // 诊断：`FORGE_OPT_TRACE_LICM=1` 打印**被外提的指令**（本轮定位靠它）。
-        if std::env::var_os("FORGE_OPT_TRACE_LICM").is_some() {
-            let inst = func.dfg.inst_data(hd.inst_id);
-            eprintln!(
-                "[licm] hoist inst {:?} block {:?} ops={:?} → header {:?}",
-                inst.opcode, inst.block, inst.operands, header
-            );
-        }
-        // 走 `Function::clone_inst_into`（不是 `dfg.clone_inst`）：它额外登记
-        // use-list。漏了这步，外提后的指令在新块的 use-list 里查不到 ⇒
-        // verifier 报 `UseListInconsistency`（v27 M5 实测）。
-        let new_inst = func.clone_inst_into(hd.inst_id, header, &mut val_remap);
-        // **必须插到块首（且保持拓扑序）**：`clone_inst_into` 只保证落在终结符
-        // 之前，即“块尾”；若目标块（常见：preheader=entry）里原本就有使用该
-        // 不变量的指令，RAUW 后就会**块内 use-before-def**（v27 KD-03 实测：
-        // entry 的零初始化 store 引用了块尾才定义的常量 ⇒ binary_search 错值）。
-        // 第 k 条克隆放到前 k 条之后，既在最前、又不反转拓扑序。
-        {
-            let order = &mut func.dfg.block_mut(header).inst_order;
-            if let Some(pos) = order.iter().position(|&i| i == new_inst) {
-                order.remove(pos);
-            }
-            let at = count.min(order.len());
-            order.insert(at, new_inst);
-        }
-        count += 1;
+    let source_blocks: HashSet<_> = invariants.iter().map(|(block, _)| *block).collect();
+    for block in source_blocks {
+        func.dfg
+            .block_mut(block)
+            .inst_order
+            .retain(|id| !indices.contains_key(id));
     }
-
-    // Phase 3: Replace all uses of old values with hoisted values（DFG + use-lists 双更新）
-    //
-    // 注：**不要**改成扫描式的 `apply_replacements`——它会把**刚克隆出来的那条指令**
-    // 也一起改（克隆的 operands 正是被替换的旧值），导致克隆自引用/版本错乱。
-    // （2026-10-19 实测：改成扫描后本函数在优化档直接错值。）use-list 的新鲜度由
-    // `clone_inst_into`（登记新指令的使用）+ 各 pass 的 `refresh_inst_uses` 保证。
-    for hd in &hoist_data {
-        for &old_r in &hd.old_results {
-            if let Some(&new_r) = val_remap.get(old_r) {
-                func.replace_all_uses(old_r, new_r);
-            }
-        }
+    for id in &ordered {
+        func.dfg.inst_mut(*id).block = header;
     }
-
-    // Phase 4: 原子删除原 invariant 指令（kill_inst：墓碑化 + use-lists 清理）
-    for hd in &hoist_data {
-        func.kill_inst(hd.inst_id);
-    }
-
-    count
+    // 外部操作数已支配 preheader；插到终结符前，让本块对象定义及初始化先执行。
+    // 合法 SSA 不会让循环内定义先被 preheader 使用，无须把外提结果塞到块首。
+    // IR 的 terminator 单独存放，inst_order 末尾就是终结符之前。
+    func.dfg.block_mut(header).inst_order.extend(ordered);
+    ids.len()
 }
 
 fn has_side_effects(opcode: &Opcode) -> bool {
-    matches!(
-        opcode,
-        // P1-5：Load/Fload 不再整体视为副作用（load 外提判定单独处理）；
-        // Fstore 补入写集合（此前缺失）。
-        Opcode::Store
-            | Opcode::Fstore
-            | Opcode::Call
-            | Opcode::CallIndirect
-            | Opcode::AtomicRmw
-            | Opcode::Cmpxchg
-            | Opcode::Fence
-    )
+    // 原子操作即使结果未用也不能外提；从 opcode 契约读取，避免白名单漏项。
+    opcode.has_side_effect()
 }
 
 #[cfg(test)]
@@ -642,7 +569,7 @@ mod tests {
         b.branch(cond, body_blk, &[], exit, &[]);
 
         b.switch_to_block(body_blk);
-        let v = b.load(p, TypeId::I32); // 循环不变 load（无写 → 可外提）
+        let v = b.load_with_flags(p, TypeId::I32, forge_ir::ir::mem_flags::MemFlags::NOTRAP);
         let one = b.constant(1i32);
         let _used = b.iadd(v, one);
         b.jump(header, &[]);

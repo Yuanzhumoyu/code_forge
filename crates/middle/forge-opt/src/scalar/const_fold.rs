@@ -165,59 +165,75 @@ pub fn fold_opcode(
     immediates: &[forge_ir::Immediate],
     ty: TypeId,
 ) -> Result<Option<ConstValue>, IrError> {
+    // 舍入发生在单条运算出口，所有调用者都得到可按目标类型表示的结果。
+    // 因此连续 Fmul/Fadd 各自舍入，而 Fma 的乘积仍只在该条指令内部保持精确。
+    Ok(fold_opcode_value(opcode, operands, immediates, ty)?.and_then(ConstValue::rounded))
+}
+
+fn fold_opcode_value(
+    opcode: &Opcode,
+    operands: &[ConstValue],
+    immediates: &[forge_ir::Immediate],
+    ty: TypeId,
+) -> Result<Option<ConstValue>, IrError> {
     // fail-closed 守卫：位宽运算只对有静态位宽的标量成立。动态位宽类型（i24…）、
     // 向量、复合类型一律**不折叠**——宁可不优化，也不按错误位宽算出错值。
     // 要折叠动态位宽需要把 `TypeStore` 传进本模块（S3 后续项，见方案 §6）。
     if ty.builtin_scalar_bits().is_none() {
         return Ok(None);
     }
+    // 精度边界可能把有限中间值舍入为无穷。dashu 的算术不接受无穷，
+    // 也无法表示 0×∞ 等产生的 NaN；这些数值运算保留给运行时执行。
+    // 符号、比较和取整有独立的特殊值规则，不受此限制。
+    if matches!(
+        opcode,
+        Opcode::Fadd
+            | Opcode::Fsub
+            | Opcode::Fmul
+            | Opcode::Fdiv
+            | Opcode::Frem
+            | Opcode::Fma
+            | Opcode::Fsqrt
+    ) && operands
+        .iter()
+        .any(|v| matches!(v, ConstValue::Float(Big::Float(r), _) if r.repr().is_infinite()))
+    {
+        return Ok(None);
+    }
     match opcode {
         // v27 M2.5：内联汇编是**副作用 + 不透明文本**，永远不折叠（也不许被
         // DCE/CSE 动到——`side_effect = true` 的那一侧由 pass 各自判）。
-        Opcode::InlineAsm => Ok(None),
+        Opcode::InlineAsm | Opcode::AsmBr | Opcode::AsmResult => Ok(None),
         // === 整数算术 ===
         Opcode::Iadd => fold_binary_int(operands, ty, |a, b| a + b, |a, b| a.checked_add(b)),
         Opcode::Isub => fold_binary_int(operands, ty, |a, b| a - b, |a, b| a.checked_sub(b)),
         Opcode::Imul => fold_binary_int(operands, ty, |a, b| a * b, |a, b| a.checked_mul(b)),
-        Opcode::Udiv => {
+        Opcode::Udiv | Opcode::Urem | Opcode::Sdiv | Opcode::Srem => {
             let (a, b) = match get_two_bigs(operands) {
                 Some(v) => v,
                 None => return Ok(None),
             };
-            match a.udiv(b) {
-                Ok(result) => Ok(Some(ConstValue::Int(truncate_to_type(&result, ty), ty))),
-                Err(_) => Err(IrError::Internal("compile-time division by zero".into())),
-            }
-        }
-        Opcode::Sdiv => {
-            let (a, b) = match get_two_bigs(operands) {
-                Some(v) => v,
-                None => return Ok(None),
+            let signed = matches!(opcode, Opcode::Sdiv | Opcode::Srem);
+            let rem = matches!(opcode, Opcode::Urem | Opcode::Srem);
+            // Big::udiv 对负数取绝对值；常量池却采用补码规范形。必须先按
+            // 源类型位宽恢复无符号位图，不能把 i8 0xff / 3 折叠成 1 / 3。
+            let norm = |v| {
+                if signed {
+                    truncate_to_type(v, ty)
+                } else {
+                    as_unsigned_big(v, ty)
+                }
             };
-            match a.sdiv(b) {
-                Ok(result) => Ok(Some(ConstValue::Int(truncate_to_type(&result, ty), ty))),
-                Err(_) => Err(IrError::Internal("compile-time division by zero".into())),
-            }
-        }
-        Opcode::Urem => {
-            let (a, b) = match get_two_bigs(operands) {
-                Some(v) => v,
-                None => return Ok(None),
+            let (a, b) = (norm(a), norm(b));
+            let result = if b.is_zero() {
+                if rem { a } else { Big::from_i64(-1) }
+            } else if rem {
+                a.srem(&b)?
+            } else {
+                a.sdiv(&b)?
             };
-            match a.urem(b) {
-                Ok(result) => Ok(Some(ConstValue::Int(truncate_to_type(&result, ty), ty))),
-                Err(_) => Err(IrError::Internal("compile-time division by zero".into())),
-            }
-        }
-        Opcode::Srem => {
-            let (a, b) = match get_two_bigs(operands) {
-                Some(v) => v,
-                None => return Ok(None),
-            };
-            match a.srem(b) {
-                Ok(result) => Ok(Some(ConstValue::Int(truncate_to_type(&result, ty), ty))),
-                Err(_) => Err(IrError::Internal("compile-time division by zero".into())),
-            }
+            // 任意精度先算数学结果，再截回；MIN/-1 因此按 IR 契约环绕。
+            Ok(Some(ConstValue::Int(truncate_to_type(&result, ty), ty)))
         }
 
         // === 位运算 ===
@@ -247,7 +263,9 @@ pub fn fold_opcode(
                 Some(v) => v,
                 None => return Ok(None),
             };
-            let Some(shift) = shift_mod(b, scalar_bits(ty)) else {
+            let Some(shift) =
+                shift_amount(b, operands[1].as_int().unwrap().1, scalar_bits(ty), false)
+            else {
                 return Ok(None);
             };
             let result = a.clone() << shift as usize;
@@ -258,7 +276,9 @@ pub fn fold_opcode(
                 Some(v) => v,
                 None => return Ok(None),
             };
-            let Some(shift) = shift_mod(b, scalar_bits(ty)) else {
+            let Some(shift) =
+                shift_amount(b, operands[1].as_int().unwrap().1, scalar_bits(ty), false)
+            else {
                 return Ok(None);
             };
             let ua = as_unsigned_big(a, ty);
@@ -270,7 +290,9 @@ pub fn fold_opcode(
                 Some(v) => v,
                 None => return Ok(None),
             };
-            let Some(shift) = shift_mod(b, scalar_bits(ty)) else {
+            let Some(shift) =
+                shift_amount(b, operands[1].as_int().unwrap().1, scalar_bits(ty), false)
+            else {
                 return Ok(None);
             };
             let sa = a.truncate_to_bits_signed(scalar_bits(ty));
@@ -302,6 +324,8 @@ pub fn fold_opcode(
             Ok(None)
         }
         Opcode::ShuffleVector
+        | Opcode::AtomicLoad
+        | Opcode::AtomicStore
         | Opcode::AtomicRmw
         | Opcode::Cmpxchg
         | Opcode::Fence
@@ -358,6 +382,8 @@ pub fn fold_opcode(
         Opcode::Fptrunc
         | Opcode::Fpext
         | Opcode::Fptosi
+        | Opcode::FptosiSat
+        | Opcode::FptouiSat
         | Opcode::Sitofp
         | Opcode::Fptoui
         | Opcode::Uitofp
@@ -405,7 +431,9 @@ pub fn fold_opcode(
         | Opcode::Store
         | Opcode::Fstore
         | Opcode::StackAddr
+        | Opcode::OutgoingArgAddr
         | Opcode::GlobalAddr
+        | Opcode::TlsAddr
         | Opcode::Call
         | Opcode::CallIndirect
         | Opcode::Vadd
@@ -506,7 +534,7 @@ pub fn fold_opcode(
             if bits == 0 {
                 return Ok(Some(ConstValue::Int(Big::U_ZERO, ty)));
             }
-            let Some(shift) = shift_mod(b, bits) else {
+            let Some(shift) = shift_amount(b, operands[1].as_int().unwrap().1, bits, true) else {
                 return Ok(None);
             };
             let x = Big::Unsigned(unsigned_bits_of(a, bits));
@@ -527,7 +555,7 @@ pub fn fold_opcode(
             if bits == 0 {
                 return Ok(Some(ConstValue::Int(Big::U_ZERO, ty)));
             }
-            let Some(shift) = shift_mod(b, bits) else {
+            let Some(shift) = shift_amount(b, operands[1].as_int().unwrap().1, bits, true) else {
                 return Ok(None);
             };
             let x = Big::Unsigned(unsigned_bits_of(a, bits));
@@ -685,23 +713,22 @@ pub fn fold_opcode(
         }
         // === 浮点扩展 (8) ===
         //
-        // **全格式折叠**（v27 M6-121）：f16/f32/f64/f128 都支持。中间态按目标精度
-        // + 守卫位用 Big/Real 任意精度算，落到常量池时一次舍入；只有"结果是 NaN"
-        // （0/0、负数开方、fmod 0）不折叠——`Big::Float` 是精确实数，没有 NaN。
+        // 有限加乘保留精确二进制中间值，统一在 fold_opcode 出口按结果类型舍入。
+        // NaN 无法用 Big 表示；涉及无穷的算术已由入口守卫保守保留。
         Opcode::Fma => {
             if operands.len() < 3 {
                 return Ok(None);
             }
-            let Some(fmt) = ty.try_float_format() else {
+            if ty.try_float_format().is_none() {
                 return Ok(None);
-            };
+            }
             match (&operands[0], &operands[1], &operands[2]) {
                 (ConstValue::Float(a, _), ConstValue::Float(b, _), ConstValue::Float(c, _)) => {
-                    // a*b 需要 2p 位；再加 c ⇒ 留 2p+16 守卫位，最终一次舍入。
-                    let guard = fmt.sig_bits * 2 + 16;
-                    let aa = a.with_precision_at_least(guard);
-                    let bb = b.with_precision_at_least(guard);
-                    let cc = c.with_precision_at_least(guard);
+                    // 即便乘积能放入 2p 位，指数差很大的加数仍可能决定中点方向。
+                    // 三项均使用无限精度，让乘积和加法只在整条 Fma 出口舍入。
+                    let aa = a.with_unlimited_precision();
+                    let bb = b.with_unlimited_precision();
+                    let cc = c.with_unlimited_precision();
                     Ok(Some(ConstValue::Float(aa * bb + cc, ty)))
                 }
                 _ => Ok(None),
@@ -757,69 +784,39 @@ pub fn fold_opcode(
                 _ => Ok(None),
             }
         }
-        Opcode::Ffloor => {
-            if operands.is_empty() {
+        Opcode::Ffloor | Opcode::Fceil | Opcode::Ftrunc | Opcode::Fround => {
+            let Some(ConstValue::Float(v, _)) = operands.first() else {
                 return Ok(None);
-            }
-            match &operands[0] {
-                // floor/ceil/trunc/round 在精确实数上是**精确运算**（不引入舍入），
-                // 任意格式都直接做（整型变体本身就是整数 ⇒ 原样）。
-                ConstValue::Float(v, _) => {
-                    let out = match v {
-                        Big::Float(r) => Big::Float(r.floor()),
-                        other => other.clone(),
+            };
+            let out = match v {
+                // dashu 的取整方法拒绝无穷，但 IR 要求原样保留；整数形式的
+                // 精确常量也已经没有小数部分，因此两者都走不变分支。
+                Big::Float(r) if !r.repr().is_infinite() => {
+                    let rounded = match opcode {
+                        Opcode::Ffloor => r.floor(),
+                        Opcode::Fceil => r.ceil(),
+                        Opcode::Ftrunc => r.trunc(),
+                        // Real::round 固定采用中点远离零，不读取类型上的舍入模式；
+                        // quantize 才会明确应用 HalfEven，与后端的就近偶数规则一致。
+                        Opcode::Fround => r
+                            .clone()
+                            .with_rounding::<dashu::float::round::mode::HalfEven>()
+                            .quantize(0)
+                            .value()
+                            .with_rounding(),
+                        _ => unreachable!(),
                     };
-                    Ok(Some(ConstValue::Float(out, ty)))
+                    // ceil 和 quantize 的零结果可能丢失符号，按原输入恢复负零。
+                    Big::Float(if rounded == dashu::Real::ZERO && v.is_neg() {
+                        -dashu::Real::ZERO
+                    } else {
+                        rounded
+                    })
                 }
-                _ => Ok(None),
-            }
+                other => other.clone(),
+            };
+            Ok(Some(ConstValue::Float(out, ty)))
         }
-        Opcode::Fceil => {
-            if operands.is_empty() {
-                return Ok(None);
-            }
-            match &operands[0] {
-                ConstValue::Float(v, _) => {
-                    let out = match v {
-                        Big::Float(r) => Big::Float(r.ceil()),
-                        other => other.clone(),
-                    };
-                    Ok(Some(ConstValue::Float(out, ty)))
-                }
-                _ => Ok(None),
-            }
-        }
-        Opcode::Ftrunc => {
-            if operands.is_empty() {
-                return Ok(None);
-            }
-            match &operands[0] {
-                ConstValue::Float(v, _) => {
-                    let out = match v {
-                        Big::Float(r) => Big::Float(r.trunc()),
-                        other => other.clone(),
-                    };
-                    Ok(Some(ConstValue::Float(out, ty)))
-                }
-                _ => Ok(None),
-            }
-        }
-        Opcode::Fround => {
-            if operands.is_empty() {
-                return Ok(None);
-            }
-            match &operands[0] {
-                ConstValue::Float(v, _) => {
-                    let out = match v {
-                        Big::Float(r) => Big::Float(r.round()),
-                        other => other.clone(),
-                    };
-                    Ok(Some(ConstValue::Float(out, ty)))
-                }
-                _ => Ok(None),
-            }
-        }
-        // === 溢出算术 (6) — 跳过: 双结果指令不适合当前单结果折叠框架 ===
         Opcode::SaddOverflow
         | Opcode::UaddOverflow
         | Opcode::SsubOverflow
@@ -882,15 +879,16 @@ fn get_two_bigs(operands: &[ConstValue]) -> Option<(&Big, &Big)> {
     }
 }
 
-/// 移位量按位宽**取模**（与后端 lowering 的硬件语义一致：x86 的 `SHR CL`/arm64 的
-/// `LSRV` 都只使用低 log2(位宽) 位）。任意大的 Big 移位量都能精确取模。
-fn shift_mod(b: &Big, bits: u32) -> Option<u32> {
+/// 普通移位的越界量夹到 bits，旋转才取模；量按自身类型解释为无符号位图。
+/// 不把硬件计数掩码当成 IR 契约，也不先截成宿主 u64/u128。
+fn shift_amount(b: &Big, count_ty: TypeId, bits: u32, rotate: bool) -> Option<u32> {
     if bits == 0 {
         return None;
     }
-    let v = unsigned_bits_of(b, 128);
-    let rem = v % UBig::from(bits);
-    Some(u32::try_from(&rem).unwrap_or(0))
+    let v = unsigned_bits_of(b, count_ty.builtin_scalar_bits()?);
+    let limit = UBig::from(bits);
+    let n = if rotate { v % limit } else { v.min(limit) };
+    u32::try_from(&n).ok()
 }
 
 /// 值的**低 `bits` 位**裸位模式（无符号视角；dashu 原生 `truncate_to_bits` 的结果
@@ -945,9 +943,8 @@ fn fold_binary_int(
     Ok(Some(ConstValue::Int(truncate_to_type(&result, ty), ty)))
 }
 
-/// 浮点二元折叠（`+`/`-`/`*`）：目标格式 p 位，中间态提升到 `p + 8` 守卫位再做
-/// 运算，最终由落到常量池时的 `to_float_bits` **按目标格式一次舍入** ⇒ f16/f32/f64/
-/// f128 全部精确折叠（RNE 下 ≥2 位守卫即无双重舍入误差；v27 M6-121）。
+/// 有限二进制数的加、减、乘仍有有限的精确表示。保留全部有效位，随后由
+/// fold_opcode 在该条指令出口舍入，避免中点之后的低位被固定守卫精度截掉。
 fn fold_binary_float(
     operands: &[ConstValue],
     ty: TypeId,
@@ -956,14 +953,13 @@ fn fold_binary_float(
     if operands.len() < 2 {
         return Ok(None);
     }
-    let Some(fmt) = ty.try_float_format() else {
+    if ty.try_float_format().is_none() {
         return Ok(None);
-    };
-    let guard = fmt.sig_bits + 8;
+    }
     match (&operands[0], &operands[1]) {
         (ConstValue::Float(a, _), ConstValue::Float(b, _)) => {
-            let aa = a.with_precision_at_least(guard);
-            let bb = b.with_precision_at_least(guard);
+            let aa = a.with_unlimited_precision();
+            let bb = b.with_unlimited_precision();
             Ok(Some(ConstValue::Float(op(aa, bb), ty)))
         }
         _ => Ok(None),
@@ -1018,7 +1014,15 @@ fn fold_frem(operands: &[ConstValue], ty: TypeId) -> Result<Option<ConstValue>, 
             let guard = fmt.sig_bits + 8;
             let aa = a.with_precision_at_least(guard);
             let bb = b.with_precision_at_least(guard);
-            Ok(Some(ConstValue::Float(aa % bb, ty)))
+            let remainder = aa % bb;
+            // dashu 的非零负数整除后可能得到正零；fmod 契约要求零也跟随
+            // 被除数符号。余数本身精确，不用浮点商乘回相减来修补符号。
+            let remainder = if remainder.is_zero() && a.is_neg() {
+                Big::Float(-dashu::Real::ZERO)
+            } else {
+                remainder
+            };
+            Ok(Some(ConstValue::Float(remainder, ty)))
         }
         _ => Ok(None),
     }
@@ -1269,25 +1273,10 @@ pub fn fold_function(func: &mut Function) -> Result<PassResult, IrError> {
                 Opcode::Iconst | Opcode::Fconst | Opcode::Vconst => {
                     if let Some(cid) = inst.immediates.first().and_then(|i| i.as_const()) {
                         let ty = func.dfg.value_type(v).unwrap_or(TypeId::VOID);
-                        match inst.opcode {
-                            Opcode::Iconst => {
-                                if let Some(big) = func.constants.as_big(cid) {
-                                    known.insert(v, ConstValue::Int(big, ty));
-                                }
-                            }
-                            Opcode::Fconst => {
-                                // **浮点常量在池里是 Bits 位模式，不是整数**（v27 M6-121）：
-                                // `as_big` 会把位模式当补码整数解释 ⇒ 折叠层拿到的是
-                                // `4607182418800017408` 而不是 `1.0`。这里按目标浮点格式
-                                // 精确解码（f16/32/64/128；NaN 不进 known ⇒ 不折叠）。
-                                if let Some(fmt) = ty.try_float_format()
-                                    && let Some(bv) = func.constants.bits(cid)
-                                    && let Some(big) = Big::from_float_bits(bv.bits, fmt)
-                                {
-                                    known.insert(v, ConstValue::Float(big, ty));
-                                }
-                            }
-                            _ => {}
+                        if let Some(value) =
+                            ConstValue::decode(&func.constants, cid, inst.opcode, ty)
+                        {
+                            known.insert(v, value);
                         }
                     }
                 }
@@ -1374,36 +1363,13 @@ pub fn fold_function(func: &mut Function) -> Result<PassResult, IrError> {
             )?
         } {
             // 替换指令为 Iconst/Fconst (插入常量池)
-            let new_const_id = match &folded {
-                ConstValue::Int(v, _) => func.constants.intern_big(v.clone()),
-                ConstValue::Float(v, ty) => {
-                    // **浮点结果按目标格式编码回 Bits 通道**（v27 M6-121）：此前走
-                    // `intern_big`（任意精度通道），后端 `as_f64_bits` 会把它按 f64
-                    // 位模式取——f32 结果因此变成 f64 模式的低 32 位（错值）。
-                    // `to_float_bits` 按目标格式**一次正确舍入**（f128 也是真 128 位）。
-                    let Some(fmt) = ty.try_float_format() else {
-                        continue;
-                    };
-                    let Some(bits) = v.to_float_bits(fmt) else {
-                        // NaN（Big 表示不了）：不折叠，保持原指令
-                        continue;
-                    };
-                    func.constants.intern_float(bits, fmt.total_bits() as u16)
-                }
-                ConstValue::Bool(b) => {
-                    let big = Big::from_i64(if *b { 1 } else { 0 });
-                    func.constants.intern_big(big)
-                }
-            };
-            let new_opcode = match &folded {
-                ConstValue::Int(..) => Opcode::Iconst,
-                ConstValue::Float(..) => Opcode::Fconst,
-                ConstValue::Bool(_) => Opcode::Iconst, // bool → Iconst(0/1)
+            let Some((new_opcode, new_const_id)) = folded.encode(&mut func.constants) else {
+                continue;
             };
 
             // Update the instruction in-place（同步 use-lists：清掉旧 operands）
             if !func.dfg.inst_data(def_inst_id).operands.is_empty() {
-                func.use_lists.remove_inst(&func.dfg, def_inst_id);
+                func.use_lists.remove_inst(def_inst_id);
             }
             let inst = func.dfg.inst_mut(def_inst_id);
             inst.opcode = new_opcode;
@@ -1760,9 +1726,9 @@ mod tests {
         );
     }
 
-    /// 移位量按位宽取模（与后端硬件语义一致），**任意大的常量都要折叠**。
+    /// 普通移位遵守 IR 的越界定值契约，不沿用硬件计数掩码。
     #[test]
-    fn fold_shift_amount_is_masked_like_backend() {
+    fn fold_shift_amount_preserves_out_of_range_semantics() {
         let one = |amount: Big| {
             fold_opcode(
                 &Opcode::Ishl,
@@ -1780,16 +1746,11 @@ mod tests {
             .0
             .trunc_to_u128()
         };
-        assert_eq!(one(Big::from_u64(64)), 1, "1 << (64 % 64) = 1");
-        assert_eq!(one(Big::from_u64(65)), 2, "1 << (65 % 64) = 2");
-        // 超大移位量也要能精确取模（旧实现装不下 u64 就放弃折叠）
+        assert_eq!(one(Big::from_u64(64)), 0);
+        assert_eq!(one(Big::from_u64(65)), 0);
+        // 源计数类型为 i64，低 64 位全 1 也是越界量。
         let huge = Big::from_u128(u128::MAX);
-        // u128::MAX % 64 == 63 ⇒ 1 << 63（i64 视角 = i64::MIN，128 位二补数视角如下）
-        assert_eq!(
-            one(huge),
-            (-9223372036854775808i128) as u128,
-            "超大移位量取模后 = 63"
-        );
+        assert_eq!(one(huge), 0);
     }
 
     /// 常量池里的浮点是 **Bits 位模式**：known 表必须按浮点解码；

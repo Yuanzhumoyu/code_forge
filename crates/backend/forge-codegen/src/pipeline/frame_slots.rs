@@ -13,39 +13,78 @@
 //! - `StackAddr` 的**立即数**偏移（`-v + slot_bytes`，v ≥ 0 不计）；
 //! - `Iadd(stack_addr(0), iconst(-N))` 模式（mini_c 的 `alloc_slot` 把真偏移放在 iconst 里，
 //!   StackAddr 本身的立即数是 0——漏了这条 locals 区就不参与帧计算）；
-//! - `Alloca`（从"StackAddr 区底 + 一个槽单位"起连续向下分配）。
+//! - `Alloca`（从 StackAddr 区底连续向下分配，尾部保留一个槽单位）。
 
+use super::frame_bounds::{FrameBounds, invalid};
 use forge_ir::ir::dfg::ValueDef;
 use forge_ir::*;
+
+/// 即使关闭完整 verifier，传出区操作也必须携带可表示的帧大小和目标指针结果。
+pub(crate) fn outgoing_arg_bytes(
+    dfg: &forge_ir::ir::dfg::DataFlowGraph,
+    inst: &forge_ir::ir::dfg::Instruction,
+) -> Result<Option<u32>, IrError> {
+    if inst.opcode != Opcode::OutgoingArgAddr {
+        return Ok(None);
+    }
+    if !inst.operands.is_empty()
+        || inst.results.len() != 1
+        || dfg.value_type(inst.results[0]) != Some(TypeId::PTR)
+    {
+        return Err(IrError::Semantic(
+            "outgoing_arg_addr 要求无操作数和一个 PTR 结果".into(),
+        ));
+    }
+    let [Immediate::Uint(bytes)] = inst.immediates.as_slice() else {
+        return Err(IrError::Semantic(
+            "outgoing_arg_addr 要求一个区域字节数 Uint".into(),
+        ));
+    };
+    u32::try_from(*bytes)
+        .map(Some)
+        .map_err(|_| IrError::Semantic("传出参数区域超出帧大小范围".into()))
+}
 
 /// 预扫描结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FrontendSlots {
     /// `StackAddr` 区深度（字节，正值；含 `-v + slot_bytes`）。
     pub stackaddr_depth: i64,
-    /// `Alloca` 槽（指令 + 字节数，按 IR 序）。
+    /// `Alloca` 原始槽（指令 + 已验证的预留字节数，按 IR 序）。
+    /// 字节数含对象及 align-1 填充；实际对齐地址由 stack_objects 在槽内生成。
     pub allocas: Vec<(Inst, u32)>,
 }
 
 impl FrontendSlots {
-    /// 这些槽**覆盖到的最深字节**（ABI 槽该从这里往下排；也是帧尺寸的 locals 需求）。
-    pub(crate) fn depth_bytes(&self, slot_bytes: u32) -> u32 {
-        let unit = i64::from(slot_bytes.max(1));
-        let mut slot = -(self.stackaddr_depth + unit);
-        for (_, bytes) in &self.allocas {
-            slot -= ((i64::from(*bytes) + unit - 1) / unit) * unit;
+    /// 同时生成对象最低地址和局部区需求；lowering 与变参不能各自再算一遍偏移。
+    pub(crate) fn allocate(
+        &self,
+        slot_bytes: u32,
+        bounds: FrameBounds,
+    ) -> Result<(u32, Vec<(Inst, i64)>), IrError> {
+        let mut depth = bounds.value(self.stackaddr_depth as u64)?;
+        let mut offsets = Vec::with_capacity(self.allocas.len());
+        for &(inst, bytes) in &self.allocas {
+            depth = bounds.add(depth, bounds.align(bytes, slot_bytes)?)?;
+            offsets.push((inst, -i64::from(depth)));
         }
-        (-slot).max(self.stackaddr_depth).max(0) as u32
+        // StackAddr 的保留槽契约仍含一个尾槽；所有消费者共享同一个结果。
+        let footprint = bounds.add(depth, slot_bytes)?;
+        Ok((footprint, offsets))
     }
 }
 
-/// 扫一遍 IR（唯一实现；`size_of` 由调用方给——lowering 用类型快照、展开用函数自己的上下文）。
+/// 扫一遍 IR；调用方提供对象分配步长，不能用标量访存大小代替。
 pub(crate) fn scan_frontend_slots(
     func: &Function,
     slot_bytes: u32,
-    size_of: impl Fn(TypeId) -> u32,
-) -> FrontendSlots {
-    let unit = i64::from(slot_bytes.max(1));
+    bounds: FrameBounds,
+    allocation_size: impl Fn(TypeId) -> u32,
+) -> Result<FrontendSlots, IrError> {
+    if slot_bytes == 0 {
+        return Err(invalid("zero stack slot width"));
+    }
+    let unit = u64::from(slot_bytes);
     let mut stackaddr_depth: i64 = 0;
     // ② `Iadd(StackAddr, Iconst<0)`
     for (_, bd) in func.dfg.blocks() {
@@ -54,7 +93,7 @@ pub(crate) fn scan_frontend_slots(
             if inst.opcode != Opcode::Iadd {
                 continue;
             }
-            let (mut has_stack, mut has_const, mut cval) = (false, false, 0i64);
+            let (mut stack_base, mut constant) = (None, None);
             for &op in &inst.operands {
                 let Some(val) = func.dfg.value_data_opt(op) else {
                     continue;
@@ -64,20 +103,35 @@ pub(crate) fn scan_frontend_slots(
                 };
                 let def = func.dfg.inst_data(def_ii);
                 match def.opcode {
-                    Opcode::StackAddr => has_stack = true,
+                    Opcode::StackAddr => {
+                        if let Some(Immediate::Int(offset)) = def.immediates.first() {
+                            stack_base = Some(*offset);
+                        }
+                    }
                     Opcode::Iconst => {
-                        if let Some(Immediate::Const(cid)) = def.immediates.first()
-                            && let Some(bv) = func.constants.bits(*cid)
-                        {
-                            cval = bv.bits as i64;
-                            has_const = true;
+                        if let Some(Immediate::Const(cid)) = def.immediates.first() {
+                            // 常量必须按原始位宽符号扩展；i32(-N) 的 raw bits 不是 i64(-N)。
+                            constant = func.constants.as_i64(*cid);
                         }
                     }
                     _ => {}
                 }
             }
-            if has_stack && has_const && cval < 0 {
-                stackaddr_depth = stackaddr_depth.max(-cval + unit);
+            if let (Some(base), Some(cval)) = (stack_base, constant) {
+                let offset = base
+                    .checked_add(cval)
+                    .ok_or_else(|| invalid("stack address addition overflow"))?;
+                bounds.offset(offset)?;
+                if offset < 0 {
+                    stackaddr_depth = stackaddr_depth.max(i64::from(
+                        bounds.value(
+                            offset
+                                .unsigned_abs()
+                                .checked_add(unit)
+                                .ok_or_else(|| invalid("stack offset overflow"))?,
+                        )?,
+                    ));
+                }
             }
         }
     }
@@ -91,119 +145,123 @@ pub(crate) fn scan_frontend_slots(
                     if let Some(Immediate::Int(v)) = inst.immediates.first()
                         && *v < 0
                     {
-                        stackaddr_depth = stackaddr_depth.max(-*v + unit);
+                        stackaddr_depth = stackaddr_depth.max(i64::from(
+                            bounds.value(
+                                v.unsigned_abs()
+                                    .checked_add(unit)
+                                    .ok_or_else(|| invalid("stack offset overflow"))?,
+                            )?,
+                        ));
                     }
                 }
                 Opcode::Alloca => {
-                    let mut ty = None;
-                    let mut count = 1u64;
-                    for imm in &inst.immediates {
-                        match imm {
-                            Immediate::Type(t) => ty = Some(*t),
-                            Immediate::Uint(c) => count = (*c).max(1),
-                            _ => {}
-                        }
+                    let info = AllocaInfo::decode(&inst.immediates).map_err(invalid)?;
+                    if info.address_space != 0 {
+                        return Err(invalid("alloca in nonzero address space is not supported"));
                     }
-                    if let Some(t) = ty {
-                        let bytes =
-                            (u64::from(size_of(t).max(1)) * count).min(u32::MAX as u64) as u32;
-                        allocas.push((ii, bytes));
+                    if !inst.operands.is_empty()
+                        || inst.results.len() != 1
+                        || func.dfg.value_type(inst.results[0]) != Some(TypeId::PTR)
+                    {
+                        return Err(invalid("alloca requires no operands and one PTR result"));
                     }
+                    let bytes = u64::from(allocation_size(info.element))
+                        .checked_mul(info.count)
+                        .ok_or_else(|| invalid("alloca element count overflow"))?;
+                    let align = if info.align == 0 {
+                        func.types.borrow().alignment(info.element)
+                    } else {
+                        info.align
+                    };
+                    if !align.is_power_of_two() {
+                        return Err(invalid("invalid alloca alignment"));
+                    }
+                    // 原始对象和合法化后的字节槽使用同一 footprint。预留 align-1，
+                    // 对象地址在该槽内向上取整，无需假设 FP 或 slot_bytes 对齐。
+                    let reserved = bounds.add(bounds.value(bytes.max(1))?, align - 1)?;
+                    allocas.push((ii, reserved));
                 }
                 _ => {}
             }
         }
     }
-    FrontendSlots {
+    Ok(FrontendSlots {
         stackaddr_depth,
         allocas,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// **聚合槽的"按段整写"不越界**（2026-10-11 查证）——把这条不变量钉住。
-    ///
-    /// 背景：合法化把聚合字段/值往 `Alloca` 槽里搬时是**按 8 字节段整写**的
-    ///（`ceil(size/8)*8` 字节），而本文件按 `Type(I8) × count` **精确**算出槽字节数。
-    /// 看着像"往 12 字节的槽写 16 字节"，实测不然：槽的**帧占用**按槽单位向上取整
-    ///（本文件 `depth_bytes` 与 `lowering.rs` 分配偏移处是**同一算式**）
-    /// ⇒ 写宽 == 占宽，既不越界也不侵入邻居槽。
-    ///
-    /// 前提有两个：① 两处算式一致（这里断言）；② 槽单位 ≥ 8（三份发行谱都满足：由
-    /// `forge-codegen` 的 `shipped_isas_slot_unit_is_at_least_eight` 断言）。槽单位 < 8 时
-    /// `ceil(size/8)*8 > ceil(size/unit)*unit` ⇒ 那时才需要给末段加掩码。
-    #[test]
-    fn alloca_slot_footprint_rounds_up_to_slot_unit() {
-        // 造一个函数只为拿一个 `Inst` 句柄（`depth_bytes` 只看槽的**字节数**，键无所谓）。
-        use forge_ir::TypeId;
-        use forge_ir::ir::builder::FunctionBuilder;
-        use forge_ir::ir::types::{FunctionSignature, TypeContext};
-        let ctx = TypeContext::new();
-        let sig = FunctionSignature::new(&[], &[TypeId::I64]);
-        let mut b = FunctionBuilder::new("f", ctx, sig);
-        let (e, _) = b.create_block_with_params(&[]);
-        b.switch_to_block(e);
-        let one = b.constant(1i64);
-        b.ret(&[one]);
-        let f = b.finish().expect("build");
-        let inst = f.dfg.insts().map(|(i, _)| i).next().expect("至少一条指令");
-
-        let unit = 8u32;
-        let slots = FrontendSlots {
-            stackaddr_depth: 0,
-            allocas: vec![(inst, 12)],
-        };
-        assert_eq!(
-            slots.depth_bytes(unit),
-            unit + 16,
-            "12 字节槽应按槽单位向上取整成 16（另加起始一个槽单位）"
+    fn probe(count: u64, offset: i64, const_ty: TypeId) -> Function {
+        let mut b = FunctionBuilder::new(
+            "frame_probe",
+            TypeContext::new(),
+            FunctionSignature::new(&[], &[]),
         );
-        // 逐尺寸核对"写宽 == 占宽"。
-        for bytes in [1u32, 7, 8, 12, 16, 17, 24, 32, 64] {
-            let occupied =
-                (i64::from(bytes) + i64::from(unit) - 1) / i64::from(unit) * i64::from(unit);
-            let written = (u64::from(bytes).div_ceil(8) * 8) as i64;
-            assert_eq!(
-                written, occupied,
-                "{bytes} 字节：按段整写 {written} 字节，槽占用 {occupied} —— 两者必须相等"
-            );
+        b.create_entry_block();
+        let base = b.stack_addr(-8);
+        let n = b.const_int(offset, const_ty);
+        b.iadd(base, n);
+        let ptr = b.alloca(TypeId::I8, 1);
+        b.ret(&[]);
+        let mut f = b.finish().unwrap();
+        let ValueDef::Inst(id, _) = f.dfg.value_data(ptr).def else {
+            unreachable!()
+        };
+        f.dfg.inst_mut(id).immediates[1] = Immediate::Uint(count);
+        f
+    }
+
+    #[test]
+    fn narrow_signed_offsets_include_stack_base_and_constant() {
+        for ty in [TypeId::I8, TypeId::I16, TypeId::I32, TypeId::I64] {
+            let f = probe(1, -64, ty);
+            let slots = scan_frontend_slots(&f, 4, FrameBounds::new(4).unwrap(), |_| 1).unwrap();
+            assert_eq!(slots.stackaddr_depth, 76);
         }
     }
-    /// 前提②：**三份发行谱的槽单位都 ≥ 8**（x86/riscv64/arm64 的 `[machine.stack].slot` = 64 位）。
-    ///
-    /// 这条与上一条合起来才完整：槽单位 ≥ 8 ⇒ `ceil(size/8)*8` 不会超过槽的取整占用。
-    /// 哪天引入"槽单位 < 8"的发行后端，这条会红——那时合法化的"按段整写"必须改成给末段加掩码。
+
     #[test]
-    fn shipped_isas_slot_unit_is_at_least_eight() {
-        use crate::machine::target::TargetMachine as _;
-        for (name, sb) in [
-            (
-                "x86",
-                crate::arch::x86::TargetMachine::new()
-                    .reg_info()
-                    .slot_bytes(),
-            ),
-            (
-                "riscv64",
-                crate::arch::riscv64::TargetMachine::new()
-                    .reg_info()
-                    .slot_bytes(),
-            ),
-            (
-                "arm64",
-                crate::arch::arm64::TargetMachine::new()
-                    .reg_info()
-                    .slot_bytes(),
-            ),
-        ] {
-            assert!(
-                sb >= 8,
-                "{name} 的槽单位是 {sb} 字节（< 8）——合法化按 8 字节段整写会越过槽的取整占用，\
-                 需要给末段加掩码（见 `aggregate` 相关的 memoryize 路径）"
-            );
+    fn huge_allocations_and_offsets_fail_without_wrapping() {
+        for width in [1, 2, 4, 8] {
+            let bounds = FrameBounds::new(width).unwrap();
+            for (count, size) in [(u64::MAX, 8), (u64::from(bounds.limit) + 1, 1)] {
+                let f = probe(count, -1, TypeId::I32);
+                assert!(scan_frontend_slots(&f, 1, bounds, |_| size).is_err());
+            }
+            let f = probe(1, i64::MIN, TypeId::I64);
+            assert!(scan_frontend_slots(&f, 1, bounds, |_| 1).is_err());
+            let slots = FrontendSlots {
+                stackaddr_depth: 0,
+                allocas: vec![(Inst::new(0), bounds.limit), (Inst::new(1), 1)],
+            };
+            assert!(slots.allocate(1, bounds).is_err());
+        }
+    }
+
+    /// 帧槽按目标槽单位取整；对象写入范围仍是原始字节数，不能借用填充扩大访问。
+    #[test]
+    fn alloca_slot_footprint_rounds_up_to_each_target_unit() {
+        let mut b = FunctionBuilder::new(
+            "slots",
+            TypeContext::new(),
+            FunctionSignature::new(&[], &[]),
+        );
+        let (entry, _) = b.create_entry_block();
+        b.switch_to_block(entry);
+        b.alloca(TypeId::I8, 13);
+        b.ret(&[]);
+        let f = b.finish().unwrap();
+        // 13 字节对象分别占 13/14/16/16/16 字节，另有一个起始槽单位。
+        for (unit, expected) in [(1, 14), (2, 16), (4, 20), (8, 24), (16, 32)] {
+            let bounds = FrameBounds::new(8).unwrap();
+            let slots = scan_frontend_slots(&f, unit, bounds, |ty| f.types.borrow().size_bytes(ty))
+                .unwrap();
+            assert_eq!(slots.allocas[0].1, 13);
+            assert_eq!(slots.allocate(unit, bounds).unwrap().0, expected);
         }
     }
 }

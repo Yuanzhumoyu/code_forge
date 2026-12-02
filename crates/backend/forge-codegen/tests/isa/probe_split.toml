@@ -1,0 +1,34 @@
+# 同一 16 位大端目标，分两条 8 位立即数构建探测大小，别名不进入核心名单。
+include = ["probe16.toml"]
+
+[reg.gpr16]
+aliases = { Target = 0, Size = 1 }
+
+[operand.byte]
+kind = "imm"
+bits = 8
+
+[form.SPLIT]
+fields = ["opcode[39:32]", "rd[31:30]", "imm[15:8]", "tag[7:0]"]
+
+[inst.HIGH]
+form = "SPLIT"
+opcode = 5
+match = { tag = 17 }
+asm = "high {dst:r:out}, {imm:byte}"
+
+[inst.LOW]
+form = "SPLIT"
+opcode = 6
+match = { tag = 34 }
+asm = "low {dst:r:inout}, {imm:byte}"
+
+[[override]]
+key = "machine.frame.stack_probe.setup"
+value = ["ADDRESS Target, {symbol}", "HIGH Size, {size} >> 8", "LOW Size, {size} & 255"]
+[[override]]
+key = "machine.frame.stack_probe.call.instruction"
+value = "CALL Target"
+[[override]]
+key = "machine.frame.stack_probe.call.stack_align"
+value = 6

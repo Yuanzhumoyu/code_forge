@@ -32,7 +32,8 @@ use forge_abi::AbiRegistry;
 use forge_ir::CallConvId;
 use forge_ir::error::IrError;
 
-/// 全局注册表（进程内单例；宿主启动时注册自己的约定）。
+/// 宿主 ABI 注册目录。CompileContext 创建时复制数据，函数编译不持有本锁。
+/// 新注册或覆写只对后续创建的请求生效；独立目标域可直接传入自己的 AbiRegistry。
 static REGISTRY: OnceLock<RwLock<AbiRegistry>> = OnceLock::new();
 
 /// 取注册表（首次调用时装**内置五份**规则与四份绑定）。
@@ -62,6 +63,29 @@ pub fn register_binding_toml(toml: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// 原子发布插件后端、目标前缀及 ABI 数据。
+///
+/// 所有插件回调必须在调用本函数之前完成。锁序固定为后端表 → ABI 表；
+/// 准备阶段只验证宿主数据，不修改任一表。提交后端时仍持有 ABI 写锁，
+/// 因此读者只能取得完整的新状态。失败时两个准备对象均取消，不需要回滚。
+/// 调用者不得在持有 ABI 表锁时进入后端注册表。
+pub fn register_plugin_backend(
+    backends: &crate::Registry,
+    backend: std::sync::Arc<dyn crate::ErasedCompiler>,
+    targets: &[String],
+    rules: &str,
+    binding: &str,
+) -> Result<(), String> {
+    let pending = backends.prepare_backend(backend, targets)?;
+    let mut abi = registry().write().map_err(|_| "约定注册表锁已投毒")?;
+    let extension = abi
+        .prepare_extension(rules, binding)
+        .map_err(|e| e.to_string())?;
+    extension.publish();
+    pending.publish();
+    Ok(())
+}
+
 /// `CallConvId` → 注册表键。
 ///
 /// - `Builtin(n)` / `Named(s)` → 名字本身；
@@ -74,19 +98,19 @@ pub fn registry_key(id: &CallConvId) -> String {
     }
 }
 
-/// **解析并校验**一个调用约定：返回注册表里的名字（A3 用它查规则/绑定）。
+/// 在显式快照中解析并校验调用约定，返回用于查规则/绑定的键。
 ///
-/// 未注册 ⇒ [`IrError::Unsupported`]，消息里带"已注册的名字"，让使用者能自己修。
-pub fn resolve(id: &CallConvId) -> Result<String, IrError> {
+/// 未注册返回语义错误，并列出该快照已知的名字，不读取宿主目录。
+pub fn resolve(reg: &AbiRegistry, id: &CallConvId) -> Result<String, IrError> {
     let key = registry_key(id);
-    let reg = registry().read().expect("约定注册表被投毒");
-    if reg.rules(&key).is_some() {
+    if reg.declares_convention(&key) {
         return Ok(key);
     }
     let known = reg.conv_names();
     Err(IrError::Semantic(format!(
         "调用约定 `{key}` 未在宿主注册表里注册（已注册：{}）——约定是使用者的数据，\
-         请用 forge_codegen::pipeline::conv_registry::register_rules_toml 注册，\
+         请用 AbiRegistry::insert_rules_toml 构造快照并通过 CompileContext::with_abi_registry 传入；\
+         或用 forge_codegen::pipeline::conv_registry::register_rules_toml 注册后新建请求，\
          或改用已注册的名字（内置：{}）",
         if known.is_empty() {
             "（空）".to_string()
@@ -110,18 +134,4 @@ pub fn registered_names() -> Vec<String> {
         .into_iter()
         .map(str::to_string)
         .collect()
-}
-
-/// 某 ISA 的**链接层重定位表**（目标约定数据，v27 M6-98）：从注册表里该 ISA
-/// 所有绑定的 `[link.<format>]` 段合并。宿主把它交给 `forge_object::ObjectWriter`，
-/// 对象层只查表、不做任何架构判断——新增指令集只需加 TOML。
-pub fn link_table(
-    isa: &str,
-    format: forge_abi_model::LinkFormat,
-) -> Result<forge_abi_model::LinkRelocTable, IrError> {
-    registry()
-        .read()
-        .expect("约定注册表被投毒")
-        .link_table(isa, format)
-        .map_err(|e| IrError::Semantic(format!("链接层重定位表（{isa}/{}）：{e}", format.as_str())))
 }

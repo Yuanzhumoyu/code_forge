@@ -28,6 +28,7 @@ bits = 32
 default_opsize = 16
 
 [reg.gpr16]
+views = ["gpr8"]
 base_index = 0
 names = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7"]
 
@@ -56,44 +57,44 @@ bits = 8
 
 [form.R]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
-  "u3[16:14]:rs2",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
+  "rs2[16:14]",
 ]
 
 [form.RR]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
 ]
 
 [form.RI]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u3[13:11]:rs1",
-  "u8[23:16]:imm8",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "rs1[13:11]",
+  "imm8[23:16]",
 ]
 
 [form.RI2]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[10:8]:rd",
-  "u8[23:16]:imm8",
+  "opcode[7:0]",
+  "rd[10:8]",
+  "imm8[23:16]",
 ]
 
 [form.B]
 fields = [
-  "u8[7:0]:opcode",
-  "u3[13:11]:rs1",
-  "u8[23:16]:imm8",
+  "opcode[7:0]",
+  "rs1[13:11]",
+  "imm8[23:16]",
 ]
 
 [form.W]
 fields = [
-  "u32[31:0]:opcode",
+  "opcode[31:0]",
 ]
 
 # ─────────────────────────── 指令 ───────────────────────────
@@ -176,12 +177,12 @@ asm = "nop"
 # 2 字节寄存器 → 槽单位 / 栈对齐 / 帧保存槽全 = 16 位（不写死 x86 的 64/128）
 slot = 16
 align = 16
-fp_save = 16
 
 # 返回寄存器 A0；Return/调用方返回值移动目标
 
 
 [machine]
+int_widths = [16]
 addr = "gpr16"
 value_gpr = "gpr16"
 # 机器事实（v20 A5-3 起是正式位置，旧 `[abi]` 同名键已删除）：
@@ -193,8 +194,8 @@ fixed = ["A6", "A7"]
 [machine.frame]
 sp = "A7"
 fp = "A6"
-# fp 保存槽 = 2 字节（不是 x86 的 8）
-fp_push_bytes = 2
+# 本夹具不建立 FP，因此不声明固定保存义务
+saved = []
 
 [machine.text]
 align_pad = 0

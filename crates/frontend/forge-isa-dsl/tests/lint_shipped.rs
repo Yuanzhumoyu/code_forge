@@ -23,6 +23,10 @@ use forge_isa_dsl::lint::{
     LintOpts, OpsCoverage, host_ops_from_toml, lint_source, lint_source_opts,
 };
 use forge_isa_dsl::report;
+mod common;
+#[path = "common/pins.rs"]
+mod pins;
+use pins::read_pins;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
@@ -30,9 +34,8 @@ fn root() -> PathBuf {
 
 #[test]
 fn shipped_specs_are_lint_clean() {
-    for isa in ["x86.toml", "arm64.toml", "riscv64.toml"] {
-        let path = root().join("isa").join(isa);
-        let spec = report::load_spec(&path).unwrap_or_else(|d| panic!("加载 {isa} 失败：{d:?}"));
+    for (path, spec) in common::shipped_specs() {
+        let isa = path.file_name().unwrap().to_string_lossy();
         let found = lint_source(&spec.text).unwrap_or_else(|d| panic!("{isa} 校验不过：{d:?}"));
         assert!(
             found.is_empty(),
@@ -66,6 +69,12 @@ fn the_guard_can_fail() {
 fn op_gap_matches_section_10_3() {
     let host_ops = host_ops();
     // (ISA, 覆盖, 终结, 宿主管线, 真缺口数)
+    // 五种位操作迁到通用合法化：x86 移出 5 项；ARM64/RV64 额外补齐 4/1 项能力。
+    // 2026-11-12：RV64 四档精确 AtomicLoad／AtomicStore 已实测，覆盖 +2、真缺口 -2。
+    // 2026-11-07 补齐 OutgoingArgAddr 的快照：三谱均已有 lowering，覆盖各 +1，缺口不变。
+    // AsmResult 由管线捕获汇编出口，新增 op 归入宿主管线；三谱真缺口保持不变。
+    // 2026-11-08：六种数值转换归入宿主管线，不能把删除 ISA 重复规则误报为能力倒退；
+    // 两个饱和 op 是新增加的宿主入口。RV64 也因此具备整数转浮点的通用展开。
     // 宿主管线 7 → 8（2026-10-01）：`VaStart` 由**管线**展开成显式 IR（谱里没有 `[[lower.<op>]]`），
     // 归入 `HOST_PIPELINE_OPS`；覆盖数与三谱的真缺口数因此不变。
     // riscv 覆盖 61 → 63（2026-10-01）：补了 `Fload`/`Fstore` 的 lowering——变参的**浮点支**要在
@@ -79,7 +88,8 @@ fn op_gap_matches_section_10_3() {
     // `Icmp`/`Select`/`Sextend`/`Uextend`/`Ireduce`（aapcs64 变参展开所需）。
     // arm64 覆盖 18 → 25 / 真缺口 85 → 78（2026-10-25，v27 M6-100）：补了
     // `Ishl`/`Ushr`/`Sshr`/`Sdiv`/`Udiv`/`Srem`/`Urem`。
-    for isa in ["x86.toml", "riscv64.toml", "arm64.toml"] {
+    for (path, spec) in common::shipped_specs() {
+        let isa = path.file_name().unwrap().to_string_lossy();
         // 值在 `asm/ratchet/pins.txt`（B2 快照）：`lint.op_gap.<isa> = 覆盖,终结,宿主管线,真缺口`
         let want: (usize, usize, usize, usize) = {
             let raw = read_pins()
@@ -93,7 +103,7 @@ fn op_gap_matches_section_10_3() {
             assert_eq!(v.len(), 4, "lint.op_gap.{isa} 应为 4 个整数");
             (v[0], v[1], v[2], v[3])
         };
-        let cov = coverage(isa, &host_ops);
+        let cov = coverage_source(&spec.text, &host_ops);
         assert_eq!(
             (
                 cov.covered,
@@ -102,7 +112,7 @@ fn op_gap_matches_section_10_3() {
                 cov.gaps.len()
             ),
             want,
-            "{isa} 的能力缺口口径与 §10.3 不一致（补了 lowering？宿主加了 op？）"
+            "{isa} 的能力缺口口径与 §10.3 不一致（补了 lowering？宿主加了 op？）：{cov:?}"
         );
     }
     // x86 的三条真缺口点名（宿主与谱都没有）——其余两类不算缺口。
@@ -121,7 +131,8 @@ fn op_gap_matches_section_10_3() {
 
 #[test]
 fn unreferenced_ref_inventory() {
-    for isa in ["x86.toml", "riscv64.toml", "arm64.toml"] {
+    for (path, spec) in common::shipped_specs() {
+        let isa = path.file_name().unwrap().to_string_lossy();
         // 值在 `asm/ratchet/pins.txt`（B2 快照）。**键名带用途前缀**：`lint.refs.*` 与
         // `lint.unassigned_bits.*` 都指向 `arm64.toml`，本会话就因两者同名把 27/262 改反过。
         let want: usize = read_pins()
@@ -129,8 +140,6 @@ fn unreferenced_ref_inventory() {
             .unwrap_or_else(|| panic!("快照缺少 lint.refs.{isa}（见 asm/ratchet/pins.txt）"))
             .parse()
             .expect("lint.refs.* 应为整数");
-        let path = root().join("isa").join(isa);
-        let spec = report::load_spec(&path).expect("加载谱");
         let opts = LintOpts {
             check_unused_refs: true,
             ..Default::default()
@@ -214,15 +223,14 @@ fn overlap_guard_can_fail() {
 ///   不是漏字段；真要清掉得连移位/扩展两族一起显式声明。
 #[test]
 fn unassigned_bits_inventory() {
-    for isa in ["x86.toml", "riscv64.toml", "arm64.toml"] {
+    for (path, spec) in common::shipped_specs() {
+        let isa = path.file_name().unwrap().to_string_lossy();
         // 值在 `asm/ratchet/pins.txt`（B2 快照）：键名带用途前缀，别和 `lint.refs.*` 混。
         let want: usize = read_pins()
             .get(&format!("lint.unassigned_bits.{isa}"))
             .unwrap_or_else(|| panic!("快照缺少 lint.unassigned_bits.{isa}"))
             .parse()
             .expect("lint.unassigned_bits.* 应为整数");
-        let path = root().join("isa").join(isa);
-        let spec = report::load_spec(&path).expect("加载谱");
         let opts = LintOpts {
             check_unassigned_bits: true,
             ..Default::default()
@@ -259,15 +267,14 @@ fn unassigned_bits_inventory() {
 /// `Urem` 各多一条 64/其余 成对（同一取舍）。
 #[test]
 fn vary_candidate_inventory() {
-    for isa in ["x86.toml", "riscv64.toml", "arm64.toml"] {
+    for (path, spec) in common::shipped_specs() {
+        let isa = path.file_name().unwrap().to_string_lossy();
         // 值在 `asm/ratchet/pins.txt`（B2 快照）：`lint.vary_candidates.<isa>`
         let want: usize = read_pins()
             .get(&format!("lint.vary_candidates.{isa}"))
             .unwrap_or_else(|| panic!("快照缺少 lint.vary_candidates.{isa}"))
             .parse()
             .expect("lint.vary_candidates.* 应为整数");
-        let path = root().join("isa").join(isa);
-        let spec = report::load_spec(&path).expect("加载谱");
         let opts = LintOpts {
             suggest_vary: true,
             ..Default::default()
@@ -297,57 +304,35 @@ fn host_ops() -> Vec<String> {
 fn coverage(isa: &str, host_ops: &[String]) -> OpsCoverage {
     let path = root().join("isa").join(isa);
     let spec = report::load_spec(&path).expect("加载谱");
+    coverage_source(&spec.text, host_ops)
+}
+
+fn coverage_source(source: &str, host_ops: &[String]) -> OpsCoverage {
     let opts = LintOpts {
         host_ops: host_ops.to_vec(),
         ..Default::default()
     };
-    lint_source_opts(&spec.text, &opts)
+    lint_source_opts(source, &opts)
         .expect("谱合法")
         .ops_coverage
         .expect("给了 host_ops 就有覆盖率口径")
-}
-
-/// 钉死值**快照**路径（B2）：与 `crates/backend/forge-codegen` 的守卫**共用同一份文件**。
-///
-/// 为什么这里也有一份 12 行读取器：快照的**文件与格式**是单一事实源，但 forge-codegen 的
-/// 读取器在 `#[cfg(test)]` 模块里、跨 crate 不可见；把 lint 清点搬过去会与它自己的
-/// `#[cfg(test)]` 撞车（反向 dev-dep 还会成环）。所以只重复读取，**值一律集中在
-/// `asm/ratchet/pins.txt`**；刷新器（任一侧）会**保留注释头与所有键**，不会吃掉别人的条目。
-fn pins_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../crates/tools/forge-tests/asm/ratchet/pins.txt")
-}
-
-fn read_pins() -> std::collections::BTreeMap<String, String> {
-    let Ok(s) = std::fs::read_to_string(pins_path()) else {
-        return Default::default();
-    };
-    s.lines()
-        .filter(|l| !l.trim_start().starts_with('#') && l.contains('='))
-        .filter_map(|l| {
-            l.split_once('=')
-                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        })
-        .collect()
 }
 
 /// v21 W5 ⑥：**发行谱不得再用 `[[templates]]`**（模板面已废，唯一复用机制是 `[family.*]`）。
 /// 这条守卫把"迁移已归零"锁死——回潮时它红，而不是等到删 TOML 面时才发现。
 #[test]
 fn shipped_specs_have_no_template_sections() {
-    const SPECS: &[&str] = &["x86.toml", "riscv64.toml", "arm64.toml"];
-    for isa in SPECS {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../isa")
-            .join(isa);
-        let text = std::fs::read_to_string(&path).expect("读谱");
-        let hits = text
+    for (path, spec) in common::shipped_specs() {
+        let hits = spec
+            .text
             .lines()
             .filter(|l| l.trim_start().starts_with("[[templates"))
             .count();
         assert_eq!(
-            hits, 0,
-            "{isa} 仍在用已废弃的 `[[templates]]`（应为 `[family.<名>]`）"
+            hits,
+            0,
+            "{} 仍在用已废弃的 `[[templates]]`（应为 `[family.<名>]`）",
+            path.display()
         );
     }
 }

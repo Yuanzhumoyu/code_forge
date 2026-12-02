@@ -1,0 +1,34 @@
+# 复用同一声明，改成12位条件与100位长跳转；局部边界必须是2+13=15字节。
+include = ["label_sequence100.toml"]
+
+[[override]]
+key = "meta.name"
+value = "label_sequence_mixed"
+
+[[override]]
+key = "encoding.kind"
+value = "mixed"
+
+[[override]]
+key = "encoding.bits"
+value = 12
+
+[encoding]
+widths = [12, 100]
+
+[[override]]
+key = "operand.short.bits"
+value = 6
+
+[[override]]
+key = "form.B.fields"
+value = ["opcode[11:10]", "lhs:gpr16[9:8]", "rhs:gpr16[7:6]", "target[5:0]"]
+
+[inst.BNE]
+width = 12
+
+[inst.BEQ]
+width = 12
+
+[inst.JUMP]
+width = 100

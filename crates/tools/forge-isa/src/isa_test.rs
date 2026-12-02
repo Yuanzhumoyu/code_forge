@@ -327,18 +327,22 @@ test result: FAILED. 969 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
         let tmp =
             std::env::temp_dir().join(format!("forge_isa_test_scaffold_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let repo = Path::new("D:/repo");
-        write_crate(&tmp, repo).expect("写临时 crate");
+        // 从构建环境取得实际仓库根，夹具不假设宿主盘符或全局目录。
+        let repo = repo_root().expect("定位测试仓库");
+        write_crate(&tmp, &repo).expect("写临时 crate");
         let manifest = read(&tmp.join("Cargo.toml"));
         assert!(
-            manifest.contains(
-                "forge-isa-runtime = { path = \"D:/repo/crates/foundation/forge-isa-runtime\" }"
-            ),
+            manifest.contains(&format!(
+                "forge-isa-runtime = {{ path = \"{}\" }}",
+                slash(&repo.join("crates/foundation/forge-isa-runtime"))
+            )),
             "{manifest}"
         );
         assert!(
-            manifest
-                .contains("forge-isa-dsl = { path = \"D:/repo/crates/frontend/forge-isa-dsl\" }"),
+            manifest.contains(&format!(
+                "forge-isa-dsl = {{ path = \"{}\" }}",
+                slash(&repo.join("crates/frontend/forge-isa-dsl"))
+            )),
             "{manifest}"
         );
         assert!(

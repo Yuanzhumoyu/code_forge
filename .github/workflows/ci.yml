@@ -18,15 +18,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-          components: rustfmt
-      - run: rustup override set nightly-2026-09-05
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
-      - run: cargo fmt --all -- --check
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
+      - run: cargo run -p cargo-forge -- gate --step fmt
 
   # Clippy (exclude forge-rustc which needs rustc_private)
   clippy:
@@ -34,25 +30,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-          components: clippy, rustc-dev
-      - run: rustup override set nightly-2026-09-05
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
       - name: Clippy gate
         run: |
           set -o pipefail
-          cargo clippy --workspace --exclude forge-rustc --all-targets --all-features -- -D warnings 2>&1 | tee /tmp/clippy.log
+          cargo run -p cargo-forge -- gate --step clippy 2>&1 | tee /tmp/clippy.log
       # 文本层门控（v3 S7）：forge-ir 关掉 `features=["text"]` 后必须仍能编译
       # （核心不得依赖 `ir_parser`/`display`；边界守卫 tests/text_feature_gate.rs）。
       # 只查 `--lib`：`tests/*.rs` 大量使用 `ir_parser`，它们本来就需要该 feature。
       - name: Text layer gate (forge-ir --no-default-features)
         run: |
           set -o pipefail
-          cargo clippy -p forge-ir --no-default-features --lib -- -D warnings 2>&1 | tee /tmp/text-gate.log
+          cargo run -p cargo-forge -- gate --step text-gate 2>&1 | tee /tmp/text-gate.log
+      - name: Gate execution contract
+        run: cargo run -p cargo-forge -- gate --step toolchain --step toolchain-contract --step storage-contract --step python-gate-contract --step stdlib-contract --step linux-tests-contract --step linux-image-contract --step linux-gnu-contract --step native-tls-contract --step cli-toolchain --step readme --step gate-contract --step matrix-protocol --step matrix-evidence --step asm-adapter --step golden-codegen --step vector-shuffle-model --step vector-scalarize-model --step float-fma-model --step float-fma-contract --step source_guard
       - name: Upload clippy log (on failure)
         if: failure()
         uses: actions/upload-artifact@v4
@@ -61,19 +55,19 @@ jobs:
           path: /tmp/clippy.log
           if-no-files-found: ignore
 
-    # Markdown lint（v26 M3）：与 `cargo forge gate` 的文档步**同一口径**——
-  # 全部纳入版本管理的 *.md，**归档除外**（`docs/archive/**` 冻结、明示豁免；
-  # 实测全仓存量问题全在那里，见 docs/guides/lint.md 的基线节）。
+  # 文档清单与本地 gate 共用：已跟踪及未忽略的新文件，排除 docs/archive。
+  # 缺少工具或没有实际文档均失败，不能以 SKIP 作为成功。
   docs:
     name: Docs (markdownlint)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/toolchain
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
       - name: Markdown lint
-        run: npx --yes markdownlint-cli2 $(git ls-files '*.md' | grep -v '^docs/archive/')
+        run: cargo run -p cargo-forge -- gate --step docs
 
 # Tests on Linux (exclude forge-rustc)
   test-linux:
@@ -81,24 +75,63 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-      - run: rustup override set nightly-2026-09-05
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
       # P0-18：安装 QEMU（qemu-system-misc 含 riscv64 模拟器）——riscv 矩阵
       # 必须真实执行（此前 CI 无 QEMU → 矩阵全 Skip 仍 PASS，假绿）。
       # P3：qemu-system-arm 提供 qemu-system-aarch64——arm64 jit_matrix
       # 经 semihosting 真跑（forge-tests lib 用例），避免 arm64 执行回归无门禁。
-      - name: Install QEMU (riscv64 + aarch64)
+      - name: Install QEMU (riscv32 + riscv64 + aarch64)
         run: sudo apt-get update && sudo apt-get install -y qemu-system-misc qemu-system-arm
-      # ⚠️ forge-codegen lib 测试（jit feature 109 个）在 ubuntu **不可通过**：
-      # 串行实证 `runtime::jit::tests::test_jit_atomic_rmw_basic` 确定性
-      # SIGSEGV（Windows 从不复现）——x86 机器码按 Windows x64 ABI 生成，在
-      # SysV（Linux）宿主上经 extern "C" 调用参数寄存器错位 → 解引用崩溃。
-      # 该测试集由 test-windows（Windows x64 ABI 一致）覆盖，Linux 排除。
+      - name: Install LLVM oracle tools
+        run: sudo apt-get install -y clang llvm lld
+      - name: Check forge-ir on a target without 64-bit atomics
+        run: cargo run -p cargo-forge -- gate --step ir-rv32-check
+      - name: Test all RISC-V floating comparison predicates
+        run: cargo run -p cargo-forge -- gate --step riscv-float-predicates
+      - uses: ./.github/actions/aarch64-gnu
+      - name: Test independent Clang ABI interoperability
+        run: cargo run -p cargo-forge -- gate --step abi-variadic-model --step abi-call-registers --step abi-spill-edits --step arm64-platform-register --step clang-darwin-packed-abi --step clang-abi-aapcs64 --step clang-abi-sysv64 --step clang-abi-win64
+      - name: Test declaration-aware InReg classification and execution
+        run: cargo run -p cargo-forge -- gate --step abi-inreg-model --step abi-inreg-pipeline --step abi-inreg-boundaries
+      - name: Test declared sret strategies and independent LLVM boundaries
+        run: cargo run -p cargo-forge -- gate --step abi-hidden-sret-model --step abi-hidden-sret-pipeline --step abi-hidden-sret-boundaries --step abi-hidden-sret-llvm-guests --step abi-hidden-sret-llvm-host
+      - name: Test source-position sret allocation, stack pointers and LLVM interoperability
+        run: cargo run -p cargo-forge -- gate --step abi-source-sret-model --step abi-source-sret-wire --step abi-source-sret-aarch64-oracle --step abi-source-sret-stack-pipeline --step abi-source-sret-stack-host --step abi-source-sret-llvm-guests --step abi-source-sret-llvm-host
+      - name: Test scalar bitcasts and independent guest bit patterns
+        run: cargo run -p cargo-forge -- gate --step scalar-bitcast-pipeline --step scalar-bitcast-boundaries
+      - name: Test default ABI environments and compiler adapters
+        run: cargo run -p cargo-forge -- gate --step abi-default-target
+      - name: Test generic JIT publication transactions
+        run: cargo run -p cargo-forge -- gate --step jit-publication --step jit-link-contracts --step jit-link-session
+      - name: Test plugin protocol across independent compiler commits
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          FORGE_PLUGIN_COMPAT_RUSTC="$(rustup which --toolchain stable rustc)" cargo run -p cargo-forge -- gate --step plugin-compatibility
+      - name: Test runtime mapping ownership and publication
+        run: cargo run -p cargo-forge -- gate --step runtime-lib
+      - name: Test independent object linker relocations
+        run: cargo run -p cargo-forge -- gate --step object-linker-oracle --step relocation-branch-ranges --step object-dwarf-addresses --step object-writer-atomicity
+      - name: Test independent AArch64 encoding and object compilation
+        run: cargo run -p cargo-forge -- gate --step arm64-oracle
+      - name: Test golden behavior and independent LP64D contracts
+        run: cargo run -p cargo-forge -- gate --step golden-behavior-qemu --step golden-contract-qemu
+      - name: Test scalar floating point boundaries on QEMU
+        run: cargo run -p cargo-forge -- gate --step scalar-float-qemu --step scalar-rounding-qemu --step scalar-rounding-fold
+      - name: Test floating constant propagation on QEMU
+        run: cargo run -p cargo-forge -- gate --step float-propagation-qemu --step float-propagation-model
+      - name: Test exact floating remainder on QEMU
+        run: cargo run -p cargo-forge -- gate --step float-remainder-qemu --step float-remainder-fold
+      - name: Test exact floating arithmetic and encoding on QEMU
+        run: cargo run -p cargo-forge -- gate --step float-arithmetic-qemu --step float-arithmetic-fold --step float-encoding
+      - name: Test fixed vector shuffle semantics and exact output bytes
+        run: cargo run -p cargo-forge -- gate --step vector-shuffle-model --step vector-shuffle-exec --step vector-scalarize-model --step vector-scalarize-exec
+      # 2026-11-15本地Linux完整普通集合3326项及两份V256矩阵通过。
+      # 历史排除原因是未声明目标时默认 C 选择 Win64，造成 SysV 调用参数错位；
+      # 现已由实例默认环境修正，并通过上面的 abi-default-target 门禁验证。
+      # V512仍缺实际AVX-512F执行，完整门禁失败；保留Linux排除及未执行CI的状态。
       # 默认 features（jit 等）；**不带 --all-features**——all-features 会把
       # forge-tests 的 nightly feature 打开 → 依赖 forge-rustc（rustc_private
       # dylib，linux/macOS 需链接 libLLVM 且 macOS arm64 分支受 edition 2024
@@ -109,19 +142,41 @@ jobs:
       # 偶发）会连带淹没 QEMU 门禁结果。矩阵单独跑：arm64 jit_matrix 真跑
       # 门禁成立 + 失败可定位到具体矩阵用例。
       - name: Test arm64 QEMU matrix (real exec)
-        run: cargo test -p forge-tests --lib jit_matrix_arm64 -- --nocapture
+        run: cargo run -p cargo-forge -- gate --step jit-arm64
+      - name: Test assembly programs in QEMU
+        run: cargo run -p cargo-forge -- gate --step asm-exec-qemu
+      - name: Test guest result protocol and full QEMU return values
+        run: cargo run -p cargo-forge -- gate --step guest-result-protocol --step qemu-result
+      - name: Test complete guest modules and address symbols
+        run: cargo run -p cargo-forge -- gate --step guest-image-model --step guest-module-qemu --step external-callbacks --step guest-permissions-qemu --step address-symbols
+      - name: Test resolved guest entry contracts and mixed ABI references
+        run: cargo run -p cargo-forge -- gate --step guest-entry-model --step guest-entry-qemu
+      - name: Test memory effects in both QEMU guests
+        run: cargo run -p cargo-forge -- gate --step memory-effects-qemu --step atomic-access-riscv64 --step low-level-jit-safety
+      - name: Test plugin frames and independent feature builds
+        run: cargo run -p cargo-forge -- gate --step plugin-frame-contracts --step plugin-server-contracts --step plugin-no-default-library
+      # 直接查询系统加载器；测试成功后仍须证明最后一个资源拥有者释放了真实动态库。
+      - name: Test real plugin library unload and initialization races
+        run: cargo run -p cargo-forge -- gate --step plugin-library-lifetime --step jit-host-symbols --step audit-jit-values --step global-data-contracts --step audit-compile-context --step compile-executor --step executor-measurement-contract
+      - name: Test single function artifacts and instance relocations
+        run: cargo run -p cargo-forge -- gate --step single-artifact-model --step single-artifact-qemu --step signature-declarations
+      - name: Test QEMU smoke execution evidence
+        run: cargo run -p cargo-forge -- gate --step qemu-smoke-riscv64 --step qemu-smoke-aarch64
+      - name: Test saturating arithmetic model and QEMU execution
+        run: cargo run -p cargo-forge -- gate --step saturation-model --step saturation-qemu
+      - name: Test scalar selection model and QEMU execution
+        run: cargo run -p cargo-forge -- gate --step scalar-select-model --step scalar-select-qemu
       - name: Test riscv64 QEMU matrix (real exec)
         run: |
           set -o pipefail
-          cargo test -p forge-tests --lib jit_matrix_riscv64 -- --nocapture 2>&1 | tee /tmp/riscv.log
+          cargo run -p cargo-forge -- gate --step jit-riscv64 2>&1 | tee /tmp/riscv.log
       - name: Test remaining workspace (no forge-rustc/forge-codegen/forge-tests)
-        run: cargo test --workspace --exclude forge-rustc --exclude forge-codegen --exclude forge-tests
+        run: cargo run -p cargo-forge -- gate --step workspace-linux
       - name: Test forge-tests lib (host-exec tests)
-        run: cargo test -p forge-tests --lib
-      # v26 M3：`--all-features` 的编译覆盖（`parallel` + `jit`）。**只 check**：
-      # forge-codegen 的 lib 测试在 Linux 上确定性 SIGSEGV（见本作业顶部注释）。
-      - name: Check forge-codegen with all features
-        run: cargo check -p forge-codegen --all-features
+        run: cargo run -p cargo-forge -- gate --step forge-tests-lib
+      # 特性组合由清单维护；编译检查不代表 JIT 已在该平台执行。
+      - name: Check declared feature profiles
+        run: cargo run -p cargo-forge -- gate --subset features
 
   # Tests on Windows
   test-windows:
@@ -129,34 +184,164 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-      - run: rustup override set nightly-2026-09-05
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
+      - name: Install LLVM and QEMU interoperability tools
+        shell: pwsh
+        run: |
+          choco install llvm --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # LLVM 安装器更新系统 PATH；刷新当前会话后按命令位置发布，不猜测盘符。
+          Import-Module (Join-Path $env:ChocolateyInstall 'helpers/chocolateyProfile.psm1')
+          Update-SessionEnvironment
+          $llvmDirectory = Split-Path -Parent (Get-Command clang -CommandType Application -ErrorAction Stop).Source
+          $llvmDirectory >> $env:GITHUB_PATH
+          "FORGE_LLVM_BIN=$llvmDirectory" >> $env:GITHUB_ENV
+          # QEMU 安装器不发布 PATH，显式使用 runner 临时目录；NSIS 的 /D 参数放在末尾。
+          $qemuDirectory = Join-Path $env:RUNNER_TEMP 'forge-qemu'
+          choco install qemu --yes --no-progress --install-arguments="/D=$qemuDirectory"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($name in @('qemu-system-aarch64.exe', 'qemu-system-riscv32.exe', 'qemu-system-riscv64.exe')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $qemuDirectory $name) -PathType Leaf)) {
+              throw "QEMU 安装目录缺少 $name"
+            }
+          }
+          $qemuDirectory >> $env:GITHUB_PATH
+      - uses: ./.github/actions/aarch64-gnu
+      - name: Test declaration-aware InReg classification and execution
+        run: cargo run -p cargo-forge -- gate --step abi-inreg-model --step abi-inreg-pipeline --step abi-inreg-boundaries
+      - name: Test declared sret strategies and independent LLVM boundaries
+        run: cargo run -p cargo-forge -- gate --step abi-hidden-sret-model --step abi-hidden-sret-pipeline --step abi-hidden-sret-boundaries --step abi-hidden-sret-llvm-guests --step abi-hidden-sret-llvm-host
+      - name: Test source-position sret allocation, stack pointers and LLVM interoperability
+        run: cargo run -p cargo-forge -- gate --step abi-source-sret-model --step abi-source-sret-wire --step abi-source-sret-aarch64-oracle --step abi-source-sret-stack-pipeline --step abi-source-sret-stack-host --step abi-source-sret-llvm-guests --step abi-source-sret-llvm-host
+      - name: Test scalar bitcasts and independent guest bit patterns
+        run: cargo run -p cargo-forge -- gate --step scalar-bitcast-pipeline --step scalar-bitcast-boundaries
+      - name: Test independent object linker relocations
+        run: cargo run -p cargo-forge -- gate --step object-linker-oracle --step relocation-branch-ranges --step object-dwarf-addresses --step object-writer-atomicity
+      - name: Test generic JIT publication transactions
+        run: cargo run -p cargo-forge -- gate --step jit-publication --step jit-link-contracts --step jit-link-session
+      - name: Test plugin protocol across independent compiler commits
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:FORGE_PLUGIN_COMPAT_RUSTC = (rustup which --toolchain stable rustc)
+          cargo run -p cargo-forge -- gate --step plugin-compatibility
       - name: Run workspace tests (Windows)
         shell: pwsh
         env:
-          # AVX-512 门控用例（V512 运行级/生成级）**是否真跑过**：libtest 会吞掉
-          # 通过测试的输出，skip 与真跑过在日志里都是 `... ok`——落盘事件 + 下方
-          # if: always() 打印步骤是唯一判据（同 e2e 的 FORGE_E2E_EVENTS 模式）。
+          # 生成级事件仍供诊断；向量实际执行结果已进入 gate 的结构化记录，
+          # 缺少 AVX／AVX-512 的用例不能让工作区或后端库门禁通过。
           FORGE_JIT_EVENTS: "${{ github.workspace }}/target/tmp/jit_events.txt"
           # v26 M3：编译管线的机读事件（JSON 行）——`cargo test --workspace` 里
           # forge-codegen 的用例会经 `pipeline::events` 落盘；下方 always() 步骤打印。
           FORGE_CODEGEN_EVENTS: "${{ github.workspace }}/target/tmp/codegen_events.jsonl"
         run: |
           New-Item -ItemType Directory -Force -Path target/tmp | Out-Null
-          cargo test --workspace --exclude forge-rustc 2>&1 | Tee-Object -FilePath target/tmp/windows-test.log
+          cargo run -p cargo-forge -- gate --step workspace-windows 2>&1 | Tee-Object -FilePath target/tmp/windows-test.log
           $code = $LASTEXITCODE
           # Tee-Object 成功会让步骤误判为成功——必须显式回传 cargo 的退出码。
           if ($code -ne 0) { exit $code }
       # v26 M3：`--all-features` 的**执行**覆盖。默认 feature 集只开 `jit`；
       # `parallel`（scoped 并行模块编译）此前只被 clippy 覆盖、从未被执行过。
+      - name: Test native single function artifacts
+        shell: pwsh
+        run: cargo run -p cargo-forge -- gate --step single-artifact-native
+      - name: Test default ABI environments and compiler adapters
+        shell: pwsh
+        run: cargo run -p cargo-forge -- gate --step abi-default-target
+      - name: Test golden native behavior and independent ABI callers
+        shell: pwsh
+        run: cargo run -p cargo-forge -- gate --step golden-behavior-native --step golden-contract-native
+      - name: Test native scalar floating point boundaries
+        shell: pwsh
+        run: cargo run -p cargo-forge -- gate --step scalar-float-native --step scalar-rounding-native --step scalar-rounding-fold
+      - name: Test native floating constant propagation
+        shell: pwsh
+        run: cargo run -p cargo-forge -- gate --step float-propagation-native --step float-propagation-model
+      - name: Test native exact floating remainder
+        shell: pwsh
+        run: cargo run -p cargo-forge -- gate --step float-remainder-native --step float-remainder-fold
+      - name: Test exact floating arithmetic and encoding natively
+        shell: pwsh
+        run: cargo run -p cargo-forge -- gate --step float-arithmetic-native --step float-arithmetic-fold --step float-encoding
+      - name: Test native complete module execution
+        shell: pwsh
+        run: cargo run -p cargo-forge -- gate --step native-module --step native-prepared --step module-clone --step call-extension-model --step jit-vector-hardware --step abi-signature-execution
+      - name: Prepare native TLS imports on Linux kernels
+        shell: pwsh
+        run: |
+          # 与Linux本机测试共用正式夹具；目标和链接契约由配置清单提供。
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python verification/linux_abi.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "FORGE_NATIVE_TLS_IMPORTS_CONFIG=$env:GITHUB_WORKSPACE/verification/native-tls-imports.toml" >> $env:GITHUB_ENV
+      - name: Install Windows multi-architecture GDB
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gdb-multiarch
+      - name: Verify RV32 and Python in the selected GDB
+        id: rv32_debugger
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          debugger=$(command -v gdb-multiarch.exe)
+          data="$MINGW_PREFIX/share/gdb"
+          test -r "$data/python/gdb/__init__.py"
+          # 能启动宿主 GDB 不代表支持 RV32 或内嵌 Python；让 Python 返回实际选中的架构。
+          arch=$("$debugger" -nx -q -batch "--data-directory=$(cygpath -aw "$data")" \
+            -ex 'set architecture riscv:rv32' -ex 'python import gdb; print(gdb.selected_inferior().architecture().name())')
+          printf '%s\n' "$arch" | tr -d '\r' | grep -Fx 'riscv:rv32'
+          # 仅传递绝对工具路径；不把 MinGW 编译器或 Python 加入后续 MSVC 门禁的 PATH。
+          exe_path=$(cygpath -aw "$debugger")
+          data_path=$(cygpath -aw "$data")
+          printf 'exe=%s\ndata=%s\n' "$exe_path" "$data_path" >> "$GITHUB_OUTPUT"
+      - name: Build the production backend for this Windows audit
+        # workspace-windows 排除了 forge-rustc；显式向本作业的调试门禁交付默认 dev DLL。
+        run: cargo build --locked -p forge-rustc --lib --target-dir target
+      - name: Test original audit contracts
+        id: win64_audit
+        shell: pwsh
+        env:
+          FORGE_GDB: ${{ steps.rv32_debugger.outputs.exe }}
+          FORGE_GDB_DATA: ${{ steps.rv32_debugger.outputs.data }}
+        run: |
+          # 直接复用审计子集的一次执行；目录唯一，失败也保留已到达的阶段及其退出码。
+          $evidence = Join-Path $env:RUNNER_TEMP ("forge-win64-audit-" + [guid]::NewGuid())
+          "evidence=$evidence" >> $env:GITHUB_OUTPUT
+          $env:FORGE_WIN64_COPY_RESULT_DIR = Join-Path $evidence 'cases'
+          # RV32 的对象、串口和调试记录直接落入本次上传目录，失败时也不借用旧运行。
+          $env:FORGE_RV32_DEBUG_OUTPUT = Join-Path $evidence 'rv32-debug'
+          # 路径在 runner 结束后失效；保留同一批次的原始日志、报告和摘要。
+          python -B verification/ci_gate_archive.py $evidence --subset audit
+          exit $LASTEXITCODE
+      - name: Preserve Win64 native copy evidence and audit report
+        if: always() && steps.win64_audit.outputs.evidence != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: win64-native-copies-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.win64_audit.outputs.evidence }}
+          if-no-files-found: error
+      - name: Preserve native TLS imports evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-tls-imports
+          path: |
+            target/native-tls-imports
+            target/linux-abi-tools/config.toml
+            target/linux-abi-tools/kernels.json
+          if-no-files-found: error
+      - name: Test real plugin library unload and initialization races
+        shell: pwsh
+        run: cargo run -p cargo-forge -- gate --step plugin-library-lifetime --step jit-host-symbols --step audit-jit-values --step global-data-contracts --step audit-compile-context --step compile-executor --step executor-measurement-contract
       - name: Test forge-codegen lib with all features (Windows)
         shell: pwsh
-        run: cargo test -p forge-codegen --lib --all-features
+        run: cargo run -p cargo-forge -- gate --step codegen-lib
       - name: Show codegen events (always)
         if: always()
         shell: pwsh
@@ -167,7 +352,7 @@ jobs:
           if ($lines.Count -eq 0) { $lines = @("FORGE_CODEGEN_EVENTS: 无事件文件（未落盘或为空）") }
           Write-Output "--- FORGE_CODEGEN_EVENTS ($p) ---"
           $lines | Sort-Object -Unique | Select-Object -First 40 | Write-Output
-      - name: Show AVX-512 gated test events (always)
+      - name: Show vector generation diagnostics (always)
         if: always()
         shell: pwsh
         run: |
@@ -178,11 +363,11 @@ jobs:
           Write-Output "--- FORGE_JIT_EVENTS ($p) ---"
           $lines | Sort-Object -Unique | Write-Output
           # 同时写入 step summary（若 runner 提供该文件）。
-          $md = @("### AVX-512 门控用例事件（FORGE_JIT_EVENTS）", "", '```text') + $lines + @('```')
+          $md = @("### 向量生成诊断（FORGE_JIT_EVENTS）", "", '```text') + $lines + @('```')
           if ($env:GITHUB_STEP_SUMMARY) { Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $md }
           # **并以 `::warning::` 报成 annotations**：job 日志 403、step summary 不进
           # check-run 的 output.summary（实测 null），annotations 是唯一可经 API 读到的
-          # 通道 ⇒ 这样每次 run 都能看到"该 runner 是否有 AVX-512F / V512 用例是否真跑"。
+          # 通道；这里只展示生成和硬件诊断，实际执行是否满足要求由 gate 报告判断。
           $lines | Sort-Object -Unique | ForEach-Object { Write-Output ("::warning::" + $_) }
       - name: Surface failing test names as annotations (always)
         if: always()
@@ -206,24 +391,153 @@ jobs:
             }
           }
 
+  # 回归用例和采样器自测不等于实际资源矩阵；独立宿主不得互相替代。
+  executor-resources:
+    name: Executor resources (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      CARGO_HOME: ${{ github.workspace }}/target/cargo-home
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/toolchain
+      - name: Prepare locked workspace dependencies and source inventory tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rg >/dev/null; then
+            cargo install --locked --version 14.1.1 --root "$RUNNER_TEMP/forge-verify-tools" ripgrep
+            echo "$RUNNER_TEMP/forge-verify-tools/bin" >> "$GITHUB_PATH"
+          fi
+          cargo fetch --locked
+      - name: Execute every shipped target and workload
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: cargo run --frozen -p cargo-forge -- gate --step executor-resource-matrix --report target/executor-ci/gate.json
+      - name: Preserve source identity, build, trials and process samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: executor-resources-${{ matrix.os }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            target/toolchain-identity.json
+            target/executor-ci/gate.json
+            target/gate/*/executor-resource-matrix.log
+            target/executor-measurements/run-*/
+
   # Tests on macOS
   test-macos:
     name: Test (macOS)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-      - run: rustup override set nightly-2026-09-05
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
-      - name: Run workspace tests (macOS)
+      - uses: ./.github/actions/toolchain
+      - name: Prepare Apple Silicon runtime and upstream Mach-O readers
+        id: macho
         shell: bash
         run: |
+          set -euo pipefail
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          xcrun --sdk macosx --show-sdk-path
+          # 编译器和对象读取器来自 LLVM；真正的原生链接则由 xcrun 选择 Apple SDK。
+          llvm_bin="$(brew --prefix llvm)/bin"
+          lld_bin="$(brew --prefix lld)/bin"
+          if [[ ! -x "$llvm_bin/clang" || ! -x "$llvm_bin/llvm-objdump" || ! -x "$lld_bin/ld64.lld" ]]; then
+            brew install llvm lld
+          fi
+          "$llvm_bin/clang" --version
+          "$llvm_bin/llvm-objdump" --version
+          "$lld_bin/ld64.lld" --version
+          printf '%s\n' "$llvm_bin" "$lld_bin" >> "$GITHUB_PATH"
+          echo "evidence=$(mktemp -d "$RUNNER_TEMP/forge-macho.XXXXXXXX")" >> "$GITHUB_OUTPUT"
+      # 工作区包含跨目标 GNU 对照，不能因宿主是 macOS 就遗漏 AArch64 工具。
+      - uses: ./.github/actions/aarch64-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
+      - name: Prepare declared QEMU system executors
+        shell: bash
+        env:
+          EVIDENCE: ${{ steps.macho.outputs.evidence }}
+        run: |
+          set -euo pipefail
+          # 准备工作区实际执行夹具所需的系统模拟器；它们不是原生 dyld 的替代品。
+          required=(QEMU_AARCH64:qemu-system-aarch64 QEMU_RISCV32:qemu-system-riscv32 QEMU_RISCV64:qemu-system-riscv64)
+          bin="$(brew --prefix qemu 2>/dev/null || true)/bin"
+          for spec in "${required[@]}"; do
+            if [[ ! -x "$bin/${spec#*:}" ]]; then
+              brew install qemu
+              bin="$(brew --prefix qemu)/bin"
+              break
+            fi
+          done
+          mkdir "$EVIDENCE/qemu-tools"
+          for spec in "${required[@]}"; do
+            tool="$bin/${spec#*:}"
+            test -x "$tool"
+            "$tool" --version > "$EVIDENCE/qemu-tools/${spec#*:}.txt"
+            test -s "$EVIDENCE/qemu-tools/${spec#*:}.txt"
+          done
+          # 所有工具核实后再公布环境，不能发布部分准备成功的配置。
+          for spec in "${required[@]}"; do
+            printf '%s=%s/%s\n' "${spec%%:*}" "$bin" "${spec#*:}" >> "$GITHUB_ENV"
+          done
+      - name: Verify native Apple Silicon packed calls in both directions
+        env:
+          GATE_EVIDENCE: ${{ steps.macho.outputs.evidence }}
+          FORGE_PACKED_SDK_RESULT_DIR: ${{ steps.macho.outputs.evidence }}
+        run: python -B verification/ci_gate_archive.py "$GATE_EVIDENCE/packed-abi" clang-darwin-packed-native
+      - name: Test real plugin library unload and initialization races
+        env:
+          GATE_EVIDENCE: ${{ steps.macho.outputs.evidence }}
+        run: python -B verification/ci_gate_archive.py "$GATE_EVIDENCE/native-contracts" plugin-library-lifetime jit-host-symbols audit-jit-values global-data-contracts jit-publication jit-link-contracts jit-link-session audit-compile-context compile-executor executor-measurement-contract
+      - name: Test plugin protocol across independent compiler commits
+        env:
+          GATE_EVIDENCE: ${{ steps.macho.outputs.evidence }}
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          FORGE_PLUGIN_COMPAT_RUSTC="$(rustup which --toolchain stable rustc)" python -B verification/ci_gate_archive.py "$GATE_EVIDENCE/plugin-compatibility" plugin-compatibility
+      - name: Run workspace tests (macOS)
+        shell: bash
+        env:
+          GATE_EVIDENCE: ${{ steps.macho.outputs.evidence }}
+          FORGE_MACHO_RESULT_DIR: ${{ steps.macho.outputs.evidence }}
+        run: |
           set -o pipefail
-          cargo test --workspace --exclude forge-rustc 2>&1 | tee "$RUNNER_TEMP/macos-test.log"
+          python -B verification/ci_gate_archive.py "$GATE_EVIDENCE/workspace-macos" workspace-macos 2>&1 | tee "$RUNNER_TEMP/macos-test.log"
+      - name: Verify both native dyld client exits
+        shell: bash
+        env:
+          EVIDENCE: ${{ steps.macho.outputs.evidence }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          runs=("$EVIDENCE"/macho-got-*)
+          test ${#runs[@]} -eq 1
+          for level in O0 O2; do
+            grep -Fx 'exit status: 0' "${runs[0]}/sdk-$level/native-client.log"
+          done
+      - name: Preserve native gate reports, original logs, Mach-O clients and dyld exits
+        if: always() && steps.macho.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macho-native-dyld
+          path: ${{ steps.macho.outputs.evidence }}
+          if-no-files-found: error
       - name: Surface failing macOS names as annotations (always)
         if: always()
         shell: bash
@@ -244,21 +558,36 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-          components: rustc-dev
-      - run: rustup override set nightly-2026-09-05
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
-      - run: cargo check -p forge-rustc
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
+      - run: cargo run -p cargo-forge -- gate --step rustc-check
+      - name: Validate rustc configuration boundary
+        run: cargo run -p cargo-forge -- gate --step rustc-build --step rustc-allocator-contract --step rustc-configuration-model --step rustc-configuration --step rustc-fnabi-model --step rustc-unsized-boundary --step rustc-debug-locations-model --step rustc-native-tls-imports
+      - name: Install Linux system ABI tools
+        run: sudo apt-get update && sudo apt-get install -y clang lld qemu-system-x86 qemu-system-arm
+      - name: Validate debug data and intrinsic lowering
+        run: cargo run -p cargo-forge -- gate --step rustc-cgu-debug --step rustc-llvm-intrinsics --step rustc-constant-bottom --step rustc-intrinsic-fallback --step rustc-simd-values
+      - name: Prepare independent Linux ABI kernels
+        run: python verification/linux_abi.py
+      - name: Execute both directions on Linux kernels
+        env:
+          FORGE_LINUX_ABI_CONFIG: ${{ github.workspace }}/target/linux-abi-tools/config.toml
+        run: cargo run -p cargo-forge -- gate --step rustc-abi-linux
+      - name: Preserve Linux ABI system evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustc-linux-abi
+          path: |
+            target/linux-abi
+            target/linux-abi-tools/config.toml
+            target/linux-abi-tools/kernels.json
+          if-no-files-found: error
 
   # forge-rustc 端到端真值测试（Windows：需 MSVC 链接器；rust-src 供
-  # e2e 的 cargo +nightly -Z build-std 流程。全部 job 钉版
-  # nightly-2026-09-05（1.100，与本地验证工具链及 rustc_compat.rs
-  # 适配版本一致；forge-rustc 需 2026-08-31 起的 LangItem 路径，
-  # 更早的 1.99 无法编译）。bump 时同步 tests/e2e.rs 的 NIGHTLY。
+  # e2e 的 build-std 流程。所有 job 从根配置安装相同渠道、组件并核验完整提交哈希。
   forge-rustc-e2e:
     name: forge-rustc (e2e, Windows)
     # 机型实验（2026-09-11，已做毕）：vec_push / vec_iter_enumerate 的确定性 AV
@@ -269,18 +598,18 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-          components: rustc-dev, rust-src
-      - run: rustup override set nightly-2026-09-05
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
       # P0-21：先构建 wrapper（e2e.rs 断言 wrapper.exe 存在；此前 CI
       # fresh checkout 无此产物 → job 必红）。
       - name: Build forge-rustc-wrapper
-        run: cargo build --manifest-path tools/forge-rustc-wrapper/Cargo.toml
+        run: cargo run -p cargo-forge -- gate --step rustc-wrapper --step rustc-build
+      - name: Validate rustc configuration boundary
+        run: cargo run -p cargo-forge -- gate --step rustc-allocator-contract --step rustc-configuration-model --step rustc-configuration --step rustc-fnabi-model --step rustc-fnabi-boundary --step rustc-unsized-boundary --step rustc-debug-locations-model
+      - name: Validate typed inline assembly registers with LLVM callers
+        run: cargo run -p cargo-forge -- gate --step rustc-asm-registers --step rustc-cpu-queries --step rustc-constant-bottom
       # --test-threads=1：e2e binary 内 6 个测试并发各起嵌套 rustc/cargo
       # 编译——CI 2 核 runner 上互抢导致偶发 compile/run 超时（simd/alloc
       # 用例假败）；串行化后嵌套编译独占资源。
@@ -310,7 +639,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path target\tmp | Out-Null
           Remove-Item target\tmp\e2e_events.txt -ErrorAction SilentlyContinue
-          cargo test -p forge-rustc --test e2e -- --test-threads=1 2>&1 |
+          cargo run -p cargo-forge -- gate --step rustc-e2e 2>&1 |
             Tee-Object -FilePath "${{ runner.temp }}/e2e.log" -Encoding utf8
           exit $LASTEXITCODE
       - name: Show e2e events (always)
@@ -463,34 +792,23 @@ jobs:
             target/tmp/e2e_keep/**
           if-no-files-found: ignore
       # cargo-forge cli_tests（真跑位）：上一步已产出 target/debug/forge_rustc.dll，
-      # 本 job 有 rust-src；FORGE_CLI_TOOLCHAIN 钉版使嵌套 cargo 用已装 channel
-      #（缺省会找 +nightly 别名 → rustup 自动下载最新 nightly，与钉版 dll 错配）。
-      # cli_tests 的 SKIP 门（dll && rust-src）在本环境放行 → 6 条真跑。
-      # ⚠️ cli_file_mode_alloc 在 CI Windows runner 环境性 AV（run12-18 实证，
-      # 5 次重试后仍偶发）——产物经 artifact 双证与本地等价且本地运行正确
-      #（见 cli_tests.rs assert_exit_alloc 注释），非代码/后端缺陷。
+      # CLI 缺省值及嵌套 cargo 直接消费根配置，测试不注入另一份渠道常量。
+      # 六条工作流必须实际执行；缺失前置由 gate 记录缺测，崩溃或错误退出直接失败。
       - name: cargo-forge cli_tests
-        env:
-          FORGE_CLI_TOOLCHAIN: "+nightly-2026-09-05"
-        run: cargo test -p cargo-forge --test cli_tests -- --test-threads=1
+        run: cargo run -p cargo-forge -- gate --step cli-tests
 
   # forge-tests nightly（forge-rustc 后端集成；需 nightly + rustc-dev 组件）。
-  # 放 Windows：forge-rustc 是 crate-type=dylib 的 rustc_private 后端——Linux
-  # rustup 工具链缺 libLLVM-*.so（rust-lld: unable to find library -lLLVM-*，
-  # minimal profile + rustc-dev 不含）无法链接，Windows 与本机开发环境一致。
+  # 当前 rustc_private 集成执行只在 Windows 验证；动态库供 rustc 加载，
+  # Rust 集成测试消费同次构建的 rlib。其他宿主的链接与执行仍待独立验证。
   forge-tests-nightly:
     name: forge-tests (nightly / forge-rustc)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-          components: rustc-dev
-      - run: rustup override set nightly-2026-09-05
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
       # 只跑 **lib**：`nightly` 开了 crate 级 `feature(rustc_private)`（`src/lib.rs:7`），
       # 于是本 crate 的**每个 test 目标**都被带上 rustc_private ⇒ 纯汇编的 test 目标
       # （`asm_parse`/`asm_arrangement_pairs`/`asm_provenance`）会撞 sysroot 与
@@ -499,7 +817,7 @@ jobs:
       # windows_link）。实测（run 38142845046 的 job 日志）**lib 编得过**、错的只有
       # test 目标 ⇒ 收窄到 `--lib` 保留本 job 的目的（forge-rustc 后端集成的 nightly 面
       # 都在 lib 里），端到端覆盖由 `forge-rustc (e2e, Windows)` 与 workspace 两个 job 负责。
-      - run: cargo test -p forge-tests --features nightly --lib
+      - run: cargo run -p cargo-forge -- gate --step nightly-tests
 
   # 供应链：cargo-deny 的 advisories + licenses（仓库有 Cargo.lock；许可白名单见
   # `.github/deny.toml`）。只查已锁定的依赖图，不跑构建。
@@ -523,14 +841,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-      - run: rustup override set nightly-2026-09-05
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
-      - run: cargo doc --no-deps --all-features
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
+      - run: cargo run -p cargo-forge -- gate --step rustdoc
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -540,14 +855,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-      - run: rustup override set nightly-2026-09-05
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
-      - run: cargo bench --no-run --workspace --exclude forge-rustc
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
+      - run: cargo run -p cargo-forge -- gate --step bench-check
 
   # Code coverage via cargo-tarpaulin
   coverage:
@@ -555,14 +867,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly-2026-09-05
-      - run: rustup override set nightly-2026-09-05
+      - uses: ./.github/actions/toolchain
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-2026-09-05-${{ hashFiles('**/Cargo.lock') }}
-      - run: rustup component add llvm-tools-preview
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: Generate coverage
         # 白名单纯逻辑库 crate + llvm-cov（非 ptrace）：tarpaulin 在 ubuntu

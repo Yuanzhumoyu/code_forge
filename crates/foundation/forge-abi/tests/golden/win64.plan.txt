@@ -1,34 +1,42 @@
 # x86_64 / win64
 ## void0
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 ret void
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## i64
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg a size=8 -> reg RCX
 ret reg RAX
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## i32_i32
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg a size=4 -> reg RCX
 arg b size=4 -> reg RDX
 ret reg RAX
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## i64_x6
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=48 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=48 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg a size=8 -> reg RCX
 arg b size=8 -> reg RDX
@@ -37,12 +45,14 @@ arg d size=8 -> reg R9
 arg e size=8 -> stack off=48 size=8 align=8
 arg f size=8 -> stack off=56 size=8 align=8
 ret reg RAX
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## i64_x8
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=64 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=64 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg a size=8 -> reg RCX
 arg b size=8 -> reg RDX
@@ -53,134 +63,167 @@ arg f size=8 -> stack off=56 size=8 align=8
 arg g size=8 -> stack off=64 size=8 align=8
 arg h size=8 -> stack off=72 size=8 align=8
 ret void
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## f64
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg x size=8 -> reg XMM0
 ret reg XMM0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## f64_x4
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg a size=8 -> reg XMM0
 arg b size=8 -> reg XMM1
 arg c size=8 -> reg XMM2
 arg d size=8 -> reg XMM3
 ret reg XMM0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## ptr
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg p size=8 -> reg RCX
 ret reg RAX
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## vec16
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=16 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
-arg v size=16 -> reg XMM0
+arg v size=16 -> indirect pointer=(reg RCX) copy_offset=Some(0)
 ret reg XMM0
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## vec32
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=32 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=32 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
-arg v size=32 -> indirect ptr=RDX at=Some(0) on_stack=true
+arg v size=32 -> indirect pointer=(reg RDX) copy_offset=Some(0)
 ret indirect size=32 align=32
-hidden sret=RCX context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=RCX context=-
+sret_echo RAX
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## agg_ii
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=16 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=16 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
-arg s size=16 -> indirect ptr=RDX at=Some(0) on_stack=true
+arg s size=16 -> indirect pointer=(reg RDX) copy_offset=Some(0)
 ret indirect size=16 align=8
-hidden sret=RCX context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=RCX context=-
+sret_echo RAX
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## agg_ii_f64
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=16 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=16 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
-arg s size=16 -> indirect ptr=RCX at=Some(0) on_stack=true
+arg s size=16 -> indirect pointer=(reg RCX) copy_offset=Some(0)
 arg x size=8 -> reg XMM1
 ret void
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## agg24
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=24 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=24 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
-arg s size=24 -> indirect ptr=RDX at=Some(0) on_stack=true
+arg s size=24 -> indirect pointer=(reg RDX) copy_offset=Some(0)
 ret indirect size=24 align=1
-hidden sret=RCX context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=RCX context=-
+sret_echo RAX
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## hfa1
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg s size=4 -> reg RCX
 ret reg RAX
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## hfa2
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg s size=8 -> reg RCX
 ret reg RAX
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## hfa4
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=16 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=16 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
-arg s size=16 -> indirect ptr=RDX at=Some(0) on_stack=true
+arg s size=16 -> indirect pointer=(reg RDX) copy_offset=Some(0)
 ret indirect size=16 align=4
-hidden sret=RCX context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=RCX context=-
+sret_echo RAX
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## agg_mixed_float
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=16 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=16 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
-arg s size=12 -> indirect ptr=RCX at=Some(0) on_stack=true
+arg s size=16 -> indirect pointer=(reg RCX) copy_offset=Some(0)
 ret void
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## mixed_wide_ret
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg a size=8 -> reg RDX
 arg x size=8 -> reg XMM2
 ret indirect size=24 align=1
-hidden sret=RCX context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=RCX context=-
+sret_echo RAX
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## i64_x9
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=72 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=72 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic false position by_position
 arg a0 size=8 -> reg RCX
 arg a1 size=8 -> reg RDX
@@ -192,60 +235,64 @@ arg a6 size=8 -> stack off=64 size=8 align=8
 arg a7 size=8 -> stack off=72 size=8 align=8
 arg a8 size=8 -> stack off=80 size=8 align=8
 ret reg RAX
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
 ## va2p1
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic true position by_position
 arg fmt size=8 -> reg RCX
 arg n size=4 -> reg RDX
 arg x size=8 -> reg XMM2
+arg_copy x part=0 -> R8
 ret reg RAX
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
-va_area win64_reg_save size=24 align=8 stack_only=false
-va_field gp_offset @0 +4
-va_field fp_offset @4 +4
-va_field overflow_arg_area @8 +8
-va_field reg_save_area @16 +8
-va_save size=96 align=16
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
+va_area win64_home size=8 align=8 stack_only=false
+va_start int_slots=2 float_slots=2 stack_bytes=32
+va_field cursor @0 +8
+va_save_frame_offset 16
+va_save size=32 align=8
 va_save_slot RCX @0 +8
 va_save_slot RDX @8 +8
 va_save_slot R8 @16 +8
 va_save_slot R9 @24 +8
-va_save_slot XMM0 @32 +16
-va_save_slot XMM1 @48 +16
-va_save_slot XMM2 @64 +16
-va_save_slot XMM3 @80 +16
-va_rule int cursor=0 base=3 overflow=2 limit=32 signed=false step=8 ov_step=8 origin=0 counts_down=false
-va_rule float cursor=1 base=3 overflow=2 limit=96 signed=false step=16 ov_step=8 origin=32 counts_down=false
+va_passing int IndirectAbove { bytes: 8 } align=Slot slot_placement=Start overflow_placement=Start
+va_rule int cursor=0 base=- overflow=- limit=32 signed=false step=8 ov_step=8 origin=0 counts_down=false
+va_passing float Inline align=Slot slot_placement=Start overflow_placement=Start
+va_rule float cursor=0 base=- overflow=- limit=32 signed=false step=8 ov_step=8 origin=32 counts_down=false
+va_passing aggregate IndirectNonWord { max_bytes: 8 } align=Slot slot_placement=Start overflow_placement=Start
+va_rule aggregate cursor=0 base=- overflow=- limit=32 signed=false step=8 ov_step=8 origin=0 counts_down=false
 ## va0p3
 conv win64
-stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None frame_pad=8
+revision forge-win64-5
+stack align=16 slot=8 shadow=32 first_arg_off=16 arg_area=32 byval_area=0 red_zone=None
+caller_copy_min_align=16
 variadic true position by_position
 arg a size=8 -> reg RCX
 arg b size=8 -> reg XMM1
+arg_copy b part=0 -> RDX
 arg c size=8 -> reg R8
 ret reg RAX
-hidden sret=- context=- va_meta=- va_len=-
-callee_saved Push [RBX RDI RSI R12 R13 R14 R15] fp=true link=false
-clobbers [RAX RCX RDX R8 R9 R10 R11 XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]
-va_area win64_reg_save size=24 align=8 stack_only=false
-va_field gp_offset @0 +4
-va_field fp_offset @4 +4
-va_field overflow_arg_area @8 +8
-va_field reg_save_area @16 +8
-va_save size=96 align=16
+hidden sret=- context=-
+callee_saved [RBX RDI RSI R12 R13 R14 R15 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15] fp=true link=false
+clobbers [GPR(64):0[0..64] GPR(64):1[0..64] GPR(64):2[0..64] GPR(64):8[0..64] GPR(64):9[0..64] GPR(64):10[0..64] GPR(64):11[0..64] FPR(128):0[0..128] FPR(128):1[0..128] FPR(128):2[0..128] FPR(128):3[0..128] FPR(128):4[0..128] FPR(128):5[0..128]]
+va_area win64_home size=8 align=8 stack_only=false
+va_start int_slots=0 float_slots=0 stack_bytes=32
+va_field cursor @0 +8
+va_save_frame_offset 16
+va_save size=32 align=8
 va_save_slot RCX @0 +8
 va_save_slot RDX @8 +8
 va_save_slot R8 @16 +8
 va_save_slot R9 @24 +8
-va_save_slot XMM0 @32 +16
-va_save_slot XMM1 @48 +16
-va_save_slot XMM2 @64 +16
-va_save_slot XMM3 @80 +16
-va_rule int cursor=0 base=3 overflow=2 limit=32 signed=false step=8 ov_step=8 origin=0 counts_down=false
-va_rule float cursor=1 base=3 overflow=2 limit=96 signed=false step=16 ov_step=8 origin=32 counts_down=false
+va_passing int IndirectAbove { bytes: 8 } align=Slot slot_placement=Start overflow_placement=Start
+va_rule int cursor=0 base=- overflow=- limit=32 signed=false step=8 ov_step=8 origin=0 counts_down=false
+va_passing float Inline align=Slot slot_placement=Start overflow_placement=Start
+va_rule float cursor=0 base=- overflow=- limit=32 signed=false step=8 ov_step=8 origin=32 counts_down=false
+va_passing aggregate IndirectNonWord { max_bytes: 8 } align=Slot slot_placement=Start overflow_placement=Start
+va_rule aggregate cursor=0 base=- overflow=- limit=32 signed=false step=8 ov_step=8 origin=0 counts_down=false

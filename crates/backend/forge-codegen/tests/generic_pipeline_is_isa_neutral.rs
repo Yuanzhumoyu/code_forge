@@ -70,7 +70,7 @@ fn is_test_only_module(path: &Path) -> bool {
         }
     }
     for c in cands {
-        let Ok(text) = std::fs::read_to_string(&c) else {
+        let Some(text) = forge_test_model::filesystem::optional_text(&c) else {
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
@@ -100,21 +100,17 @@ fn is_test_only_module(path: &Path) -> bool {
 }
 
 fn scan_dir(root: &Path, dir: &Path, out: &mut Vec<(String, usize, String)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             scan_dir(root, &p, out);
             continue;
         }
         if p.extension().is_none_or(|x| x != "rs") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&p) else {
-            continue;
-        };
+        let text = forge_test_model::filesystem::read_text(&p);
         // **测试专属文件整份跳过**（v25 M4 把 `#[cfg(test)] mod tests` 从原文件搬成了独立文件，
         // 文件内不再有 `#[cfg(test)]` 可供截断）。识别方式：看**哪个 `mod` 声明带 `#[cfg(test)]`**——
         // 比按文件名猜（`*_tests.rs`）精确，也盖得住将来改名的测试模块。

@@ -1,0 +1,61 @@
+# 大端、100 位指令字、16 位寄存器与非零物理编号；短分支范围由8位标签字段决定。
+[meta]
+name = "label_sequence100"
+endian = "big"
+mode = 16
+
+[encoding]
+kind = "fixed"
+bits = 100
+
+[reg.gpr16]
+base_index = 41
+names = ["R0", "R1", "R2", "R3"]
+
+[operand.r]
+kind = "reg"
+class = "gpr16"
+registers = { R0 = 0, R1 = 1, R2 = 2, R3 = 3 }
+
+[operand.short]
+kind = "label"
+bits = 8
+signed = true
+
+[operand.long]
+kind = "label"
+bits = 32
+signed = true
+
+[form.B]
+fields = ["opcode[99:92]", "lhs:gpr16[83:82]", "rhs:gpr16[81:80]", "target[79:72]"]
+
+[form.J]
+fields = ["opcode[99:92]", "target[79:48]"]
+
+[inst.BNE]
+form = "B"
+opcode = 1
+asm = "bne {lhs:r}, {rhs:r}, {target:short}"
+effect = ["Branch"]
+label_sequence = { insts = ["BEQ {lhs}, {rhs}, {skip}", "JUMP {target}"], labels = { skip = 2 } }
+
+[inst.BEQ]
+form = "B"
+opcode = 2
+asm = "beq {lhs:r}, {rhs:r}, {target:short}"
+effect = ["Branch"]
+
+[inst.JUMP]
+form = "J"
+opcode = 3
+asm = "jump {target:long}"
+effect = ["Jump"]
+# 替代形式的隐式写必须提前进入原指令的分配契约。
+implicit_regs = ["R2"]
+
+[machine]
+int_widths = [16]
+addr = "gpr16"
+value_gpr = "gpr16"
+fixed = ["R0"]

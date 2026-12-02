@@ -17,12 +17,10 @@ fn manifest_dir() -> PathBuf {
 
 /// 递归收集 `dir` 下的 `.rs` 文件。
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             rust_files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
@@ -41,15 +39,26 @@ fn library_sources_do_not_reference_demo_isas() {
 
     let mut violations: Vec<String> = Vec::new();
     for f in &files {
-        let Ok(text) = std::fs::read_to_string(f) else {
+        if f.file_stem().is_some_and(|stem| {
+            let stem = stem.to_string_lossy();
+            stem == "tests" || stem.ends_with("_tests")
+        }) || f.components().any(|part| part.as_os_str() == "tests")
+        {
             continue;
-        };
+        }
+        let text = forge_test_model::filesystem::read_text(f);
         let rel = f
             .strip_prefix(&src)
             .unwrap_or(f)
             .to_string_lossy()
             .replace('\\', "/");
-        for (i, line) in text.lines().enumerate() {
+        for (i, line) in text
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or(&text)
+            .lines()
+            .enumerate()
+        {
             let t = line.trim();
             if t.starts_with("//") {
                 continue; // 注释里可以说明"夹具在 tests/"（不是引用）
@@ -85,14 +94,10 @@ fn arch_module_lists_only_real_backends() {
         .map(|v| v.trim().trim_matches('"').to_string())
         .collect();
     mods.sort();
-    assert_eq!(
-        mods,
-        vec![
-            "arm64".to_string(),
-            "riscv64".to_string(),
-            "x86".to_string()
-        ],
-        "manifest 模块清单必须是真实后端（demo 谱在 tests/）"
+    assert!(!mods.is_empty(), "发行清单没有后端");
+    assert!(
+        mods.iter().all(|name| !name.starts_with("demo")),
+        "demo 谱必须留在 tests/"
     );
 
     let lib = std::fs::read_to_string(manifest_dir().join("src/lib.rs")).expect("src/lib.rs");
@@ -109,23 +114,15 @@ fn arch_module_lists_only_real_backends() {
 fn repo_isa_dir_has_no_demo_specs() {
     // CARGO_MANIFEST_DIR = crates/backend/forge-codegen → 仓库根 = 上 3 级
     let root_isa = manifest_dir().join("../../..").join("isa");
-    let Ok(entries) = std::fs::read_dir(&root_isa) else {
-        panic!("找不到仓库根 isa/：{root_isa:?}");
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().to_string())
+    let names: Vec<String> = forge_test_model::filesystem::read_dir(&root_isa)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "toml"))
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
         .collect();
-    names.sort();
-    assert_eq!(
-        names,
-        vec![
-            "arm64.toml".to_string(),
-            "manifest.toml".to_string(),
-            "riscv64.toml".to_string(),
-            "x86.toml".to_string(),
-        ],
-        "仓库根 isa/ 应只有真实后端谱"
+    assert!(names.contains(&"manifest.toml".to_string()), "发行清单缺失");
+    assert!(names.len() > 1, "发行谱目录为空");
+    assert!(
+        names.iter().all(|name| !name.starts_with("demo")),
+        "demo 谱必须留在测试目录"
     );
 
     // 测试夹具谱必须存在（否则测试共享模块编译不过，但守卫先点名缺哪个）

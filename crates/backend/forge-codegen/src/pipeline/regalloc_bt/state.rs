@@ -10,6 +10,8 @@ use std::collections::HashMap;
 
 pub(super) struct BtState<'a> {
     pub(super) config: &'a RegAllocConfig,
+    /// 每个用到的类只建一次静态候选顺序；活跃所有者、破坏集及调用入口回避表不缓存。
+    pub(super) free_candidates: HashMap<RegClass, Vec<PReg>>,
     /// XReg → LiveInterval (for liveness queries)
     pub(super) intervals: HashMap<XReg, liverange::LiveInterval>,
 
@@ -20,12 +22,9 @@ pub(super) struct BtState<'a> {
     /// 每条指令同时 spill 数的最大值
     pub(super) max_concurrent_spills: usize,
 
-    /// 物理寄存器编号 → 该编号上的占用者（跨类；同编号的 GPR 与 FPR 是不同
-    /// 物理寄存器、可共存，冲突类（如 GPR(4)/GPR(8)）只能有一个）。
-    /// 数组索引 = PReg.num，槽位内 SmallVec 通常 ≤2 项 —— 冲突检测 O(1)。
-    pub(super) reg_owner: Vec<smallvec::SmallVec<[(RegClass, XReg); 2]>>,
-    /// RegClass → 可用的空闲 PReg 池
-    pub(super) free_regs: HashMap<RegClass, Vec<PReg>>,
+    /// 后端资源号 → 占用视图。一个资源内的不相交子视图可以同时存活，
+    /// 资源号与编码号都允许稀疏，不能拿它们直接扩容数组。
+    pub(super) reg_owner: HashMap<u32, smallvec::SmallVec<[(PReg, XReg); 2]>>,
 
     /// 当前活跃的 XReg 及其 PReg（插入/移除 O(1)）
     pub(super) active: HashMap<XReg, PReg>,
@@ -43,7 +42,7 @@ pub(super) struct BtState<'a> {
     /// 当前正在处理的指令点（用于 Belady's MIN 溢出决策）。
     pub(super) current_point: ProgPoint,
     /// 当前指令点的写死物理寄存器（来自 clobber_map）：本点内分配必须避开。
-    pub(super) current_clobbers: smallvec::SmallVec<[PReg; 4]>,
+    pub(super) current_clobbers: smallvec::SmallVec<[RegClobber; 4]>,
 
     /// **区间起点表**（按 `(起点, vreg 号)` 升序）：`(start_point, vreg)`。
     ///
@@ -61,45 +60,6 @@ impl<'a> BtState<'a> {
         config: &'a RegAllocConfig,
         intervals: HashMap<XReg, liverange::LiveInterval>,
     ) -> Self {
-        // 为每个 class 初始化空闲寄存器池。
-        // 根因修复（param XReg 预分配）后不再需要 abi_param_regs 排序 hack。
-        let mut free_regs: HashMap<RegClass, Vec<PReg>> = HashMap::new();
-        for (class, class_cfg) in &config.classes {
-            let mut pool: Vec<PReg> = class_cfg
-                .allocatable
-                .iter()
-                // v23 M5（C3）：sp/fp 只在**整数类**（地址寄存器的编号空间）里排除。
-                // 以前对**每个类**都用同一对号过滤，于是 FPR 池里同号的寄存器被误伤
-                // ——三个发行 ISA 各少 2 个可用寄存器（x86 的 XMM4/XMM5、riscv 的 f2/f8、
-                // arm64 的 V29/V31）。
-                //
-                // 这条修复**依赖**收参的无条件化（见 frame.rs 的 `layout_stack_fpr_stmt`）：
-                // 池变大后栈形参会拿到寄存器，而旧的条件式收参（只在"有溢出槽"时收参）
-                // 会整条被跳过 ⇒ 静默错值（2026-10-11 实测：只放 XMM4 过、只放 XMM5 过、
-                // 两个都放红，而根因就是那条收参）。先修收参、再放开池。
-                .filter(|&&r| !class.is_int() || (Some(r) != config.fp_reg && r != config.sp_reg))
-                // v23 M5（C4 根因，2026-10-11）：**scratch 的号在任何类里都保留**。
-                //
-                // 溢出搬运把值装进"号取自 scratch 池、类取值的类"的寄存器（`emit_spill_load`
-                // 用 `scratch.num` + 值的 `RegClass`）——x86 的 scratch 是 **R10/R11**，于是
-                // 浮点值的 reload 实际写的是 **XMM10/XMM11**。若 FPR 池也能把活值分到
-                // XMM10/XMM11，那条 reload 会**踩掉活值**（症状：被踩的值读到别人的值）。
-                // 实测：类感知偏好把栈上浮点形参分到 f10/f11 后 `e+f` 由 7 变 8；旧"只比号"
-                // 偏好恰好从不把 FPR 分到 10/11，所以这个 bug 一直被掩盖（详见账本 C4 取证）。
-                .filter(|&&r| !config.scratch_regs.iter().any(|s| s.num == r))
-                .map(|&r| PReg::new(r, *class))
-                .collect();
-            // FPR 池反向（从低编号 XMM0 起分配），与 GPR 池（高编号 r15 起）错开。
-            // 原因：MOVQ_XMM_FREG 的编码（66 REX.W 0F 7E）把 dest 的 XMM 寄存器
-            // 作为 GPR r/m 写入——XMM15 实际写 r15。若 GPR 与 FPR 同号（如 a→r15、
-            // b→XMM15），浮点参数收参的 movq r15,xmm0 会覆盖整数参数 a（混合参数
-            // 场景 f(i32,f64) 的 a 被 b 覆盖 → a=0）。
-            if *class == config.main_fpr_class {
-                pool.reverse();
-            }
-            free_regs.insert(*class, pool);
-        }
-
         // 区间起点表（预约用）：按起点升序 + vreg 号做确定性 tie-breaker。
         let mut starts: Vec<(ProgPoint, XReg)> = intervals
             .iter()
@@ -109,12 +69,12 @@ impl<'a> BtState<'a> {
 
         Self {
             config,
+            free_candidates: HashMap::new(),
             intervals,
             assignments: HashMap::new(),
             spill_slots: HashMap::new(),
             max_concurrent_spills: 0,
-            reg_owner: Vec::new(),
-            free_regs,
+            reg_owner: HashMap::new(),
             active: HashMap::new(),
             peak_active: 0,
             next_spill_offset: 0,
@@ -134,7 +94,7 @@ impl<'a> BtState<'a> {
         block_idx: u32,
         block: &crate::VCodeBlock<I>,
         inst_ops: &[smallvec::SmallVec<[crate::machine::lowering::OperandBind; 2]>],
-        clobber_map: &[Vec<(u32, crate::prelude::RegClass)>],
+        clobber_map: &[Vec<RegClobber>],
         global_inst_start: &mut usize,
     ) -> Result<(), IrError> {
         for (inst_idx, inst) in block.instructions.iter().enumerate() {
@@ -182,7 +142,7 @@ impl<'a> BtState<'a> {
             // 更新当前指令点（用于 Belady's MIN 溢出决策）
             self.current_point = use_point;
 
-            if crate::pipeline::trace::knob("FORGE_TRACE_ALLOC") {
+            if self.config.diagnostics.enabled(crate::Trace::Allocate) {
                 eprintln!(
                     "[inst {:?}] {:?} xregs={:?} defs={:?}",
                     use_point,
@@ -205,20 +165,16 @@ impl<'a> BtState<'a> {
             // （inst.clobbers()：implicit 声明的隐式破坏，如 cqo 的 RDX）合并。
             // 先构建到局部 Vec（迭代 self.current_clobbers 时需 &mut self），
             // 处理完后再写入字段供 Belady 决策使用。
-            let clobbers: smallvec::SmallVec<[PReg; 4]> = {
+            let clobbers: smallvec::SmallVec<[RegClobber; 4]> = {
                 let mut v = smallvec::SmallVec::new();
                 if let Some(cs) = clobber_map.get(*global_inst_start - 1) {
-                    v.extend(cs.iter().map(|&(c, class)| PReg::new(c, class)));
+                    v.extend_from_slice(cs);
                 }
-                v.extend(
-                    inst.clobbers()
-                        .iter()
-                        .map(|&(c, class)| PReg::new(c, class)),
-                );
+                v.extend_from_slice(inst.clobbers());
                 v
             };
             for &clobber_reg in &clobbers {
-                if let Some(victim) = self.phys_owner(clobber_reg) {
+                for victim in self.clobbered_owners(clobber_reg) {
                     // 占用者若是本指令的 use（值需在寄存器被读取），不能直接
                     // spill——spill_vreg 只标记槽并释放寄存器，不 store 当前
                     // 寄存器值，随后 reload_from_stack 会从空槽读到垃圾
@@ -249,7 +205,7 @@ impl<'a> BtState<'a> {
                     // Reload from stack
                     self.reload_from_stack(vreg, OperandConstraint::Any)?;
                 } else if !self.assignments.contains_key(&vreg) {
-                    if crate::pipeline::trace::knob("FORGE_TRACE_ALLOC") {
+                    if self.config.diagnostics.enabled(crate::Trace::Allocate) {
                         let was_def = self
                             .intervals
                             .get(&vreg)
@@ -354,25 +310,29 @@ impl<'a> BtState<'a> {
             OperandConstraint::Any => {
                 // 从空闲池获取
                 if let Some(preg) = self.pop_free(class) {
-                    super::verify::trace_assign_free(vreg, preg, self.current_point);
+                    super::verify::trace_assign_free(
+                        vreg,
+                        preg,
+                        self.current_point,
+                        &self.config.diagnostics,
+                    );
                     self.assignments.insert(vreg, preg);
                     self.set_reg_owner(preg, vreg);
                     return Ok(preg);
                 }
                 // 无空闲 → 驱逐
-                super::verify::trace_evict(vreg, self.current_point);
+                super::verify::trace_evict(vreg, self.current_point, &self.config.diagnostics);
                 self.evict_and_assign(vreg, class, is_def)
             }
 
             OperandConstraint::Fixed(required_preg) => {
                 // 如果目标寄存器被占用（含跨宽度类重叠，如 GPR(4) 与 GPR(8) 同编号），
                 // 驱逐占用者
-                if let Some(occupant) = self.phys_owner(required_preg)
-                    && occupant != vreg
-                {
-                    self.spill_vreg(occupant)?;
+                for occupant in self.phys_owners(required_preg) {
+                    if occupant != vreg {
+                        self.spill_vreg(occupant)?;
+                    }
                 }
-                self.remove_from_free(required_preg);
                 self.assignments.insert(vreg, required_preg);
                 self.set_reg_owner(required_preg, vreg);
                 Ok(required_preg)
@@ -384,10 +344,25 @@ impl<'a> BtState<'a> {
                 if let Some(&input_vreg) = inst_uses.get(input_idx)
                     && let Some(&input_preg) = self.assignments.get(&input_vreg)
                 {
-                    // 复用 input 的寄存器
-                    self.assignments.insert(vreg, input_preg);
-                    self.set_reg_owner(input_preg, vreg);
-                    return Ok(input_preg);
+                    // 复用的是资源而非裸编码号；扩宽输出可能还会覆盖相邻子视图。
+                    let output =
+                        self.config
+                            .topology
+                            .view_as(input_preg, class)
+                            .ok_or_else(|| {
+                                IrError::RegAlloc(format!(
+                                    "ReuseInput has no {class:?} view of {input_preg:?}"
+                                ))
+                            })?;
+                    for owner in self.phys_owners(output) {
+                        if owner != input_vreg {
+                            self.spill_vreg(owner)?;
+                        }
+                    }
+                    self.clear_reg_owner(input_preg, input_vreg);
+                    self.assignments.insert(vreg, output);
+                    self.set_reg_owner(output, vreg);
+                    return Ok(output);
                 }
                 // Fallback: input 尚未分配（如 constant），正常分配
                 if let Some(preg) = self.pop_free(class) {
@@ -419,110 +394,67 @@ impl<'a> BtState<'a> {
         }
     }
 
-    /// 驱逐一个 XReg 并为当前 XReg 分配其释放的寄存器（Belady's MIN 启发式）。
-    ///
-    /// 使用 ProgPoint(0,0) 而非 self.current_point 以确保与 expire_dead
-    /// 使用 end_point() 的一致性：跨块活跃的 XReg 可能在当前点之后没有
-    /// 直接的使用点（仅通过 Phase 2 的 block_end 扩展保持活跃），使用
-    /// current_point 会错误地将它们设为 MAX（"永不使用"）。
-    /// 注意：segment 模型通过 cover() 的 point.before() 合并修复了相邻
-    /// 指令间的微间隙，因此从 (0,0) 查找 next_use 已经足够可靠。
+    /// 选择后续使用最远的候选并溢出它影响的全部占用者。
+    /// 多个子视图共用资源时按最近的下一次使用评分；当前指令的输入和输出不可驱逐。
     pub(super) fn evict_and_assign(
         &mut self,
         vreg: XReg,
         class: RegClass,
         is_def: bool,
     ) -> Result<PReg, IrError> {
-        let current_point = self.current_point;
-        // 驱逐候选的 next_use 预计算（2026-08-31）：active 是 HashMap，iter
-        // 顺序跨进程随机；max_by_key 在平局时返回先遇到的元素 → 偶发不同的
-        // 驱逐决策。预收集 (next_use, vreg) 再用 max_by_key + 确定性
-        // tie-breaker（next_use_after 相同按 vreg index 递增），保证跨进程
-        // 确定性；且每个候选只查一次 next_use（max_by 的惰性比较是 O(active²)
-        // 次查询，预计算降为 O(active) 次）。
-        //
-        // P0-8 修复（spill store 语义）：`spill_vreg` 只分配槽并释放寄存器，
-        // **不把寄存器当前值 store 进槽**（emission 的 load/store 只围绕
-        // 指令自身操作数）。因此只能驱逐 **next_use == MAX（无真实未来
-        // 使用）的死值**——驱逐带活值的 victim 会在其下次 use 时从空槽读
-        // 垃圾（长命值被驱逐后直接 use 的组合，此前靠 callee-saved 优先
-        // 取号规避而非根治）。若所有候选都有真实 next_use，则 spill 当前
-        // vreg 自己（emission 会正确 store 当前指令的 spilled def）。
-        let mut dead_victims: Vec<(ProgPoint, XReg, PReg)> = self
-            .active
-            .iter()
-            .filter(|(_, p)| p.class == class || p.class.overlaps(class))
-            .filter(|(victim, _)| {
-                **victim != vreg
-                    && !self.current_uses.contains(victim)
-                    && !self.current_defs.contains(victim)
-            })
-            .map(|(&v, &p)| {
-                let next_use = self
-                    .intervals
-                    .get(&v)
-                    .and_then(|iv| iv.next_use_after(current_point))
-                    .unwrap_or(ProgPoint::MAX);
-                // **以 `assignments` 为准**（2026-11-01）：`active` 只是"当前占用"的
-                // 视图，一旦两者分叉，按 `active` 的编号去释放/授予会把一个**仍被
-                // 别人占着**的寄存器交给新 vreg（两个活值同寄存器 ⇒ 静默错值）。
-                // 正常流程两者恒等，所以这里是断言 + 取权威表，不是猜测。
-                let authoritative = self.assignments.get(&v).copied().unwrap_or(p);
-                debug_assert_eq!(
-                    authoritative,
-                    p,
-                    "active 与 assignments 分叉：v{} 在 active={:?}、assignments={:?}",
-                    v.index(),
-                    p,
-                    authoritative
-                );
-                (next_use, v, authoritative)
-            })
-            .collect();
-        // **真正的 Belady**（v23 M5 第五步）：死值（`next_use == MAX`）优先，其次是"下次使用
-        // 最远"的**活跃值**——活跃值驱逐后槽仍是权威副本（见下一条注释），因此安全。
-        dead_victims.sort_by_key(|&(nu, v, _)| (nu, v.index()));
-        let victim = dead_victims.pop();
-        if let Some((_, victim_vreg, victim_preg)) = victim {
-            // **活跃值驱逐不需要落盘**（2026-10-11 取证；2026-10-19 再次实测确认）：发射侧按
-            // **最终表**决定，凡"最终有槽"的 vreg，其每次 def 都被重定向到 scratch 并 `Store`
-            // 回槽、每次 use 都**从槽 load** ⇒ **槽始终是权威副本**，寄存器内容可能早已陈旧
-            // （def 走过 scratch 路径时寄存器根本没被写）。"把受害者寄存器写回槽"实测正是用
-            // 陈旧值**覆盖**槽里的正确值（atomic/向量压力用例读到垃圾；2026-10-19 重实现后
-            // `jit_stack_params_with_call` 等多台用例立刻红）。所以这里只归还寄存器。
-            self.spill_vreg(victim_vreg)?;
-            if crate::pipeline::trace::knob("FORGE_TRACE_ALLOC")
-                || crate::pipeline::trace::knob("FORGE_TRACE_SPILL")
-            {
-                eprintln!(
-                    "[evict] v{} at {:?} evicts v{} from {} (victim next_use={:?}, cur={:?})",
-                    vreg.index(),
-                    self.current_point,
-                    victim_vreg.index(),
-                    victim_preg,
-                    self.intervals
-                        .get(&victim_vreg)
-                        .and_then(|iv| iv.next_use_after(self.current_point)),
-                    self.current_point,
-                );
+        // 从请求类的真实候选出发，可能要同时驱逐多个不相交子视图。
+        // 不能将受害者的编码号直接套上新类别：别名视图可能采用不同编号。
+        let mut candidates = Vec::new();
+        if let Some(info) = self.config.classes.get(&class) {
+            for &slot in &info.allocatable {
+                let candidate = PReg::new(slot, class);
+                if !self.is_candidate(candidate)
+                    || self
+                        .current_clobbers
+                        .iter()
+                        .any(|c| self.config.topology.affects(*c, candidate))
+                {
+                    continue;
+                }
+                let owners = self.phys_owners(candidate);
+                if owners.is_empty()
+                    || owners.iter().any(|v| {
+                        *v == vreg || self.current_uses.contains(v) || self.current_defs.contains(v)
+                    })
+                {
+                    continue;
+                }
+                let next_use = owners
+                    .iter()
+                    .map(|v| {
+                        self.intervals
+                            .get(v)
+                            .and_then(|iv| iv.next_use_after(self.current_point))
+                            .unwrap_or(ProgPoint::MAX)
+                    })
+                    .min()
+                    .unwrap();
+                candidates.push((next_use, candidate, owners));
             }
-            // victim 的寄存器现在空闲：spill_vreg 会把它 push 回 free_regs，
-            // 这里必须从空闲池移除，否则后续 reload/分配会重复拿到已占寄存器
-            self.remove_from_free(victim_preg);
-            self.assignments.insert(vreg, victim_preg);
-            self.set_reg_owner(victim_preg, vreg);
-            // 从 active 移除 victim
-            self.active.remove(&victim_vreg);
-            Ok(victim_preg)
+        }
+        candidates.sort_by_key(|(next, p, _)| (*next, p.num));
+        if let Some((_, candidate, owners)) = candidates.pop() {
+            // 最终有槽的值由 def 写槽、use 重装，驱逐处不写入可能陈旧的寄存器副本。
+            for owner in owners {
+                self.spill_vreg(owner)?;
+            }
+            self.assignments.insert(vreg, candidate);
+            self.set_reg_owner(candidate, vreg);
+            Ok(candidate)
         } else if is_def {
-            // 无死值可驱逐，但当前 vreg 是本指令的 **def**（写新值）：
+            // 没有可驱逐的候选，但当前 vreg 是本指令的 **def**（写新值）：
             // spill 自己安全——emission 的 emit_inst_with_spills 对 spilled
             // 字段用 scratch 寄存器写入（set_reg_field 覆盖为 scratch），
             // 指令执行后把 def 结果 store 回槽；后续 use 经 reload_from_stack
             // 从槽 load。因此 spilled def **不需要真实寄存器分配**。
             self.spill_vreg(vreg)?;
-            if crate::pipeline::trace::knob("FORGE_TRACE_ALLOC")
-                || crate::pipeline::trace::knob("FORGE_TRACE_SPILL")
+            if self.config.diagnostics.enabled(crate::Trace::Allocate)
+                || self.config.diagnostics.enabled(crate::Trace::Spill)
             {
                 eprintln!(
                     "[spill-def] v{} at {:?} -> spilled (def, slot={:?})",
@@ -549,24 +481,19 @@ impl<'a> BtState<'a> {
                 Ok(PReg::new(0, class))
             }
         } else {
-            // 无法驱逐死值（所有候选都有真实 next_use）——不能 spill 当前
-            // vreg（若它是 use，emission 会从空槽 load 读垃圾；若它是 def
-            // 可 spill，但分配器无法在此区分）。保守终止编译——不产出
-            // 错误代码。P0-8：旧代码驱逐"next_use 最大"的活 victim 不 store
-            // → 读垃圾；现在只驱逐死值，无可驱逐时显式报错。
-            if crate::pipeline::trace::knob("FORGE_TRACE_ALLOC")
-                || crate::pipeline::trace::knob("FORGE_TRACE_SPILL")
+            // 当前操作数是 use，且所有合法候选都受保护，不能拿未初始化的槽代替它。
+            if self.config.diagnostics.enabled(crate::Trace::Allocate)
+                || self.config.diagnostics.enabled(crate::Trace::Spill)
             {
                 eprintln!(
-                    "[evict-fail] v{} class={:?} free={:?} active={}",
+                    "[evict-fail] v{} class={:?} active={}",
                     vreg.index(),
                     class,
-                    self.free_regs.get(&class).map(|v| v.len()),
                     self.active.len()
                 );
             }
             Err(IrError::RegAlloc(format!(
-                "vreg {} spilled: no dead (unused) register to evict in class {:?}",
+                "vreg {} spilled: no eligible register to evict in class {:?}",
                 vreg, class
             )))
         }
@@ -575,8 +502,8 @@ impl<'a> BtState<'a> {
     // ── Spill/Restore ──
 
     pub(super) fn spill_vreg(&mut self, vreg: XReg) -> Result<(), IrError> {
-        if crate::pipeline::trace::knob("FORGE_TRACE_ALLOC")
-            || crate::pipeline::trace::knob("FORGE_TRACE_SPILL")
+        if self.config.diagnostics.enabled(crate::Trace::Allocate)
+            || self.config.diagnostics.enabled(crate::Trace::Spill)
         {
             eprintln!(
                 "[spill] v{} at {:?} (preg={:?})",
@@ -587,7 +514,7 @@ impl<'a> BtState<'a> {
         }
         // **探针**：本次驱逐的是**活值**吗？（打印在 `verify.rs::report_live_eviction`，
         // 那里也写了"为什么不能据此改回驱逐时落槽"的实测结论。）
-        if std::env::var_os("FORGE_VERIFY_SPILL_LIVE").is_some()
+        if self.config.diagnostics.enabled(crate::Trace::LiveEviction)
             && self.assignments.contains_key(&vreg)
             && self
                 .intervals
@@ -614,37 +541,35 @@ impl<'a> BtState<'a> {
             // 所以旧策略一直掩盖着它——这也解释了为什么把探针插在这里跑全量门禁一次都没触发。
             if let Some(&preg) = self.assignments.get(&vreg) {
                 self.assignments.remove(&vreg);
-                self.clear_reg_owner(preg);
-                self.free_regs.entry(preg.class).or_default().push(preg);
+                self.clear_reg_owner(preg, vreg);
             }
             self.active.remove(&vreg);
             return Ok(());
         }
 
         let class = self.vreg_class(vreg);
-        let raw_size = self
+        let layout = self
             .config
             .classes
             .get(&class)
-            .map(|c| c.reg_width)
-            .unwrap_or(8);
-        // 溢出槽最小 8B、8 对齐（v27 M6-119）：写槽按类视图搬整槽，类宽可能只有 4B。
-        let size = raw_size.max(8);
-        let align = size as i32;
-        self.next_spill_offset = (self.next_spill_offset + align - 1) / align * align;
+            .and_then(|c| c.spill)
+            .ok_or_else(|| IrError::RegAlloc(format!("target has no spill layout for {class:?}")))?
+            .validate(vreg.bytes())?;
+        let bounds = crate::pipeline::frame_bounds::FrameBounds::representation();
+        let start = bounds.align(self.next_spill_offset as u32, layout.align)?;
+        let end = bounds.add(start, layout.size)?;
 
         let slot = SpillSlot {
-            offset: self.next_spill_offset,
-            size,
+            offset: start as i32,
+            size: layout.size,
         };
         self.spill_slots.insert(vreg, slot);
-        self.next_spill_offset += size as i32;
+        self.next_spill_offset = end as i32;
 
         // 如果已分配寄存器，释放它
         if let Some(&preg) = self.assignments.get(&vreg) {
             self.assignments.remove(&vreg);
-            self.clear_reg_owner(preg);
-            self.free_regs.entry(preg.class).or_default().push(preg);
+            self.clear_reg_owner(preg, vreg);
         }
 
         self.active.remove(&vreg);
@@ -662,62 +587,67 @@ impl<'a> BtState<'a> {
         vreg.class()
     }
 
-    // ── reg_owner 访问（按物理寄存器编号索引，O(1) 冲突检测）──
+    // ── 物理资源占用：编码号仅用来查询后端声明，不承担资源身份 ──
 
-    /// 取物理寄存器编号 num 上的占用者列表（只读）。
-    #[inline]
-    pub(super) fn reg_owner_slot(&self, num: u32) -> &[(RegClass, XReg)] {
-        self.reg_owner
-            .get(num as usize)
-            .map(|s| s.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// 记录 preg 被 vreg 占用（移除同冲突类的旧占用者——通常不存在）。
-    #[inline]
     pub(super) fn set_reg_owner(&mut self, preg: PReg, vreg: XReg) {
-        let idx = preg.num as usize;
-        if self.reg_owner.len() <= idx {
-            self.reg_owner.resize(idx + 1, smallvec::SmallVec::new());
-        }
-        let slot = &mut self.reg_owner[idx];
-        slot.retain(|(c, _)| !c.overlaps(preg.class));
-        slot.push((preg.class, vreg));
+        let resource = self.config.topology.require(preg).value.resource;
+        let owners = self.reg_owner.entry(resource).or_default();
+        // 所有转交必须在调用处释放旧占用，不能通过删表静默遗失尚未溢出的值。
+        assert!(
+            owners
+                .iter()
+                .all(|(p, v)| *v == vreg || !self.config.topology.conflicts(*p, preg)),
+            "physical owner must be released before assignment"
+        );
+        owners.retain(|(_, v)| *v != vreg);
+        owners.push((preg, vreg));
     }
 
-    /// 移除 preg 的占用者（含跨宽度类重叠的占用者）。
-    #[inline]
-    pub(super) fn clear_reg_owner(&mut self, preg: PReg) {
-        if let Some(slot) = self.reg_owner.get_mut(preg.num as usize) {
-            slot.retain(|(c, _)| !c.overlaps(preg.class));
+    pub(super) fn clear_reg_owner(&mut self, preg: PReg, vreg: XReg) {
+        let resource = self.config.topology.require(preg).value.resource;
+        if let Some(owners) = self.reg_owner.get_mut(&resource) {
+            // 只释放这一值的视图。两地址指令可能已转交所有权，旧值过期不能释放新值。
+            owners.retain(|(p, v)| *p != preg || *v != vreg);
         }
     }
 
-    /// 物理寄存器冲突检测：同编号且类重叠（如 GPR(4) 与 GPR(8) 的 0 都是
-    /// RAX/EAX 同一物理寄存器；FPR 与 VEC 同编号共享 XMM）。
-    /// reg_owner 按 (num, class) 精确键存储，多宽度类（GPR(4)/GPR(8)）的
-    /// 相同编号必须视为同一物理寄存器，否则两个 XReg 会分到同一物理寄存器。
-    #[inline]
     pub(super) fn phys_conflicts(&self, preg: PReg) -> bool {
-        if self
-            .current_clobbers
+        self.current_clobbers
             .iter()
-            .any(|c| c.num == preg.num && c.class.overlaps(preg.class))
-        {
-            return true;
-        }
-        self.reg_owner_slot(preg.num)
-            .iter()
-            .any(|(c, _)| c.overlaps(preg.class))
+            .any(|c| self.config.topology.affects(*c, preg))
+            // 空闲查询只需第一个重叠视图；驱逐时才收集、排序并去重全部所有者。
+            || self.reg_owner.get(&self.config.topology.require(preg).value.resource)
+                .is_some_and(|owners| owners.iter().any(|(p, _)| self.config.topology.conflicts(*p, preg)))
     }
 
-    /// 物理寄存器占用者查询（跨类重叠）。
-    #[inline]
-    pub(super) fn phys_owner(&self, preg: PReg) -> Option<XReg> {
-        self.reg_owner_slot(preg.num)
-            .iter()
-            .find(|(c, _)| c.overlaps(preg.class))
-            .map(|&(_, v)| v)
+    pub(super) fn phys_owners(&self, preg: PReg) -> Vec<XReg> {
+        let resource = self.config.topology.require(preg).value.resource;
+        let mut result: Vec<_> = self
+            .reg_owner
+            .get(&resource)
+            .into_iter()
+            .flatten()
+            .filter(|(p, _)| self.config.topology.conflicts(*p, preg))
+            .map(|(_, v)| *v)
+            .collect();
+        result.sort_by_key(|v| v.index());
+        result.dedup();
+        result
+    }
+
+    fn clobbered_owners(&self, clobber: RegClobber) -> Vec<XReg> {
+        let resource = self.config.topology.require(clobber.reg()).value.resource;
+        let mut result: Vec<_> = self
+            .reg_owner
+            .get(&resource)
+            .into_iter()
+            .flatten()
+            .filter(|(p, _)| self.config.topology.affects(clobber, *p))
+            .map(|(_, v)| *v)
+            .collect();
+        result.sort_by_key(|v| v.index());
+        result.dedup();
+        result
     }
 
     pub(super) fn expire_dead(&mut self, current_point: ProgPoint) {
@@ -727,12 +657,12 @@ impl<'a> BtState<'a> {
         // contains() 会在跨块 XReg 的块中间误判为"不活跃"。
         // 对于真正的跨块 holes，数据流扩展（Stage 2）将区间扩展到 block_end，
         // XReg 在整个块范围内保持活跃。
-        let mut freed: Vec<PReg> = Vec::new();
+        let mut freed: Vec<(PReg, XReg)> = Vec::new();
         self.active.retain(|vreg, preg| {
             if let Some(interval) = self.intervals.get(vreg)
                 && interval.end_point() <= current_point
             {
-                if crate::pipeline::trace::knob("FORGE_TRACE_EXPIRE") {
+                if self.config.diagnostics.enabled(crate::Trace::Expire) {
                     eprintln!(
                         "[expire] v{} end={:?} cur={:?} preg={:?}",
                         vreg.index(),
@@ -741,69 +671,32 @@ impl<'a> BtState<'a> {
                         preg
                     );
                 }
-                freed.push(*preg);
+                freed.push((*preg, *vreg));
                 false
             } else {
                 true
             }
         });
-        for preg in freed {
-            self.clear_reg_owner(preg);
-            self.free_regs.entry(preg.class).or_default().push(preg);
+        for (preg, vreg) in freed {
+            self.clear_reg_owner(preg, vreg);
         }
     }
 
     // ── 构建结果 ──
 
     pub(super) fn build_result(self) -> Result<AllocResult, IrError> {
-        let spill_area_size = if self.next_spill_offset > 0 {
-            // 对齐到 16 字节
-            (self.next_spill_offset as u32).div_ceil(16) * 16
-        } else {
-            0
-        };
-
-        // 收集 callee-saved 寄存器：**按 plan 的整张表**（v21 W9 选项 A）——
-        // 序言不再"只推用到的"：帧基准（plan 的表）与运行时保存数因此**同源**，
-        // `emission` 的 `cs_skipped` 补偿随之消失（曾经是"静态表 vs 运行时子集"的差）。
-        //
-        // **v23 M5（C4）**：偏好与成员判定都改成 `(类, 号)` 精确匹配——i32 值虽然以
-        // GPR(4) 类分配，但它的**池类**是主 GPR 类（`PReg::new(r, main_gpr_class)` 正是
-        // 这个语义），所以按 `(main_gpr_class, r)` 查表与旧的"只比号"在 GPR 侧等价；
-        // 而 FPR 侧不再与 GPR 号相撞（arm64 的 V8 vs X8）。
-        let callee_saved = &self.config.callee_saved;
-        let mut callee_saved_pregs: Vec<PReg> = self
-            .config
-            .classes
-            .get(&self.config.main_gpr_class)
-            .map(|cfg| {
-                cfg.allocatable
-                    .iter()
-                    .filter(|r| callee_saved.contains(&(self.config.main_gpr_class, **r)))
-                    .map(|&r| PReg::new(r, self.config.main_gpr_class))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // **FPR 类**（v20 A6）：AAPCS64 的 v8-v15 由被调方保存，而它们只能经
-        // `class = "fpr"` 的 `callee_save` 角色（arm64 的 STURD）落盘。
-        //
-        // **仍是"只存实际分配到的"**（v21 W9 精细版）：GPR 那半是整表推，FPR 这半
-        // **不能**跟着无条件打开——发射侧"按类保存 FPR"的链条历史上靠这个过滤当闸门
-        // （无条件开启实测让 arm64 的 QEMU 用例卡死）。帧顶槽位公式只要求帧**装得下**
-        // 整张 plan 表（由 `frame_layout` 按 plan 计 min_frame 保证），多留的槽不用不碍事。
-        if let Some(cfg) = self.config.classes.get(&self.config.main_fpr_class) {
-            callee_saved_pregs.extend(
-                cfg.allocatable
-                    .iter()
-                    .filter(|r| callee_saved.contains(&(self.config.main_fpr_class, **r)))
-                    .filter(|r| {
-                        self.assignments
-                            .values()
-                            .any(|p| p.num == **r && p.class.is_fp())
-                    })
-                    .map(|&r| PReg::new(r, self.config.main_fpr_class)),
-            );
+        // 整帧负责区域起点对齐；区域尾部无需擅自补成某个架构的 16 字节倍数。
+        let spill_area_size = self.next_spill_offset as u32;
+        let mut requirements = crate::pipeline::alloc_config::SpillLayout { size: 1, align: 1 };
+        for value in self.spill_slots.keys() {
+            requirements = requirements.merge(
+                self.config.classes[&value.class()]
+                    .spill
+                    .expect("spill slot requires a validated layout"),
+            )?;
         }
+
+        // ABI 保存槽已由管线统一规划；分配器只产出值分配、溢出和编辑结果。
 
         // **密集化输出**（v23 M5）：分配器内部仍用两张 HashMap 做工作集（插入/删除频繁），
         // 出口**一次性**折成按下标直取的 `Vec<Option<..>>`——下游（发射/序言）每条指令
@@ -831,8 +724,8 @@ impl<'a> BtState<'a> {
         // ① scratch 池不够 = **分配期** fail-closed；② `settable` 预检也在这里（指令在手）；
         // ③ 将来要驱逐活跃值，只需多产出一条 `Store`。
         //
-        // 口径与旧发射实现逐条对齐（输出等价）：scratch 的**号**取自 `config.scratch_regs`、
-        // **类**取值的类；`Reload`（全部）→ `Bind`（每个被溢出的绑定）→ `Store`（被溢出的 def）。
+        // scratch 保留目标声明的物理文件；值宽仅选择其别名视图。
+        // `Reload`（全部）→ `Bind`（每个被溢出的绑定）→ `Store`（被溢出的 def）。
 
         Ok(AllocResult {
             call_layout: None,
@@ -841,18 +734,18 @@ impl<'a> BtState<'a> {
             peak_live: self.peak_active,
             edits: Vec::new(),
             param_vregs: self.config.param_xregs.clone(),
-            // S2：sret 由 CompileState 在分配后填充（LowerCtx.is_sret_return）
-            sret: false,
             stack_arg_bytes: 0,
             callee_saved_bytes: 0,
             va_save_off: None,
-            va_top: 0,
             // 参数字节宽由 CompileState 分配后按值描述填充（regalloc
             // 不持有 IR 类型；见 AllocResult::param_bytes 文档）。
             param_bytes: Vec::new(),
-            callee_saved_to_save: callee_saved_pregs,
+            saved_registers: Default::default(),
+            fixed_saved_registers: Default::default(),
             frame_info: FrameInfo {
                 spill_area_size,
+                spill_area_align: requirements.align,
+                spill_base_offset: 0,
                 max_concurrent_spills: self.max_concurrent_spills,
             },
         })

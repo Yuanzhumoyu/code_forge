@@ -1,0 +1,19 @@
+include = ["frame_operands.toml"]
+[[override]]
+key = "machine.frame.layout"
+value = "fp-outside"
+# push/pop 只接受 low 集合，不能因为 A6 同属 GPR16 就用于保存 FP。
+[form.ONE]
+fields = ["opcode[7:0]", "rd[10:8]"]
+[inst.PUSH]
+form = "ONE"
+opcode = 9
+roles = ["push"]
+effect = ["Write"]
+asm = "push {src:low}"
+[inst.POP]
+form = "ONE"
+opcode = 10
+roles = ["pop"]
+effect = ["Read"]
+asm = "pop {dst:low:out}"

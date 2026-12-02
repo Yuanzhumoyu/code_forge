@@ -73,6 +73,8 @@ fn variant_name_exhaustive(op: &Opcode) -> &'static str {
         Opcode::UmulOverflow => "UmulOverflow",
         Opcode::Load => "Load",
         Opcode::Store => "Store",
+        Opcode::AtomicLoad => "AtomicLoad",
+        Opcode::AtomicStore => "AtomicStore",
         Opcode::Fload => "Fload",
         Opcode::Fstore => "Fstore",
         Opcode::Iconst => "Iconst",
@@ -86,6 +88,8 @@ fn variant_name_exhaustive(op: &Opcode) -> &'static str {
         Opcode::Fptrunc => "Fptrunc",
         Opcode::Fpext => "Fpext",
         Opcode::Fptosi => "Fptosi",
+        Opcode::FptosiSat => "FptosiSat",
+        Opcode::FptouiSat => "FptouiSat",
         Opcode::Sitofp => "Sitofp",
         Opcode::Fptoui => "Fptoui",
         Opcode::Uitofp => "Uitofp",
@@ -95,7 +99,9 @@ fn variant_name_exhaustive(op: &Opcode) -> &'static str {
         Opcode::Call => "Call",
         Opcode::CallIndirect => "CallIndirect",
         Opcode::StackAddr => "StackAddr",
+        Opcode::OutgoingArgAddr => "OutgoingArgAddr",
         Opcode::GlobalAddr => "GlobalAddr",
+        Opcode::TlsAddr => "TlsAddr",
         Opcode::Alloca => "Alloca",
         Opcode::GetElementPtr => "GetElementPtr",
         Opcode::Vadd => "Vadd",
@@ -128,6 +134,7 @@ fn variant_name_exhaustive(op: &Opcode) -> &'static str {
         Opcode::Nop => "Nop",
         // v27 M2.5：内联汇编（variadic，immediates 存约束与文本）
         Opcode::InlineAsm => "InlineAsm",
+        Opcode::AsmBr => "AsmBr",
         // 终结符（v3 方案 S4 主体：终结符并入指令流）
         Opcode::Ret => "Ret",
         Opcode::Jmp => "Jmp",
@@ -137,6 +144,7 @@ fn variant_name_exhaustive(op: &Opcode) -> &'static str {
         Opcode::Invoke => "Invoke",
         Opcode::Resume => "Resume",
         Opcode::VaStart => "VaStart",
+        Opcode::AsmResult => "AsmResult",
     }
 }
 
@@ -237,6 +245,9 @@ fn type_rule_classification_is_complete() {
             TypeRule::BinopSame => "binop_same",
             TypeRule::BinopPtrOff => "binop_ptr_off",
             TypeRule::Same3 => "same3",
+            TypeRule::IntUnary => "int_unary",
+            TypeRule::IntShift => "int_shift",
+            TypeRule::ByteReverse => "byte_reverse",
             TypeRule::CmpInt => "cmp_int",
             TypeRule::CmpFloat => "cmp_float",
             TypeRule::Select => "select",
@@ -264,21 +275,31 @@ fn type_rule_classification_is_complete() {
     // 计数基线（2026-09-14 实测；改 ops.toml 分类时同步这里）。
     // 2026-10-19：`Iadd` 从 `binop_same` 挪到新族 `binop_ptr_off`（指针 + 字节偏移）⇒ 37 → 36。
     let expected: &[(&str, usize)] = &[
-        ("binop_same", 36),
+        ("binop_same", 31),
+        ("int_shift", 5),
         ("binop_ptr_off", 1),
         ("same3", 1),
+        ("int_unary", 4),
+        ("byte_reverse", 1),
         ("cmp_int", 1),
         ("cmp_float", 1),
         ("select", 1),
-        ("convert", 13),
+        // 两种饱和转换，以及从 none 迁入的 AddrSpaceCast 指针类型契约。
+        ("convert", 16),
         ("cmpxchg_pair", 1),
-        ("load", 2),
-        ("store", 2),
+        // 2026-11-06：独立 AtomicLoad / AtomicStore。
+        ("load", 3),
+        ("store", 3),
         ("call", 1),
         ("call_indirect", 1),
         // v20 变参 V2：`VaStart`（0 操作数 → 指针）的类型检查在发射侧（落点由约定给）。
         // +1：v27 M2.5 的 `InlineAsm`（variadic，操作数/结果由约束决定，检查在发射侧）。
-        ("none", 57),
+        // +1：OutgoingArgAddr 的字节数和 PTR 结果由 immediate 阶段验证。
+        // 位计数和反转必须是同型整数，Bswap 还要求整字节位宽。
+        // AsmBr 的载荷和每条边由终结符校验器验证。
+        // AsmResult 的序号、出口归属及各出口类型一致性由 CFG 校验器验证。
+        // TlsAddr 的显式模型和 PTR 结果由共享地址契约验证器检查。
+        ("none", 55),
     ];
     let total: usize = expected.iter().map(|(_, n)| n).sum();
     assert_eq!(total, Opcode::ALL.len(), "计数基线总和必须等于变体数");
@@ -355,8 +376,8 @@ fn llvm_name_table_is_consistent() {
     }
     assert!(parseable >= 90, "可解析名过少：{parseable}");
     assert_eq!(
-        aliases, 3,
-        "别名数量变化需同步本断言（callbr/ptrtoaddr/vextractelement）"
+        aliases, 2,
+        "别名数量变化需同步本断言（ptrtoaddr/vextractelement）；callbr 不能当普通 call"
     );
 
     // display-only 的典型：常量内联、复用文本名、向量精化、需要条件

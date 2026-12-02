@@ -1,20 +1,16 @@
-//! Mem2Reg pass — 将栈分配的变量提升为 SSA 值。
+//! 内存到 SSA：先做按字节范围约束的块内转发，再提升未逃逸的独立 alloca。
 //!
-//! v2 IR 使用 Store/Load + StackAddr（替代 v1 的 StackStore/StackLoad）。
-//! 此 pass 识别仅被 Store/Load 访问的栈槽，将其提升为 SSA 值。
-//!
-//! # 算法 (v2 重新设计)
-//!
-//! 1. 识别 alloca 候选: `StackAddr` 指令，其结果仅被 Store/Load 使用
-//!    （无 address-taken 逃逸 — 不能作为 call 参数或 gep 基址）
-//! 2. 简单情况（单 Store，支配所有 Load）→ 直接用 stored value 替换 Load
-//! 3. 多 Store 情况 → 在 iterated dominance frontier 插入 block params
-//! 4. 移除 Store/Load/StackAddr 指令
+//! StackAddr 是帧内地址，不能当作独占对象删除。完整提升只接受入口块中
+//! 一个固定类型元素的 alloca，且所有使用都是同类型、同端序、无序的直接访问。
+//! 跨块使用活跃性和确定初始化数据流构造块参数，循环回边也显式传递值。
 
 use crate::{OptimizationPass, PassResult};
-use forge_ir::IrError;
+use forge_ir::entity::map::SecondaryMap;
+use forge_ir::ir::mem_flags::MemFlags;
 use forge_ir::*;
+use std::collections::HashSet;
 
+/// 将精确匹配的读取转发为 SSA 值，并消除已证明独占且确定初始化的分配。
 #[derive(Default)]
 pub struct Mem2RegPass;
 
@@ -29,416 +25,414 @@ impl OptimizationPass for Mem2RegPass {
         "mem2reg"
     }
     fn description(&self) -> &'static str {
-        "Promotes stack-allocated variables to SSA values using Load/Store + StackAddr analysis"
+        "Forward matching memory accesses and promote owned allocations to SSA"
     }
     fn run_on_function(&self, func: &mut Function) -> Result<PassResult, IrError> {
         promote_to_ssa(func)
     }
 }
 
-struct SlotInfo {
-    /// 产生 ptr 值的 StackAddr 指令
-    stack_addr_inst: Inst,
-    /// 生成的 ptr 值
-    ptr_value: Value,
-    /// 所有 Store 指令: (block, inst, stored_value)
-    stores: Vec<(Block, Inst, Value)>,
-    /// 所有 Load 指令: (block, inst)
-    loads: Vec<(Block, Inst)>,
-}
-
-/// 对函数执行 mem2reg 提升。
+/// 要求输入满足 IR 的类型、支配及 use-list 不变量。
+///
+/// 转发保留内存写入，因而适用于帧地址及可被外部观察的对象。完整提升另行证明所有权；
+/// 未初始化路径和无法证明的访问保留在内存中，不创建 undef 或改变函数参数。
 pub fn promote_to_ssa(func: &mut Function) -> Result<PassResult, IrError> {
-    let mut result = PassResult::default();
-    let dt = func.dominator_tree().clone();
-
-    // Phase 1: 收集 StackAddr 候选
-    let mut slots: Vec<SlotInfo> = Vec::new();
-
-    for bi in 0..func.dfg.block_count() {
-        let _block = Block::new(bi as u32);
-        let block_data = &func.dfg.block(Block::new(bi as u32));
-        for &inst_id in &block_data.inst_order {
-            let inst = &func.dfg.inst_data(inst_id);
-            if inst.opcode != Opcode::StackAddr {
-                continue;
-            }
-            let ptr_val = match inst.results.first() {
-                Some(&v) => v,
-                None => continue,
-            };
-
-            // Check: is this StackAddr only used by Load/Store?
-            // 终结符宿主（如 `ret %p`）不算 Load/Store ⇒ 不提升。
-            let uses = func.use_lists.uses(ptr_val);
-            if uses.is_empty() {
-                continue;
-            }
-            let only_load_store = uses.iter().all(|u| {
-                let Some(user_inst) = func.dfg.inst_data_opt(u.user) else {
-                    return false;
-                };
-                matches!(user_inst.opcode, Opcode::Load | Opcode::Store)
-            });
-            if !only_load_store {
-                continue;
-            }
-
-            let mut store_list = Vec::new();
-            let mut load_list = Vec::new();
-
-            for u in uses {
-                let user = u.user;
-                let user_inst = &func.dfg.inst_data(user);
-                let user_block = user_inst.block;
-                match user_inst.opcode {
-                    Opcode::Store => {
-                        // Store(value, ptr) — first operand is stored value, second is ptr
-                        if let Some(&stored_val) = user_inst.operands.first() {
-                            store_list.push((user_block, user, stored_val));
-                        }
-                    }
-                    Opcode::Load => {
-                        load_list.push((user_block, user));
-                    }
-                    _ => {}
-                }
-            }
-
-            if !store_list.is_empty() && !load_list.is_empty() {
-                slots.push(SlotInfo {
-                    stack_addr_inst: inst_id,
-                    ptr_value: ptr_val,
-                    stores: store_list,
-                    loads: load_list,
-                });
-            }
+    if func.dfg.block_count() == 0 {
+        return Ok(PassResult::default());
+    }
+    let mut result = forward_local_loads(func);
+    let reachable = reachable_blocks(func);
+    let candidates: Vec<Inst> = func
+        .dfg
+        .block(func.entry())
+        .inst_order
+        .iter()
+        .copied()
+        .filter(|id| func.dfg.inst_data(*id).opcode == Opcode::Alloca)
+        .collect();
+    for allocation in candidates {
+        if let Some(slot) = owned_slot(func, allocation, &reachable) {
+            promote_owned_slot(func, &slot, &reachable, &mut result);
         }
     }
-
-    // Phase 2: 对每个槽进行提升
-    for slot in &slots {
-        match slot.stores.len() {
-            0 => continue,
-            1 => {
-                // Simple case: single store dominates all loads
-                let (store_block, _, stored_val) = slot.stores[0];
-                let all_dominated = slot
-                    .loads
-                    .iter()
-                    .all(|(load_block, _)| dt.dominates(store_block, *load_block));
-
-                if all_dominated {
-                    // Replace all Load results with the stored value
-                    for &(_, load_inst) in &slot.loads {
-                        let load_results: Vec<Value> = func
-                            .dfg
-                            .inst_data(load_inst)
-                            .results
-                            .iter()
-                            .copied()
-                            .collect();
-                        for lr in load_results {
-                            // P0-7 修复：用 Function::replace_all_uses（更新 DFG
-                            // 操作数 + 终结符参数），原 use_lists.replace_all_uses
-                            // 只改 use-list 侧 → remove_inst 后引用悬空。
-                            func.replace_all_uses(lr, stored_val);
-                        }
-                        // Mark load as Nop
-                        func.use_lists.remove_inst(&func.dfg, load_inst);
-                        func.dfg.remove_inst(load_inst);
-                    }
-
-                    // Remove Store
-                    func.use_lists.remove_inst(&func.dfg, slot.stores[0].1);
-                    func.dfg.remove_inst(slot.stores[0].1);
-
-                    // Remove StackAddr
-                    func.use_lists.remove_inst(&func.dfg, slot.stack_addr_inst);
-                    func.dfg.remove_inst(slot.stack_addr_inst);
-
-                    result.instructions_removed += slot.loads.len() + slot.stores.len() + 1;
-                    result.values_replaced += slot.loads.len();
-                    result.changed = true;
-                }
-            }
-            _ => {
-                // Multi-store case
-                let mut promoted = false;
-
-                // 2a. Trivial: all stores have the same value, and each load
-                //     is dominated by at least one store.
-                let first_val = slot.stores[0].2;
-                let all_same_value = slot.stores.iter().all(|&(_, _, v)| v == first_val);
-                let all_dominated = slot
-                    .loads
-                    .iter()
-                    .all(|(lb, _)| slot.stores.iter().any(|&(sb, _, _)| dt.dominates(sb, *lb)));
-
-                if all_same_value && all_dominated {
-                    for &(_, load_inst) in &slot.loads {
-                        let load_results: Vec<Value> = func
-                            .dfg
-                            .inst_data(load_inst)
-                            .results
-                            .iter()
-                            .copied()
-                            .collect();
-                        for lr in load_results {
-                            // P0-7 修复：Function::replace_all_uses 同步 DFG。
-                            func.replace_all_uses(lr, first_val);
-                        }
-                        func.use_lists.remove_inst(&func.dfg, load_inst);
-                        func.dfg.remove_inst(load_inst);
-                    }
-                    for &(_, store_inst, _) in &slot.stores {
-                        func.use_lists.remove_inst(&func.dfg, store_inst);
-                        func.dfg.remove_inst(store_inst);
-                    }
-                    func.use_lists.remove_inst(&func.dfg, slot.stack_addr_inst);
-                    func.dfg.remove_inst(slot.stack_addr_inst);
-
-                    result.instructions_removed += slot.loads.len() + slot.stores.len() + 1;
-                    result.values_replaced += slot.loads.len();
-                    result.changed = true;
-                    promoted = true;
-                }
-
-                // 2b. Local store forwarding: within each block, track the
-                //     reaching store value and forward it to subsequent loads
-                //     of the same slot address.
-                if !promoted {
-                    let mut load_forward: Vec<(Inst, Value)> = Vec::new();
-
-                    for bi in 0..func.dfg.block_count() {
-                        let block_data = &func.dfg.block(Block::new(bi as u32));
-                        let mut reaching: Option<Value> = None;
-
-                        for &inst_id in &block_data.inst_order {
-                            let inst = &func.dfg.inst_data(inst_id);
-                            if matches!(inst.opcode, Opcode::Nop) {
-                                continue;
-                            }
-
-                            // **调用点必须清空"可达的 store"**：调用可能写任意内存
-                            // （外部函数 / 传出去的指针别名），块内转发若越过调用，
-                            // 就会把调用**之后**的 `load` 换成调用**之前**的旧值。
-                            // 2026-10-19 实测：`wsprintfA(buf, "%d", 42)` 之后读 `buf[1]`
-                            // 在 `-O` 下读到初始的 0（`-C opt-level=0` 正确）。
-                            if matches!(
-                                inst.opcode,
-                                Opcode::Call
-                                    | Opcode::CallIndirect
-                                    | Opcode::AtomicRmw
-                                    | Opcode::Cmpxchg
-                            ) {
-                                reaching = None;
-                                continue;
-                            }
-
-                            // Store(value, ptr) to our slot → update reaching def
-                            if matches!(inst.opcode, Opcode::Store)
-                                && inst.operands.len() >= 2
-                                && inst.operands[1] == slot.ptr_value
-                                && let Some(&stored_val) = inst.operands.first()
-                            {
-                                reaching = Some(stored_val);
-                            } else if matches!(inst.opcode, Opcode::Store | Opcode::Fstore) {
-                                // 写到**别处**的 store 也可能与我们的槽别名
-                                // （`buf` 与 `buf+1` 是两个不同 Value）⇒ 保守失效。
-                                reaching = None;
-                            }
-
-                            // Load(ptr) from our slot → forward if reaching def exists
-                            if matches!(inst.opcode, Opcode::Load)
-                                && !inst.operands.is_empty()
-                                && inst.operands[0] == slot.ptr_value
-                                && let Some(stored_val) = reaching
-                            {
-                                load_forward.push((inst_id, stored_val));
-                            }
-                        }
-                    }
-
-                    let forwarded = load_forward.len();
-                    for (load_inst, stored_val) in load_forward {
-                        let load_results: Vec<Value> = func
-                            .dfg
-                            .inst_data(load_inst)
-                            .results
-                            .iter()
-                            .copied()
-                            .collect();
-                        for lr in load_results {
-                            // P0-7 修复：用 Function::replace_all_uses（更新 DFG
-                            // 操作数 + 终结符参数），原 use_lists.replace_all_uses
-                            // 只改 use-list 侧 → remove_inst 后引用悬空。
-                            func.replace_all_uses(lr, stored_val);
-                        }
-                        func.use_lists.remove_inst(&func.dfg, load_inst);
-                        func.dfg.remove_inst(load_inst);
-                    }
-
-                    if forwarded > 0 {
-                        result.instructions_removed += forwarded;
-                        result.values_replaced += forwarded;
-                        result.changed = true;
-                        promoted = true;
-                    }
-                }
-
-                // 2c. Cross-block SSA construction with block params at
-                //     iterated dominance frontiers. Deferred: requires
-                //     dynamic block param insertion + jump arg update.
-                let _ = promoted;
-                // Complex multi-store with different values across blocks:
-                // requires IDF-based SSA construction (future iteration)
-            }
-        }
-    }
-
     Ok(result)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mem2reg_single_store_single_load() {
-        // Simple: store to stack, load from stack → replace load with stored value
-        let sig = FunctionSignature::new(&[], &[TypeId::I32]);
-        let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let addr = b.stack_addr(0); // StackAddr
-        let v42 = b.constant(42i32);
-        b.store(v42, addr); // Store 42
-        let loaded = b.load(addr, TypeId::I32); // Load
-        b.ret(&[loaded]);
-
-        let mut func = b.finish().expect("build");
-        let live_before = func
-            .dfg
-            .insts()
-            .filter(|(_, i)| !matches!(i.opcode, crate::Opcode::Nop))
-            .count();
-
-        let pass = Mem2RegPass::new();
-        let r = pass.run_on_function(&mut func).unwrap();
-        assert!(r.changed, "Should promote simple store/load");
-        // mem2reg 墓碑化删除的指令(Nop 不回收)——统计活指令验证减少
-        let live_after = func
-            .dfg
-            .insts()
-            .filter(|(_, i)| !matches!(i.opcode, crate::Opcode::Nop))
-            .count();
-        assert!(live_after < live_before, "Instructions should be removed");
+/// 同类型和相同端序的完整 store→load 才可转发；MayAlias 不是值相等的证明。
+fn forward_local_loads(func: &mut Function) -> PassResult {
+    let alias = AliasAnalysis::new();
+    let mut replacements = Vec::new();
+    for (_, block) in func.dfg.blocks() {
+        let mut stores: Vec<(MemoryRegion, TypeId, MemFlags, Value)> = Vec::new();
+        for &id in &block.inst_order {
+            let inst = func.dfg.inst_data(id);
+            let effects = MemoryEffects::of(inst);
+            if effects.ordered {
+                stores.clear();
+                continue;
+            }
+            if !effects.reads && !effects.writes {
+                continue;
+            }
+            let Some(access) = alias.access(func, inst) else {
+                stores.clear();
+                continue;
+            };
+            if effects.writes {
+                stores.retain(|(region, ..)| region.alias(access.region) == AliasResult::NoAlias);
+                if matches!(inst.opcode, Opcode::Store | Opcode::Fstore) {
+                    let value = inst.operands[0];
+                    stores.push((
+                        access.region,
+                        func.dfg.value_data(value).ty,
+                        endian(inst.mem_flags),
+                        value,
+                    ));
+                }
+            } else if matches!(inst.opcode, Opcode::Load | Opcode::Fload) {
+                let value = inst.results[0];
+                let ty = func.dfg.value_data(value).ty;
+                if let Some((.., stored)) = stores.iter().find(|(region, stored_ty, flags, _)| {
+                    region.alias(access.region) == AliasResult::MustAlias
+                        && *stored_ty == ty
+                        && *flags == endian(inst.mem_flags)
+                }) {
+                    replacements.push((id, value, *stored));
+                }
+            }
+        }
     }
-
-    #[test]
-    fn mem2reg_no_change_without_load() {
-        // Store without Load → can't promote (StackAddr not used by Load)
-        let sig = FunctionSignature::new(&[], &[TypeId::I32]);
-        let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let addr = b.stack_addr(0);
-        let v42 = b.constant(42i32);
-        b.store(v42, addr);
-        b.ret(&[v42]); // uses v42 directly, not loaded
-
-        let mut func = b.finish().expect("build");
-        let pass = Mem2RegPass::new();
-        let r = pass.run_on_function(&mut func).unwrap();
-        // No Load uses the ptr, so can't promote
-        assert!(!r.changed);
+    let count = replacements.len();
+    replace_loads(func, &replacements);
+    PassResult {
+        instructions_removed: count,
+        values_replaced: count,
+        changed: count != 0,
+        ..PassResult::default()
     }
+}
 
-    #[test]
-    fn mem2reg_no_crash() {
-        let sig = FunctionSignature::new(&[], &[TypeId::I32]);
-        let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let v = b.constant(42i32);
-        b.ret(&[v]);
-        let mut func = b.finish().expect("build");
-
-        let pass = Mem2RegPass::new();
-        let r = pass.run_on_function(&mut func).unwrap();
-        assert!(!r.changed);
+/// 先闭合替换链，再统一 RAUW 和删除。编号不代表控制流顺序：某个 store 的值
+/// 可能来自另一个待删 load，边实参也可能使用它。终值必须仍有活跃定义。
+fn replace_loads(func: &mut Function, replacements: &[(Inst, Value, Value)]) {
+    let mut forwarded: SecondaryMap<Value, Value> = SecondaryMap::new();
+    for &(_, from, to) in replacements {
+        forwarded.insert(from, to);
     }
-
-    /// Test local store forwarding: within a single block, a store followed
-    /// by a load to the same slot should forward the stored value.
-    #[test]
-    fn mem2reg_local_store_forward() {
-        let sig = FunctionSignature::new(&[], &[TypeId::I32]);
-        let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let addr = b.stack_addr(0);
-        let v42 = b.constant(42i32);
-        b.store(v42, addr);
-        let loaded = b.load(addr, TypeId::I32);
-        b.ret(&[loaded]);
-
-        let mut func = b.finish().expect("build");
-        let pass = Mem2RegPass::new();
-        let r = pass.run_on_function(&mut func).unwrap();
-        assert!(r.changed, "Should forward store→load in same block");
+    for &(_, from, _) in replacements {
+        let mut path = Vec::new();
+        let mut to = from;
+        while let Some(&next) = forwarded.get(to) {
+            path.push(to);
+            // 合法 SSA 的依赖链在跨回边时终止于块参数，不会形成纯 load 替换环。
+            assert!(
+                path.len() <= replacements.len(),
+                "cyclic load replacement in invalid SSA"
+            );
+            to = next;
+        }
+        for value in path {
+            forwarded.insert(value, to);
+        }
     }
-
-    /// Test local store forwarding with two different stored values:
-    /// store 42, load→42, store 99, load→99.
-    #[test]
-    fn mem2reg_local_store_forward_two_values() {
-        let sig = FunctionSignature::new(&[], &[TypeId::I32]);
-        let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let addr = b.stack_addr(0);
-        let v42 = b.constant(42i32);
-        let v99 = b.constant(99i32);
-        b.store(v42, addr);
-        let load1 = b.load(addr, TypeId::I32);
-        b.store(v99, addr);
-        let load2 = b.load(addr, TypeId::I32);
-        let sum = b.iadd(load1, load2); // uses: 42 + 99 = 141
-        b.ret(&[sum]);
-
-        let mut func = b.finish().expect("build");
-        let pass = Mem2RegPass::new();
-        let r = pass.run_on_function(&mut func).unwrap();
-        // Single-store case should promote the entire slot
-        // (first store dominates first load; but there are two stores,
-        // so local forwarding should catch at least the first load)
-        assert!(
-            r.changed,
-            "Should forward at least one load via local forwarding"
-        );
+    for &(_, from, _) in replacements {
+        func.replace_all_uses(from, *forwarded.get(from).unwrap());
     }
+    for &(id, _, _) in replacements {
+        func.kill_inst(id);
+    }
+}
 
-    /// Test that a load before any store is NOT forwarded (no reaching def).
-    #[test]
-    fn mem2reg_local_forward_no_reaching_def() {
-        let sig = FunctionSignature::new(&[], &[TypeId::I32]);
-        let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let addr = b.stack_addr(0);
-        // Load before any store — no reaching definition
-        let _load_uninit = b.load(addr, TypeId::I32);
-        let v42 = b.constant(42i32);
-        b.store(v42, addr);
-        let loaded = b.load(addr, TypeId::I32);
-        b.ret(&[loaded]);
+fn endian(flags: MemFlags) -> MemFlags {
+    flags & (MemFlags::LITTLE_ENDIAN | MemFlags::BIG_ENDIAN)
+}
 
-        let mut func = b.finish().expect("build");
-        let pass = Mem2RegPass::new();
-        let r = pass.run_on_function(&mut func).unwrap();
-        // The second load should be forwarded (reaching def = v42)
-        assert!(r.changed, "Should forward second load (has reaching store)");
+/// 不逃逸且直接按一个类型访问的分配；不能从只出现 Load/Store opcode 推出不逃逸，
+/// store 的值操作数若是该指针，就是把地址存到了别处。
+struct OwnedSlot {
+    allocation: Inst,
+    ty: TypeId,
+    loads: HashSet<Inst>,
+    stores: HashSet<Inst>,
+}
+
+fn owned_slot(func: &Function, allocation: Inst, reachable: &HashSet<Block>) -> Option<OwnedSlot> {
+    let inst = func.dfg.inst_data(allocation);
+    let ptr = *inst.results.first()?;
+    let info = AllocaInfo::decode(&inst.immediates).ok()?;
+    if info.count != 1 || info.address_space != 0 {
+        return None;
+    }
+    let ty = info.element;
+    let alias = AliasAnalysis::new();
+    let region = alias.region(func, ptr, ty);
+    if !region.size.is_some_and(|size| size > 0) {
+        return None;
+    }
+    // 原始帧地址及内联汇编能访问后端安排的帧区域；没有独占性就不删除分配。
+    // 普通调用只能经逃逸指针访问此对象，下面的逐操作数检查会拒绝该情况。
+    if func.dfg.insts().any(|(_, inst)| {
+        matches!(
+            inst.opcode,
+            Opcode::StackAddr | Opcode::InlineAsm | Opcode::AsmBr
+        )
+    }) {
+        return None;
+    }
+    let mut slot = OwnedSlot {
+        allocation,
+        ty,
+        loads: HashSet::new(),
+        stores: HashSet::new(),
+    };
+    let mut access_endian = None;
+    for use_ in func.use_lists.uses(ptr) {
+        let user = func.dfg.inst_data(use_.user);
+        if !reachable.contains(&user.block) || MemoryEffects::of(user).ordered {
+            return None;
+        }
+        let value = match (user.opcode, use_.operand_idx) {
+            (Opcode::Load | Opcode::Fload, 0) => {
+                slot.loads.insert(use_.user);
+                *user.results.first()?
+            }
+            (Opcode::Store | Opcode::Fstore, 1) => {
+                slot.stores.insert(use_.user);
+                *user.operands.first()?
+            }
+            _ => return None,
+        };
+        if func.dfg.value_type(value)? != ty {
+            return None;
+        }
+        let flags = endian(user.mem_flags);
+        if access_endian.is_some_and(|previous| previous != flags) {
+            return None;
+        }
+        access_endian = Some(flags);
+    }
+    Some(slot)
+}
+
+fn reachable_blocks(func: &Function) -> HashSet<Block> {
+    let mut reachable = HashSet::new();
+    let mut work = vec![func.entry()];
+    while let Some(block) = work.pop() {
+        if reachable.insert(block) {
+            work.extend(func.dfg.block_successors(block));
+        }
+    }
+    reachable
+}
+
+/// 初始化取所有前驱的交集；活跃性取后继的并集。先完成全部证明再修改 IR，
+/// 任一可达路径读到未初始化值时保留原访问，不能用未来写入或任意常量填补。
+fn promote_owned_slot(
+    func: &mut Function,
+    slot: &OwnedSlot,
+    reachable: &HashSet<Block>,
+    result: &mut PassResult,
+) {
+    let n = func.dfg.block_count();
+    let entry = func.entry();
+    let preds = func.predecessors();
+    let mut defines = vec![false; n];
+    let mut uses_before_def = vec![false; n];
+    let mut last_store = vec![None; n];
+    for &block in reachable {
+        let i = block.index() as usize;
+        for &id in &func.dfg.block(block).inst_order {
+            if slot.loads.contains(&id) && !defines[i] {
+                uses_before_def[i] = true;
+            }
+            if slot.stores.contains(&id) {
+                defines[i] = true;
+                last_store[i] = Some(func.dfg.inst_data(id).operands[0]);
+            }
+        }
+    }
+    // 必然初始化是 must 分析：从全集开始递减，入口强制未初始化。循环不能
+    // 仅凭回边上的写入把首次迭代也判成已初始化。
+    let mut initialized_in = vec![true; n];
+    let mut initialized_out = vec![true; n];
+    loop {
+        let mut changed = false;
+        for &block in reachable {
+            let i = block.index() as usize;
+            let incoming = block != entry
+                && preds.get(block).is_some_and(|ps| {
+                    ps.iter()
+                        .filter(|p| reachable.contains(p))
+                        .all(|p| initialized_out[p.index() as usize])
+                });
+            let outgoing = incoming || defines[i];
+            changed |= initialized_in[i] != incoming || initialized_out[i] != outgoing;
+            initialized_in[i] = incoming;
+            initialized_out[i] = outgoing;
+        }
+        if !changed {
+            break;
+        }
+    }
+    if reachable
+        .iter()
+        .any(|b| uses_before_def[b.index() as usize] && !initialized_in[b.index() as usize])
+    {
+        return;
+    }
+    let mut live_in = uses_before_def;
+    loop {
+        let mut changed = false;
+        for &block in reachable {
+            let i = block.index() as usize;
+            if !live_in[i]
+                && !defines[i]
+                && func
+                    .dfg
+                    .block_successors(block)
+                    .iter()
+                    .any(|b| live_in[b.index() as usize])
+            {
+                live_in[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // 所有活跃入口都建参数（非最小 phi），之后 coalesce 可折叠单前驱参数。
+    // 不能给函数入口附加参数，也不能给不可达前驱猜测一个已初始化值。
+    for &block in reachable {
+        if live_in[block.index() as usize]
+            && (block == entry
+                || func.dfg.block_param_values(block).len() >= u16::MAX as usize
+                || preds
+                    .get(block)
+                    .is_some_and(|ps| ps.iter().any(|p| !reachable.contains(p))))
+        {
+            return;
+        }
+    }
+    let mut parameters: SecondaryMap<Block, Value> = SecondaryMap::new();
+    // 按块编号创建，确保参数编号不受 HashSet 遍历顺序影响。
+    for (i, &live) in live_in.iter().enumerate() {
+        let block = Block::new(i as u32);
+        if reachable.contains(&block) && live {
+            let index = func.dfg.block_param_values(block).len();
+            let value = func
+                .dfg
+                .make_value(slot.ty, ValueDef::Param(block, index as u16));
+            let data = func.dfg.block_mut(block);
+            data.params.push(slot.ty);
+            data.param_values.push(value);
+            parameters.insert(block, value);
+        }
+    }
+    // 参数先建齐，再接回边；中间态不暴露给其它 pass 或校验器。
+    for (block, _) in parameters.iter() {
+        let mut unique_preds: Vec<Block> =
+            preds.get(block).into_iter().flatten().copied().collect();
+        // 重建终结符会分配指令编号；稳定顺序也保证输出不受哈希种子影响。
+        unique_preds.sort_unstable_by_key(|pred| pred.index());
+        unique_preds.dedup();
+        for pred in unique_preds {
+            let value = last_store[pred.index() as usize]
+                .or_else(|| parameters.get(pred).copied())
+                .expect("live initialized predecessor has an SSA value");
+            append_edge_value(func, pred, block, value);
+        }
+    }
+    let mut replacements = Vec::new();
+    for i in 0..n {
+        let block = Block::new(i as u32);
+        if !reachable.contains(&block) {
+            continue;
+        }
+        let mut current = parameters.get(block).copied();
+        let ids = func.dfg.block(block).inst_order.clone();
+        for id in ids {
+            if slot.stores.contains(&id) {
+                current = Some(func.dfg.inst_data(id).operands[0]);
+            }
+            if slot.loads.contains(&id) {
+                let value = func.dfg.inst_data(id).results[0];
+                replacements.push((
+                    id,
+                    value,
+                    current.expect("load initialization proven before mutation"),
+                ));
+            }
+        }
+    }
+    replace_loads(func, &replacements);
+    result.values_replaced += replacements.len();
+    result.instructions_removed += replacements.len() + slot.stores.len() + 1;
+    result.changed = true;
+    for id in slot.stores.iter().copied().chain([slot.allocation]) {
+        func.kill_inst(id);
+    }
+}
+
+/// 同一终结符可以有多条边指向同一块，且各边原有实参不同；逐边追加而非整体覆盖。
+fn append_edge_value(func: &mut Function, pred: Block, target: Block, value: Value) {
+    match func.dfg.term_kind(pred) {
+        Some(TermKind::Jump) => {
+            let (to, args) = func.dfg.term_jump(pred).unwrap();
+            let mut args = args.to_vec();
+            args.push(value);
+            func.jump(pred, to, &args);
+        }
+        Some(TermKind::Branch) => {
+            let (cond, yes, a, no, b) = func.dfg.term_branch(pred).unwrap();
+            let mut a = a.to_vec();
+            let mut b = b.to_vec();
+            if yes == target {
+                a.push(value);
+            }
+            if no == target {
+                b.push(value);
+            }
+            func.branch(pred, cond, yes, &a, no, &b);
+        }
+        Some(TermKind::Switch) => {
+            let view = func.dfg.term_switch(pred).unwrap();
+            let disc = view.discriminant;
+            let default = view.default_block;
+            let mut args = view.default_args.to_vec();
+            if default == target {
+                args.push(value);
+            }
+            let cases: Vec<_> = view
+                .cases
+                .iter()
+                .map(|case| {
+                    let mut args = case.args.to_vec();
+                    if case.target == target {
+                        args.push(value);
+                    }
+                    (case.value, case.target, args)
+                })
+                .collect();
+            let refs: Vec<_> = cases
+                .iter()
+                .map(|(key, to, args)| (*key, *to, args.as_slice()))
+                .collect();
+            func.switch(pred, disc, default, &args, &refs);
+        }
+        Some(TermKind::Invoke) => {
+            let (callee, args, ty, normal, a, unwind, b) = func.dfg.term_invoke(pred).unwrap();
+            let args = args.to_vec();
+            let mut a = a.to_vec();
+            let mut b = b.to_vec();
+            if normal == target {
+                a.push(value);
+            }
+            if unwind == target {
+                b.push(value);
+            }
+            func.invoke(pred, callee, &args, ty, normal, &a, unwind, &b);
+        }
+        _ => unreachable!("predecessor must have an outgoing edge"),
     }
 }

@@ -35,7 +35,7 @@ fn jump_write_reads_back_through_projection() {
     assert_eq!(target, b1);
     assert_eq!(args, &[v]);
     assert_eq!(func.dfg.block_successors(b0), vec![b1]);
-    assert_eq!(func.dfg.term_args_to(b0, b1), &[v]);
+    assert_eq!(func.dfg.edge_args_to(b0, b1), vec![&[v][..]]);
     assert_eq!(func.dfg.term_used_values(b0), vec![v]);
     // 其它形式的投影必须为 None（判别准确）
     assert!(func.dfg.term_branch(b0).is_none());
@@ -58,8 +58,8 @@ fn branch_write_reads_back_through_projection() {
     assert_eq!(then_args, &[v]);
     assert!(else_args.is_empty());
     assert_eq!(func.dfg.block_successors(b0), vec![b1, b2]);
-    assert_eq!(func.dfg.term_args_to(b0, b1), &[v]);
-    assert!(func.dfg.term_args_to(b0, b2).is_empty());
+    assert_eq!(func.dfg.edge_args_to(b0, b1), vec![&[v][..]]);
+    assert_eq!(func.dfg.edge_args_to(b0, b2), vec![&[][..]]);
     // 规范序遍历序：cond, then_args…
     let mut flat = Vec::new();
     func.dfg

@@ -15,9 +15,10 @@
 //! 1. **大小/对齐一律取 `TypeStore` 的权威值**（`size_bytes`/`alignment`）——按成员求和
 //!    会漏掉填充；向量的 size 也不按 `lanes × elem` 重算（非 2 幂长度、SVE 这类会错）。
 //! 2. **摊不开就退化成"没有成员"**（深度 > [`MAX_DEPTH`] 或成员数 > [`MAX_MEMBERS`]）：
-//!    那种大小的聚合必然走栈/间接，由规则兜底；**不假装**它是标量。
+//!    保留对象大小和对齐，但不再参与依赖字段的 HFA 分类。退化并不保证走栈/间接：
+//!    小而深的对象仍可能按整数槽传递；消费端不得据空字段表猜测成员布局。
 
-use crate::ty::{Elem, TyKind, TyView};
+use crate::ty::{Elem, TyField, TyKind, TyView};
 use forge_ir::TypeId;
 use forge_ir::ir::types::{TypeEntry, TypeStore};
 
@@ -35,37 +36,81 @@ impl TyView {
     }
 
     fn from_ir_type_at(store: &TypeStore, ty: TypeId, depth: u32) -> Self {
-        let size = store.size_bytes(ty).max(1);
+        let size = store.size_bytes(ty);
         let align = store.alignment(ty).max(1);
         let member = |t: TypeId| Self::from_ir_type_at(store, t, depth + 1);
-        let agg = |members: Vec<TyView>| TyView::new(size, align, TyKind::Aggregate { members });
+        let agg = |fields: Vec<TyField>| {
+            let mut view = TyView::aggregate(size, align, fields);
+            // 即使字段因展开深度被省略，仍从原类型读取顶层成员对齐；
+            // 不能把字段为空误当作自然对齐等于聚合的过对齐。
+            view.natural_align = match store.get(ty) {
+                TypeEntry::Struct {
+                    fields, is_packed, ..
+                } => {
+                    if *is_packed {
+                        1
+                    } else {
+                        fields
+                            .iter()
+                            .map(|field| store.alignment(field.ty))
+                            .max()
+                            .unwrap_or(1)
+                            .min(align)
+                    }
+                }
+                _ => align,
+            };
+            view
+        };
         match store.get(ty) {
-            TypeEntry::Float { .. } => TyView::float(size),
-            TypeEntry::Pointer { .. } | TypeEntry::Function { .. } => TyView::ptr(size),
+            TypeEntry::Float { fmt } => TyView::float(*fmt, size, align),
+            TypeEntry::Pointer { .. } | TypeEntry::Function { .. } => {
+                TyView::new(size, align, TyKind::Ptr)
+            }
             TypeEntry::Int { .. } => TyView::int(size, align),
             // 向量的 size/align 用 store 的权威值（不按 lanes × elem 重算）。
             TypeEntry::Vector { elem, len } => TyView::new(
                 size,
                 align,
                 TyKind::Vector {
-                    elem: if store.is_float(*elem) {
-                        Elem::Float
-                    } else {
-                        Elem::Int
+                    elem: match store.get(*elem) {
+                        TypeEntry::Float { fmt } => Elem::Float { format: *fmt },
+                        TypeEntry::Int { bits } => Elem::Int { bits: *bits },
+                        _ => Elem::Other,
                     },
-                    lanes: (*len).max(1),
+                    lanes: *len,
                 },
             ),
             TypeEntry::Array { elem, len } => {
                 if *len <= MAX_MEMBERS && depth < MAX_DEPTH {
-                    agg((0..*len).map(|_| member(*elem)).collect())
+                    agg((0..*len)
+                        .map(|i| {
+                            TyField::new(
+                                store
+                                    .field_offset(ty, i as u32)
+                                    .expect("array field layout"),
+                                member(*elem),
+                            )
+                        })
+                        .collect())
                 } else {
                     agg(Vec::new())
                 }
             }
             TypeEntry::Struct { fields, .. } => {
                 if depth < MAX_DEPTH {
-                    agg(fields.iter().map(|f| member(f.ty)).collect())
+                    agg(fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, field)| {
+                            TyField::new(
+                                store
+                                    .field_offset(ty, i as u32)
+                                    .expect("struct field layout"),
+                                member(field.ty),
+                            )
+                        })
+                        .collect())
                 } else {
                     agg(Vec::new())
                 }

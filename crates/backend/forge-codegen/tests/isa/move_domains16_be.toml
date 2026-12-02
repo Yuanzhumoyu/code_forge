@@ -1,0 +1,6 @@
+# 编码端序来自后端声明，与对象的 ABI 映射及 CodeSink 的数据端序分开。
+include = ["move_domains16.toml"]
+
+[[override]]
+key = "meta.endian"
+value = "big"

@@ -21,7 +21,7 @@
 //!    `FORGE_CODEGEN_THREADS=4` 真并行池——并行与串行的 .o 字节必须全等）；
 //! 2. **跨配置**：退出码/运行行为一致（对象布局可不同——不再比较指令序列）。
 //!
-//! M5 符号稳定测试改为跨全部对象聚合（`__slice_*`/`__vtable_*` 只定义一次，
+//! 数据图符号稳定测试跨全部对象聚合（`__forge_data_*` 只定义一次，
 //! owner CGU 归属确定）。
 //!
 //! 注意：rustc 分区在**非增量 + 默认 codegen-units** 下会把小 CGU 合并
@@ -29,6 +29,10 @@
 //! 小 crate 通常只有 1 个 CGU → 单对象路径（Stage A 形态）；本文件的
 //! 多对象矩阵用**显式 `-C codegen-units`** + 多模块源码（每模块一个 CGU）
 //! 强制多 CGU，守护多对象确定性。
+
+#[macro_use]
+#[path = "../../../../verification/fixtures/allocator_source.rs"]
+mod allocator_source;
 
 use std::path::{Path, PathBuf};
 
@@ -42,28 +46,24 @@ type Variant<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
 type VariantOut = (String, Objects, Vec<String>, i32);
 use std::process::Command;
 
-const SRC: &str = r#"#![no_std]
-#![no_main]
-extern crate alloc;
-use core::alloc::{GlobalAlloc, Layout};
-static mut HEAP: [u8; 8192] = [0; 8192];
-struct A;
-unsafe impl GlobalAlloc for A {
-    unsafe fn alloc(&self, _l: Layout) -> *mut u8 { unsafe { core::ptr::addr_of_mut!(HEAP) as *mut u8 } }
-    unsafe fn dealloc(&self, _p: *mut u8, _l: Layout) {}
-}
-#[global_allocator]
-static ALLOC: A = A;
-#[unsafe(no_mangle)]
+const SRC: &str = concat!(
+    "#![no_std]\n#![no_main]\n",
+    allocator_source!(
+        plain,
+        0,
+        r#"#[unsafe(no_mangle)]
 pub extern "C" fn mainCRTStartup() -> i32 {
     let mut v = alloc::vec::Vec::new(); v.push(1); v.push(2); v.push(3);
     let s = alloc::string::String::from("hi");
     let mut acc = 0i32; let mut i = 0; while i < 4 { acc += i; i += 1; }
+    if v[0] != 1 || v[1] != 2 || v[2] != 3 || s.as_bytes() != b"hi" { return 99; }
     v.len() as i32 + s.len() as i32 + acc
 }
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! { loop {} }
-"#;
+"#
+    )
+);
 
 /// M6 多对象应力源：多模块（每模块一个 CGU）+ static/static mut + trait
 /// dyn vtable + slice/promoted 数据段 + 泛型单态化——在显式
@@ -250,14 +250,11 @@ fn compile_to_dir(
         .output()
         .map_err(|e| format!("failed to spawn rustc: {e}"))?;
     if !out.status.success() {
+        // rustc 的警告可能先于链接错误，保留完整诊断，不能只截开头而丢掉失败原因。
         return Err(format!(
             "compile failed: {}\n{}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .take(12)
-                .collect::<Vec<_>>()
-                .join("\n")
         ));
     }
     let objs = forge_object_bytes(&run);
@@ -276,7 +273,12 @@ fn run_exit(exe: &Path) -> i32 {
         if let Some(status) = child.try_wait().expect("wait exe") {
             return status.code().expect("exe exit code");
         }
-        assert!(std::time::Instant::now() < deadline, "exe timeout (挂起)");
+        if std::time::Instant::now() >= deadline {
+            // 超时也必须终止并收取当前子进程，避免失败测试留下持续占用资源的进程。
+            child.kill().expect("kill timed out exe");
+            child.wait().expect("reap timed out exe");
+            panic!("exe timeout (挂起): {}", exe.display());
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
@@ -386,6 +388,9 @@ fn deterministic_output_across_runs() {
     let exe_b = compile(&workdir, "det_b", &[], &[]).expect("compile b");
     let seq_a = inst_seq(&exe_a);
     let seq_b = inst_seq(&exe_b);
+    // 分配示例必须实际运行：反汇编相同不能证明 Vec 与 String 的内容互不覆盖。
+    assert_eq!(run_exit(&exe_a), 11, "第一次编译的独立分配内容必须有效");
+    assert_eq!(run_exit(&exe_b), 11, "第二次编译的独立分配内容必须有效");
     let _ = std::fs::remove_dir_all(&workdir);
 
     assert!(!seq_a.is_empty(), "no instructions extracted from A");
@@ -504,8 +509,8 @@ fn deterministic_multi_object_bytes_across_runs_and_modes() {
     );
 }
 
-/// 编译到独立子目录并收集对象文件中内部数据符号名（`__slice_*`/`__vtable_*`，
-/// M5 内容稳定键）。`-C save-temps` 保留对象；Stage B 多对象下聚合全部
+/// 编译到独立子目录并收集数据图符号名（`__forge_data_*`，crate 身份 + 确定性遍历序）。
+/// `-C save-temps` 保留对象；Stage B 多对象下聚合全部
 /// `forge_codegen_output*.o`（每个数据符号只由 owner CGU 定义一次）。
 fn compile_and_data_syms(
     workdir: &Path,
@@ -538,10 +543,6 @@ fn compile_and_data_syms(
             "compile failed: {}\n{}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
-                .lines()
-                .take(10)
-                .collect::<Vec<_>>()
-                .join("\n")
         ));
     }
     let nm = std::env::var("FORGE_E2E_NM").unwrap_or_else(|_| "llvm-nm".to_string());
@@ -555,10 +556,16 @@ fn compile_and_data_syms(
             .arg(obj)
             .output()
             .map_err(|e| format!("llvm-nm spawn: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "llvm-nm failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
         names.extend(
             String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .filter(|l| l.contains("__slice_") || l.contains("__vtable_"))
+                .filter(|l| l.contains("__forge_data_"))
                 .filter_map(|l| l.split_whitespace().next_back().map(|s| s.to_string())),
         );
     }
@@ -572,8 +579,8 @@ fn compile_and_data_syms(
 /// 旧 alloc_id 命名（`__slice_alloc{N}`/`__vtable_alloc{N}`）的 N 来自
 /// rustc 全局 AllocId `AtomicU64`（首次请求序）——-Z threads 真并行
 /// （FORGE_CODEGEN_THREADS>1 上 rustc 查询池）下调度序不定，同一内容
-/// 跨运行符号名数值漂移。M5 改为内容稳定键（64 位 FNV-1a）。M6 起数据
-/// 按 owner CGU 归属跨对象分布——本测试聚合全部对象符号名（跨串/并行、
+/// 跨运行符号名数值漂移。数据图按主线程确定性根/边遍历分配名字，保留 AllocId 身份，
+/// 删除字节哈希合并。数据按 owner CGU 归属分布——本测试聚合全部符号名（跨串/并行、
 /// 跨运行逐字一致）。
 #[test]
 fn stable_data_symbol_names_across_scheduling() {
@@ -606,7 +613,7 @@ fn stable_data_symbol_names_across_scheduling() {
             .expect("compile variant");
         assert!(
             names.len() >= 20,
-            "{name}: only {} __slice/__vtable symbols — 应力源未触发数据段",
+            "{name}: only {} data graph symbols — 应力源未触发数据段",
             names.len()
         );
         names.sort();
@@ -619,11 +626,11 @@ fn stable_data_symbol_names_across_scheduling() {
         assert_eq!(
             base, names,
             "internal data symbol names differ between {base_name} and {name} — \
-             M5 内容稳定键被破坏（WA-38 残余回归：alloc_id 调度序重新泄漏进符号名）"
+             数据图遍历确定性被破坏（alloc_id 调度序泄漏进符号名）"
         );
     }
     println!(
-        "PASS  stable_data_symbol_names __slice/__vtable symbols={} variants=4 (serial + -Z threads x3)",
+        "PASS  stable_data_symbol_names data graph symbols={} variants=4 (serial + -Z threads x3)",
         base.len()
     );
 }

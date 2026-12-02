@@ -1,6 +1,11 @@
 # 后端 v32：JIT 调用绑定 API（Bevy/Wasmtime 式）
 
-> 状态：**[progress]**（2026-11-01 立项；M1 已落地）
+> 状态：**[progress]**（2026-11-01 立项；2026-11-08 宿主能力随后端提供）
+> 后续整体重构见 [项目审查方案](project-audit-redesign-2026-11.md)；本文件保留 v32 功能实施记录。
+> 当前绑定已删除单类型 Win64 分类，按请求机器、ABI 快照及完整目标布局规划整个签名，
+> 与产物原始入口计划核对；同架构产物再与独立宿主 C ABI 计划比较。
+> 下面的里程碑进度按记录日期理解。原生 32 位、完整 TargetSpec、CPU 特性检查、
+> 联合体及显式字段偏移布局仍未完成。
 >
 > 2026-11-02：counted/sentinel/format 三种变参截止、Bevy 标量适配、riscv64 spill `bytes`
 > 宽度落地；**默认并行全量门禁 54/54**（冷构建若宿主链接内存不足，可临时设
@@ -35,9 +40,9 @@ pub enum JitType {
     Void, Bool, Int { bits: u16 }, Float { bits: u16 },
     Ptr { addr_space: u32 },
     Function { params: Vec<JitType>, rets: Vec<JitType>, variadic: bool },
-    Struct { size: u32, align: u16, packed: bool, fields: Vec<JitType> },
+    Struct { size: u32, align: u32, packed: bool, fields: Vec<JitType> },
     Enum { repr: Box<JitType>, variants: Vec<JitEnumVariant> },
-    Union { size: u32, align: u16, fields: Vec<JitType> },
+    Union { size: u32, align: u32, fields: Vec<JitType> },
     Array { elem: Box<JitType>, len: u64 },
     Vector { elem: Box<JitType>, lanes: u32 },
     UnsupportedAbi(&'static str),
@@ -46,8 +51,17 @@ pub enum JitType {
 
 - `JitTarget { arch, pointer_bits, int_widths, endian }` 从产物 `TypeStore.data_layout`
   与 `TargetMachine` 捕获；**没有** `cfg(target_pointer_width)`。
-- `JitType::from_ir` 递归构造，深度上限 64；`to_abi` 做 ABI 槽投影（`Bool→Int8`、
-  函数指针→`Ptr`）；聚合/向量/128 位在 M1 明确 `Unsupported`，不静默猜。
+- `JitType::from_ir` 递归构造，深度上限 64；`to_abi` 只规范化标量别名（`Bool→Int8`、
+  函数指针→`Ptr`）。寄存器载体来自完整 `AbiPlan`，宽整数不再固定为 Win64 规则。
+- `JitSig.data_layout` 保存完整目标布局，绑定请求与 IR 共用类型布局投影；类型面无法
+  表达的联合体、字段枚举和显式偏移布局拒绝规划，不通过宿主默认布局补猜。
+- 本机类型化绑定额外使用独立宿主规则、机器描述及 Rust 标量对齐核对整份计划；
+  不要求源码拼写为 `C`，显式平台约定也可绑定。目标 C 别名不能冒充宿主 ABI，
+  同名约定的不同物理绑定也会返回 `HostAbiMismatch`。异构目标只允许签名检查。
+  宿主参照由 `TargetMachine::host_abi` 提供，发行清单目前声明 Win64、SysV64、
+  Linux/Android AAPCS64 及 Linux LP64D；外部后端实现同一方法或通过 DSL 宏接线工厂，
+  新增后端／约定不修改 JIT 核心，也不另注册宿主目录。装载器创建时捕获独立参照。
+  i686/ARM32/RV32、ARM64 Darwin/Windows 等 ABI 仍待接入，不能套用上述 64 位规则。
 
 ## 3. API（M1 已落地）
 
@@ -55,7 +69,6 @@ pub enum JitType {
 pub unsafe trait JitValue { fn jit_type(target: &JitTarget) -> JitType; }
 pub unsafe trait JitCallSignature: Copy + 'static {
     fn source(target: &JitTarget) -> JitSigShape;  // IR 语义
-    fn abi(target: &JitTarget) -> JitSigShape;     // 生成码真实接口
 }
 impl<M: TargetMachine> JitLoader<M> {
     pub fn bind<F: JitCallSignature>(&self, name: &str) -> Result<JitFn<'_, F>, JitBindError>;
@@ -64,10 +77,11 @@ impl<M: TargetMachine> JitLoader<M> {
 }
 ```
 
-- `JitFn::call`（0–16 元数）在宿主一致时安全；跨目标 `call` **panic**（fail-closed），
-  `raw()` 自担。`bind` 不拒绝跨目标——只做签名校验。
+- `JitFn::call`（0–16 元数）为 unsafe，跨目标时 panic；`raw()` 也是 unsafe，
+  导出后调用者负责装载器生命周期。异构产物可检查签名；基础目标匹配时，
+  `bind` 还拒绝宿主 ABI 或签名布局不匹配的产物。
 - `bind` 按 ABI 签名；`bind_source` 只校验源码，不返回可调用指针。
-- 旧 `get`/`get_unchecked` 保留（V1 源码路径），新代码用 `bind`/`bind_raw`。
+- 旧 `get`/`get_unchecked` 与 `JitSignatureInfo` 已删除，统一使用 `bind`/`bind_raw` 和 `JitSig`。
 
 ## 4. M1 已落地（2026-11-01）
 
@@ -106,10 +120,9 @@ impl<M: TargetMachine> JitLoader<M> {
 - `JitCallSignature`/`JitValue` 增加 `unsafe extern "C" fn(fixed..., ...) -> R`
   实现（固定前缀 0–16，`variadic: true`）；`JitFn` 不生成泛型 `call`（varargs
   无法泛型表达），调用走 `raw()`。
-- `JitLoader::bind_variadic`（**unsafe**）：校验产物为变参 + 固定前缀 ABI，返回
-  `JitFn`；非变参 `bind` 继续拒绝并提示。安全性：当前后端只支持 **JIT 生成 caller**
-  的变参保存区契约，callee 的 `va_start` 不保存外部调用者的参数寄存器；host 直接
-  调用会 `va_arg` 的变参 JIT 函数会读垃圾。修复 callee 保存前只能 `unsafe` 使用。
+- `JitLoader::bind_variadic`：安全检查产物为变参及固定前缀 ABI，返回 `JitFn`；
+  非变参 `bind` 继续拒绝并提示。执行需经 unsafe `raw()`，由调用者保证参数提升、
+  变参保存区和读取数量符合目标 ABI 与 callee 契约。
 - demo：`vsum(i64, ...)` 返回常量 7，`raw()(1,2,3)` → `variadic_sum(1,2,3)=7`；
   `vsum_n(n, ...)` 用 `n` 驱动循环 → `variadic_counted(3,10,20,30)=60`；
   哨兵版扫描到 0 → `variadic_sentinel(10,20,30,0)=60`；
@@ -124,25 +137,25 @@ impl<M: TargetMachine> JitLoader<M> {
 - **host 直接变参已支持（Win64）**：`win64` 改为 `win64_reg_save`（GP 4×8B +
   XMM 4×16B + 溢出指针），`add_function` 编译前登记当前签名；host 整数
   `vsum3(3,10,20,30)=60`、host 浮点 `vfsum(2,4.5,7.0)=11`，JIT caller 的
-  counted/sentinel/format 与浮点取参同时绿。`bind_variadic` 仍是 unsafe。
+  counted/sentinel/format 与浮点取参同时绿。2026-11-05 起绑定安全，导出和执行 unsafe。
 
-## 4.3 M3-d：安全 `ptr+len` 变参替代（2026-11-01）
+## 4.3 M3-d：`ptr+len` 切片适配（2026-11-01）
 
 - `JitLoader::bind_slice::<T, R>(name)` 绑定 ABI 为 `(ptr: *const T, len: usize) -> R`
-  的 JIT 函数，返回 `JitSliceFn`；`call(&[T])` 安全、长度运行时可变。
-- 这是“用户决定长度怎么处理”的安全形态：显式 `len`，不依赖 C `...` 自动计数，
+  的 JIT 函数，返回 `JitSliceFn`；`call(&[T])` 为 unsafe、长度运行时可变。
+- 显式 `len` 不依赖 C `...` 自动计数，但执行仍需证明 callee 遵守边界和借用规则，
   也没有外部 C 变参保存区问题。
 - demo：`sum_slice(ptr, n)` 循环读切片，`slice_sum(10,20,30)=60`；
   `bind_slice_mut` 原地写回，`slice_fill(4)=[7,7,7,7]`。
-- C `...` 仍保留 `bind_variadic`（unsafe）；真正动态 C 变参需要 libffi 或
+- C `...` 使用 `bind_variadic` + unsafe `raw()`；真正动态 C 变参需要 libffi 或
   callee 保存参数寄存器，不在本切片里伪装成安全。
 
-## 4.3.1 M2-a：聚合按引用安全绑定（2026-11-02）
+## 4.3.1 M2-a：聚合按引用绑定（2026-11-02）
 
 - `JitLoader::bind_ref::<T, R>(name)` 绑定 `(ptr: *const T) -> R`，返回
-  `JitRefFn`；`call(&T)` 的借用期覆盖整个 JIT 调用。
+  `JitRefFn`；unsafe `call(&T)` 的借用期覆盖整个 JIT 调用，callee 必须遵守共享借用。
 - `bind_ref_mut::<T, R>(name)` 绑定 `(ptr: *mut T) -> R`，返回 `JitRefMutFn`；
-  `call(&mut T)` 支持 JIT 原地写回。
+  unsafe `call(&mut T)` 支持原地写回，返回时必须保持 T 有效且资源所有权正确。
 - `T` 不需要 `repr(C)` 或 `JitValue`：绑定层只传指针，字段布局是宿主的约定；
   这是聚合 ABI 的第一步，**不冒充按值布局**。
 - demo `tests/jit_ref_demo.rs`：`#[repr(C)] Pair` 经 `bind_ref` 读 `b=9`，
@@ -165,18 +178,18 @@ impl<M: TargetMachine> JitLoader<M> {
   因此 M2-c 需要先补 legalize 的 `insertvalue`/sret 处理与小聚合取值 lowering，
   本批不写半套 ABI 映射。
 
-## 4.3.3 M2-c：聚合输出安全绑定（2026-11-03）
+## 4.3.3 M2-c：聚合输出缓冲区（2026-11-03）
 
 - `JitLoader::bind_out::<T, R>(name)` 绑定 `(out: *mut T) -> R`，返回
-  `JitOutFn`；`call() -> (T, R)` 内部用 `MaybeUninit<T>` 分配输出槽。
-- 契约：JIT 函数必须写满 `T` 的全部字节；这与 `bind_slice` 的 `len` 契约同类，
-  不满足属于 JIT 函数实现错误。
+  `JitOutFn`；unsafe `call() -> (MaybeUninit<T>, R)` 不推断初始化状态。
+- callee 可以不写入或部分写入，但不得读取未初始化字段、越界或保留指针；
+  调用者只有证明所有字段组成有效 T 后才能 assume_init，不能从签名推出初始化完成。
 - demo `tests/jit_out_demo.rs`：JIT 写 `{11,7}`，宿主
   `bind_out::<Pair, ()>` 读回 `Pair { a: 11, b: 7 }`。
-- `bind_out_with::<A, T, R>` 绑定 `(a: A, out: *mut T) -> R`，`call(a) -> (T, R)`；
+- `bind_out_with::<A, T, R>` 绑定 `(a: A, out: *mut T) -> R`，调用返回 `(MaybeUninit<T>, R)`；
   demo `jit_out_with_demo`：JIT 写 `{11,x}`，`bind_out_with::<i64, Pair, ()>(7)`
   得 `Pair { a: 11, b: 7 }`。
-- 这是 **Out/隐藏返回指针** 的安全形态；真正 host Rust `extern "C" fn()->T`
+- 这是显式输出缓冲区适配；host Rust `extern "C" fn()->T`
   的按值返回见 §4.3.5（从栈 load 的聚合已能真执行；`insertvalue` 链仍待修复）。
 
 ## 4.3.5 M2：win64 按值聚合返回（sret 前插，2026-11-03）
@@ -251,7 +264,7 @@ impl<M: TargetMachine> JitLoader<M> {
   `tests/i128_sysv_entry.rs` 两项编译通过（宿主是 win64，不能直接以 sysv ABI 调用）。
 - **sysv64 同 conv 调用已真执行**：main 与 callee 都是 sysv64 时，i128 实参经
   `AggCall` 拆两段，JIT 内部调用返回收窄 i64；`tests/i128_sysv_call.rs`
-  得 `2+3=5`。宿主用 `get_unchecked` 调 sysv `main`（无参、i64 返回的形状在
+  得 `2+3=5`。宿主用 `bind_raw` 句柄调 sysv `main`（无参、i64 返回的形状在
   win64/sysv 上寄存器相同；类型化 `get` 仍拒绝非 C 约定）。
 - **跨 conv 调用已 fail-closed**：`compile_module` 入口扫描所有直接 `Call`，比较
   caller/callee 约定（`C` 按宿主解析为 win64 或 sysv64），不同则拒绝并点名双方；

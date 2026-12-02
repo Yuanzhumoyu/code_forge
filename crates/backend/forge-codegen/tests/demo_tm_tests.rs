@@ -31,7 +31,7 @@ fn compile_binop(
     // v20 A5-3：夹具谱没有约定数据，先注册**测试本地约定**（否则走无 plan 回退）。
     common::ensure_demo_conventions();
     let compiler = CompileSession::new(common::demo::TargetMachine::new());
-    compiler.compile(&func).expect("compile")
+    compiler.compile(&func).expect("compile").function
 }
 
 /// 全字节中查找给定 32 位小端指令字（opcode + 3×3 位寄存器 + 16 位 imm）。
@@ -124,14 +124,21 @@ fn explicit_type_map_overrides_generic_pool_rule() {
     let tm = TargetMachine::new();
     let ri = TargetMachineTrait::reg_info(&tm);
     // 通用规则：无 FPR 组 → f32/f64 拒绝。
-    assert_eq!(ri.class_for_type(TypeId::F64), Some(RegClass::GPR(64)));
+    let types = forge_ir::TypeStore::new();
+    assert_eq!(
+        ri.class_for_type(TypeId::F64, &types),
+        Some(RegClass::GPR(64))
+    );
     assert!(
         ri.type_map().contains(&(TypeId::F64, RegClass::GPR(64))),
         "type_map 必须暴露软浮点映射：{:?}",
         ri.type_map()
     );
     // 未列出的类型仍按通用规则（本 ISA 有 gpr16/4/8）。
-    assert_eq!(ri.class_for_type(TypeId::I8), Some(RegClass::GPR(8)));
+    assert_eq!(
+        ri.class_for_type(TypeId::I8, &types),
+        Some(RegClass::GPR(8))
+    );
 }
 
 /// **demo 夹具同样真的有 plan**（v20 A5-3 的前置）：`demo` 的测试本地约定注册后，

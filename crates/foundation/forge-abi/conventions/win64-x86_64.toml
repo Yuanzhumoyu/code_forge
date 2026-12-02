@@ -5,11 +5,17 @@
 
 isa = "x86_64"
 conv = "win64"
+# C 的平台默认与显式 win64 分开声明，不能将 x86_64 的 C 恒解释为 Win64。
+frontend = [
+  { frontend = "forge-ir", abi = "c", targets = ["x86_64-*-windows-msvc", "x86_64-*-windows-gnu"] },
+  { frontend = "rustc", abi = "C", targets = ["x86_64-*-windows-msvc", "x86_64-*-windows-gnu"] },
+  { frontend = "rustc", abi = "win64", targets = ["x86_64-*"] },
+]
 
 [pools]
 
 # 整数/指针参数槽（按**位置**计数，与浮点槽共享位置游标）。
-# sret 指针也走这个池的第 0 槽（`hidden = { sret_pool = "int", sret_slot = 0 }`）→ RCX。
+# sret 指针也走这个池的第 0 槽（`hidden.sret` 的 `input={kind='fixed',pool= "int" }`）→ RCX。
 int = ["RCX", "RDX", "R8", "R9"]
 
 # 浮点/≤16B 向量槽（同一个位置游标；Win64 没有 YMM 参数寄存器，>16B 走引用）。
@@ -19,6 +25,8 @@ float = ["XMM0", "XMM1", "XMM2", "XMM3"]
 # RBP 不列在这里——它由帧件保存（规则侧的 `callee_saved.includes_fp = true` 表达同一事实），
 # 与 `isa/x86_64.toml` 的 `[abi.callee_saved]` 一致，避免"同一寄存器被算两遍"。
 cs_gpr = ["RBX", "RDI", "RSI", "R12", "R13", "R14", "R15"]
+# Win64 保留这些寄存器的低 128 位，标量使用也必须保存完整约定宽度。
+cs_fpr = ["XMM6", "XMM7", "XMM8", "XMM9", "XMM10", "XMM11", "XMM12", "XMM13", "XMM14", "XMM15"]
 
 # 返回寄存器：**与参数池分开**（x64 标量返回在 RAX，参数却从 RCX 起；把两者合成一个池
 # 会让"第 5 个参数"和"返回值"抢同一个寄存器）。

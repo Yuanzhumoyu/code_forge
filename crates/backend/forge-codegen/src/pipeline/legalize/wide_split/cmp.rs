@@ -1,23 +1,9 @@
 //! `Icmp` 的 n 肢字典序比较。
 //!
-//! **标志一律走 i64 通道**：本 isel 对 `i1` 上的 `and/or` 与 `i1` 的 `Select` 不可靠
-//!（IR 形状正确、JIT 值错，实测），所以每个布尔都 `zext` 成 `i64` 再组合，末尾用一条
-//! `icmp ne 0` 还原成 `i1`。
+//! 布尔中间值扩为目标计算肢再组合，末尾还原成 i1；通道宽度随 W 变化。
 
 use super::*;
 use forge_ir::IntCC;
-
-/// 有符号条件 → 其无符号等价（低位肢是量值，只有顶肢才带符号语义）。
-pub(super) fn unsigned_of(cc: IntCC) -> IntCC {
-    use IntCC::*;
-    match cc {
-        Slt => Ult,
-        Sle => Ule,
-        Sgt => Ugt,
-        Sge => Uge,
-        other => other,
-    }
-}
 
 /// 字典序比较：`Eq/Ne` 全部肢相等；`< <= > >=` 从顶肢往下定胜负。
 pub(super) fn compare(
@@ -63,31 +49,31 @@ pub(super) fn compare(
         );
     }
 
-    // **严格大于**（多肢）：`OR_k (eq_higher(k) & (a_k > b_k))`。
-    //
-    // v27 M6-75 修：这里原来把**带等号的条件码**（`Uge`/`Sge`…）直接用在顶肢上，
-    // 于是 `5u128 >= 7u128` 被算成真（顶肢 0 >= 0 成立就"决定"了结果）——典型的多肢比较
-    // 错误：**相等不能决定大小**。现在每肢一律用**严格**比较，需要 `>=`/`<=` 时再与
-    // "全肢相等"组合，`<`/`<=` 用 `!(>)`/`!(>=)` 取反（全序，安全）。
-    // **规范关系一律取"严格大于"**（符号性跟随原条件码），再由它派生其余四种：
-    //   `>` ⇒ gt ｜ `>=` ⇒ gt|eq ｜ `<` ⇒ !(gt|eq) ｜ `<=` ⇒ !gt
-    // 不能"取请求方向的严格版"——那会让 `<` 走成 `!(a<b 或 相等)` 恒假（实测第 0 个用例红）。
+    // 严格大于 = OR_k (eq_higher(k) & (a_k > b_k))。高肢相等时必须继续比较低肢，
+    // 不能用 >= 提前决定结果；例如 5 与 7 的高肢都为 0。
+    // 全部关系由 gt 和全肢相等 eq 派生：
+    //   > → gt；>= → gt|eq；< → !(gt|eq)；<= → !gt。
     let signed = matches!(cc, IntCC::Sgt | IntCC::Sge | IntCC::Slt | IntCC::Sle);
-    let strict = if signed { IntCC::Sgt } else { IntCC::Ugt };
-    let mut gt: Option<Value> = None; // 严格大于（i64 标志 0/1）
+    // 翻转有效符号位后，负数区间排在非负数之前，两个区间内部的无符号顺序不变。
+    // 顶肢按有效位数补零，符号位是 valid - 1，未必是 W - 1；直接用 W 位
+    // 有符号比较会把短顶肢中的负数当作正数。此变换也不要求更宽的原生寄存器。
+    let sign_mask =
+        signed.then(|| e.iconst_in(anchor, 1u64 << (arith::top_valid_bits(bits, w) - 1), w));
+    let mut gt: Option<Value> = None; // 严格大于（W 位标志 0/1）
     let mut alleq: Option<Value> = None; // 更高肢是否全相等
     for k in (0..n).rev() {
-        // 顶肢用原符号性（严格条件），其余肢用无符号等价
-        let limb_cc = if k == n - 1 {
-            strict
-        } else {
-            unsigned_of(strict)
-        };
+        let (mut lhs, mut rhs) = (a[k], b[k]);
+        if k == n - 1
+            && let Some(mask) = sign_mask
+        {
+            lhs = e.emit_before(anchor, Opcode::Bxor, &[lhs, mask], &[], t);
+            rhs = e.emit_before(anchor, Opcode::Bxor, &[rhs, mask], &[], t);
+        }
         let ck = e.emit_before(
             anchor,
             Opcode::Icmp,
-            &[a[k], b[k]],
-            &[Immediate::IntCC(limb_cc)],
+            &[lhs, rhs],
+            &[Immediate::IntCC(IntCC::Ugt)],
             TypeId::BOOL,
         );
         let fk = e.zext_bool(anchor, ck, w);

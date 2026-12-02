@@ -17,9 +17,17 @@
 
 use forge_ir::text::parser::parse_module;
 
+#[path = "common/layout_rejections.rs"]
+mod layout_rejections;
+
 /// 已知往返漂移（每条一行原因）。**必须被命中**：修好之后请从这里删掉，
 /// 否则测试会提示"条目已失效"。
-/// 已知往返漂移（每条一行原因）。**当前为空**：189 个正向用例全部幂等。
+/// **当前为空**：172 个已接纳正向用例全部幂等；13 个布局／符号常量拒绝逐文件验证，
+/// 两者合计保留 185 的既有覆盖门槛。
+/// 2026-11-06：atomic.ll 的未知 GPU scope / RMW 操作不再被静默抹掉，故明确拒绝。
+/// align-inst.ll 的 2^32 字节对齐超出 Alloca 的 u32 契约，明确拒绝而非截断。
+/// 2026-11-07：callbr.ll / call-arg-is-callee.ll 不再把 callbr 静默丢成 jump；
+/// LLVM 约束到 AsmBr 的翻译未实现，明确拒绝，由 asm_branch 测试逐文件钉住。
 /// 将来若出现漂移，把用例名与实测原因加进来（条目必须被命中，修好要删）。
 const KNOWN_DRIFT: &[(&str, &str)] = &[];
 
@@ -44,6 +52,7 @@ fn corpus_dir() -> std::path::PathBuf {
 fn positive_corpus_print_is_idempotent() {
     let dir = corpus_dir();
     let mut checked = 0usize;
+    let mut layout_rejected = 0usize;
     let mut idempotent = 0usize;
     let mut drift: Vec<String> = Vec::new();
     let mut reparse_fail: Vec<String> = Vec::new();
@@ -58,7 +67,12 @@ fn positive_corpus_print_is_idempotent() {
             continue;
         }
         let src = src.split(";---").next().unwrap_or(&src).to_string();
-        let Ok(m1) = parse_module(&src) else {
+        let parsed = parse_module(&src);
+        if layout_rejections::assert_rejected(&name, &parsed) {
+            layout_rejected += 1;
+            continue;
+        }
+        let Ok(m1) = parsed else {
             continue; // 正向未收敛用例由 llvm_assembler_compat.rs 统计
         };
         checked += 1;
@@ -100,15 +114,17 @@ fn positive_corpus_print_is_idempotent() {
     }
 
     assert_eq!(
-        checked, 189,
+        checked + layout_rejected,
+        185,
         "正向语料里能 parse 的用例数变了（实测 {checked}）：语料或解析器动过"
     );
     assert_eq!(
         idempotent,
-        189,
+        checked,
         "幂等用例数变了（实测 {idempotent}，已知漂移 {} 个）：修好或退化了就更新这个数与 KNOWN_DRIFT",
         KNOWN_DRIFT.len()
     );
+    assert_eq!(layout_rejected, layout_rejections::CASES.len());
 }
 
 /// 本轮修掉的两类保真缺陷（回归钉住）。

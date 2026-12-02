@@ -251,7 +251,7 @@ impl FloatCC {
 // 原子操作 / 内存序
 // ============================================================
 
-/// 内存序：从 `NotAtomic` 到 `SequentiallyConsistent` 的七档（数值越大越强）。
+/// 内存序的编码；Acquire 与 Release 不可互相比较，数值不代表强弱全序。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Ordering {
     NotAtomic = 0,
@@ -264,6 +264,20 @@ pub enum Ordering {
 }
 
 impl Ordering {
+    /// 从 IR 编码读取；未知编码必须拒绝，不能默认为 relaxed。
+    pub fn from_code(code: u64) -> Option<Self> {
+        Some(match code {
+            0 => Self::NotAtomic,
+            1 => Self::Unordered,
+            2 => Self::Monotonic,
+            3 => Self::Acquire,
+            4 => Self::Release,
+            5 => Self::AcquireRelease,
+            6 => Self::SequentiallyConsistent,
+            _ => return None,
+        })
+    }
+
     /// 是否含 acquire 语义。
     pub fn is_acquire(self) -> bool {
         matches!(
@@ -297,6 +311,28 @@ pub enum AtomicRmwOp {
     Umin,
     Fadd,
     Fsub,
+}
+
+impl AtomicRmwOp {
+    /// IR 的持久化编码；新运算必须显式登记，未知值不得猜测。
+    pub fn from_code(code: u64) -> Option<Self> {
+        Some(match code {
+            0 => Self::Xchg,
+            1 => Self::Add,
+            2 => Self::Sub,
+            3 => Self::And,
+            4 => Self::Nand,
+            5 => Self::Or,
+            6 => Self::Xor,
+            7 => Self::Max,
+            8 => Self::Min,
+            9 => Self::Umax,
+            10 => Self::Umin,
+            11 => Self::Fadd,
+            12 => Self::Fsub,
+            _ => return None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -334,8 +370,9 @@ mod tests {
     // Test may_ub coverage
     #[test]
     fn test_may_ub() {
-        assert!(Opcode::Udiv.may_ub());
-        assert!(Opcode::Sdiv.may_ub());
+        for op in [Opcode::Udiv, Opcode::Sdiv, Opcode::Urem, Opcode::Srem] {
+            assert!(!op.may_ub());
+        }
         assert!(Opcode::Trap.may_ub());
         assert!(Opcode::SaddOverflow.may_ub());
         assert!(Opcode::SaddSat.may_ub());

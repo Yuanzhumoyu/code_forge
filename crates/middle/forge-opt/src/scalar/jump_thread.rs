@@ -8,15 +8,13 @@
 //!
 //! # 算法
 //!
-//! 迭代进行直到不动点：
-//! 1. 收集所有前驱信息
-//! 2. 对每个空块（无指令、无参数、仅 Jump），重定向所有前驱
-//! 3. 对每个以 Jump 结尾的块，检查目标是否为仅含 Jump 的空块，重定向
+//! 逐块消除，每次使用当前 CFG 的前驱快照，将入边及其参数一起转接。
+//! 清除一个空块会改变下一个空块的前驱，因此不能复用整轮开始时的快照。
+//! 自环保留：它表示无限循环，不能替换成 unreachable，也不能反复折叠自己。
 
 use crate::{OptimizationPass, PassResult};
 use forge_ir::IrError;
 use forge_ir::*;
-use smallvec::smallvec;
 
 /// 跳转线程 pass。
 #[derive(Default)]
@@ -46,110 +44,48 @@ impl OptimizationPass for JumpThreadPass {
 pub fn thread_jumps(func: &mut Function) -> Result<PassResult, IrError> {
     let mut result = PassResult::default();
     let block_count = func.dfg.block_count();
+    if block_count == 0 {
+        return Ok(result);
+    }
     let entry = func.entry();
-
-    loop {
-        let mut changed = false;
-
-        // 1. Collect predecessor info (recompute each iteration, clone to release borrow)
-        let preds = func.predecessors().clone();
-
-        // 2. Fold jump chains: if target block is empty with only Jump, redirect directly
-        for bi in 0..block_count {
-            let target_info = {
-                let block_id = Block::new(bi as u32);
-                if let Some((target, args)) = func.dfg.term_jump(block_id) {
-                    if args.is_empty() {
-                        // Check if target block is an empty block with only Jump
-                        let target_block = &func.dfg.block(target);
-                        if target_block.inst_order.is_empty()
-                            && target_block.params.is_empty()
-                            && func.dfg.term_kind(target) == Some(TermKind::Jump)
-                        {
-                            func.dfg
-                                .term_jump(target)
-                                .map(|(final_target, final_args)| {
-                                    (target, final_target, final_args.to_vec())
-                                })
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-
-            if let Some((_, final_target, final_args)) = target_info {
-                func.jump(Block::new(bi as u32), final_target, &final_args);
-                changed = true;
-                result.blocks_removed += 1;
+    for bi in 0..block_count {
+        let block_id = Block::new(bi as u32);
+        let block = func.dfg.block(block_id);
+        if block_id == entry || !block.inst_order.is_empty() || !block.params.is_empty() {
+            continue;
+        }
+        let Some((target, args)) = func.dfg.term_jump(block_id) else {
+            continue;
+        };
+        if target == block_id {
+            continue;
+        }
+        let args = args.to_vec();
+        // Function 的写入口会使 CFG 缓存失效；此处必须重新取得快照。
+        // A→B→C→D 中删除 B 后，C 的前驱已是 A，旧快照会漏改 A 并把 C 清死。
+        let preds = func
+            .predecessors()
+            .get(block_id)
+            .cloned()
+            .unwrap_or_default();
+        for pred in preds {
+            let both_sides = matches!(
+                func.dfg.term_branch(pred),
+                Some((_, t, _, e, _)) if t == block_id && e == block_id
+            );
+            if both_sides {
+                func.jump(pred, target, &args);
+            } else {
+                // 先按旧目标更新参数，再改目标：同一前驱可能另有一条直达 target 的
+                // 边，先 retarget 会把两条边混为一组，覆盖那条边原有的块实参。
+                func.replace_terminator_args(pred, block_id, &args);
+                func.retarget_terminator(pred, block_id, target);
             }
         }
-
-        // 3. Empty block elimination: no insts, no params, only Jump
-        for bi in 0..block_count {
-            let block_id = Block::new(bi as u32);
-            if block_id == entry {
-                continue; // preserve entry block
-            }
-            let (is_empty_jump, jump_target, jump_args): (
-                bool,
-                Block,
-                smallvec::SmallVec<[Value; 2]>,
-            ) = {
-                let block = &func.dfg.block(Block::new(bi as u32));
-                if block.inst_order.is_empty() && block.params.is_empty() {
-                    if let Some((target, args)) = func.dfg.term_jump(block_id) {
-                        (true, target, args.iter().copied().collect())
-                    } else {
-                        (false, Block::new(0), smallvec![])
-                    }
-                } else {
-                    (false, Block::new(0), smallvec![])
-                }
-            };
-
-            if is_empty_jump {
-                // Get predecessors and redirect（用结构化 API：retarget + 整体替换 args）
-                let pred_list: Vec<Block> = preds.get(block_id).cloned().unwrap_or_default();
-                for &pred_id in &pred_list {
-                    let target = jump_target;
-                    let new_args = jump_args.clone();
-                    // 原实现：then 与 else 都指向 block_id 时合并为 Jump（丢弃 cond）。
-                    // 保持该语义——否则 Branch 的两个分支都指向同一空 jump 块。
-                    let both_sides = matches!(
-                        func.dfg.term_branch(pred_id),
-                        Some((_, t, _, e, _)) if t == block_id && e == block_id
-                    );
-                    if both_sides {
-                        func.jump(pred_id, target, &new_args);
-                    } else {
-                        // 目标改指 + 实参整体替换（两个写入口都自动重登记 use 项）
-                        func.retarget_terminator(pred_id, block_id, target);
-                        func.replace_terminator_args(pred_id, target, &new_args);
-                    }
-                }
-                // Set empty block to Unreachable
-                func.unreachable(Block::new(bi as u32));
-                changed = true;
-                result.blocks_removed += 1;
-            }
-        }
-
-        if !changed {
-            break;
-        }
+        func.unreachable(block_id);
+        result.blocks_removed += 1;
     }
-
     result.changed = result.blocks_removed > 0;
-    if result.changed {
-        // 终止符/块已修改：失效分析缓存（前驱/后继/支配树），
-        // 避免后续 pass 复用 stale 的 CFG 分析。
-        func.analysis_mut().invalidate();
-    }
     Ok(result)
 }
 
@@ -161,6 +97,81 @@ pub fn thread_jumps(func: &mut Function) -> Result<PassResult, IrError> {
 mod tests {
     use super::*;
     use FunctionBuilder;
+
+    #[test]
+    fn long_chain_uses_current_predecessors() {
+        let mut b = FunctionBuilder::new(
+            "long_chain",
+            TypeContext::new(),
+            FunctionSignature::new(&[], &[]),
+        );
+        let blocks: Vec<_> = (0..8).map(|_| b.create_block()).collect();
+        for edge in blocks.windows(2) {
+            b.switch_to_block(edge[0]);
+            b.jump(edge[1], &[]);
+        }
+        b.switch_to_block(blocks[7]);
+        b.ret(&[]);
+        let mut func = b.finish().unwrap();
+        // 预热分析缓存，再验证整条执行路径，而不是只检查被删块的墓碑。
+        let _ = func.predecessors();
+        let result = thread_jumps(&mut func).unwrap();
+        assert_eq!(result.blocks_removed, 6);
+        let (target, _) = func.dfg.term_jump(blocks[0]).unwrap();
+        assert_eq!(target, blocks[7]);
+        assert!(func.dfg.term_return_values(target).is_some());
+        assert!(!thread_jumps(&mut func).unwrap().changed);
+    }
+
+    #[test]
+    fn converging_edges_keep_distinct_arguments() {
+        let mut b = FunctionBuilder::new(
+            "edge_args",
+            TypeContext::new(),
+            FunctionSignature::new(&[(TypeId::BOOL, "cond")], &[TypeId::I64]),
+        );
+        let (entry, params) = b.create_entry_block();
+        let bridge = b.create_block();
+        let (exit, values) = b.create_block_with_tys(&[TypeId::I64]);
+        b.ret(&[values[0]]);
+        b.switch_to_block(entry);
+        let direct = b.constant(11i64);
+        let indirect = b.constant(22i64);
+        b.branch(params[0], exit, &[direct], bridge, &[]);
+        b.switch_to_block(bridge);
+        b.jump(exit, &[indirect]);
+        let mut func = b.finish().unwrap();
+        thread_jumps(&mut func).unwrap();
+        let (_, t, ta, e, ea) = func.dfg.term_branch(entry).unwrap();
+        assert_eq!((t, e), (exit, exit));
+        assert_eq!(ta, &[direct]);
+        assert_eq!(ea, &[indirect]);
+        assert!(func.dfg.term_is_unreachable(bridge));
+    }
+
+    #[test]
+    fn empty_cycles_remain_nonterminating() {
+        for size in [1, 2, 4] {
+            let mut b = FunctionBuilder::new(
+                "cycle",
+                TypeContext::new(),
+                FunctionSignature::new(&[], &[]),
+            );
+            let entry = b.create_block();
+            let cycle: Vec<_> = (0..size).map(|_| b.create_block()).collect();
+            b.switch_to_block(entry);
+            b.jump(cycle[0], &[]);
+            for i in 0..size {
+                b.switch_to_block(cycle[i]);
+                b.jump(cycle[(i + 1) % size], &[]);
+            }
+            let mut func = b.finish().unwrap();
+            thread_jumps(&mut func).unwrap();
+            let (loop_block, _) = func.dfg.term_jump(entry).unwrap();
+            assert_eq!(func.dfg.term_jump(loop_block).unwrap().0, loop_block);
+            assert!(!thread_jumps(&mut func).unwrap().changed);
+        }
+    }
 
     #[test]
     fn jump_thread_chain() {

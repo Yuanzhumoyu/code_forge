@@ -1,4 +1,5 @@
-//! v32：跨调用约定直接调用必须 fail-closed（调用点只按 caller 约定发参）。
+#![cfg(feature = "jit")]
+//! 调用点未显式指定另一约定时沿用 caller，必须与被调声明一致。
 use forge_codegen::jit::JitLoader;
 use forge_codegen::x86;
 use forge_ir::ir::builder::FunctionBuilder;
@@ -23,8 +24,9 @@ fn cross_conv_call_rejected() {
     let mut module = Module::new();
     let cref = module.add_function(c.finish().expect("callee"));
 
-    // main 默认 C（win64），callee 显式 sysv64；必须拒绝，不能静默错值。
-    let sig_m = FunctionSignature::new(&[], &[i64]);
+    // 两端约定显式不同，不依赖测试宿主的 C 别名绑定。
+    let sig_m = FunctionSignature::new(&[], &[i64])
+        .with_calling_convention(CallConvId::Builtin(ConvName::Win64));
     let mut m = FunctionBuilder::new("main", TypeContext::new(), sig_m);
     let (me, _) = m.create_block_with_params(&[]);
     m.switch_to_block(me);
@@ -40,7 +42,7 @@ fn cross_conv_call_rejected() {
         .expect_err("跨约定调用必须 fail-closed");
     let msg = format!("{err}");
     assert!(
-        msg.contains("跨调用约定"),
+        msg.contains("calling convention differs"),
         "应明确拒绝跨约定直接调用：{msg}"
     );
     println!("cross conv call rejected: {msg}");

@@ -35,11 +35,11 @@ bits = 12
 
 [form.R]
 fields = [
-  "u7[6:0]:opcode",
-  "u5[11:7]:rd",
-  "u5[19:15]:rs1",
-  "u5[24:20]:rs2",
-  "u3[14:12]:funct3",
+  "opcode[6:0]",
+  "rd[11:7]",
+  "rs1[19:15]",
+  "rs2[24:20]",
+  "funct3[14:12]",
 ]
 
 [inst.ADD]
@@ -134,8 +134,8 @@ fn diagnostic_matrix_has_codes_and_exact_lines() {
         (
             "位域越界",
             BASE.replace(
-                "  \"u3[14:12]:funct3\",",
-                "  \"u3[14:12]:funct3\", \"u8[37:30]:wide\",",
+                "  \"funct3[14:12]\",",
+                "  \"funct3[14:12]\", \"wide[37:30]\",",
             ),
             // v21 W2：字段就地声明在 form 里 ⇒ 越界检查由 form 锚点的降级期报出（DSL-FORM）
             "DSL-FORM",
@@ -193,18 +193,18 @@ fn diagnostic_matrix_has_codes_and_exact_lines() {
         (
             "模板行缺编码信息",
             plus(
-                "[family.F]\nbody = { form = \"R\", asm = \"f {dst:gpr:out}\" }\nrows = [ { inst = \"V1\" } ]",
+                "[family.F]\nform = \"R\"\nasm = \"f {dst:gpr:out}\"\nrows = [ { inst = \"V1\" } ]",
             ),
-            "DSL-TEMPLATE",
+            "DSL-INST",
             "编码信息",
         ),
         (
             "模板实例重名",
             plus(
-                "[family.F]\nbody = { form = \"R\", opcode = 0x33, asm = \"f {dst:gpr:out}\" }\nrows = [ { inst = \"V1\" }, { inst = \"V1\" } ]",
+                "[family.F]\nform = \"R\"\nopcode = 0x33\nasm = \"f {dst:gpr:out}\"\nrows = [ { inst = \"V1\" }, { inst = \"V1\" } ]",
             ),
-            "DSL-INST",
-            "duplicate instruction name",
+            "DSL-TOML",
+            "重复",
         ),
         (
             "引用名与指令名冲突",
@@ -330,9 +330,7 @@ fn diagnostic_matrix_has_codes_and_exact_lines() {
         ),
         (
             "模板 rows 为空",
-            plus(
-                "[family.F]\nbody = { form = \"R\", opcode = 0x33, asm = \"f {dst:gpr:out}\" }\nrows = []",
-            ),
+            plus("[family.F]\nform = \"R\"\nopcode = 0x33\nasm = \"f {dst:gpr:out}\"\nrows = []"),
             "DSL-TOML",
             "rows 不能为空",
         ),

@@ -1,15 +1,13 @@
-//! Memory operation flags — alignment, volatility, ordering hints.
+//! Memory operation flags — volatility and access properties.
 //!
-//! Attached to Load/Store instructions to control memory ordering,
-//! aliasing, and access semantics.
+//! Atomic ordering and synchronization scope belong to explicit atomic opcodes.
 
 use bitflags::bitflags;
 
 bitflags! {
     /// Memory access flags for Load/Store instructions.
     ///
-    /// These control volatility, cache hints, atomic ordering,
-    /// and aliasing guarantees.
+    /// These control volatility, cache hints and aliasing guarantees.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     pub struct MemFlags: u16 {
         /// No flags.
@@ -22,14 +20,6 @@ bitflags! {
         /// Non-temporal — streaming store / prefetch hint.
         /// Indicates the access is unlikely to be reused soon.
         const NON_TEMPORAL = 1 << 1;
-
-        /// Acquire semantic — prevents subsequent memory operations
-        /// from being reordered before this load.
-        const ACQUIRE = 1 << 2;
-
-        /// Release semantic — prevents preceding memory operations
-        /// from being reordered after this store.
-        const RELEASE = 1 << 3;
 
         /// The loaded value is invariant within its scope.
         /// Allows CSE across calls and loops.

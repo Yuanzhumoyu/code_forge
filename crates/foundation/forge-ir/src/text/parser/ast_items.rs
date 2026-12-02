@@ -28,7 +28,7 @@ pub enum ParsedItem {
     /// name 存在性与函数 value info;第二十三轮）。
     Summary(String),
     /// `$c = comdat any`（comdat 声明；名字去重）。
-    ComdatDecl(String),
+    ComdatDecl(String, String),
     /// `uselistorder <ty> <val>, { 1, 0 }`（LLVM use-list 顺序指令——模块级
     /// 校验索引排列与值存在性）。
     UselistOrder(String, Vec<i64>, ParsedType),
@@ -133,24 +133,6 @@ pub fn collect_uselistorder_idx<T>(
     idx
 }
 
-/// `global ptr [addrspace(N)] @ref` 裸引用 init 拆分（lexer 合并 token;
-/// L6 裸全局引用——第二十一轮）。返回 (指针类型, 目标全局名)。
-pub fn split_global_ptr_init(s: &str) -> (ParsedType, String) {
-    let rest = s.trim_start_matches("global").trim();
-    if let Some(r) = rest.strip_prefix("ptr addrspace(") {
-        let (n, r2) = r.split_once(')').unwrap_or(("0", ""));
-        let name = r2.trim().trim_start_matches('@').to_string();
-        (ParsedType::PtrAddrSpace(n.parse().unwrap_or(0)), name)
-    } else {
-        let name = rest
-            .trim_start_matches("ptr")
-            .trim()
-            .trim_start_matches('@')
-            .to_string();
-        (ParsedType::Ptr, name)
-    }
-}
-
 /// #dbg_* debug record 占位指令（语义层宽松丢弃;第二十一轮）。
 pub fn dbg_record_inst() -> ParsedInst {
     ParsedInst {
@@ -163,6 +145,7 @@ pub fn dbg_record_inst() -> ParsedInst {
         phi_incomings: vec![],
         arg_attrs: vec![],
         call_fn_attrs: vec![],
+        call_signature: None,
         metadata_attach: vec![],
         flags: vec![],
         args: vec![],
@@ -190,8 +173,8 @@ pub struct ParsedGlobal {
     pub section: Option<String>,
     /// `addrspace(N)` 前缀（全局地址空间；0 = 默认）。
     pub addr_space: u32,
-    /// `thread_local`（TLS；false = 普通全局）。
-    pub thread_local: bool,
+    /// `thread_local[(model)]` 的模型原文；语义层校验，None 表示普通全局。
+    pub tls_model: Option<String>,
     /// visibility（`hidden`/`protected`；None = default）。
     pub visibility: Option<String>,
     /// `comdat($name)`（None = 无）。
@@ -230,6 +213,10 @@ pub struct ParsedAlias {
 /// global 初始化值的字面量形式。
 #[derive(Clone, Debug)]
 pub enum GlobalInitVal {
+    /// 聚合成员保留声明类型与完整操作数，到语义层再检查字段类型，不能丢值后补零。
+    Typed(Box<ParsedOperand>),
+    /// 全局字面量保留任意精度位模式，直到按声明类型编码；不经过宿主 i64。
+    Bits(crate::util::big::Big),
     Int(i64),
     UInt(u64),
     Float(f64),
@@ -239,7 +226,7 @@ pub enum GlobalInitVal {
     Str(Vec<u8>),
     /// `zeroinitializer` 关键字（按类型大小填零）。
     ZeroInit,
-    /// 聚合常量元素（`[i32 1, i32 2]` / `{ i32 1, i64 2 }`；单层标量）。
+    /// 聚合常量元素（可嵌套；显式字段类型保存在 Typed 节点中）。
     Agg(Vec<GlobalInitVal>),
     /// **向量字面量**初值（`@v = global <4 x i32> <i32 3, i32 3, i32 3, i32 3>`）。
     ///
@@ -306,12 +293,12 @@ pub enum ConstExpr {
         rhs: Box<ConstExpr>,
     },
     /// 向量常量：`<2 x i32> <i32 3, i32 4>`（常量表达式位置；
-    /// semantics 求值宽松返回 0——标量折叠无法表达向量）。
+    /// 初值及向量操作数按目标端序编码；标量求值器不表示向量）。
     Vector(ParsedType, Vec<VecLane>),
     /// `splat (<op>)`（LLVM 18+ 向量广播常量）。
     ///
     /// 打印成 splat (i32 7) 才能被自己解析回来）。保留**表达式本身**（不折叠）：打印回 `splat (<op>)` 即可幂等往返；
-    /// 求值仍是宽松值（按字节广播尚未实现，见 `const_expr_bytes` 的说明）。
+    /// 初值编码器按元素访问大小广播，数组分配步长不能用于向量 lane。
     Splat(ParsedType, Box<ConstExpr>),
     /// 转换常量折叠表达式：`trunc (i64 42 to i32)` / `zext (i32 -1 to i64)` /
     /// `sext (...) to ...`（src_ty 为源类型——zext/sext 求值需要位宽）。
@@ -495,6 +482,7 @@ impl ConstExpr {
                     .map(|l| match l {
                         VecLane::Int(n) => format!("i32 {n}"),
                         VecLane::UInt(n) => format!("i32 {n}"),
+                        VecLane::Wide(n) => format!("i32 {n}"),
                         VecLane::Float(f) => {
                             if f.fract() == 0.0 && f.is_finite() {
                                 format!("float {f:.1}")
@@ -539,6 +527,8 @@ pub struct ParsedModule {
 
 pub struct ParsedFunction {
     pub name: String,
+    /// 必须保留到产物；丢弃 internal/private 会把局部函数错误导出。
+    pub linkage: Option<String>,
     pub ret_ty: ParsedType,
     pub params: Vec<(ParsedType, String)>,
     pub blocks: Vec<ParsedBlock>,
@@ -615,6 +605,8 @@ pub struct ParsedInst {
     pub arg_attrs: Vec<Vec<String>>,
     /// call-site 函数属性（`call ... nounwind` / `call ... #0`；仅 call）。
     pub call_fn_attrs: Vec<String>,
+    /// 显式函数类型中的固定参数；不能从实参个数反推变参边界。
+    pub call_signature: Option<Vec<(ParsedType, String, Vec<String>)>>,
     /// 指令尾 metadata 附加：`... !dbg !0`（(名, 节点引用) 对；命名引用预处理期解析）。
     pub metadata_attach: Vec<(String, MetadataRef)>,
     /// LLVM 指令名（add/load/...）。
@@ -692,8 +684,9 @@ pub fn fmt_parsed_type(t: &ParsedType) -> String {
                 .join(", ");
             format!("<{{ {inner} }}>")
         }
-        ParsedType::Named(n) => format!("%{n}"),
-        ParsedType::Void | ParsedType::Metadata => "void".to_string(),
+        ParsedType::Named(n) => format!("%{}", n.trim_start_matches('%')),
+        ParsedType::Void => "void".to_string(),
+        ParsedType::Metadata => "metadata".to_string(),
         ParsedType::Opaque => "opaque".to_string(),
         ParsedType::Token => "token".to_string(),
         ParsedType::VecScalable(n, e) => {
@@ -726,6 +719,7 @@ pub fn fmt_agg_literal(elems: &[ParsedOperand], is_struct: bool) -> String {
 
 fn fmt_agg_op(op: &Operand) -> String {
     match op {
+        Operand::Wide(n) => n.to_string(),
         Operand::Int(n) => n.to_string(),
         Operand::UInt(n) => n.to_string(),
         Operand::Float(f) => format!("{f}"),
@@ -753,6 +747,8 @@ pub enum Operand {
     Global(String),
     Int(i64),
     UInt(u64),
+    /// 超出宿主 64 位的字面量保留精度，编码时才按目标类型截断。
+    Wide(crate::util::big::Big),
     Float(f64),
     Bool(bool),
     Null,
@@ -771,6 +767,19 @@ pub enum Operand {
     Agg(Vec<ParsedOperand>),
 }
 
+impl Operand {
+    /// 小常量沿用紧凑节点；宽常量不得先截成 i64 再扩回目标位宽。
+    pub fn integer(value: crate::util::big::Big) -> Self {
+        if let Some(value) = value.try_to_i64() {
+            Self::Int(value)
+        } else if let Some(value) = value.try_to_u64() {
+            Self::UInt(value)
+        } else {
+            Self::Wide(value)
+        }
+    }
+}
+
 /// call/invoke 的 callee 操作数 → 函数名（`Operand::Global` 值含 `@`，与
 /// semantics 的 func_refs key（含 `@`）一致；非全局 fallback 原样）。
 pub fn format_operand_callee(op: &Operand) -> String {
@@ -784,10 +793,11 @@ pub fn format_operand_callee(op: &Operand) -> String {
 }
 
 /// 向量常量字面量的单个 lane 值（整数/浮点；类型由向量元素类型决定）。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum VecLane {
     Int(i64),
     UInt(u64),
+    Wide(crate::util::big::Big),
     Float(f64),
 }
 
@@ -820,6 +830,7 @@ pub fn vector_lanes_text(ty: &ParsedType, lanes: &[VecLane]) -> String {
         .map(|l| match l {
             VecLane::Int(n) => format!("{elem} {n}"),
             VecLane::UInt(n) => format!("{elem} {n}"),
+            VecLane::Wide(n) => format!("{elem} {n}"),
             VecLane::Float(f) => format!("{elem} {f}"),
         })
         .collect();
@@ -977,20 +988,28 @@ pub fn parse_vec_lanes(s: &str) -> Vec<VecLane> {
                 .strip_prefix("-0x")
                 .or_else(|| value.strip_prefix("0x"))
             {
-                let v = u64::from_str_radix(rest.replace('_', "").as_str(), 16).unwrap_or(0);
-                if value.starts_with('-') {
-                    return VecLane::Int(-(v as i64));
+                if let Ok(number) = dashu::Integer::from_str_radix(&rest.replace('_', ""), 16) {
+                    return VecLane::Wide(crate::util::big::Big::Signed(
+                        if value.starts_with('-') {
+                            -number
+                        } else {
+                            number
+                        },
+                    ));
                 }
-                return VecLane::UInt(v);
-            }
-            if let Some(rest) = value.strip_prefix('-') {
-                return VecLane::Int(rest.parse::<i64>().unwrap_or(0).wrapping_neg());
+                return VecLane::Int(0);
             }
             match value.parse::<i64>() {
                 Ok(n) => VecLane::Int(n),
                 Err(_) => match value.parse::<u64>() {
                     Ok(u) => VecLane::UInt(u),
-                    Err(_) => VecLane::Int(0),
+                    Err(_) => {
+                        // 宽 lane 不能先截成宿主整数；到语义层才按目标位宽编码。
+                        match dashu::Integer::from_str_radix(value, 10) {
+                            Ok(value) => VecLane::Wide(crate::util::big::Big::Signed(value)),
+                            Err(_) => VecLane::Int(0),
+                        }
+                    }
                 },
             }
         })
@@ -998,6 +1017,15 @@ pub fn parse_vec_lanes(s: &str) -> Vec<VecLane> {
 }
 
 pub enum ParsedTerminator {
+    AsmBr {
+        constraints: String,
+        text: String,
+        inputs: Vec<ParsedOperand>,
+        fallthrough: Option<LabelRef>,
+        labels: Vec<(String, LabelRef)>,
+        metas: Vec<(String, MetadataRef)>,
+    },
+    Unsupported(String),
     Return(Vec<ParsedOperand>, Vec<(String, MetadataRef)>),
     /// 无条件跳转：`br label %t`（标准 LLVM；块参数已由 phi 表达）。
     Jump(LabelRef, Vec<(String, MetadataRef)>),

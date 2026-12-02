@@ -49,6 +49,9 @@ pub fn coalesce_block_params(func: &mut Function) -> Result<PassResult, IrError>
     let block_count = func.dfg.block_count();
     for bi in 0..block_count {
         let block = Block::new(bi as u32);
+        if block == func.entry() {
+            continue;
+        }
         let param_count = func.dfg.block(Block::new(bi as u32)).params.len();
         if param_count == 0 {
             continue;
@@ -67,12 +70,8 @@ pub fn coalesce_block_params(func: &mut Function) -> Result<PassResult, IrError>
             let mut all_same = true;
 
             for &pred_block in pred_list {
-                // 投影读取：前驱传给本块的实参
-                let arg = func
-                    .dfg
-                    .term_args_to(pred_block, block)
-                    .get(param_idx)
-                    .copied();
+                // 一个前驱可有多条到本块的边，只有每条边都传相同值才能合并。
+                let arg = func.dfg.common_edge_arg(pred_block, block, param_idx);
 
                 match (common_value, arg) {
                     (None, Some(v)) => common_value = Some(v),
@@ -88,7 +87,10 @@ pub fn coalesce_block_params(func: &mut Function) -> Result<PassResult, IrError>
                 }
             }
 
-            if all_same && let Some(v) = common_value {
+            if all_same
+                && let Some(v) = common_value
+                && v != func.dfg.block(block).param_values[param_idx]
+            {
                 params_to_coalesce.push((param_idx, v));
             }
         }
@@ -119,6 +121,56 @@ pub fn coalesce_block_params(func: &mut Function) -> Result<PassResult, IrError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_target_edges_require_identical_values_and_keep_other_parameters() {
+        for switch in [false, true] {
+            for identical in [false, true] {
+                let mut b = FunctionBuilder::new(
+                    "coalesce_edges",
+                    TypeContext::new(),
+                    FunctionSignature::new(
+                        &[
+                            (TypeId::I32, "left"),
+                            (TypeId::I32, "right"),
+                            (TypeId::BOOL, "cond"),
+                        ],
+                        &[TypeId::I32],
+                    ),
+                );
+                let (entry, p) = b.create_entry_block();
+                let (merge, m) = b.create_block_with_tys(&[TypeId::I32, TypeId::I32]);
+                b.switch_to_block(entry);
+                let second = if identical { p[0] } else { p[1] };
+                b.branch(p[2], merge, &[p[0], p[0]], merge, &[second, p[1]]);
+                b.switch_to_block(merge);
+                let sum = b.iadd(m[0], m[1]);
+                b.ret(&[sum]);
+                let mut f = b.finish().unwrap();
+                if switch {
+                    f.switch(
+                        entry,
+                        p[0],
+                        merge,
+                        [p[0], p[0]],
+                        &[(1, merge, &[second, p[1]])],
+                    );
+                }
+                let result = coalesce_block_params(&mut f).unwrap();
+                assert_eq!(result.values_replaced, usize::from(identical));
+                assert_eq!(
+                    f.dfg.block_param_values(merge).len(),
+                    if identical { 1 } else { 2 }
+                );
+                Verifier::with_ctx(f.types.clone()).verify(&f).unwrap();
+                let edges = f.dfg.edge_args_to(entry, merge);
+                assert_eq!(edges.len(), 2);
+                if identical {
+                    assert_eq!(edges, vec![&[p[0]][..], &[p[1]][..]]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn coalesce_no_crash_no_params() {

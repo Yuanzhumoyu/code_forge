@@ -111,6 +111,12 @@ pub enum PatTerm {
     Var(u8),
 }
 
+/// 同一模板行的候选扩展条件；至少一个候选的全部扩展可用即可。
+#[derive(Debug, Clone, Copy)]
+pub struct FeatureAlternatives {
+    pub candidates: &'static [&'static [&'static str]],
+}
+
 /// 一棵编译完成的模式。
 #[derive(Debug, Clone, Copy)]
 pub struct PatternSpec {
@@ -128,6 +134,19 @@ pub struct PatternSpec {
     pub nodes: u16,
     /// when 叶子数——同形状模式按此降序优先（特异性）。
     pub guard_leaves: u8,
+    /// 每行模板都必须有可用候选；空表表示基线。名称完全由后端定义。
+    pub features: &'static [FeatureAlternatives],
+}
+
+impl PatternSpec {
+    /// 在消费 IR 子节点前调用，缺扩展的融合不能阻止后续模式或普通规则。
+    pub fn is_available(&self, features: &crate::TargetFeatures) -> bool {
+        self.features.iter().all(|line| {
+            line.candidates
+                .iter()
+                .any(|candidate| candidate.iter().all(|name| features.contains(name)))
+        })
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════

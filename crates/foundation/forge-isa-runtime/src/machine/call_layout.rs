@@ -13,9 +13,8 @@
 //! 留下的三样**不是**镜像，生成物与模型都不需要它们：
 //!
 //! - [`VaInfo`]：被调方怎么找到未命名实参（形状 + 字段布局 + 保存区 + 取参规则 + 初值）；
-//! - [`VaInit`]/[`VaInitVal`]：`va_list` 对象的**字段初值**——它取决于"本函数已用掉几个
-//!   参数寄存器 / 溢出区从哪开始"，只有**编译入口**算得出来（生成物是各约定通用的），
-//!   所以由宿主（forge-codegen 的 `abi_target::va_init`）算好后放进 `LowerCtx::conv.va`。
+//! - [`VaInit`]/[`VaInitVal`]：`va_list` 对象的字段初值，由引擎记录的命名参数边界
+//!   `VaArea::start` 与保存区布局转换得到；适配器不重新推导寄存器占用。
 //!
 //! 变参的**类型面**（`VaArgRule`/`VaArgRules`/`VaField`/`VaSaveArea`/`VaSaveSlot`）仍是
 //! 模型里的那一份，这里只做再导出，宿主侧路径不变。
@@ -44,8 +43,8 @@ pub struct VaInfo {
     /// **保存区是否必须紧贴入口 `sp`、与栈上实参连续**（v20 V7；形状数据）。
     ///
     /// true ⇒ 帧布局把保存区放帧顶（`[entry_sp - save_size, entry_sp)`），其余整体下移一个
-    /// `save_size`——"单一线性游标"才能从寄存器那一串继续走进栈上的实参。生成物按它取
-    /// `AllocResult::va_top`（0 = 历史布局）。
+    /// `save_size`——"单一线性游标"才能从寄存器那一串继续走进栈上的实参。帧布局将该区域作为固定保存的前缀，
+    /// 统一导出最终局部平移和入口 SP 相对 FP 的距离。
     pub save_contiguous: bool,
     /// **`va_list` 对象的初值**（v20 V3）：物化对象要写进去的东西，由**宿主**按本函数的 plan
     /// 预先算好（生成物是各约定通用的，算不出"已用掉几个参数寄存器"）。
@@ -72,8 +71,8 @@ pub enum VaInitVal {
 /// `va_list` 对象的初值（v20 V3）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaInit {
-    /// 每个字段的初值，**与 `VaInfo::fields` 同序**（缺 ⇒ fail-closed）。宿主按本函数的 plan
-    /// 与取参规则（`VaInfo::arg_rules`）算：计数式游标 = 零点 ± 步长 × 已用槽数、地址式游标 =
-    /// 未命名区起点、基准 = 保存区（+ 区域内偏移）。
+    /// 每个字段的初值，与 `VaInfo::fields` 同序（缺 ⇒ fail-closed）。
+    /// 正偏移为区域起点加已用字节，顶端相对偏移为剩余字节的负值；
+    /// 地址游标选择首个可用保存槽或命名栈参数末尾，均使用目标布局。
     pub fields: Vec<VaInitVal>,
 }

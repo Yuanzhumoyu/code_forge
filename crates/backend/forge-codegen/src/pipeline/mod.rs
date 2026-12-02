@@ -4,24 +4,32 @@ pub mod abi_target;
 pub mod agg_const;
 pub mod agg_expand;
 pub mod alloc_config;
+pub mod artifact;
+mod call_contract;
 pub mod clobbers;
 pub mod compiler;
+pub mod context;
 /// 宿主调用约定注册表（IR 的 `CallConvId` → 注册名；未注册即 fail-closed）。
 pub mod conv_registry;
+pub mod data;
 pub mod emission;
 /// 宿主面编译错误：阶段 + 函数 + 原始 `IrError`（v30 M1）。
 pub mod error;
 pub mod events;
+pub mod executor;
 pub mod field_check;
+mod frame_bounds;
 pub mod frame_layout;
 pub mod frame_slots;
 /// **能力缺口台账的代码侧锚点**（v24 M3）：`capability(ID, msg)` ⇒ 消息带 `[cap:ID]`，
 /// 让"这台机器/这份约定/这份谱做不了什么"成为**可机读的集合**（守卫与台账逐一相等）。
 pub mod inline_asm;
+pub(crate) mod integer_caps;
 pub mod legalize;
+pub(crate) mod link_contracts;
 pub mod liverange;
 pub mod lowering;
-/// 编译选项（v30 M1）：`CompileOptions` / `Parallelism` + 进程级默认优化级别。
+/// 请求选项与模块任务并行度。
 pub mod options;
 /// IR 视图 → 引擎视图（签名 + 参数属性；v20 A2b）。
 pub mod param_copies;
@@ -36,10 +44,12 @@ pub mod sig_view;
 /// 产物签名（v30 M4）：`CompiledUnit` 携带的源码签名，JIT 类型化调用校验用。
 pub mod signature;
 pub mod spill_init;
+mod sret;
 /// 编译阶段（v30 M1；M2 起是文档表/计时/事件的唯一来源）。
 pub mod stage;
 /// **观测开关台账**（v24 M4）：诊断开关不可能静默失效（见模块文档）。
 pub mod trace;
+pub(crate) mod type_contract;
 pub mod va_expand;
 
 // 管线阶段清单的**唯一来源**是 [`stage::Stage::ALL`]（v30 M2：`STAGES` 常量已删除）；
@@ -52,12 +62,8 @@ mod stage_contract_tests {
     use super::*;
 
     fn doc() -> String {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("..");
-        let p = root.join("docs/reference/backend-pipeline.md");
-        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("读不到 {}：{e}", p.display()))
+        // 受检文档随测试程序一起构建，交叉执行不依赖编译机器的绝对源码路径。
+        include_str!("../../../../../docs/reference/backend-pipeline.md").to_owned()
     }
 
     /// 取某个小节里"第一列是反引号名字"的表格行的名字（按出现序）。

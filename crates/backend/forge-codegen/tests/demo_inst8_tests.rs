@@ -3,7 +3,7 @@
 //! 夹具（`tests/isa/demo_inst8.toml`）的 `[meta].default_inst_width = 8`：
 //! 8 位字 = 2 位 opcode + 三个 2 位寄存器域。历史实现把「定宽 = 4 字节」写死在
 //! `codegen/mod.rs`（encode 出 4 字节、decode 读 4 字节、返回消费 4）与
-//! `codegen/machine.rs`（`RelocKind::Relative(4, 0)`）——本文件断言字宽已成为
+//! `codegen/machine.rs`（`RelocKind::relative(4, 0)`）——本文件断言字宽已成为
 //! 真正的 ISA 数据：
 //!
 //! 1. **encode** 产出**字长字节**（1 字节），**decode** 读同一宽度并返回
@@ -100,23 +100,22 @@ fn asm_disasm_roundtrip() {
 struct LabelFieldPatcher;
 
 impl RelocPatcher for LabelFieldPatcher {
-    fn apply(
+    fn encode(
         &self,
         code: &mut [u8],
-        offset: usize,
         kind: RelocKind,
-        target: u64,
-        site: u64,
+        _semantic: &str,
+        value: i128,
+        _endian: forge_ir::Endianness,
     ) -> Result<(), IrError> {
         // 框架必须按**字长**给出 fixup 宽度（1 字节 = 本 ISA 的字长）。
         assert_eq!(
             kind,
-            RelocKind::Relative(1, 0),
+            RelocKind::relative(1, 0),
             "定宽 label fixup 的宽度应为字长 1 字节（历史写死 4）"
         );
-        let rel = target as i64 - site as i64;
-        let cur = code[offset];
-        code[offset] = (cur & !0b11) | ((rel as u8) & 0b11);
+        let cur = code[0];
+        code[0] = (cur & !0b11) | ((value as u8) & 0b11);
         Ok(())
     }
 }
@@ -126,7 +125,7 @@ impl RelocPatcher for LabelFieldPatcher {
 #[test]
 fn branch_fixup_uses_word_width() {
     let tm = common::demo_inst8::TargetMachine::new();
-    let mut sink = CodeSink::default();
+    let mut sink = CodeSink::new(forge_ir::Endianness::Little);
     sink.set_patcher(Arc::new(LabelFieldPatcher));
     let inst = Inst::Brz8 {
         src: Reg::A1,
@@ -144,7 +143,8 @@ fn branch_fixup_uses_word_width() {
     );
     // 目标标签紧跟在分支之后 → rel = 1
     sink.bind_label(Block::new(1));
-    let code = sink.finish().expect("finish 补 fixup");
+    let (code, relocs) = sink.finish().expect("finish 补 fixup");
+    assert!(relocs.is_empty());
     assert_eq!(code.len(), 1);
     assert_eq!(
         code[0],

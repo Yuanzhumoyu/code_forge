@@ -5,7 +5,7 @@
 //! 两套写入口。S4 主体把它并入指令流：
 //!
 //! - 终结符的载体是**一条普通指令**（opcode ∈ {`Ret`, `Jmp`, `Br`, `Switch`,
-//!   `Unreachable`, `Invoke`, `Resume`}），存 `DataFlowGraph::insts`，
+//!   `Unreachable`, `Invoke`, `Resume`, `AsmBr`}），存 `DataFlowGraph::insts`，
 //!   由 `BlockData.terminator: Option<Inst>` 引用；
 //! - 块实参就是这条指令的 **operands**，目标块是它的 **immediates**
 //!   （编码约定见 `ops.toml` 的「终结符」节与 `dfg.rs` 的投影访问器）；
@@ -29,6 +29,7 @@ pub enum TermKind {
     Return,
     Switch,
     Invoke,
+    AsmBr,
     Resume,
     Unreachable,
 }
@@ -36,7 +37,10 @@ pub enum TermKind {
 impl TermKind {
     /// 该种类是否可能有多于一个后继（CFG 形状查询用）。
     pub fn has_multiple_successors(self) -> bool {
-        matches!(self, TermKind::Branch | TermKind::Switch | TermKind::Invoke)
+        matches!(
+            self,
+            TermKind::Branch | TermKind::Switch | TermKind::Invoke | TermKind::AsmBr
+        )
     }
 }
 
@@ -51,6 +55,7 @@ pub fn term_kind_of(opcode: &Opcode) -> Option<TermKind> {
         Opcode::Switch => TermKind::Switch,
         Opcode::Unreachable => TermKind::Unreachable,
         Opcode::Invoke => TermKind::Invoke,
+        Opcode::AsmBr => TermKind::AsmBr,
         Opcode::Resume => TermKind::Resume,
         _ => return None,
     })
@@ -103,7 +108,7 @@ mod tests {
             from_category, from_table,
             "ops.toml 的 terminator 类别与 term_kind_of 判别表不一致"
         );
-        assert_eq!(from_table.len(), 7, "终结符只应有 7 个");
+        assert_eq!(from_table.len(), 8, "终结符只应有 8 个");
     }
 
     #[test]

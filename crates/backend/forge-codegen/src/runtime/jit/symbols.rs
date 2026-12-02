@@ -1,59 +1,40 @@
-//! JIT 符号解析的宿主侧部分（v30 M3：从 `jit.rs` 拆出，**纯搬移**）。
-//!
-//! 两条来源：
-//! - 平台动态符号：Windows `GetProcAddress` / Unix `dlsym`（JIT 没有链接器）；
-//! - `__chkstk` 栈探测桩：大帧函数的序言会 `call __chkstk`，AOT 由 MSVC 运行时提供，
-//!   JIT 必须自己注册（见下面汇编的注释）。
+//! 进程动态符号查询。后端专用运行时由 TargetMachine 的能力提供，不在这里列举。
 
-/// 栈探测符号名（与 `isa/x86.toml` 的 `[machine.frame.stack_probe].symbol` 一致）。
-pub(super) const STACK_PROBE_SYMBOL: &str = "__chkstk";
-
-/// Resolve a symbol against the host process's dynamic symbols.
+/// 查询宿主已加载模块，不取得模块的拥有权；返回地址仍依赖宿主模块的存活期。
 #[cfg(windows)]
 pub(super) fn platform_symbol_lookup(name: &str) -> Option<u64> {
     use std::ffi::CString;
-    #[allow(unsafe_code)]
-    unsafe extern "system" {
-        fn GetModuleHandleA(lpModuleName: *const i8) -> *mut core::ffi::c_void;
-        fn GetProcAddress(
-            hModule: *mut core::ffi::c_void,
-            lpProcName: *const i8,
-        ) -> *mut core::ffi::c_void;
-    }
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     let cname = CString::new(name).ok()?;
-    let k32 = CString::new("kernel32.dll").ok()?;
-    // SAFETY: strings are valid NUL-terminated C strings; handles returned by
-    // GetModuleHandleA are only passed back into GetProcAddress in this call.
+    // SAFETY: 字符串均以 NUL 结尾；GetModuleHandleA 只查询已加载模块，句柄仅在本次
+    // GetProcAddress 中使用。系统库和当前进程在查询及后续进程运行期间持续存活。
     unsafe {
         let modules = [
             GetModuleHandleA(core::ptr::null()),
-            GetModuleHandleA(k32.as_ptr()),
+            GetModuleHandleA(c"kernel32.dll".as_ptr().cast()),
         ];
         for module in modules.into_iter() {
             if module.is_null() {
                 continue;
             }
-            let addr = GetProcAddress(module, cname.as_ptr());
-            if !addr.is_null() {
-                return Some(addr as u64);
+            if let Some(addr) = GetProcAddress(module, cname.as_ptr().cast()) {
+                // 先取得宿主指针宽度的整数，再检查 JIT 地址域能完整表示该系统地址。
+                return u64::try_from(addr as usize).ok();
             }
         }
         None
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub(super) fn platform_symbol_lookup(name: &str) -> Option<u64> {
     use std::ffi::CString;
-    #[allow(unsafe_code)]
-    unsafe extern "C" {
-        fn dlsym(handle: *mut core::ffi::c_void, symbol: *const i8) -> *mut core::ffi::c_void;
-    }
     let cname = CString::new(name).ok()?;
-    // SAFETY: RTLD_DEFAULT (as a null-like sentinel on most platforms) + a
-    // valid NUL-terminated symbol name.
+    // SAFETY: 使用 libc 的目标 c_char 与 RTLD_DEFAULT；该常量在 Linux 是空指针，
+    // 在 macOS 等系统是特殊句柄，不能将所有 Unix 平台统一写成 null。
+    // 查询只返回已加载模块的符号，名字有效且以 NUL 结尾。
     unsafe {
-        let addr = dlsym(core::ptr::null_mut(), cname.as_ptr());
+        let addr = libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr());
         if addr.is_null() {
             None
         } else {
@@ -62,41 +43,8 @@ pub(super) fn platform_symbol_lookup(name: &str) -> Option<u64> {
     }
 }
 
-// JIT 侧的 `__chkstk` 实现（汇编）。
-//
-// **为什么必须是汇编**：序言在**任何**栈调整之前调用它，此刻 `rsp ≡ 0 (mod 16)`，
-// 而 Rust 函数的序言假定入口是 `≡ 8` —— 一个 Rust 桩会在自己的 `movaps` 上直接 AV
-// （实测：符号解析、reloc 补丁全对，桩却进不去）。真实运行时的 `__chkstk` 同样是手写汇编。
-//
-// 语义与 x64 `__chkstk` 一致：分配量在 **RAX**，**从近往远**逐页触摸（先摸远页会跳过
-// 中间的 guard page ⇒ AV），**不改 RSP**。
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".globl __forge_jit_chkstk",
-    "__forge_jit_chkstk:",
-    "mov r11, rsp",
-    "2:",
-    "sub r11, 4096",
-    "mov byte ptr [r11], 0",
-    "sub rax, 4096",
-    "ja 2b",
-    "ret",
-);
-
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
-    /// 上面那段汇编的入口（只在取地址时引用）。
-    fn __forge_jit_chkstk();
-}
-
-/// 栈探测桩的入口地址（非 x86_64 宿主为 0；x86 谱才会发这条重定位）。
-pub(super) fn stack_probe_addr() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        __forge_jit_chkstk as *const () as usize as u64
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        0
-    }
+#[cfg(not(any(windows, unix)))]
+pub(super) fn platform_symbol_lookup(_: &str) -> Option<u64> {
+    // 没有系统装载器时仍可使用显式符号解析器；不假造 Unix ABI 或默认搜索句柄。
+    None
 }

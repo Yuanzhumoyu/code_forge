@@ -68,6 +68,25 @@ fn cfg_write_entries_invalidate_successors_cache() {
     assert_eq!(func.dominator_tree().idom(else_b), None, "不可达块无 idom");
 }
 
+/// 两个图从同一修订号起步；克隆体改边，只作废它自己的缓存。
+#[test]
+fn cloned_cfg_revision_and_cached_successors_are_independent() {
+    let (original, entry, then_b, else_b) = diamond();
+    let mut fork = original.clone();
+    let revision = original.cfg_revision();
+    let before = original.successors();
+    let fork_before = fork.successors();
+    assert_eq!(fork.cfg_revision(), revision);
+
+    fork.jump(entry, then_b, []);
+    assert_ne!(fork.cfg_revision(), revision);
+    assert_eq!(succs_of(&fork, entry), vec![then_b]);
+    assert!(!Arc::ptr_eq(&fork_before, &fork.successors()));
+    assert_eq!(original.cfg_revision(), revision);
+    assert_eq!(succs_of(&original, entry), vec![then_b, else_b]);
+    assert!(Arc::ptr_eq(&before, &original.successors()));
+}
+
 /// 快照语义：先读到的分析在改写控制流后**不变**，新读才是新图。
 ///
 /// （旧 `OnceLock`+`&T` 语义下第二次读会拿到被就地改写过的内容，"同一份分析"

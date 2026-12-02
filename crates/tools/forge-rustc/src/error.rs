@@ -11,8 +11,6 @@ use crate::prelude::*;
 pub(crate) enum ForgeError {
     /// 后端编译失败（forge-ir / forge-codegen 内部错误）。
     Backend(IrError),
-    /// ISA 后端未注册（`register_backend!` 未调用或名称不匹配）。
-    BackendNotFound(String),
     /// 其它降级期错误（携带上下文说明）。
     Message(String),
 }
@@ -27,9 +25,6 @@ impl std::fmt::Display for ForgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ForgeError::Backend(e) => write!(f, "backend: {e}"),
-            ForgeError::BackendNotFound(name) => {
-                write!(f, "ISA backend '{name}' not registered")
-            }
             ForgeError::Message(m) => write!(f, "{m}"),
         }
     }

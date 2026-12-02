@@ -1,22 +1,20 @@
 //! 编译前置能力门（v30 M2：从 `compiler::compile_stages` 外提）。
 //!
-//! 这些检查都在**任何 IR 改写 / lowering 之前**、对原始函数做判断，失败一律
-//! fail-closed（`IrError::capability`，进 `backend-gaps.md` 台账）：
+//! 这些检查在可选 IR 优化之后、后端合法化与 lowering 之前，
+//! 失败返回 `IrError::capability`（进 `backend-gaps.md` 台账）：
 //!
-//! - 值池门：函数里出现的每个值类型都必须能被该 ISA 的寄存器类承载；
+//! - 值池门：输入允许合法化的对象／宽整数表示，最终活值必须有目标寄存器类；
 //! - 宽向量门：`>16B` 的参数/返回要有 ABI 落点与宿主档位，IR 层只放行 32/64B；
 //! - 异常门：`landingpad` / `invoke` / `resume` 没有机器指令映射。
 //!
-//! 只读、无副作用；错误文本与阶段判定（`Stage::Legalize`）跟外提前逐字一致。
+//! 检查只读；最终校验排除已退休指令，失败仍归入 `Stage::Legalize`。
 
 use crate::IrError;
 use crate::machine::target::TargetMachine;
-use forge_ir::{Function, Opcode, TermKind, TypeId};
+use forge_ir::{Function, Opcode, TermKind, TypeId, TypeStore};
 
 /// 跑完所有前置门；第一条失败即返回。
 pub(crate) fn run<M: TargetMachine>(machine: &M, func: &Function) -> Result<(), IrError> {
-    check_value_pools(machine, func)?;
-
     // 宽向量参数/返回（>16 字节）ABI：
     // - 若 ISA 声明 `vector by-ref limit`（如 x86 limit=128 位）→ 宽向量按
     //   引用传参（调用方栈拷贝 + 传指针 GPR；被调方入口从 [ptr] 加载）。
@@ -25,13 +23,34 @@ pub(crate) fn run<M: TargetMachine>(machine: &M, func: &Function) -> Result<(), 
     // **一次快照**（v3 S3：`TypeStoreRef` 是 owned，不与下面 `func` 的借用冲突）——
     // 原来每个参数/返回值/每个指令类型各 `borrow()` 一次（取锁次数 ∝ IR 规模）。
     let types = func.types.borrow();
-    let param_tys = func.param_types();
-    let return_tys = func.return_types();
-    let wide = param_tys
+    // IR 接纳逐 lane 比较，现有标量 lower 规则却可能只按总宽度选中 GPR 比较。
+    // 谓词寄存器/内存表示尚未建模时，在指令选择之前明确拒绝活向量比较。
+    for (_, inst) in func.dfg.insts() {
+        if matches!(inst.opcode, Opcode::Icmp | Opcode::Fcmp)
+            && inst
+                .operands
+                .first()
+                .and_then(|v| func.dfg.value_type(*v))
+                .is_some_and(|ty| types.is_vector(ty) || types.is_scalable_vector(ty))
+        {
+            return Err(IrError::capability(
+                "VECTOR_COMPARISON",
+                "vector predicates require lane-wise lowering and a target mask representation",
+            ));
+        }
+    }
+    // 指令语义缺口先报告；值池布局不能遮蔽逐 lane 比较所需的表示。
+    check_value_pools(machine, func, &types)?;
+    let signature = types.get_signature(func.signature);
+    let wide = signature
+        .params
         .iter()
-        .chain(&return_tys)
+        .map(|(ty, _)| ty)
+        .chain(&signature.returns)
         .find(|t| {
-            (types.is_vector(**t) || types.is_scalable_vector(**t)) && types.size_bytes(**t) > 16
+            (types.is_vector(**t) || types.is_scalable_vector(**t))
+                && types.size_bytes(**t) > 16
+                && !super::legalize::vector_scalarize::required(machine, &types, **t)
         })
         .copied();
     if let Some(ty) = wide {
@@ -92,6 +111,10 @@ pub(crate) fn run<M: TargetMachine>(machine: &M, func: &Function) -> Result<(), 
             if !(types.is_vector(ty) || types.is_scalable_vector(ty)) {
                 continue;
             }
+            // 固定向量先交给目标能力驱动的 lane 表示，最终产物还要再次核对。
+            if super::legalize::vector_scalarize::required(machine, &types, ty) {
+                continue;
+            }
             let bytes = types.size_bytes(ty);
             if bytes <= 16 {
                 continue;
@@ -116,8 +139,8 @@ pub(crate) fn run<M: TargetMachine>(machine: &M, func: &Function) -> Result<(), 
             }
         }
     }
-    // 聚合参数/返回 >8 字节：由 expand_agg_call_args / expand_large_agg_params /
-    // expand_large_agg_ret 处理（≤16 字节拆段；>16 字节在 pass 内拒绝）。
+    // 聚合参数和返回交给 ABI 规划及物化：寄存器片段、栈上传值和间接缓冲
+    // 均由目标计划决定；这里不能按固定八字节或十六字节门槛预判支持范围。
     // 异常处理（P1.1）：invoke/landingpad/resume 无机器指令映射，编译期拒绝
     for (_, inst) in func.dfg.insts() {
         if matches!(inst.opcode, Opcode::LandingPad) {
@@ -144,10 +167,15 @@ pub(crate) fn run<M: TargetMachine>(machine: &M, func: &Function) -> Result<(), 
 /// 值池门：函数内每个值类型都必须能被 ISA 承载
 /// （`TargetRegInfo::class_for_type` 返回 `Some`）。否则报 `Unsupported`
 /// 并点名类型与值池宽度——**绝不**静默按某个宽度缺省生成寄存器类。
-fn check_value_pools<M: TargetMachine>(machine: &M, func: &Function) -> Result<(), IrError> {
+fn check_value_pools<M: TargetMachine>(
+    machine: &M,
+    func: &Function,
+    types: &TypeStore,
+) -> Result<(), IrError> {
     let ri = machine.reg_info();
     let gpr = ri.value_gpr_class();
     let fpr = ri.value_fpr_class();
+    let caps = super::integer_caps::IntegerCaps::for_machine(machine)?;
     for (v, _) in func.dfg.values() {
         let Some(ty) = func.dfg.value_type(v) else {
             continue;
@@ -159,24 +187,98 @@ fn check_value_pools<M: TargetMachine>(machine: &M, func: &Function) -> Result<(
         if matches!(ty, TypeId::VOID) {
             continue;
         }
-        if ri.class_for_type(ty).is_none() {
-            return Err(IrError::capability(
-                "VALUE_POOL_TYPE",
-                format!(
-                    "ISA 值池无法承载类型 {}（{} 位；值池 GPR {} 字节 / FPR {} 字节。\
+        // 前置门检查合法化的输入表示：对象由 ABI 计划物化，宽整数由计算肢
+        // 拆分。这里不能要求输入已是一个物理寄存器；完成后由 lowered 严格复核。
+        if types.is_aggregate(ty)
+            || (types.is_int(ty)
+                && types
+                    .scalar_bits(ty)
+                    .is_some_and(|bits| bits > caps.limb_bits()))
+        {
+            continue;
+        }
+        if types.is_ptr(ty)
+            && types
+                .scalar_bits(ty)
+                .is_some_and(|bits| bits <= u32::from(ri.addr_class().bits()))
+        {
+            continue;
+        }
+        if super::legalize::vector_scalarize::required(machine, types, ty) {
+            continue;
+        }
+        if ri.class_for_type(ty, types).is_none() {
+            return Err(value_pool_unsupported(format!(
+                "ISA 值池无法承载类型 {}（{} 位；值池 GPR {} 字节 / FPR {} 字节。\
                      需要 [meta].value_gpr_width / addr_width / value_fpr_width 声明更宽的\
                      寄存器组，或改用更窄的 IR 类型）",
-                    crate::machine::reg_info::type_label(ty),
-                    ty.builtin_scalar_bits()
-                        .map(|b| b.to_string())
-                        .unwrap_or_else(|| "非标量".to_string()),
-                    gpr.bytes(),
-                    fpr.bytes()
-                ),
-            ));
+                crate::machine::reg_info::type_label(ty),
+                ty.builtin_scalar_bits()
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "非标量".to_string()),
+                gpr.bytes(),
+                fpr.bytes()
+            )));
         }
     }
     Ok(())
+}
+
+/// 只核对仍在实际指令和块参数中的值，退休的 arena 身份不再承载机器寄存器。
+pub(crate) fn lowered<M: TargetMachine>(machine: &M, func: &Function) -> Result<(), IrError> {
+    // 合法化会驻留新类型；此阶段重新取一次快照，不能复用入口门的旧类型表。
+    let types = func.types.borrow();
+    let values = func
+        .dfg
+        .blocks()
+        .flat_map(|(_, b)| b.param_values.iter().copied())
+        .chain(
+            func.dfg
+                .blocks()
+                .flat_map(|(_, block)| block.inst_order.iter())
+                .map(|inst| func.dfg.inst_data(*inst))
+                .filter(|inst| !inst.is_tombstone())
+                .flat_map(|d| d.operands.iter().chain(&d.results).copied()),
+        );
+    for value in values {
+        let Some(ty) = func.dfg.value_type(value) else {
+            continue;
+        };
+        if types.is_ptr(ty)
+            && types
+                .scalar_bits(ty)
+                .is_some_and(|bits| bits <= u32::from(machine.reg_info().addr_class().bits()))
+        {
+            continue;
+        }
+        if super::legalize::vector_scalarize::required(machine, &types, ty) {
+            return Err(IrError::capability(
+                "VECTOR_NOT_LEGALIZED",
+                "合法化后仍有目标寄存器无法承载的向量",
+            ));
+        }
+        if ty != TypeId::VOID && machine.reg_info().class_for_type(ty, &types).is_none() {
+            return Err(value_pool_unsupported(format!(
+                "合法化后值池无法承载类型 {ty:?}，值 {value:?}，定义 {:?}，使用指令 {:?}",
+                func.dfg.value_def(value),
+                func.dfg
+                    .blocks()
+                    .flat_map(|(_, block)| block.inst_order.iter().copied())
+                    .filter_map(|id| {
+                        let inst = func.dfg.inst_data(id);
+                        (!inst.is_tombstone() && inst.operands.contains(&value))
+                            .then_some((id, inst.opcode))
+                    })
+                    .collect::<Vec<_>>()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 入口与合法化完成后的值池门共用错误身份；各阶段保留自己的诊断细节。
+fn value_pool_unsupported(detail: String) -> IrError {
+    IrError::capability("VALUE_POOL_TYPE", detail)
 }
 
 #[cfg(test)]

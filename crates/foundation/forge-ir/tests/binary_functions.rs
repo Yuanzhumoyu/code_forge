@@ -13,8 +13,8 @@ use forge_ir::ir::metadata::{AttachedMetadata, MetadataKind, MetadataNode, Metad
 use forge_ir::util::string_pool::InternedStr;
 use forge_ir::{
     Block, FuncRef, FunctionAttributes, FunctionBuilder, FunctionSignature, IR_FORMAT_VERSION,
-    ImmStr, Inst, IntCC, IrError, Module, Opcode, SectionId, SourceLocation, TypeId, Value,
-    check_binary_compat,
+    ImmStr, Inst, IntCC, IrError, Module, Opcode, ParamAttributes, SectionId, SourceLocation,
+    TypeId, Value, check_binary_compat,
 };
 
 // ============================================================
@@ -228,6 +228,7 @@ fn mini_inst(
     put_varint(&mut out, 0); // flags
     put_varint(&mut out, 0); // mem_flags
     put_varint(&mut out, 0); // param_attrs
+    out.push(0); // CallSite none
     put_varint(&mut out, 0); // fn_attrs
     put_varint(&mut out, 0); // metadata
     out.push(0); // loc none
@@ -305,7 +306,10 @@ fn reference_module() -> Module {
             kind: MetadataKind::NoAlias,
             node,
         });
-        inst.loc = Some(SourceLocation::new("main.c", 12, 7));
+        inst.loc = Some(SourceLocation {
+            scope: Some(70001),
+            ..SourceLocation::new("main.c", 12, 7)
+        });
     }
     func.value_names
         .insert(zero, func.types.borrow_mut().strings.intern("zero"));
@@ -317,6 +321,53 @@ fn reference_module() -> Module {
     func.is_const = false;
     m.add_function(func);
     m
+}
+
+/// void 调用没有结果可追溯；属性必须在构造时保存，并在序列化后仍按实参编号。
+#[test]
+fn builder_sret_attributes_survive_binary_roundtrip() {
+    let mut module = Module::new();
+    let attrs = vec![ParamAttributes {
+        sret: Some(module.types.array_ty(TypeId::I8, 24)),
+        align: 8,
+        ..Default::default()
+    }];
+    let sig = FunctionSignature::new(&[(TypeId::PTR, "out"), (TypeId::PTR, "callee")], &[]);
+    let mut b = FunctionBuilder::new("sret_forward", module.types.clone(), sig);
+    b.set_param_attrs(attrs.clone());
+    let (_, params) = b.create_entry_block();
+    assert!(
+        b.call_with_attrs(FuncRef::new(0), &params, &[], &attrs)
+            .is_empty()
+    );
+    assert!(
+        b.call_indirect_with_attrs(params[1], &params, &[], &attrs)
+            .is_empty()
+    );
+    b.ret(&[]);
+    module.add_function(b.finish().unwrap());
+    let decoded = Module::from_binary(&module.to_binary()).unwrap();
+    let func = decoded.get_function(FuncRef::new(0));
+    assert_eq!(func.param_attrs.len(), 1);
+    assert_eq!(func.param_attrs[0].sret, attrs[0].sret);
+    assert_eq!(func.param_attrs[0].align, 8);
+    let calls = &func.dfg.block(func.entry()).inst_order;
+    assert_eq!(calls.len(), 2);
+    for &id in calls {
+        let call = func.dfg.inst_data(id);
+        assert!(call.results.is_empty());
+        assert_eq!(call.param_attrs.len(), 1);
+        assert_eq!(call.param_attrs[0].sret, attrs[0].sret);
+        assert_eq!(call.param_attrs[0].align, 8);
+        let args = if call.opcode == Opcode::CallIndirect {
+            assert_eq!(call.operands[0], params[1]);
+            &call.operands[1..]
+        } else {
+            assert_eq!(call.opcode, Opcode::Call);
+            call.operands.as_slice()
+        };
+        assert_eq!(args, params.as_slice());
+    }
 }
 
 // ============================================================

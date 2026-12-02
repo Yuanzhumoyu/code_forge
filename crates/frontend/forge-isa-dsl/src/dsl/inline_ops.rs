@@ -1,56 +1,25 @@
-//! **v22：操作数声明与字段绑定从 `asm` 模板里就地抽取**。
-//!
-//! 作者面只写一处——`asm` 模板本身；`ops` / `bind` / `modrm` 三个键不再需要
-//! （实测：`bind` 在两条代码路径上方向相反、`modrm` 全仓 0 处使用——正是
-//! "接口太多 + 看不清哪个参数对应哪个字段"的根源）。
-//!
-//! ## 占位符文法
-//!
-//! ```text
-//! '{' ( '@' 字段名 | 名字 ) ':' 槽 [':' 角色] '}'    # 声明：@ 开头 = 绑定字段，否则 = 操作数
-//! '{' 名字 '}'                                       # 引用（须已在同一模板里声明过）
-//! ```
-//!
-//! - **绑定占位符** `{@字段:槽[:角色]}` 作用于**紧随其后的那个操作数声明**，自身不打印；
-//!   它的 `槽`/角色与目标操作数**必须一致**（不一致 = 编译期报错，这就是"参数↔字段"的显式校验）。
-//! - **顺序**：操作数声明的出现序 = 编码序（与旧 `ops` 数组序同义）。
-//! - 本 pass 把每条模板**改写成旧形态**（声明后缀剥掉、绑定占位符删掉，只留 `{名字}`），
-//!   并回填 `inst.ops`/`inst.bind` ⇒ 下游（`normalize_named_template`、编码/解码/汇编/降级
-//!   生成、`validate`/`lint`/`report`）**一行不改**，生成物因此逐字节不变。
-//!
-//! ## 与旧写法并存（迁移期）
-//!
-//! 模板里**没有**声明占位符时走旧路径（`ops` 键 + `{名字}` 引用）；两种写法同时出现 ⇒ 报错。
-//! 迁移逐谱进行，全部迁完即删旧键（届时本文件即为唯一入口）。
+//! 在汇编模板中就地声明操作数：`{名字:槽[:角色][@字段][#序号]}`；
+//! 同一指令的其它汇编模板可用 `{名字}` 引用已经声明的操作数。
+//! 角色缺省为输入；内存槽自动采用内存绑定，寄存器充当地址时用 `@[字段]` 显式标记。
+//! 抽取后保留内部操作数顺序与编码模型。
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::model::{AsmList, EncodingKind, Instruction, IsaModel, OperandKind, OperandRole};
 
-/// 占位符的三种形态。
 #[derive(Debug, Clone, PartialEq)]
 enum Ph {
-    /// `{名字:槽[:角色]}`：声明操作数。可带 `#序号`（= 旧 `ops` 里的下标，顺序 = 编码序）。
     Decl {
         name: String,
         slot: String,
         role: OperandRole,
+        field: Option<String>,
+        mem: bool,
         idx: Option<u32>,
     },
-    /// `{@字段:槽[:角色]}`：把**后续**那个操作数绑到 `字段`；
-    /// 字段写成 `[字段]`（方括号）= 该操作数按**内存形态**（MemRef）走——与旧 `bind` 的
-    /// `rm = "[mem]"` 同形（这条信息**不能**由槽 kind 推出：reg 槽也会这么用）。
-    Bind {
-        field: String,
-        mem: bool,
-        slot: String,
-        role: OperandRole,
-    },
-    /// `{名字}`：纯引用（或非操作数的生成器占位符）。
     Ref(String),
 }
 
-/// 角色字符串 → 枚举（取值与旧 `ops` 一致）。
 fn parse_role(s: &str) -> Option<OperandRole> {
     match s.trim() {
         "in" => Some(OperandRole::In),
@@ -60,106 +29,108 @@ fn parse_role(s: &str) -> Option<OperandRole> {
     }
 }
 
-/// 解析 `名字:槽[:角色][#序号]`（绑定形态的 `名字` 已去掉 `@` 前缀）。
-fn split_decl(body: &str) -> Option<(String, String, OperandRole, Option<u32>)> {
-    // 末尾 `#<数字>` = 显式编码序（顺序敏感指令用它把"出现序 ≠ 编码序"说出来）。
-    let (body, idx) = match body.rsplit_once('#') {
-        Some((b, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
-            (b.trim(), n.parse::<u32>().ok())
-        }
-        _ => (body.trim(), None),
-    };
-    let mut it = body.split(':');
-    let name = it.next()?.trim().to_string();
-    let slot = it.next()?.trim().to_string();
-    let role = match it.next() {
-        None => OperandRole::In,
-        Some(r) => parse_role(r)?,
-    };
-    if it.next().is_some() || name.is_empty() || slot.is_empty() {
-        return None;
-    }
-    Some((name, slot, role, idx))
+fn is_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
-/// 扫描一条模板，按出现序取出占位符，并把**重写后**的文本写进 `out`。
+fn parse_decl(inner: &str, ctx: &str) -> Result<Ph, String> {
+    let invalid = || {
+        format!(
+            "{ctx}: 非法声明 '{{{inner}}}'；写成 `{{名字:槽[:角色][@字段][#序号]}}`，角色取 in/out/inout"
+        )
+    };
+    let (body, idx) = match inner.split_once('#') {
+        Some((body, index)) => {
+            let index = index.trim();
+            if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            (
+                body.trim(),
+                Some(index.parse::<u32>().map_err(|_| invalid())?),
+            )
+        }
+        None => (inner, None),
+    };
+    let (body, field, mem) = match body.split_once('@') {
+        Some((body, field)) => {
+            let field = field.trim();
+            let (field, mem) = if let Some(field) = field.strip_prefix('[') {
+                (field.strip_suffix(']').ok_or_else(invalid)?.trim(), true)
+            } else {
+                (field, false)
+            };
+            if !is_ident(field) {
+                return Err(invalid());
+            }
+            (body.trim(), Some(field.to_string()), mem)
+        }
+        None => (body, None, false),
+    };
+    let mut parts = body.split(':').map(str::trim);
+    let name = parts.next().ok_or_else(invalid)?;
+    let slot = parts.next().ok_or_else(invalid)?;
+    let role = match parts.next() {
+        Some(role) => parse_role(role).ok_or_else(invalid)?,
+        None => OperandRole::In,
+    };
+    // 操作数接口名允许数字开头，生成的 Rust 字段名由统一命名层补前缀。
+    if name.is_empty()
+        || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+        || !is_ident(slot)
+        || parts.next().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(Ph::Decl {
+        name: name.into(),
+        slot: slot.into(),
+        role,
+        field,
+        mem,
+        idx,
+    })
+}
+
 fn scan(tpl: &str, ctx: &str, out: &mut String) -> Result<Vec<Ph>, String> {
     let mut phs = Vec::new();
-    let mut i = 0usize;
+    let mut i = 0;
     while i < tpl.len() {
         if !tpl[i..].starts_with('{') {
             let ch = tpl[i..].chars().next().expect("合法 UTF-8 边界");
+            if ch == '}' {
+                return Err(format!("{ctx}: 多余的 '}}'"));
+            }
             out.push(ch);
             i += ch.len_utf8();
             continue;
         }
-        let Some(rel) = tpl[i..].find('}') else {
-            return Err(format!("{ctx}: 未闭合的 '{{'"));
-        };
+        let rel = tpl[i..]
+            .find('}')
+            .ok_or_else(|| format!("{ctx}: 未闭合的 '{{'"))?;
         let inner = tpl[i + 1..i + rel].trim();
-        if let Some(rest) = inner.strip_prefix('@') {
-            // 绑定占位符：自身不打印（从模板里删掉）。两种写法：
-            //   `@字段:槽[:角色]`      —— 普通绑定
-            //   `@[字段]:槽[:角色]`    —— 同上，且该操作数按**内存形态**（MemRef）走
-            let rest = rest.trim();
-            let (field, mem, tail) = match rest.strip_prefix('[') {
-                Some(r) => {
-                    let Some((f, tail)) = r.split_once(']') else {
-                        return Err(format!(
-                            "{ctx}: 绑定占位符 '{{{inner}}}' 的方括号未闭合（`{{@[字段]:槽}}`）"
-                        ));
-                    };
-                    (
-                        f.trim().to_string(),
-                        true,
-                        tail.trim_start_matches(':').trim(),
-                    )
-                }
-                None => {
-                    let Some((f, tail)) = rest.split_once(':') else {
-                        return Err(format!(
-                            "{ctx}: 绑定占位符 '{{{inner}}}' 形如 `{{@字段:槽[:角色]}}`（槽必写）"
-                        ));
-                    };
-                    (f.trim().to_string(), false, tail.trim())
-                }
+        if inner.is_empty() || inner.contains('{') {
+            return Err(format!("{ctx}: 非法占位符 '{{{inner}}}'"));
+        }
+        if inner.starts_with('@') {
+            return Err(format!(
+                "{ctx}: 独立绑定占位符已删除；把字段写在操作数声明内：`{{名字:槽[:角色]@字段}}`"
+            ));
+        }
+        if inner.contains(':') {
+            let decl = parse_decl(inner, ctx)?;
+            let Ph::Decl { name, .. } = &decl else {
+                unreachable!()
             };
-            // 两种写法殊途同归：`tail` 就是 `槽[:角色]`。
-            let mut it = tail.split(':');
-            let slot = it.next().unwrap_or("").trim().to_string();
-            let role = match it.next() {
-                None => OperandRole::In,
-                Some(r) => parse_role(r).ok_or_else(|| {
-                    format!("{ctx}: 绑定占位符 '{{{inner}}}' 的角色 '{r}' 非法（in/out/inout）")
-                })?,
-            };
-            if it.next().is_some() || slot.is_empty() || field.is_empty() {
-                return Err(format!(
-                    "{ctx}: 绑定占位符 '{{{inner}}}' 形如 `{{@字段:槽[:角色]}}`（槽必写，角色取 in/out/inout）"
-                ));
-            }
-            phs.push(Ph::Bind {
-                field,
-                mem,
-                slot,
-                role,
-            });
-        } else if inner.contains(':') {
-            let (name, slot, role, idx) = split_decl(inner).ok_or_else(|| {
-                format!(
-                    "{ctx}: 声明占位符 '{{{inner}}}' 形如 `{{名字:槽[:角色][#序号]}}`（角色取 in/out/inout）"
-                )
-            })?;
             out.push_str(&format!("{{{name}}}"));
-            phs.push(Ph::Decl {
-                name,
-                slot,
-                role,
-                idx,
-            });
+            phs.push(decl);
         } else {
             out.push_str(&format!("{{{inner}}}"));
-            phs.push(Ph::Ref(inner.to_string()));
+            phs.push(Ph::Ref(inner.into()));
         }
         i += rel + 1;
     }
@@ -184,7 +155,7 @@ struct Extraction {
 
 /// 从**所有**模板里抽出同一份声明表（模板之间必须完全一致）。
 ///
-/// 返回 `None` = 本指令没有声明占位符（无操作数指令，或仍在用旧 `ops` 写法）。
+/// 返回 `None` 表示本指令没有操作数声明。
 fn extract_one(inst: &Instruction) -> Result<Option<Extraction>, String> {
     let ctx = format!("[inst.{}] asm", inst.name);
     let tpls = inst.asm.all();
@@ -194,60 +165,23 @@ fn extract_one(inst: &Instruction) -> Result<Option<Extraction>, String> {
         let mut out = String::with_capacity(tpl.len());
         let phs = scan(tpl, &ctx, &mut out)?;
         let mut cur: Vec<Decl> = Vec::new();
-        let mut pending: Option<(String, String, OperandRole, bool)> = None;
         for ph in &phs {
-            match ph {
-                Ph::Bind {
-                    field,
-                    mem,
-                    slot,
-                    role,
-                } => {
-                    if pending.is_some() {
-                        return Err(format!(
-                            "{ctx}: 连续两个绑定占位符（`{{@{field}:{slot}}}` 前面那个还没找到操作数）"
-                        ));
-                    }
-                    pending = Some((field.clone(), slot.clone(), *role, *mem));
+            if let Ph::Decl {
+                name,
+                slot,
+                role,
+                field,
+                mem,
+                idx,
+            } = ph
+            {
+                if cur.iter().any(|d| d.0 == *name) {
+                    return Err(format!(
+                        "{ctx}: 操作数名 '{name}' 重复声明；后续使用 `{{{name}}}` 引用"
+                    ));
                 }
-                Ph::Decl {
-                    name,
-                    slot,
-                    role,
-                    idx,
-                } => {
-                    if cur.iter().any(|d| d.0 == *name) {
-                        return Err(format!("{ctx}: 操作数名 '{name}' 重复声明"));
-                    }
-                    let (bound, mem) = match pending.take() {
-                        None => (None, false),
-                        Some((field, bslot, brole, bmem)) => {
-                            if bslot != *slot {
-                                return Err(format!(
-                                    "{ctx}: `{{@{field}:{bslot}}}` 指向的操作数 `{name}` 的槽是 `{slot}`——槽必须一致"
-                                ));
-                            }
-                            if brole != *role {
-                                return Err(format!(
-                                    "{ctx}: `{{@{field}:{bslot}}}` 的角色与操作数 `{name}` 不一致——角色必须一致"
-                                ));
-                            }
-                            // **允许多个操作数绑到同一个字段**：arm64 的
-                            // `{@vq:varr}{arrd:varr}, {@vq:varr}{arrs:varr}, {@vq:varr}{arrs2:varr}` 就是这种
-                            // （三个 `varr` 操作数各自写进同一个 `vq` 位）；位置回退路径
-                            // 同样产出 `["vq","vq","vq"]`，所以这里不能判重。
-                            (Some(field.clone()), bmem)
-                        }
-                    };
-                    cur.push((name.clone(), slot.clone(), *role, bound, mem, *idx));
-                }
-                Ph::Ref(_) => {}
+                cur.push((name.clone(), slot.clone(), *role, field.clone(), *mem, *idx));
             }
-        }
-        if let Some((field, slot, _, _)) = pending {
-            return Err(format!(
-                "{ctx}: 绑定占位符 `{{@{field}:{slot}}}` 后面没有操作数声明——绑定必须紧挨着它的操作数"
-            ));
         }
         // **顺序标记**（`#序号`）：内联后"出现序 = 编码序"，但实测 100 条指令的出现序 ≠ 旧 `ops` 序
         // （75 条原本靠位置回退才编对）⇒ 顺序敏感时用 `#序号` 把编码序**说出来**。
@@ -270,7 +204,7 @@ fn extract_one(inst: &Instruction) -> Result<Option<Extraction>, String> {
             }
         }
         if cur.is_empty() {
-            // 本模板没有声明：交给旧路径处理（旧 `ops` + 引用，或纯生成器占位符）。
+            // 别名模板可只引用其他模板已声明的操作数。
             rewritten.push(tpl.clone());
             continue;
         }
@@ -331,24 +265,20 @@ struct Plan {
     bind: BTreeMap<String, String>,
 }
 
-/// **入口**：把所有指令的 `asm` 内联声明抽成 `ops`/`bind`（等价旧内部形态）。
-///
-/// 旧写法（`ops` 键 + 纯引用模板）原样保留；两种写法同现 ⇒ 报错。
+/// 抽取作者声明；已经归一化的指令无需重复处理。
 pub fn extract_inline_ops(m: &mut IsaModel) -> Result<(), String> {
-    // 绑定方向按**消费方的读取方向**填（迁移期的桥，见文件头）：
-    // - vlen（`prefix_scan`）/ 段形态：消费方读 `字段 → 操作数`
-    // - 定宽：消费方读 `操作数 → 字段`（`field_decl::bind_operands`）
     let vlen = m.encoding.kind == EncodingKind::PrefixScan;
-    // "`:` 后面是**槽名**还是 v21 的**占位修饰**（affix）"的判据：槽名以 `[operand.<名>]` 为准
-    // （affix 是任意词缀，不会恰好是已声明的槽名）。于是旧的 `ops` 写法与 `{name:affix}`
-    // 修饰都不受影响；迁移完成后 `ops`/affix 一并退场，这条判据也随之消失。
-    let slot_names: BTreeSet<String> = m.operand_slots.iter().map(|s| s.name.clone()).collect();
-    // 内存槽名（用于把"这条操作数是内存形态"补回旧拼法 `[mem]`，见下面的桥）。
     let mem_slots: BTreeSet<String> = m
-        .operand_slots
+        .operands
         .iter()
-        .filter(|s| s.kind == OperandKind::Mem)
-        .map(|s| s.name.clone())
+        .filter(|(_, slot)| slot.kind == OperandKind::Mem)
+        .map(|(name, _)| name.clone())
+        .chain(
+            m.operand_slots
+                .iter()
+                .filter(|s| s.kind == OperandKind::Mem)
+                .map(|s| s.name.clone()),
+        )
         .collect();
     let streamed_form: Vec<String> = m
         .forms
@@ -361,22 +291,6 @@ pub fn extract_inline_ops(m: &mut IsaModel) -> Result<(), String> {
     for (i, inst) in m.instructions.iter().enumerate() {
         let ctx = format!("[inst.{}] asm", inst.name);
         if inst.ops.is_some() {
-            // 旧写法：模板只许引用（`{名字}`）与 affix 修饰；真声明/绑定 ⇒ 报错（不许两套并存）。
-            for tpl in inst.asm.all() {
-                let mut sink = String::new();
-                let phs = scan(tpl, &ctx, &mut sink)?;
-                let conflict = phs.iter().any(|p| match p {
-                    Ph::Bind { .. } => true,
-                    Ph::Decl { slot, .. } => slot_names.contains(slot),
-                    Ph::Ref(_) => false,
-                });
-                if conflict {
-                    return Err(format!(
-                        "{ctx}: 本指令已用 `ops` 键声明操作数，模板里就不能再写声明/绑定占位符\
-                         （`{{名字:槽}}` / `{{@字段:槽}}`）——两者只写一处"
-                    ));
-                }
-            }
             continue;
         }
         let Some(Extraction { decls, asm }) = extract_one(inst)? else {
@@ -388,6 +302,18 @@ pub fn extract_inline_ops(m: &mut IsaModel) -> Result<(), String> {
                 .form
                 .as_deref()
                 .is_some_and(|f| streamed_form.iter().any(|n| n == f));
+        if streamed {
+            let mut fields = BTreeSet::new();
+            for (_, _, _, field, _, _) in &decls {
+                if let Some(field) = field
+                    && !fields.insert(field)
+                {
+                    return Err(format!("{ctx}: 编码字段 `{field}` 不能绑定多个操作数"));
+                }
+            }
+        } else if decls.iter().any(|d| d.4) {
+            return Err(format!("{ctx}: `@[字段]` 仅用于变长/分段编码的内存地址"));
+        }
         let mut bind: BTreeMap<String, String> = BTreeMap::new();
         let ops: Vec<String> = decls
             .iter()
@@ -395,7 +321,7 @@ pub fn extract_inline_ops(m: &mut IsaModel) -> Result<(), String> {
                 if let Some(f) = field {
                     if streamed {
                         // 旧拼法：内存形态的操作数写成 `[名字]`——**作者显式标注优先**
-                        // （`{@[rm]:mem}`），否则由槽 `kind = "mem"` 推断。
+                        // （`{name:slot@[rm]}`），否则由槽 `kind = "mem"` 推断。
                         let val = if *mem || mem_slots.contains(slot) {
                             format!("[{name}]")
                         } else {

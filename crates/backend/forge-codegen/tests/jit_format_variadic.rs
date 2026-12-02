@@ -1,18 +1,20 @@
+#![cfg(feature = "jit")]
 //! v32 M3：format 截止 demo——callee 扫描 "iii\0"，每个 'i' 读一个 va_arg。
 use forge_codegen::jit::JitLoader;
 use forge_codegen::x86;
 use forge_ir::ir::builder::FunctionBuilder;
-use forge_ir::ir::types::{FunctionSignature, TypeContext};
+use forge_ir::ir::types::FunctionSignature;
 use forge_ir::{GlobalVariable, IntCC, Module, TypeId};
 
 #[test]
 fn variadic_format_loop() {
     x86::ensure_registered();
-    let ctx = TypeContext::new();
+    let mut module = Module::new();
+    // 全局类型属于模块类型库，不能把另一类型库的动态 TypeId 移入模块。
+    let ctx = module.types.clone();
     let i8_ty = TypeId::I8;
     let i64_ty = TypeId::I64;
     let fmt_ty = ctx.array_ty(i8_ty, 4);
-    let mut module = Module::new();
     let fmt_g = module
         .add_global(GlobalVariable::constant("fmt", fmt_ty).with_init(b"iii\0".to_vec()))
         .expect("global");
@@ -70,7 +72,9 @@ fn variadic_format_loop() {
 
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get main");
-    assert_eq!(f(), 60, "格式串 iii\\0 应读取 10+20+30");
+    let f = jit
+        .bind::<extern "C" fn() -> i64>("main")
+        .expect("bind main");
+    assert_eq!(unsafe { f.call() }, 60, "格式串 iii\\0 应读取 10+20+30");
     println!("variadic_format(iii,10,20,30)=60");
 }

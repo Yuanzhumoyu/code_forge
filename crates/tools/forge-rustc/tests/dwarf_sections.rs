@@ -134,7 +134,7 @@ fn debuginfo_controls_the_dwarf_sections() {
         "debuginfo=2 必须产出 `.debug_frame`（CFI；实际段：{names:?}）"
     );
 
-    // ② `debuginfo=0`：负向对照——上面那些段**一个都不该出现**。
+    // ② 关闭源码调试不删除展开契约；帧事件由对象层独立于源码DIE生成。
     let without = build_object(&dll, &src, "0", &dir.join("without"));
     let bare = coff_section_names(&std::fs::read(&without).expect("读对象"));
     for unwanted in [
@@ -143,16 +143,19 @@ fn debuginfo_controls_the_dwarf_sections() {
         ".debug_line",
         ".debug_line_str",
         ".debug_aranges",
-        ".debug_frame",
     ] {
         assert!(
             !bare.contains(unwanted),
             "debuginfo=0 不该有 `{unwanted}`（实际段：{bare:?}）"
         );
     }
+    assert!(
+        bare.contains(".debug_frame"),
+        "无源码调试的实际函数仍必须交付CFI"
+    );
 }
 
-/// 调试信息不能改变**程序语义**：`debuginfo=2` 编出来的程序答案仍然是 41。
+/// 调试信息不能改变**程序语义**：`debuginfo=2` 编出来的程序答案仍然是 42。
 #[test]
 fn debuginfo_does_not_change_the_answer() {
     let dll = backend_dll();
@@ -163,6 +166,8 @@ fn debuginfo_does_not_change_the_answer() {
     std::fs::write(&src, SRC).expect("写源码");
 
     // 这份 SRC 的答案：helper(20) = 41，+1 = 42（与 opt_levels 的 42 同口径）。
+    // 固定工具链的 core 对象带有 MSVC 异常处理器引用，no_std 夹具仍须链接
+    // vcruntime；panic=abort 不会删除预编译依赖里的 __CxxFrameHandler3。
     let exe = dir.join("prog.exe");
     let out = Command::new("rustc")
         .arg(format!("-Zcodegen-backend={}", dll.display()))
@@ -176,7 +181,7 @@ fn debuginfo_does_not_change_the_answer() {
         .arg(&exe)
         .args([
             "-C",
-            "link-args=/ENTRY:mainCRTStartup /SUBSYSTEM:CONSOLE /DEFAULTLIB:kernel32.lib",
+            "link-args=/ENTRY:mainCRTStartup /SUBSYSTEM:CONSOLE /DEFAULTLIB:kernel32.lib /DEFAULTLIB:vcruntime.lib",
         ])
         .output()
         .expect("启动 rustc");

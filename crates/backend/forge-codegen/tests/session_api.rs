@@ -12,7 +12,50 @@ use forge_codegen::arch::x86::TargetMachine;
 use forge_ir::ir::builder::FunctionBuilder;
 use forge_ir::ir::function::Module;
 use forge_ir::ir::types::{FunctionSignature, TypeContext};
-use forge_ir::{CallConvId, ConvName, FuncRef, ModuleSigs, TypeId};
+use forge_ir::{CallConvId, ConvName, FuncRef, TypeId};
+
+#[test]
+fn cloned_modules_preserve_full_link_metadata_and_independent_code() {
+    let module = forge_ir::text::parse_module(
+        "@data = private global i64 7 declare i64 @helper(i64) define private i64 @entry(i64 %x) { %v = call i64 @helper(i64 %x) ret i64 %v }",
+    ).unwrap();
+    let original = CompileSession::new(TargetMachine::new())
+        .compile_module(&module)
+        .unwrap();
+    let cloned = original.clone();
+    assert!(std::sync::Arc::ptr_eq(original.target(), cloned.target()));
+    assert!(std::sync::Arc::ptr_eq(
+        original.object_link(),
+        cloned.object_link()
+    ));
+    assert_eq!(cloned.imports()[0].id, original.imports()[0].id);
+    assert_eq!(cloned.imports()[0].name, original.imports()[0].name);
+    assert!(
+        cloned.imports()[0]
+            .contract
+            .matches(&original.imports()[0].contract)
+    );
+    assert_eq!(cloned.globals()[0].name, original.globals()[0].name);
+    assert_eq!(
+        cloned.globals()[0].initializer,
+        original.globals()[0].initializer
+    );
+    let old = original.unit("entry").unwrap();
+    let new = cloned.unit("entry").unwrap();
+    assert_eq!(new.id, FuncRef::new(1));
+    assert_eq!(new.symbol.linkage, old.symbol.linkage);
+    assert_eq!(new.symbol.visibility, old.symbol.visibility);
+    assert_eq!(new.artifact.function.code, old.artifact.function.code);
+    assert_ne!(
+        new.artifact.function.code.as_ptr(),
+        old.artifact.function.code.as_ptr()
+    );
+    // 副本仍保留声明、全局和私有定义，原产物销毁后可独立交付链接消费者。
+    drop(original);
+    assert_eq!(cloned.imports().len(), 1);
+    assert_eq!(cloned.globals().len(), 1);
+    cloned.unit("entry").unwrap().artifact.validate().unwrap();
+}
 
 /// `callee(i64) -> i64`（可变参）+ `caller() -> i64`（用 sysv64 调 `callee(7)`）。
 ///
@@ -44,6 +87,7 @@ fn two_fn_module(callee_variadic: bool) -> Module {
 fn compiled_module_lists_every_function_in_func_ref_order() {
     let m = two_fn_module(false);
     let compiled = CompileSession::for_module(TargetMachine::new(), &m)
+        .unwrap()
         .compile_module(&m)
         .expect("整模块编译");
     assert_eq!(compiled.function_count(), 2);
@@ -61,7 +105,7 @@ fn compiled_module_lists_every_function_in_func_ref_order() {
 fn module_and_single_function_paths_agree_byte_for_byte() {
     for callee_variadic in [false, true] {
         let m = two_fn_module(callee_variadic);
-        let session = CompileSession::for_module(TargetMachine::new(), &m);
+        let session = CompileSession::for_module(TargetMachine::new(), &m).unwrap();
         let module_bytes = session
             .compile_module(&m)
             .expect("整模块编译")
@@ -72,6 +116,7 @@ fn module_and_single_function_paths_agree_byte_for_byte() {
         let single_bytes = session
             .compile(m.get_function(FuncRef::new(1)))
             .expect("单函数编译")
+            .function
             .code;
         assert_eq!(
             module_bytes, single_bytes,
@@ -95,7 +140,7 @@ fn large_modules_take_the_same_path() {
         b.ret(&[sum]);
         m.add_function(b.finish().expect("f"));
     }
-    let session = CompileSession::for_module(TargetMachine::new(), &m);
+    let session = CompileSession::for_module(TargetMachine::new(), &m).unwrap();
     let module = session.compile_module(&m).expect("并行路径整模块编译");
     assert_eq!(module.function_count(), 9);
     for i in 0..9u32 {
@@ -104,6 +149,7 @@ fn large_modules_take_the_same_path() {
         let alone = &session
             .compile(m.get_function(FuncRef::new(i)))
             .expect("单函数编译")
+            .function
             .code;
         assert_eq!(from_module, alone, "{name}：并行路径与单函数路径必须同源");
     }
@@ -119,15 +165,17 @@ fn add_function_honours_the_session_signature_table() {
     let sig_caller = FunctionSignature::new(&[], &[TypeId::I64])
         .with_calling_convention(CallConvId::builtin(ConvName::SysV64));
 
+    let declarations =
+        forge_ir::text::parse_module("declare sysv64 i64 @callee(i64, ...)").unwrap();
     let with_table = CompileSession::new(TargetMachine::new())
-        .with_module_sigs(ModuleSigs::from_pairs(vec![(true, 1)]))
+        .with_module_sigs(declarations.signature_table().unwrap())
         .add_function("caller", &sig_caller, caller_with_float_arg)
         .expect("装表编译");
     let without_table = CompileSession::new(TargetMachine::new())
         .add_function("caller", &sig_caller, caller_with_float_arg)
         .expect("不装表编译");
     assert_ne!(
-        with_table.code, without_table.code,
+        with_table.function.code, without_table.function.code,
         "会话上的签名表必须影响调用点（否则变参落点又按非变参发）"
     );
 }

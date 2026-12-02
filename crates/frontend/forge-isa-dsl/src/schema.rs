@@ -46,6 +46,39 @@ const ENC_KEYS: &[&str] = &[
     "escape",
 ];
 
+/// 指令与族共享同一套属性键，宏参数分类也使用这里，避免三份清单漂移。
+const INST_OPTIONAL: &[&str] = &[
+    "form",
+    "opcode",
+    "match",
+    "fields",
+    "segments",
+    // 操作数与绑定只写在 asm 的 `{名字:槽[:角色][@字段][#序号]}` 中；
+    // `ops` / `bind` 仅为内部载体，TOML 不接受这两个键。
+    "when",
+    "effect",
+    "requires",
+    "roles",
+    "data_width",
+    "word_size",
+    "implicit_regs",
+    "reloc",
+    "label_sequence",
+    "width",
+    "only_variants",
+    "fields_variant",
+    "doc",
+    // TOML 键是 `ref`（模型字段名 `reference` + `#[serde(rename = "group")]`）。
+    // 守卫按 `#[serde(rename = …)]` 取键名，所以这里必须写 **用户在 TOML 里
+    // 实际写的那个键**——写字段名会让编辑器对每一行 `group = …` 报未知键
+    // （2026-09-21 实测：`isa/x86.toml` 的 35 处 `ref` 全部被 Taplo 标红）。
+    "group",
+];
+
+pub(crate) fn is_instruction_key(key: &str) -> bool {
+    key == "asm" || INST_OPTIONAL.contains(&key) || ENC_KEYS.contains(&key)
+}
+
 /// 全部节（含嵌套子表）。守卫按 `model` 字段与模型结构体逐键对照。
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -81,6 +114,7 @@ pub const SECTIONS: &[Section] = &[
         optional: &[
             "version",
             "variants",
+            "variant_defaults",
             "endian",
             "mode",
             "case_insensitive_regs",
@@ -115,19 +149,30 @@ pub const SECTIONS: &[Section] = &[
             "count",
             "alloc_count",
             "aliases",
+            "storage",
+            "views",
         ],
         flatten: &[],
         additional: false,
         doc: "寄存器组；组名的数字 = **位**宽（`gpr64` = 64 位）；aliases = { 别名 = 组内下标 }",
     },
     Section {
+        path: "[reg.<name>.storage]",
+        model: "RegisterStorage",
+        required: &["file"],
+        optional: &["index", "offset", "write"],
+        flatten: &[],
+        additional: false,
+        doc: "物理资源文件、起始资源号、值位偏移与写入位区间；独立于编码号",
+    },
+    Section {
         path: "[machine.stack]",
         model: "MachineStack",
         required: &[],
-        optional: &["slot", "align", "fp_save"],
+        optional: &["slot", "align"],
         flatten: &[],
         additional: false,
-        doc: "栈槽单位/对齐/帧指针保存槽（从 `[stack]` 迁入，**单位是位**，解析期 ÷8；缺省全部派生）",
+        doc: "栈槽单位/对齐（从 `[stack]` 迁入，**单位是位**，解析期 ÷8；固定保存义务由 machine.frame.saved 提供）",
     },
     Section {
         path: "[machine.classes]",
@@ -163,7 +208,7 @@ pub const SECTIONS: &[Section] = &[
         optional: &["byte", "range", "effects"],
         flatten: &[],
         additional: false,
-        doc: "变长前缀扫描表（缺省 = x86 集）",
+        doc: "变长前缀扫描表（缺省为空）",
     },
     Section {
         path: "[conventions.bitsets.<table>]",
@@ -229,8 +274,7 @@ pub const SECTIONS: &[Section] = &[
             "suffix",
             "symbol",
             "byte",
-            "zero",
-            "sp",
+            "registers",
             "text",
             "size_words",
             "encode",
@@ -257,33 +301,7 @@ pub const SECTIONS: &[Section] = &[
         path: "[inst.<名字>]",
         model: "Instruction",
         required: &["asm"],
-        optional: &[
-            "form",
-            "opcode",
-            "match",
-            "fields",
-            "segments",
-            // v22：`ops`/`bind` **撤出对外表面**（作者面写 `asm` 内联声明
-            // `{名字:槽[:角色]}` / `{@字段:槽[:角色]}`）。解析器仍收这两个键——**只有仓库内的
-            // 测试谱**在用（三份发行谱与夹具已迁净，见 `tests/spec_migrate.rs`）；
-            // 它们由 `schema_guard` 的 `LEGACY_FIELDS` 钉住（断言"不在本表里"）。
-            "when",
-            "effect",
-            "roles",
-            "data_width",
-            "word_size",
-            "implicit_regs",
-            "reloc",
-            "width",
-            "only_variants",
-            "fields_variant",
-            "doc",
-            // TOML 键是 `ref`（模型字段名 `reference` + `#[serde(rename = "group")]`）。
-            // 守卫按 `#[serde(rename = …)]` 取键名，所以这里必须写 **用户在 TOML 里
-            // 实际写的那个键**——写字段名会让编辑器对每一行 `group = …` 报未知键
-            // （2026-09-21 实测：`isa/x86.toml` 的 35 处 `ref` 全部被 Taplo 标红）。
-            "group",
-        ],
+        optional: INST_OPTIONAL,
         // 编码键是 `#[serde(flatten)]` 的 EncKeys：直接在指令上写（不写 `enc = {...}`）。
         flatten: ENC_KEYS,
         additional: false,
@@ -292,20 +310,36 @@ pub const SECTIONS: &[Section] = &[
     Section {
         path: "[family.<名>]",
         model: "FamilyDecl",
-        required: &[],
-        optional: &["body", "rows", "vary"],
-        flatten: &[],
+        required: &["asm", "rows"],
+        optional: INST_OPTIONAL,
+        flatten: ENC_KEYS,
         additional: false,
-        doc: "指令族：`body` 是各行共享的指令字段默认值，`rows` 每行一条指令实例（`inst` 必填，其余键即指令字段、可就地插值 `{键}`/`{inst}`），`vary` 是等长列表 zip 成行的便捷写法（与 `rows` 互斥）；族名即 `ref` 多态名",
+        doc: "指令族：asm 是共享宏，rows 每行一条变体；${参数}、${参数=默认值} 与 ${inst.lower} 按行展开，其他公共属性直接声明，行内不覆盖 asm。",
     },
     Section {
         path: "[asm.reloc.<名>]",
         model: "RelocBody",
         required: &["semantics", "operand"],
-        optional: &["addend", "via", "width", "fixup"],
+        optional: &[
+            "addend",
+            "via",
+            "width",
+            "fixup",
+            "pc_relative",
+            "page_bits",
+        ],
         flatten: &[],
         additional: false,
-        doc: "重定位（**表头即重定位名**）：`semantics` = 宿主语义（absolute/pc_relative）、`operand` = 绑定的 imm 槽名、`addend` = 链接期加减、`via` = 值变换（引用 `[asm.immfn.<名>]`）、`width` = 补丁宽度（字节，缺省 = 槽宽）、`fixup` = 落点（slot/inst；A64 MOVW 用 inst + width=4）",
+        doc: "重定位（**表头即重定位名**）：地址或TLS位置语义；GOT槽的pc_relative显式选择寻址基准，普通相对地址的page_bits指定两端地址对齐粒度；operand绑定字段，via只投影已计算的数学值",
+    },
+    Section {
+        path: "label_sequence（内联子表）",
+        model: "LabelSequence",
+        required: &["insts"],
+        optional: &["labels"],
+        flatten: &[],
+        additional: false,
+        doc: "条件分支的长形式；局部标签指向子指令边界，按完整布局单调松弛",
     },
     Section {
         path: "[pred.<名字>]",
@@ -346,12 +380,11 @@ pub const SECTIONS: &[Section] = &[
             "temps",
             "priority",
             "only_variants",
-            "move",
-            "movef",
+            "fixed_sequence",
         ],
         flatten: &[],
         additional: false,
-        doc: "选择层（**表头即名字、同名可多块**）——名字是终结 op（Ret/Jmp/Br/Switch/Unreachable/Invoke）⇒ 终结序列（可用 {true}/{false}/{target} 符号值，且只吃 `insts`）；写了 `match` ⇒ 树型多指令匹配（名字是作者起的模式名）；其余 ⇒ op 规则（**名字就是 op 名**；一个 op 多条规则就写多块）",
+        doc: "选择层（**表头即名字、同名可多块**）——Jmp/Br 为分支序列（使用 {true}/{false}/{target} 且只接受 insts）；Ret 由 ABI 计划与通用搬运交付；写了 match 为树型匹配，其余为 op 规则",
     },
     Section {
         path: "[machine]",
@@ -367,7 +400,6 @@ pub const SECTIONS: &[Section] = &[
             "value_gpr",
             "value_fpr",
             "frame",
-            "padding",
             "arg_place",
             "byref_bytes",
             "stack",
@@ -375,38 +407,85 @@ pub const SECTIONS: &[Section] = &[
             "classes",
             "spill",
             "int_widths",
+            "int_widths_variant",
             "multiword_carry",
-            "reg_move",
+            "asm",
         ],
         flatten: &[],
         additional: false,
-        doc: "机器事实（固定用途寄存器 / 溢出 scratch / 链接寄存器 / 五个**寄存器类指针**（组名，宽度在组名里） / 帧形状 / 帧填充 / 位置计数规则；`fixed`/`scratch`/`link`/`padding`/`arg_place`/`byref_bytes` 由 `fixed_regs`/`spill_scratch`/`link_reg`/`frame_padding`/`arg_slot`/`vector_by_ref_bytes` 改名，接收从 `[stack]`/`[emit]`/`[types]` 迁入的 `stack`/`text`/`classes`，并删除 `callee_saved_gpr`/`callee_save_slots`——callee-saved 完全归约定数据）",
+        doc: "机器事实：固定用途寄存器、溢出 scratch、链接寄存器、寄存器类、帧机制及指令能力；callee-saved 与栈对齐归 ABI 计划，固定 padding 已删除",
+    },
+    Section {
+        path: "[machine.asm.<类名>]",
+        model: "AsmRegisterClass",
+        required: &["carrier", "spelling"],
+        optional: &["max_bits", "registers", "modifiers"],
+        flatten: &[],
+        additional: false,
+        doc: "汇编寄存器约束：载体、文本视图、可分配子集及目标修饰符",
     },
     Section {
         path: "[machine.frame]",
         model: "AbiFrame",
         required: &["sp"],
-        optional: &["fp", "layout", "fp_push_bytes", "alloc_neg", "stack_probe"],
+        optional: &[
+            "unwind",
+            "call_push_bytes",
+            "fp",
+            "layout",
+            "saved",
+            "alloc_neg",
+            "address_scratch",
+            "address_add",
+            "address_sub",
+            "stack_probe",
+        ],
         flatten: &[],
         additional: false,
         doc: "帧形状：栈指针/帧指针寄存器名 + 布局模式 + 帧指针保存槽 + 栈探测（唯一位置；`[abi.frame]` 已删除）",
     },
     Section {
-        path: "[machine.frame.stack_probe]",
-        model: "StackProbe",
-        required: &[
-            "symbol",
-            "sym_inst",
-            "sym_reg",
-            "size_inst",
-            "size_reg",
-            "call_reg_inst",
-            "call_reg",
-        ],
-        optional: &["threshold"],
+        path: "[machine.frame.unwind]",
+        model: "FrameUnwind",
+        required: &["return_register", "return_bytes", "cfa_offset", "registers"],
+        optional: &["return_offset"],
         flatten: &[],
         additional: false,
-        doc: "栈探测（v27 M6-78/M6-80）：帧超过 `threshold`（缺省 4096）时，序言在**帧分配之前**发 `sym_inst`（把 `symbol` 的**绝对地址**装进 `sym_reg`）+ `size_inst`（把帧大小放进 `size_reg`）+ `call_reg_inst`（经 `call_reg` 间接调用）。Windows 上单条 `sub rsp, 帧大小` 会跳过 guard page ⇒ 随机 AV，必须逐页探测（`__chkstk` 从 RAX 取分配量、自身不改 RSP）。用绝对地址而非 rel32 是因为 JIT 代码页与可执行文件可能相距远超 ±2GB",
+        doc: "DWARF 入口规则；返回地址可位于寄存器或 CFA 相对栈槽",
+    },
+    Section {
+        path: "[machine.frame.unwind.registers.<类>]",
+        model: "UnwindRegisterGroup",
+        required: &["columns", "register_bytes"],
+        optional: &[],
+        flatten: &[],
+        additional: false,
+        doc: "具名寄存器到 DWARF 列号的映射及完整列宽；无需展开状态的寄存器可省略",
+    },
+    Section {
+        path: "[machine.frame.stack_probe]",
+        model: "StackProbe",
+        required: &["threshold", "setup"],
+        optional: &["inline", "call"],
+        flatten: &[],
+        additional: false,
+        doc: "完整下降深度超过 threshold 时先探测；inline 与 call 二选一。setup 物化具名寄存器、{symbol} 或含 {size} 的整数表达式；入口活值按物理位区间统一保存",
+    },
+    Section {
+        path: "[machine.frame.stack_probe.call]",
+        model: "StackProbeCall",
+        required: &[
+            "symbol",
+            "instruction",
+            "inputs",
+            "clobbers",
+            "stack_align",
+            "stack_residue",
+        ],
+        optional: &[],
+        flatten: &[],
+        additional: false,
+        doc: "辅助函数的符号、调用指令、读写寄存器及调用前 SP 同余契约；不套用普通 C ABI，指令实际写入从元数据另行合并",
     },
     Section {
         path: "[machine.text]",
@@ -421,7 +500,7 @@ pub const SECTIONS: &[Section] = &[
         path: "[machine.spill.<模板名>]",
         model: "MachineSpill",
         required: &["class", "load", "store"],
-        optional: &["base", "when", "offset_base", "bytes"],
+        optional: &["base", "when", "offset_base", "bytes", "align"],
         flatten: &[],
         additional: false,
         doc: "溢出/回填模板（表头 = 模板名，`class` = 它服务的寄存器类；`{N}` = 寄存器序号占位符；`offset_base` = `fp`/`sp` 偏移口径；`bytes` = 显式槽宽，覆盖类宽）",
@@ -614,6 +693,75 @@ pub fn schema_json() -> String {
     for (i, s) in SECTIONS.iter().enumerate() {
         let mut props: Vec<String> = Vec::new();
         for k in s.required.iter().chain(s.optional.iter()) {
+            if s.model == "FamilyDecl" && *k == "asm" {
+                props.push(format!(
+                    "{}:{{\"description\":{},\"oneOf\":[{{\"type\":\"string\",\"minLength\":1}},{{\"type\":\"array\",\"minItems\":1,\"items\":{{\"type\":\"string\",\"minLength\":1}}}}]}}",
+                    json_str(k), json_str("共享 ASM 宏：${参数}、${参数=默认值}、${inst.lower}；数组表示同一变体的汇编别名")
+                ));
+                continue;
+            }
+            if s.model == "FamilyDecl" && *k == "rows" {
+                props.push(format!(
+                    "{}:{{\"description\":{},\"type\":\"array\",\"minItems\":1,\"items\":{{\"type\":\"object\",\"required\":[\"inst\"],\"properties\":{{\"inst\":{{\"type\":\"string\",\"pattern\":\"\\\\S\"}}}},\"not\":{{\"required\":[\"asm\"]}},\"additionalProperties\":true}}}}",
+                    json_str(k), json_str("逐行变体：inst 必填且唯一，其余为指令属性或共享宏引用的参数；行内不能覆盖 asm")
+                ));
+                continue;
+            }
+            if *k == "fields" && matches!(s.model, "Form" | "Instruction") {
+                props.push(format!(
+                    "{}:{{\"description\":{},\"type\":\"array\",\"items\":{{\"type\":\"string\",\"pattern\":{},\"examples\":{}}}}}",
+                    json_str(k),
+                    json_str("紧凑字段：名字[:类型][位区间]；省略类型时推导无符号编码位宽；散射写值位段->指令位块"),
+                    json_str(r"^\s*[A-Za-z_][A-Za-z0-9_]*\s*(?::\s*[A-Za-z_][A-Za-z0-9_|\s]*)?\[[^\[\]\r\n]+\](?:\s*=\s*-?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|[0-9]+))?\s*$"),
+                    json_arr(&["opcode[6:0]", "rd:gpr64[11:7]", "imm:i13[12:1->11:8,30:25,7,31]"]),
+                ));
+                continue;
+            }
+            if *k == "fixed_sequence" && s.model == "LowerDecl" {
+                props.push(format!(
+                    "{}:{}",
+                    json_str(k),
+                    r#"{
+                    "description":"固定物理片段的半开范围与实际调用契约",
+                    "type":"object","required":["range"],"additionalProperties":false,
+                    "properties":{
+                      "range":{"type":"array","minItems":2,"maxItems":2,
+                               "items":{"type":"integer","minimum":0}},
+                      "branches":{"type":"array","items":{"type":"array",
+                        "minItems":2,"maxItems":2,"items":{"type":"integer","minimum":0}}},
+                      "call":{"type":"object","additionalProperties":false,
+                        "oneOf":[{"required":["abi"],"not":{"required":["clobbers"]}},
+                                 {"required":["clobbers"],"not":{"required":["abi"]}}],
+                        "properties":{"abi":{"type":"string","pattern":"\\S"},
+                          "clobbers":{"type":"array","items":{"type":"string","pattern":"\\S"}}}}
+                    }}"#
+                ));
+                continue;
+            }
+            if *k == "label_sequence" {
+                props.push(format!(
+                    "{}:{}",
+                    json_str(k),
+                    r#"{
+                    "description":"条件分支超距时使用的完整发射序列；数字汇编保留原指令",
+                    "type":"object","required":["insts"],"additionalProperties":false,
+                    "properties":{
+                      "insts":{"type":"array","minItems":1,
+                        "items":{"type":"string","pattern":"\\S"}},
+                      "labels":{"type":"object","additionalProperties":{
+                        "type":"integer","minimum":0}}
+                    }}"#
+                ));
+                continue;
+            }
+            if *k == "asm" && s.model == "Instruction" {
+                props.push(format!(
+                    "{}:{{\"description\":{}}}",
+                    json_str(k),
+                    json_str("汇编模板：{名字:槽[:角色][@字段][#序号]}；角色缺省为 in，内存槽自动使用内存形态"),
+                ));
+                continue;
+            }
             props.push(format!(
                 "{}:{{\"description\":{}}}",
                 json_str(k),

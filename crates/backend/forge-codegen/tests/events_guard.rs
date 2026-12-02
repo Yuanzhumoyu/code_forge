@@ -25,12 +25,10 @@ fn repo_root() -> std::path::PathBuf {
 }
 
 fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             rs_files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
@@ -90,9 +88,7 @@ fn event_names_are_bijective() {
         if p.file_name().is_some_and(|n| n == "events.rs") {
             continue; // 定义处（它内部没有 emit 调用点，但跳过更稳）
         }
-        let Ok(text) = std::fs::read_to_string(p) else {
-            continue;
-        };
+        let text = forge_test_model::filesystem::read_text(p);
         for n in emit_names(&text) {
             source.insert(n);
         }
@@ -120,33 +116,27 @@ fn event_names_are_bijective() {
     );
 }
 
-/// **事件真的会落盘**（端到端）：设 `FORGE_CODEGEN_EVENTS` 编译一个函数，断言事件行。
+/// 显式事件路径编译普通和高压函数；落盘失败必须使验证失败，不能计为通过。
 ///
 /// 只比"事件名 + 关键字段"，不比数值（耗时/字节数因机器而异）——但字段序是固定契约，
-/// 所以行前缀可以精确比对。env 是进程级的，本文件的测试彼此串行（libtest 默认多线程，
-/// 所以这里用一把文件内锁；其它测试文件不读这个 env）。
+/// 所以行前缀可以精确比对。请求自己拥有输出路径，无进程环境修改或全局配置锁。
 #[test]
 fn events_land_on_disk() {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-    let dir = std::env::temp_dir().join(format!("forge_codegen_events_{}", std::process::id()));
+    let dir = repo_root()
+        .join("target/tmp")
+        .join(format!("forge_codegen_events_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("events.jsonl");
     let _ = std::fs::remove_file(&path);
-    // 安全：本测试独占该 env（文件内串行 + 其它测试文件不设置它）。
-    unsafe { std::env::set_var("FORGE_CODEGEN_EVENTS", &path) };
-    compile_fixture();
-    compile_spill_fixture();
-    unsafe { std::env::remove_var("FORGE_CODEGEN_EVENTS") };
+    let options = forge_codegen::CompileOptions::off().with_diagnostics(
+        forge_codegen::DiagnosticOptions::new()
+            .with_event_path(Some(path.to_str().unwrap().into())),
+    );
+    compile_fixture(&options);
+    compile_spill_fixture(&options);
 
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&dir);
-    if text.is_empty() {
-        // 落盘不可用（例如沙箱禁止写临时目录）⇒ 明确 skip，而不是假绿。
-        eprintln!("EVENTS-SKIP: 未能落盘事件（{path:?}）");
-        return;
-    }
+    let text = std::fs::read_to_string(&path).expect("事件必须真实落盘");
+    assert!(!text.is_empty());
     for want in [
         "{\"event\":\"COMPILE-START\",\"fn\":\"events_fixture\"",
         "{\"event\":\"COMPILE-DONE\",\"fn\":\"events_fixture\",\"total_us\":",
@@ -190,11 +180,10 @@ fn events_land_on_disk() {
 ///
 /// 为什么不用普通夹具：`events_fixture` 只有一次聚合拷贝，不溢出 ⇒ `SPILL-*` 永远
 /// 不会发；而"事件代码写错了"与"没触发"在日志上长得一样，必须让夹具**必然**溢出。
-fn compile_spill_fixture() {
+fn compile_spill_fixture(options: &forge_codegen::CompileOptions) {
     use forge_ir::TypeId;
     use forge_ir::ir::builder::FunctionBuilder;
     use forge_ir::ir::types::{FunctionSignature, TypeContext};
-    forge_codegen::pipeline_hooks::ensure_registered();
     let ctx = TypeContext::new();
     let sig = FunctionSignature::new(&[], &[TypeId::I64]);
     let mut b = FunctionBuilder::new("events_spill_fixture", ctx, sig);
@@ -213,14 +202,13 @@ fn compile_spill_fixture() {
     b.ret(&[acc]);
     let f = b.finish().expect("build");
     let tm = forge_codegen::arch::x86::TargetMachine::new();
-    let s = forge_codegen::CompileSession::new(tm);
-    let _ = s.compile(&f);
+    let s = forge_codegen::CompileSession::new(tm).with_options(options.clone());
+    s.compile(&f).expect("高压函数编译成功");
 }
 
-fn compile_fixture() {
+fn compile_fixture(options: &forge_codegen::CompileOptions) {
     use forge_ir::ir::builder::FunctionBuilder;
     use forge_ir::ir::types::{FunctionSignature, TypeContext};
-    forge_codegen::pipeline_hooks::ensure_registered();
     // **必须带聚合边界**：合法化驱动只在"函数被克隆"（有聚合要处理 / 开了优化）时才跑，
     // 一个纯标量函数不会发 LEGALIZE-PLAN（实测：第一版夹具就是纯标量，事件缺一条）。
     let ctx = TypeContext::new();
@@ -239,8 +227,8 @@ fn compile_fixture() {
     b.ret(&[ps[0]]);
     let f = b.finish().expect("build");
     let tm = forge_codegen::arch::x86::TargetMachine::new();
-    let s = forge_codegen::CompileSession::new(tm);
-    let _ = s.compile(&f);
+    let s = forge_codegen::CompileSession::new(tm).with_options(options.clone());
+    s.compile(&f).expect("聚合函数编译成功");
 }
 
 /// **事件通道三方双向相等**（v26 M1）：`diagnostics::CHANNELS` ↔ 源码调用点 ↔ 契约文档通道表。
@@ -269,16 +257,15 @@ fn event_channels_are_bijective() {
         if name == "diagnostics.rs" || name == "events_guard.rs" {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(p) else {
-            continue;
-        };
+        let text = forge_test_model::filesystem::read_text(p);
         let mut rest = text.as_str();
         while let Some(i) = rest.find("diagnostics::emit") {
             let after = &rest[i + "diagnostics::emit".len()..];
             // 允许 `(` 或 `_text(` 之后跨行
             let after = after.trim_start();
             let after = after
-                .strip_prefix("_text(")
+                .strip_prefix("_to(")
+                .or_else(|| after.strip_prefix("_text("))
                 .or_else(|| after.strip_prefix('('))
                 .unwrap_or(after);
             let after = after.trim_start();

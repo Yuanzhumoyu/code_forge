@@ -3,8 +3,26 @@ name = "forge-rustc-std-hello"
 version = "0.1.0"
 edition = "2024"
 
-# 独立于主 workspace（用 forge-rustc wrapper + build-std 构建，需 RUSTFLAGS/config）
+# 独立于主workspace；通用验证入口通过Cargo目标配置选择后端，复用固定工具链标准库。
 [workspace]
+
+# 验证器按字节比对真实程序的两个流，不以两个后端均打印 all_ok=true 代替完整输出。
+[package.metadata.forge-verification]
+stdout = """
+hello from std
+[forge + std] len=11
+vec_sum=385
+args=1
+map_sum=3
+fs_len=10
+thread_sum=10
+all_ok=true
+"""
+stderr = ""
+
+# 这个独立夹具要求所有普通直接依赖在目标侧交付可链接的 Rust 库。
+[package.metadata.forge-delivery]
+target-rlibs = "all-direct-registry"
 
 [profile.dev]
 panic = "abort"
@@ -14,12 +32,12 @@ panic = "abort"
 
 # 第三方 crate = **独立代码语料**（不是我们自己写的代码）：它们同样由 forge 后端编译，
 # 于是把「unsafe 指针写 / f64 位技巧 / SIMD intrinsic / 泛型 + union」这些真实写法带进验证面。
-# 版本都取本机 registry 缓存里已有的（离线可解包，见 README「离线跑法」）。
+# 依赖由本工程锁文件固定；正式验证使用offline/locked，不根据个人机器缓存修改版本。
 [dependencies]
 itoa = "1.0.18"
 ryu = "1.0.23"
 memchr = "2.8.3"
-smallvec = "1.16.3"
+smallvec = "1.16.4"
 once_cell = "1.21.4"
 bitflags = "2.13.2"
 
@@ -34,12 +52,11 @@ dashu-int = "0.6"
 regex = "1.13.1"
 
 # 第四批（分水岭）：proc-macro 线——`serde` 的 derive 会先在**宿主侧**编出
-# `serde_derive`（proc-macro crate）再由编译器加载执行。它自己也由 forge 编译，
-# 于是 `syn`/`quote`/`proc-macro2` 的 unsafe 与 dylib 链接面都进了验证面。
+# `serde_derive`（proc-macro crate）再由编译器加载执行。Cargo宿主工具使用固定LLVM；
+# 目标侧的宏展开结果和依赖使用Forge，跨编译器调用按真实宿主／目标边界验证。
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# 第五批：crypto 族（`sha2` 纯计算、`chacha20` SIMD/多路）+ `clap` derive（当前能拉的
-# 最大真实依赖图：proc-macro 巨量展开 + `windows-sys` FFI + 终端样式栈）。
+# 第五批：`sha2` 泛型与位运算、`clap` derive 的宏展开、平台 FFI 与终端样式依赖。
 sha2 = "=0.10.9"
 clap = { version = "4.6.6", features = ["derive"] }

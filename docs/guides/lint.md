@@ -1,5 +1,7 @@
 # Markdown lint 工作流（markdownlint-cli2）
 
+> 状态：`[active]`，2026-11-10。
+
 仓库 Markdown 格式基准与硬规则见根目录 `CLAUDE.md` →「Markdown 文档规范」；
 本文档给出**可执行的检查命令、仓库配置说明与当前存量基线**。
 
@@ -15,12 +17,15 @@ npx markdownlint-cli2 docs/reference/isa-dsl.md CLAUDE.md
 # 全仓（*.md + docs/** + crates/**/README.md；读取根目录 .markdownlint.json）
 npx markdownlint-cli2 "**/*.md" "!target"
 
-# 门禁/CI 用的**同一口径**（全部纳入版本管理的 *.md，**归档除外**）
-npx --yes markdownlint-cli2 $(git ls-files '*.md' | grep -v '^docs/archive/')
+# 门禁/CI 共用入口（已跟踪及未忽略的新文档，排除 docs/archive）
+cargo run -p cargo-forge -- gate --step docs
 ```
 
-**v26 M3 起这条口径进了门禁**：`cargo forge gate` 的最后一步与 CI 的 `docs` 作业都跑它
-（归档文档冻结、明示豁免，见下节基线；`npx` 缺失时 gate 打印 `SKIP` 而不是失败）。
+本地与 CI 从 [verification/gates.json](../../verification/gates.json) 读取同一
+文档步骤。执行器使用 Git 的 NUL 分隔路径清单，保留含空格的文件名；归档文档
+冻结、明示豁免，见下节基线。`npx` 缺失、Git 枚举失败或空清单均失败；显式
+`--no-docs` 留下 skipped 状态，仍不能使所选门禁通过。报告格式见
+[门禁清单与执行证据](verification.md)。
 
 通过 = `Linting: N files` 且 `Summary: N issues in 0 files`、退出码 0。**读摘要要小心**：
 `Summary: N issues in M files` 里的 **M = 有问题的文件数**（不是被 lint 的文件数，后者由

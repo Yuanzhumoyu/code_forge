@@ -126,6 +126,24 @@ pub struct InstOperand {
 }
 
 pub trait MachineInst: Clone + std::fmt::Debug + Send + Sync + Hash + Eq {
+    /// 后期连续编码的子指令；寄存器分配与溢出编辑只处理外层边界。
+    /// 能力检查和编码必须遍历子指令，不能只检查外层的空扩展集合。
+    fn encoded_sequence(&self) -> Option<&[Self]> {
+        None
+    }
+
+    /// 机器辅助调用自己的完整 ABI 破坏集。Some(&[]) 同样是显式契约；
+    /// None 才使用 IR 调用计划或现有辅助调用约定，不能按集合是否为空判断。
+    fn call_clobbers(&self) -> Option<&[RegClobber]> {
+        None
+    }
+
+    /// 执行本指令要求的额外 CPU 扩展；空集是该 ISA 的基线指令。
+    /// 编码工具可操作任何声明指令，编译产物必须由请求显式满足这些要求。
+    fn required_features(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// **本指令的操作数表**（v23 M4 的单一模型）。
     ///
     /// 顺序契约：`Use` 在前、`Def` 在后，各组内保持字段序（regalloc 的
@@ -220,25 +238,24 @@ pub trait MachineInst: Clone + std::fmt::Debug + Send + Sync + Hash + Eq {
         None
     }
 
-    /// 构造一条"寄存器 ← 寄存器"搬移指令（**块参数拷贝**用）。
-    ///
-    /// ## 为什么需要它
-    ///
-    /// lowering 过去靠"让块参数复用跳转实参的寄存器"省掉参数拷贝（见
-    /// `pipeline/lowering.rs::map_terminator_args_to_params`）。这条捷径在
-    /// **同一个值喂多个块参数**时不成立——两个参数会拿到同一个寄存器，语义就塌了
-    /// （实测：`jump(loop, &[0, 0])` 的两个参数被绑到同一 xreg ⇒ 循环体里
-    /// `acc += 1` 与 `acc + a` 互相覆盖，结果多出一个 1）。
-    ///
-    /// 正解是"参数分配**独立**寄存器 + 终结符处发**显式拷贝**"，而那需要一个
-    /// 与 ISA 无关的"造一条搬移指令"的入口。谱里用 `[machine] reg_move = "<指令名>"`
-    /// 声明哪条指令是搬移（x86 = `MovRRm`）；未声明 ⇒ `None` ⇒ 调用方必须退回
-    /// 旧的别名路径（并在文档里记明该 ISA 尚不支持块参数拷贝）。
-    fn make_reg_move(_dst: u32, _src: u32, _class: RegClass) -> Option<Self>
+    /// 构造寄存器搬移。虚拟落点与固定物理落点分别表达，不用虚构的编号 0 占位。
+    /// width 是需保留的值位数，物理身份与可编码视图由后端拓扑决定。
+    /// 字段顺序及重复源由 operands() 描述；调用方必须按角色绑定，不能假定两字段。
+    /// 可用指令由请求扩展限制；静态辅助构造也不得绕过请求而查询宿主 CPU。
+    /// 缺少可用且可编码的候选返回错误；不允许用块参数别名省略必要的数据传递。
+    fn make_reg_move(
+        _dst: MoveOperand,
+        _src: MoveOperand,
+        _width: u16,
+        _features: &crate::TargetFeatures,
+    ) -> Result<Self, crate::IrError>
     where
         Self: Sized,
     {
-        None
+        Err(crate::IrError::capability(
+            "SPEC_MOVE_TABLE_GAP",
+            "target has no register move implementation",
+        ))
     }
 
     /// 读取第 `i` 个 Ireg/Freg 寄存器字段的物理索引。
@@ -253,14 +270,28 @@ pub trait MachineInst: Clone + std::fmt::Debug + Send + Sync + Hash + Eq {
             .unwrap_or(0)
     }
 
-    /// 回写第 `i` 个 Ireg/Freg 寄存器字段的物理索引（寄存器分配后调用）。
-    /// `class` 是该操作数的**类型宽度类**（调用方从值描述 [`crate::ctx::ValDesc`]
-    /// 的 IR 类型推导：I32 → `GPR(4)`、u8 → `GPR(1)`）——不是 XReg 的分配
-    /// 类（值 XReg 恒池宽 GPR64，spill/ABI 依赖）。DSL 生成的实现：单类槽
-    /// （如 `[gpr32]`）按槽声明的 class 重建（指令声明宽度，现状语义）；
-    /// 多类槽（`gprx`）用此 class 重建——否则回退 64 位视图 → encode
-    /// opsize 恒 64，auto 宽度分发失效（见 WA-35/DSL 回填缺口）。
-    fn set_reg_field(&mut self, _i: usize, _preg_idx: u32, _class: RegClass) {}
+    /// 字段当前的完整物理身份。类别与编号不能分开比较，别名可使用不同编号。
+    fn reg_field_physical(&self, i: usize) -> Option<PReg> {
+        self.operands()
+            .iter()
+            .find(|o| usize::from(o.field) == i)
+            .and_then(|o| Some(PReg::new(o.slot?, o.class?)))
+    }
+
+    /// 回填完整分配身份，并用 value_class 选择多类槽的编码宽度。固定类槽由指令决定。
+    /// 后端必须按物理拓扑转换视图，不能在另一类里复用裸编号或扩大分配位置的写入范围。
+    /// 未声明、不可编码的视图及错误字段返回错误；失败时保留原字段。
+    fn set_reg_field(
+        &mut self,
+        _i: usize,
+        _reg: PReg,
+        _value_class: RegClass,
+    ) -> Result<(), crate::IrError> {
+        Err(crate::IrError::capability(
+            "SPEC_REGISTER_FIELD_REWRITE",
+            "target cannot rewrite register field",
+        ))
+    }
 
     /// 第 `i` 个寄存器字段是否**可被 [`Self::set_reg_field`] 改写**。
     ///
@@ -282,7 +313,7 @@ pub trait MachineInst: Clone + std::fmt::Debug + Send + Sync + Hash + Eq {
     }
 
     /// Physical register indices clobbered by this instruction (used for calls).
-    fn clobbers(&self) -> &[(u32, RegClass)] {
+    fn clobbers(&self) -> &[forge_ir::RegClobber] {
         &[]
     }
 
@@ -322,6 +353,14 @@ pub trait MachineInst: Clone + std::fmt::Debug + Send + Sync + Hash + Eq {
 // ============================================================
 // OperandConstraint — per-operand register allocation constraint
 // ============================================================
+
+/// 搬运一侧的落点。Virtual 只要求后端提供合法占位，真实值通过 OperandBind 回填；
+/// Physical 保留 ABI／内联汇编指定的物理存储，不允许改成另一个同号寄存器。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveOperand {
+    Virtual(RegClass),
+    Physical(PReg),
+}
 
 /// 单个操作数的寄存器分配约束。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

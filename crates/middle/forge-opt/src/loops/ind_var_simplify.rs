@@ -86,7 +86,7 @@ pub fn simplify_ind_vars(func: &mut Function) -> Result<PassResult, IrError> {
 
             // Get the value from the latch's terminator (back edge arg)
             // 投影读取：`args_to(target)` 覆盖 Jump/Branch/Switch/Invoke 的实参语义
-            let back_edge_arg = func.dfg.term_args_to(latch, header).get(pi).copied();
+            let back_edge_arg = func.dfg.common_edge_arg(latch, header, pi);
 
             let be_arg = match back_edge_arg {
                 Some(v) => v,

@@ -287,12 +287,36 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// 布局断言：64 位下枚举 24 字节（与 String 同尺寸），内联存储 23 字节。
+    /// 按原始整数表示枚举的目标载荷布局核对尺寸与对齐，内联存储仍为23字节。
     #[test]
     fn test_layout_sizes() {
         assert_eq!(std::mem::size_of::<InlineStr>(), 23);
-        assert_eq!(std::mem::size_of::<ImmStr>(), 24);
-        assert_eq!(std::mem::align_of::<ImmStr>(), 8);
+        // Rust Reference规定repr(u8)是各带标签C结构体组成的C联合体。
+        let variants = [
+            std::alloc::Layout::new::<InlineStr>(),
+            std::alloc::Layout::new::<&str>(),
+            std::alloc::Layout::new::<Arc<str>>(),
+        ]
+        .map(|payload| {
+            std::alloc::Layout::new::<u8>()
+                .extend(payload)
+                .expect("枚举变体布局")
+                .0
+                .pad_to_align()
+        });
+        let alignment = variants
+            .iter()
+            .map(std::alloc::Layout::align)
+            .max()
+            .unwrap();
+        let size = variants
+            .iter()
+            .map(std::alloc::Layout::size)
+            .max()
+            .unwrap()
+            .next_multiple_of(alignment);
+        assert_eq!(std::mem::size_of::<ImmStr>(), size);
+        assert_eq!(std::mem::align_of::<ImmStr>(), alignment);
     }
 
     /// 22/23 字节边界：≤22 内联，>22 转 Static/Shared。

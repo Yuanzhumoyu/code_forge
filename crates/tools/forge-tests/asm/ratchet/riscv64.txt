@@ -4,7 +4,7 @@
 [suite llvm-mc]
 files = 81
 lines = 11313
-parsed = 1777
-no_prefix = 242
+parsed = 1779
+no_prefix = 240
 tail_mismatch = 0
 corpus_only = 9294

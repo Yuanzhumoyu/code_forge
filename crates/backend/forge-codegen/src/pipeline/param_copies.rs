@@ -1,209 +1,323 @@
-//! **块参数拷贝**（v27 M6）：块参数拿独立寄存器，终结符处发显式搬移。
+//! 块参数采用独立虚拟寄存器，所有入边执行显式并行拷贝。
 //!
-//! ## 治什么
-//!
-//! lowering 过去靠"让块参数复用跳转实参的寄存器"省掉参数拷贝
-//! （`lowering.rs::map_terminator_args_to_params`）。这条捷径在**同一个值喂多个
-//! 块参数**时不成立：两个参数会被绑到同一个 xreg，语义直接塌掉。实测形状——
-//! `let mut acc = 0; let mut i = 0; while i < n { acc += ...; i += 1 }` 里
-//! 入口跳转是 `jump(loop, &[0, 0])`，于是 `acc` 与 `i` 共用寄存器，循环体里
-//! `acc + 1` 与 `acc + a` 互相覆盖（`n = 1` 时结果多一个 1）。
-//!
-//! ## 判据与回退
-//!
-//! 只有同时满足两条才走拷贝路径：① 本 ISA 能造搬移指令
-//! （`[machine] reg_move` ⇒ `MachineInst::make_reg_move`）；② 指向带参数块的入边
-//! 全是 Jump/Branch。否则**整体**退回旧的别名路径——两条路混用会让某些参数寄存器
-//! 没人写，比错值更难查。
-//!
-//! ## 并行拷贝
-//! 两阶段：实参 → 临时 → 参数。第一版直接两两搬会互相覆盖（`[a,b] → [b,a]`）。
-//! 另一条硬约束：**只对 `Jump` 入边**发拷贝（两条边的 `Branch` 需要 edge splitting，
-//! 否则 else 边的拷贝会污染 then 路径的寄存器——2026-10-19 实测的错值就出在这）。
+//! 把 Branch/Switch/AsmBr 的传参边拆成无参数跳板，搬移只在选中的边执行。
+//! 不能把参数别名到某个前驱的实参：其它前驱传入不同值、同一值重复传参以及
+//! 循环交换参数都会破坏这种映射。缺少目标搬移指令时明确失败，不回退到别名。
+//! 搬移类来自目标类型映射，既不假定 64 位 GPR，也不将浮点/向量混进整数池。
 
 use crate::pipeline::compiler::CompileState;
-use forge_ir::{Block, Function, TypeId, Value, XReg};
+use forge_ir::{Block, Function, IrError, TermKind, Value, XReg};
+
+/// 拆的是每条携带参数的边，不只是 critical edge。两条边可以指向同一块，
+/// 但携带不同实参；因此不能用按目标块批量 retarget 的接口。
+pub(crate) fn split_param_edges(func: &Function, owned: &mut Option<Function>) -> bool {
+    let f = owned.as_ref().unwrap_or(func);
+    let blocks: Vec<_> = f
+        .dfg
+        .blocks()
+        .filter_map(|(block, _)| {
+            let needs = match f.dfg.term_kind(block) {
+                Some(TermKind::Branch) => f
+                    .dfg
+                    .term_branch(block)
+                    .is_some_and(|(_, _, t, _, e)| !t.is_empty() || !e.is_empty()),
+                Some(TermKind::Switch) => f.dfg.term_switch(block).is_some_and(|v| {
+                    !v.default_args.is_empty() || v.cases.iter().any(|c| !c.args.is_empty())
+                }),
+                Some(TermKind::AsmBr) => f
+                    .dfg
+                    .term_asm_br(block)
+                    .is_some_and(|v| v.edges.iter().any(|e| !e.args.is_empty())),
+                _ => false,
+            };
+            needs.then_some(block)
+        })
+        .collect();
+    if blocks.is_empty() {
+        return false;
+    }
+    let f = owned.get_or_insert_with(|| func.clone());
+    for block in blocks {
+        if let Some(view) = f.dfg.term_asm_br(block) {
+            let (constraints, text, inputs, fallthrough) = (
+                view.constraints,
+                view.text,
+                view.inputs.to_vec(),
+                view.fallthrough,
+            );
+            let edges: Vec<_> = view
+                .edges
+                .iter()
+                .map(|e| (e.name, e.target, e.args.to_vec()))
+                .collect();
+            let edges: Vec<_> = edges
+                .into_iter()
+                .map(|(n, t, a)| (n, trampoline(f, block, t, &a), &[][..]))
+                .collect();
+            f.asm_br(block, constraints, text, &inputs, fallthrough, &edges);
+            continue;
+        }
+        if let Some((cond, t, ta, e, ea)) = f.dfg.term_branch(block) {
+            let (ta, ea) = (ta.to_vec(), ea.to_vec());
+            let t = trampoline(f, block, t, &ta);
+            let e = trampoline(f, block, e, &ea);
+            f.branch(block, cond, t, [], e, []);
+        } else if let Some(v) = f.dfg.term_switch(block) {
+            let discr = v.discriminant;
+            let default = v.default_block;
+            let args = v.default_args.to_vec();
+            let cases: Vec<_> = v
+                .cases
+                .iter()
+                .map(|c| (c.value, c.target, c.args.to_vec()))
+                .collect();
+            let default = trampoline(f, block, default, &args);
+            let cases: Vec<_> = cases
+                .into_iter()
+                .map(|(key, target, args)| (key, trampoline(f, block, target, &args), &[][..]))
+                .collect();
+            f.switch(block, discr, default, [], &cases);
+        }
+    }
+    true
+}
+
+fn trampoline(f: &mut Function, source: Block, target: Block, args: &[Value]) -> Block {
+    if args.is_empty() {
+        return target;
+    }
+    let edge = f.dfg.make_block();
+    // 普通分支的传参跳板紧邻源块：短条件跳转只跨边搬移，再用无条件
+    // 跳转到真实后继。把所有跳板堆到函数末尾会人为制造跨整个函数的
+    // 条件跳转，循环合法化产生的大函数因此可能超出目标的短分支范围。
+    // AsmBr 可含隐式顺序落下，保持它原来的块顺序，不能插入边搬移截获落下路径。
+    if matches!(f.dfg.term_kind(source), Some(TermKind::AsmBr)) {
+        f.layout.push(edge);
+    } else {
+        let position = f
+            .layout
+            .block_order
+            .iter()
+            .position(|&b| b == source)
+            .unwrap();
+        f.layout.block_order.insert(position + 1, edge);
+    }
+    f.jump(edge, target, args);
+    // 边搬移仍归属于原终结符，让调试位置和后续合法化的诊断有来源。
+    let location = f
+        .dfg
+        .inst_data(f.dfg.block_terminator(source).unwrap())
+        .loc
+        .clone();
+    let term = f.dfg.block_terminator(edge).unwrap();
+    f.dfg.inst_mut(term).loc = location;
+    edge
+}
 
 impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
-    /// 记下某块参数的 XReg 与类（终结符发拷贝时按这张表查）。
-    pub(crate) fn record_block_param_xregs(
-        &mut self,
-        block: Block,
-        xregs: &[XReg],
-        tys: &[TypeId],
-    ) {
-        let pairs = xregs
-            .iter()
-            .copied()
-            .zip(tys.iter().map(|ty| self.ctx.reg_class_for(ty)))
-            .collect();
-        self.block_param_xregs.insert(block, pairs);
-    }
-
-    /// 本 ISA 能不能造"寄存器 ← 寄存器"搬移（`[machine] reg_move`）？
-    pub(crate) fn can_emit_moves(&self) -> bool {
-        <I as crate::machine::inst::MachineInst>::make_reg_move(0, 1, self.ctx.value_gpr_class)
-            .is_some()
-    }
-
-    /// 本块能不能走"独立参数 + 显式拷贝"路径？
-    ///
-    /// 两个前提：① 本 ISA 能造搬移；② 本块的**所有入边都是 `Jump`**。
-    ///
-    /// 为什么排除 `Branch` 入边：边拷贝是在**终结符之前**无条件发射的，而 `Branch` 有两条边
-    /// ——把两条边的拷贝都发出去，等于让 else 边的拷贝去污染 then 路径的寄存器（反之亦然）。
-    /// 正确做法是给每条边插入跳板块（edge splitting）或条件化拷贝，那是另一件事；
-    /// 在那之前 `Branch` 入边一律退回别名路径（安全，且别名在该块内不会塌：塌只发生在
-    /// "同一实参喂多个参数"，而 Branch 边上的参数搬运本来就少）。
-    pub(crate) fn block_can_copy(&self, func: &Function, block: Block) -> bool {
-        if !self.can_emit_moves() {
-            return false;
-        }
-        let preds = func.predecessors();
-        let list = preds.get(block).map(|p| p.as_slice()).unwrap_or(&[]);
-        list.iter()
-            .all(|p| matches!(func.dfg.term_kind(*p), Some(forge_ir::TermKind::Jump)))
-    }
-
-    /// `Jump` 终结符处发**块参数拷贝**（并行拷贝语义：先把每个实参搬进临时，再搬进参数）。
-    ///
-    /// 只处理 `Jump`：`Branch` 的两条边需要 edge splitting（见 [`Self::block_can_copy`]），
-    /// 在那之前那些块走别名路径，不会被调用到这里。
-    pub(crate) fn emit_block_arg_copies(&mut self, dfg: &forge_ir::DataFlowGraph, block: Block) {
-        let mut pairs: Vec<(Block, Vec<Value>)> = Vec::new();
-        match dfg.term_kind(block) {
-            Some(forge_ir::TermKind::Jump) => {
-                if let Some((target, args)) = dfg.term_jump(block) {
-                    pairs.push((target, args.to_vec()));
-                }
-            }
-            _ => return,
-        }
-        for (succ, args) in pairs {
-            let Some(params) = self.block_param_xregs.get(succ).cloned() else {
-                continue;
-            };
-            // 第一阶段：实参 → 临时（避免第二条拷贝覆盖第一条的源）。
-            let mut back: Vec<(XReg, XReg, crate::prelude::RegClass)> = Vec::new();
-            for (i, arg) in args.iter().enumerate() {
-                let Some(&(dst, class)) = params.get(i) else {
-                    continue;
-                };
-                let Some(&src) = self.value_to_xreg.get(*arg) else {
-                    continue;
-                };
-                if src == dst {
-                    continue;
-                }
-                let tmp = self.ctx.alloc_xreg(class);
-                self.push_move(tmp, src, class);
-                back.push((dst, tmp, class));
-            }
-            // 第二阶段：临时 → 参数。
-            for (dst, tmp, class) in back {
-                self.push_move(dst, tmp, class);
-            }
-        }
-    }
-
-    /// 发一条 `dst <- src` 的搬移（内含它的操作数绑定，分配器据此建区间）。
-    fn push_move(&mut self, dst: XReg, src: XReg, class: crate::prelude::RegClass) {
-        // **占位符语义**：谱里各条 lowering 规则造指令时字段里放的是 lowering 期的
-        // 占位寄存器，值的身份由 `inst_ops` 的绑定表达，回写阶段再把字段改成物理寄存器。
-        // 所以这里也传占位索引（0/0）——真正要的是"按 `class` 选对宽度变体"。
-        // 传 vreg 索引会直接炸在 `Reg::from_index` 的越界校验上（实测 id 1548）。
-        let Some(inst) = <I as crate::machine::inst::MachineInst>::make_reg_move(0, 0, class)
-        else {
-            return;
-        };
-        let binds: smallvec::SmallVec<[crate::machine::lowering::OperandBind; 2]> = smallvec::smallvec![
-            crate::machine::lowering::OperandBind {
-                vreg: dst,
-                field: 0,
-                role: crate::machine::inst::OperandRole::Def,
-                class: Some(class),
-            },
-            crate::machine::lowering::OperandBind {
-                vreg: src,
-                field: 1,
-                role: crate::machine::inst::OperandRole::Use,
-                class: Some(class),
-            },
-        ];
-        self.vcode.push_inst(inst);
-        self.inst_ops.push(binds);
-        self.inst_clobbers.push(Vec::new());
-    }
-
     pub(crate) fn pre_allocate_block_param_xregs(&mut self, func: &Function) {
-        struct BlockParamInfo {
-            block: Block,
-            param_values: Vec<Value>,
-            param_tys: Vec<TypeId>,
-        }
-
-        let mut block_params_list: Vec<BlockParamInfo> = Vec::new();
-        for (block, block_data) in func.dfg.blocks() {
+        for (block, data) in func.dfg.blocks() {
             if Some(block) == func.entry_block {
                 continue;
             }
-            let param_values: Vec<Value> = block_data.param_values.iter().copied().collect();
-            if !param_values.is_empty() {
-                block_params_list.push(BlockParamInfo {
-                    block,
-                    param_values,
-                    param_tys: block_data.params.iter().copied().collect(),
-                });
-            }
-        }
-
-        if block_params_list.is_empty() {
-            return;
-        }
-
-        let preds = func.predecessors();
-        // 是否走拷贝路径是**逐块**决定（`block_can_copy`）：`Branch` 入边的块必须退回别名
-        // 路径，因为边拷贝无法条件化（见 `block_can_copy` 的说明）。
-
-        for info in &block_params_list {
-            let mut param_xregs: Vec<XReg> = info
-                .param_tys
+            let pairs: Vec<_> = data
+                .param_values
                 .iter()
-                .map(|ty| {
-                    let class = self.ctx.reg_class_for(ty);
+                .zip(&data.params)
+                .map(|(&value, &ty)| {
+                    let class = self.value_reg_class(ty);
                     let xreg = self.ctx.alloc_xreg(class);
-                    self.ctx.set_value_desc(xreg, *ty);
-                    xreg
+                    self.ctx.set_value_desc(xreg, ty);
+                    self.value_to_xreg.insert(value, xreg);
+                    (xreg, class)
                 })
                 .collect();
-
-            if self.block_can_copy(func, info.block) {
-                // 拷贝路径：参数**各拿独立 xreg**，终结符负责搬（`emit_block_arg_copies`）。
-                self.record_block_param_xregs(info.block, &param_xregs, &info.param_tys);
-            } else if let Some(pred_list) = preds.get(info.block) {
-                // 别名路径（旧行为）：先处理所有 pred 的传参映射（map_terminator 可能
-                // 复用 arg 的已有寄存器到 param_xregs，如循环中块参数 value 作为跳转 arg）
-                for pred in pred_list {
-                    self.map_terminator_args_to_params(
-                        &func.dfg,
-                        *pred,
-                        info.block,
-                        &mut param_xregs,
-                        &info.param_tys,
-                    );
-                }
-            }
-
-            // 最后：块参数 value 映射到（复用后的）param_xregs——必须与
-            // 传参寄存器一致，否则目标块读取参数时用旧寄存器拿到错误值
-            // （write_bytes 循环 body 的 bi 读到 dst 的寄存器，[WA-14]）。
-            // 注：多 pred 且各 pred 的 arg 寄存器不同时，param_xregs 取
-            // 最后处理的 pred（预先存在的限制，单 pred 循环为实际修复点）。
-            for (i, &pv) in info.param_values.iter().enumerate() {
-                if i < param_xregs.len() {
-                    self.value_to_xreg.insert(pv, param_xregs[i]);
-                }
-            }
+            self.block_param_xregs.insert(block, pairs);
         }
+    }
+
+    /// 先保存全部源，再写全部目的；交换、重复实参和溢出均保持并行拷贝语义。
+    pub(crate) fn emit_block_arg_copies(
+        &mut self,
+        dfg: &forge_ir::DataFlowGraph,
+        block: Block,
+    ) -> Result<(), IrError> {
+        let Some((succ, args)) = dfg.term_jump(block) else {
+            return Ok(());
+        };
+        let params = self
+            .block_param_xregs
+            .get(succ)
+            .cloned()
+            .unwrap_or_default();
+        if args.len() != params.len() {
+            return Err(IrError::Internal(
+                "block argument count differs from destination parameters".into(),
+            ));
+        }
+        let mut back = Vec::new();
+        for (&arg, (dst, class)) in args.iter().zip(params) {
+            // 源定义的块可能在线性布局中靠后；预分配仍须建立同一个值身份。
+            let src = self.get_or_alloc_xreg(arg, class);
+            if src == dst {
+                continue;
+            }
+            let tmp = self.ctx.alloc_xreg(class);
+            if let Some(ty) = dfg.value_type(arg) {
+                self.ctx.set_value_desc(tmp, ty);
+            }
+            self.push_move(tmp, src, class)?;
+            back.push((dst, tmp, class));
+        }
+        for (dst, tmp, class) in back {
+            self.push_move(dst, tmp, class)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_move(
+        &mut self,
+        dst: XReg,
+        src: XReg,
+        class: crate::prelude::RegClass,
+    ) -> Result<(), IrError> {
+        self.push_move_bits(dst, src, class.bits())
+    }
+
+    /// 值位宽独立于源／目的分配池；跨文件搬运保留两方自己的寄存器类。
+    pub(crate) fn push_move_bits(
+        &mut self,
+        dst: XReg,
+        src: XReg,
+        bits: u16,
+    ) -> Result<(), IrError> {
+        // 指令字段使用合法的占位索引；真实值身份写在 OperandBind 中，由分配器回填。
+        let inst = I::make_reg_move(
+            crate::machine::inst::MoveOperand::Virtual(dst.class()),
+            crate::machine::inst::MoveOperand::Virtual(src.class()),
+            bits,
+            &self.ctx.target_features,
+        )?;
+        // 字段顺序由目标操作数表给出。RISC-V 浮点复制有两个相同源输入，
+        // 必须全部绑定，否则分配回写后第三字段仍停在占位寄存器。
+        let operands = inst.operands();
+        let binds = operands
+            .iter()
+            // 纯搬移表中的 InOut 目的覆盖旧值；旁表只绑定其 Def，避免把旧目的
+            // 当成额外源。字段的复用约束仍由机器操作数描述交给分配器处理。
+            .filter(|operand| {
+                operand.role == crate::machine::inst::OperandRole::Def
+                    || !operands.iter().any(|d| {
+                        d.field == operand.field && d.role == crate::machine::inst::OperandRole::Def
+                    })
+            })
+            .map(|operand| crate::machine::lowering::OperandBind {
+                vreg: if operand.role == crate::machine::inst::OperandRole::Def {
+                    dst
+                } else {
+                    src
+                },
+                field: operand.field,
+                role: operand.role,
+                class: operand.class.or(Some(
+                    if operand.role == crate::machine::inst::OperandRole::Def {
+                        dst.class()
+                    } else {
+                        src.class()
+                    },
+                )),
+            })
+            .collect();
+        self.vcode.push_inst(inst);
+        self.inst_ops.push(binds);
+        self.inst_clobbers.push(Vec::new());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge_ir::{FunctionBuilder, FunctionSignature, TypeContext, TypeId};
+
+    #[test]
+    fn branch_argument_edges_stay_next_to_their_source() {
+        let ty = TypeId::I64;
+        let mut b = FunctionBuilder::new(
+            "local_edges",
+            TypeContext::new(),
+            FunctionSignature::new(&[(TypeId::BOOL, "cond"), (ty, "a"), (ty, "b")], &[ty]),
+        );
+        let (entry, p) = b.create_entry_block();
+        let (done, q) = b.create_block_with_tys(&[ty]);
+        b.switch_to_block(entry);
+        b.branch(p[0], done, &[p[1]], done, &[p[2]]);
+        b.switch_to_block(done);
+        b.ret(&[q[0]]);
+        let f = b.finish().unwrap();
+        let mut owned = None;
+        assert!(split_param_edges(&f, &mut owned));
+        let f = owned.unwrap();
+        forge_ir::Verifier::with_ctx(f.types.clone())
+            .verify(&f)
+            .unwrap();
+        let (_, yes, _, no, _) = f.dfg.term_branch(entry).unwrap();
+        // 两条边即使目标相同也必须保留不同实参；只移动跳板，不改变 SSA 边契约。
+        assert_eq!(f.dfg.term_jump(yes), Some((done, &[p[1]][..])));
+        assert_eq!(f.dfg.term_jump(no), Some((done, &[p[2]][..])));
+        assert_eq!(&f.layout.block_order[..3], &[entry, no, yes]);
+    }
+
+    /// Switch 机器指令降级仍有独立缺口；这里直接校验规范化后的实际 IR 边语义，
+    /// 不能将它算成发行 ISA 已支持 Switch 执行。
+    #[test]
+    fn switch_default_and_cases_keep_distinct_arguments() {
+        let ty = TypeId::I32;
+        let mut b = FunctionBuilder::new(
+            "switch_edges",
+            TypeContext::new(),
+            FunctionSignature::new(&[(ty, "key"), (ty, "a"), (ty, "b")], &[ty]),
+        );
+        let (entry, p) = b.create_entry_block();
+        let (done, q) = b.create_block_with_tys(&[ty, ty]);
+        b.switch_to_block(entry);
+        b.switch(
+            p[0],
+            done,
+            &[(0, done, &[p[1], p[2]]), (1, done, &[p[2], p[1]])],
+        );
+        b.switch_to_block(done);
+        let result = b.isub(q[0], q[1]);
+        b.ret(&[result]);
+        let mut f = b.finish().unwrap();
+        f.switch(
+            entry,
+            p[0],
+            done,
+            [p[1], p[1]],
+            &[(0, done, &[p[1], p[2]]), (1, done, &[p[2], p[1]])],
+        );
+        let mut owned = None;
+        assert!(split_param_edges(&f, &mut owned));
+        let rewritten = owned.as_ref().unwrap();
+        forge_ir::Verifier::with_ctx(rewritten.types.clone())
+            .verify(rewritten)
+            .unwrap();
+        rewritten.use_lists.verify(&rewritten.dfg).unwrap();
+        let view = rewritten.dfg.term_switch(entry).unwrap();
+        for (edge, expected) in [
+            (view.default_block, [p[1], p[1]]),
+            (view.cases[0].target, [p[1], p[2]]),
+            (view.cases[1].target, [p[2], p[1]]),
+        ] {
+            let (target, args) = rewritten.dfg.term_jump(edge).unwrap();
+            assert_eq!(target, done);
+            assert_eq!(args, expected);
+        }
+        assert_eq!(f.dfg.term_switch(entry).unwrap().default_args, [p[1], p[1]]);
+        assert!(
+            !split_param_edges(&f, &mut owned),
+            "normalization is idempotent"
+        );
     }
 }

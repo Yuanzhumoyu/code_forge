@@ -48,19 +48,53 @@ use crate::report::DiagLine;
 /// `tests/lint_shipped.rs::op_gap_matches_section_10_3` 把三谱的缺口数钉成 3/42/95
 /// （`VaStart` 于 2026-09-30 进 `ops.toml`、2026-10-01 归入 [`HOST_PIPELINE_OPS`]，
 /// 因此"宿主管线"一列由 7 变 8，三谱的缺口数与覆盖数不变）。
-pub const TERMINATOR_OPS: [&str; 6] = ["Ret", "Jmp", "Br", "Switch", "Unreachable", "Invoke"];
+pub const TERMINATOR_OPS: [&str; 7] = [
+    "Ret",
+    "Jmp",
+    "Br",
+    "Switch",
+    "Unreachable",
+    "Invoke",
+    "AsmBr",
+];
 
 /// 宿主**直查**（不走 `[[lower.<op>]]`）的 op：宿主里有 `Opcode::X` 的专门路径。
 ///
-/// 前 7 条是**宿主管线**（forge-codegen 自己处理，谱里也不该有规则）；`VaStart` 是
-/// **生成物直查**——生成器按能力角色发（`roles = ["frame_addr"]` → `lea`，见
-/// `dsl/codegen/lowering.rs::gen_va_start_lowering`），所以谱里同样**没有**它的
-/// `[[lower.<op>]]`（写法与 `frame_set`/`frame_alloc` 一族相同：谱只申报能力）。
-/// 两类都"不是缺口"，但成因不同，改这一列前先看清是哪种。
-pub const HOST_PIPELINE_OPS: [&str; 9] = [
+/// 包括按目标事实展开的位操作、检查算术，以及调用、聚合等专门路径。
+/// `VaStart` 按 ABI 保存区和游标布局展开；最终仍依赖目标声明的访存和帧地址能力。
+/// 这里表示不需要独立的同名 lowering，不表示任意目标数据都足以完成编译。
+pub const HOST_PIPELINE_OPS: [&str; 51] = [
+    "Udiv",
+    "Urem",
+    "Sdiv",
+    "Srem",
+    "Rotl",
+    "Rotr",
+    // 五种位操作按源有效位宽展开，不能因删除 ISA 重复算法而被报告为缺口。
+    "Clz",
+    "Ctz",
+    "Popcnt",
+    "Bitreverse",
+    "Bswap",
+    // 数值转换已统一为整数位图合法化，依赖基础运算而非同名 ISA 规则。
+    "Fptosi",
+    "Fptoui",
+    "FptosiSat",
+    "FptouiSat",
+    "Sitofp",
+    "Uitofp",
+    // NaN、带符号零及取整在指令选择前统一展开，不依赖 ISA 的同名规则。
+    "Fmin",
+    "Fmax",
+    "Ffloor",
+    "Fceil",
+    "Ftrunc",
+    "Fround",
+    // 精确取余先按有效数建立整数循环，无需 ISA 再声明浮点取余规则。
+    "Frem",
     "Bitcast",
-    "Call",
-    "CallIndirect",
+    // 向量重排已统一为目标 lane 的标量读写，不再需要 ISA 重复声明同名算法。
+    "ShuffleVector",
     "ExtractValue",
     "InsertValue",
     "GetElementPtr",
@@ -71,6 +105,29 @@ pub const HOST_PIPELINE_OPS: [&str; 9] = [
     // **没有也不该有** `[[lower.InlineAsm]]`（它带文本与变长操作数，DSL 表达不了）。
     // 归入这一类后，三谱的"真缺口"数不变（x86 的缺口 4 → 3）。
     "InlineAsm",
+    // AsmBr 的逐出口捕获由管线读取物理输出，无独立的机器指令。
+    "AsmResult",
+    // 检查算术由 wide_split 按 TypeStore 位宽展开，数值与标志同时物化。
+    "UaddOverflow",
+    "SaddOverflow",
+    "UsubOverflow",
+    "SsubOverflow",
+    "UmulOverflow",
+    "SmulOverflow",
+    // 饱和边界同样来自源类型，复用通用检查算术后逐肢选择。
+    "SaddSat",
+    "SsubSat",
+    "UaddSat",
+    "UsubSat",
+    // 源类型比较和选择由管线展开；这里只统计归属，不据此证明目标可执行。
+    "Smin",
+    "Smax",
+    "Umin",
+    "Umax",
+    "Abs",
+    "IsNull",
+    "IsNotNull",
+    "Freeze",
 ];
 
 /// lint 档位（v19 V4c）：两项可选输入。
@@ -902,7 +959,7 @@ count = 4
 kind = "reg"
 class = "gpr1"
 [form.F]
-fields = ["u4[15:12]:opcode", "u3[11:9]:rd", "u2[8:7]:nobody"]
+fields = ["opcode[15:12]", "rd[11:9]", "nobody[8:7]"]
 [inst.A]
 form = "F"
 opcode = 1
@@ -943,16 +1000,16 @@ bits = 5
 
 [form.RR]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[10:8]:rd",
-  "u3[2:0]:funct3",
+  "opcode[15:12]",
+  "rd[10:8]",
+  "funct3[2:0]",
 ]
 
 [form.UNUSED_FORM]
 fields = [
-  "u4[15:12]:opcode",
-  "u3[10:8]:rd",
-  "u3[2:0]:funct3",
+  "opcode[15:12]",
+  "rd[10:8]",
+  "funct3[2:0]",
 ]
 
 [inst.ADD]
@@ -961,7 +1018,9 @@ opcode = 1
 asm = "add {dst:g:out}"
 
 [family.T]
-body = { form = "RR", opcode = 2, asm = "t {dst:g:out}" }
+form = "RR"
+opcode = 2
+asm = "t {dst:g:out}"
 rows = [
   { inst = "T1", match = { funct3 = 0 } },
 ]
@@ -990,7 +1049,7 @@ rows = [
                 "",
             )
             .replace(
-                "[form.UNUSED_FORM]\nfields = [\n  \"u4[15:12]:opcode\",\n  \"u3[10:8]:rd\",\n  \"u3[2:0]:funct3\",\n]\n\n",
+                "[form.UNUSED_FORM]\nfields = [\n  \"opcode[15:12]\",\n  \"rd[10:8]\",\n  \"funct3[2:0]\",\n]\n\n",
                 "",
             );
         assert!(!clean.contains("UNUSED_FORM"));
@@ -1009,7 +1068,7 @@ rows = [
     fn reports_only_truly_unused_bitfields() {
         let with_dead = SPEC.replace(
             "[form.UNUSED_FORM]\nfields = [\n",
-            "[form.UNUSED_FORM]\nfields = [\n  \"u2[5:4]:dead_bits\",\n",
+            "[form.UNUSED_FORM]\nfields = [\n  \"dead_bits[5:4]\",\n",
         );
         assert_ne!(with_dead, SPEC, "夹具失效：应能注入 dead_bits");
         let found = lint_source(&with_dead).expect("谱合法");
@@ -1049,7 +1108,7 @@ rows = [
         let bad = SPEC
             .replace(
                 "[form.RR]\nfields = [\n",
-                "[form.RR]\nfields = [\n  \"u2[3:2]:over\",\n",
+                "[form.RR]\nfields = [\n  \"over[3:2]\",\n",
             )
             .replace(
                 "  { inst = \"T1\", match = { funct3 = 0 } },",
@@ -1071,7 +1130,7 @@ rows = [
         // 变体 b：同一个 `over` 声明**没人用** → 只有"没用上"结论，没有重叠结论。
         let unused = SPEC.replace(
             "[form.RR]\nfields = [\n",
-            "[form.RR]\nfields = [\n  \"u2[5:4]:over\",\n",
+            "[form.RR]\nfields = [\n  \"over[5:4]\",\n",
         );
         let found = lint_source(&unused).expect("谱合法");
         assert!(
@@ -1165,7 +1224,7 @@ name = "Resume"
             .collect();
         assert_eq!(
             names,
-            vec!["Resume", "VaArg"],
+            vec!["Call", "Resume", "VaArg"],
             "只报真缺口：{:?}",
             report.findings
         );
@@ -1177,7 +1236,7 @@ name = "Resume"
                 cov.host_pipeline,
                 cov.gaps.len()
             ),
-            (1, 1, 1, 2)
+            (1, 1, 0, 3)
         );
 
         // 不给 `--ops`：能力缺口口径与结论都不出现（它是可选输入）。
@@ -1247,7 +1306,7 @@ name = "Resume"
         );
         let whole = whole.replace(
             "[form.RR]\nfields = [\n",
-            "[form.RR]\nfields = [\n  \"u16[15:0]:word\",\n",
+            "[form.RR]\nfields = [\n  \"word[15:0]\",\n",
         );
         let report = lint_source_opts(&whole, &on).expect("谱合法");
         assert!(

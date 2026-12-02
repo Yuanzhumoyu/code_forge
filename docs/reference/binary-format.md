@@ -1,7 +1,11 @@
-# forge-ir 二进制格式（IR bitcode v5）
+# forge-ir 二进制格式（IR bitcode v20）
 
-> 状态：[active]（2026-10-11 起；`IR_FORMAT_VERSION = 4`——v4 删 `Instruction::isel_strategy`；
-> v3 换 `CallConvId`；v2 是段体压缩）。
+> 状态：[active]（2026-11-15；`IR_FORMAT_VERSION = 20`——TlsAddr 显式保留符号及访问模型；
+> v19 为源码位置的函数内作用域身份；v18 为参数／返回整组载体约束；
+> v17 为显式饱和数值转换；
+> v16 为结构化数据重定位；v15 为结构化调用接口；
+> v13 为布局对齐与对象步长；v12 为 AsmResult 逐出口输出；
+> v9 为 Alloca 显式对齐、v8 为传出参数区地址、v7 为原子内存契约；旧版本直接拒绝）。
 > 实现：`crates/foundation/forge-ir/src/binary/`；执行方案与逐切片证据见
 > `docs/archive/forge-ir-binary-serialization-plan.md`。**本文件是格式的规范文本**，
 > 与代码不一致时以代码为准（`IR_FORMAT_VERSION` 常量即版本号）。
@@ -44,7 +48,7 @@ pub enum IrError { /* … */ BinaryDecode { offset: usize, msg: String } }
 
 ```text
 offset 0   magic "FORGEIR\0"（8 字节）
-           format_version：varint（当前 3；不等于当前版本即 Err，无兼容升级）
+           format_version：varint（当前 17；不等于当前版本即 Err，无兼容升级）
            producer：varint 长度 + UTF-8（头部自包含，仅诊断用）
            section_count：varint
            段表：section_count × { id: u8 | offset: varint | len: varint | raw_len: varint }
@@ -112,6 +116,16 @@ Token/Metadata/Opaque，按 `TypeId` 顺序）。**v5 变更**：原 `Float`(tag
 删除（bf16 就是 `Float{exp:8, mant:7}`），旧 tag 2 在解码时**明确报错**（不静默）。→ 命名类型表（按名字节序排序）→
 签名表（含 `CallConv::Custom`）→ `DataLayout`（指针表与三张对齐表**按 key 排序**）。
 
+v13 的布局依次编码端序、符号修饰方式、指针表、整数／浮点／向量对齐表、
+聚合最低对齐、原生整数宽度列表和栈对齐。大小及对齐使用字节，类型宽度使用位。
+删除旧的最大对齐上限及从对齐表推测的向量能力，不读取或升级旧布局缓存。
+对象访存大小与连续分配步长分开；数组和 GEP 使用按 ABI 对齐后的分配步长。
+
+读取布局时校验非零指针大小、非零二次幂对齐，以及原生整数宽度列表的有序唯一性。
+类型布局统一用 checked 算术求值；数组乘法、字段推进、对齐取整超过 u32 字节范围，
+按值递归或超过 256 层的聚合嵌套均返回错误。此上限是当前 IR 的对象表示限制，
+独立于目标的 8/16/32/64/128 位指针；不意味着每个布局已有可执行后端。
+
 解码：清空到"无类型"→ 按原样插入条目（去重键"先出现者胜"，保留空洞
 `TypeId(9)` 就是 `Int{0}` 的重复条目）→ 命名类型 → 签名 → `DataLayout` →
 `finish_binary_decode`（与同布局的新建 store 逐条比对前 16 条预填充 + 悬空
@@ -165,6 +179,42 @@ name | signature | call_conv | attributes | extra_attrs
   （**v4 起不含 `isel_strategy`**：该字段只有存取与往返、后端零读点，已整条删除）；
 - `blocks`：参数类型、参数值、块内指令顺序、终结符指令。
 
+v15 在指令参数属性之后、函数属性之前编码 `Option<CallSite>`：依次为可选
+`CallConvId`、可选显式函数类型（固定参数 TypeId 列表及 variadic 布尔值）、
+返回属性列表、forward_varargs 和 must_tail 布尔值。类型编号属于调用者类型库。
+直接调用立即数只保留 FuncRef；约定与变参转发不再借用整数标记。缺省约定
+继承调用者，显式 C 单独保存；musttail 与普通 tail 提示不混淆。
+
+v18 的全部 ParamAttributes 记录在 inreg 后增加一个 consecutive 布尔字节，
+包括函数形参、返回、调用实参与 CallSite 返回属性。该约束要求完整值的载体
+全部位于寄存器或全部位于栈，解码不把它当成可忽略的打印属性；旧 v17 流在头部拒绝。
+
+v9 的 `Alloca` 固定为 `[Type(element), Uint(count), Uint(align), Uint(address_space)]`，
+无操作数、单个 PTR 结果；缺字段直接拒绝。数量保留完整 u64（包含零），
+对齐和地址空间必须可表示为 u32；对齐为零时取目标元素自然对齐，否则必须为二的幂。
+这些字段是分配契约，不能当作可丢弃的访存提示。二进制层验证形态，
+后端再按目标指针范围验证对象大小和填充，并拒绝尚未支持的非零地址空间。
+数量的编码宽度不代表目标能分配相同大小的对象。
+
+v8 新增 `OutgoingArgAddr`：无操作数，唯一 `Uint` 是 u32 范围内的传出区字节数，
+单个结果为目标 `PTR`。区域以调用点 SP 为基址，可被后续调用覆盖；对象内偏移
+由普通指针运算表达。编码保留字节数与结果类型，不从宿主指针宽度推导。
+
+v7 引入的原子指令立即数契约如下；均为 `Uint`，内存序使用 `Ordering` 编码，
+同步范围为 `0 = CrossThread` / `1 = SingleThread`，对齐以字节计。
+`AtomicLoad` / `AtomicStore` 是独立 opcode，不能编码成普通访存加标志。
+
+| opcode | immediates |
+| --- | --- |
+| AtomicLoad / AtomicStore | ordering、scope、align |
+| AtomicRmw | operation、ordering、scope、align |
+| Cmpxchg | success、failure、weak、scope、align |
+| Fence | ordering、scope |
+
+解码拒绝缺失或多余立即数、未知枚举值、非法内存序与非幂二对齐；
+值类型、地址类型和对齐是否覆盖访问大小由 Verifier 校验。volatile 仍走 MemFlags，
+旧 acquire/release 提示位已删除，不能用它们表达原子语义。
+
 **use-lists 不落盘**：解码后按每条指令的操作数重建（终结符指令同在 `insts` 里）。
 
 解码后由 `validate_dfg` 校验："顺序即索引"的每条 `ValueDef` 回指一致（指令第 k 个
@@ -173,11 +223,24 @@ name | signature | call_conv | attributes | extra_attrs
 
 ### 7.5 GLOBALS
 
-全局变量（名字、类型、字节 init、表达式文本、符号、`is_constant`、对齐、地址空间、
+全局变量（名字、类型、字节 init、表达式状态及文本、符号、`is_constant`、对齐、地址空间、
 附件、ifunc 参数与 resolver）→ 别名（名字、类型、linkage、`dso_local`、
 `unnamed_addr`、aliasee 文本、附件）→ comdat（名字、kind）。
 回放一律经 `Module::{add_global, add_global_alias, add_comdat}`：名字索引表随之重建
 （这三张表**不落盘**），重名由这些入口 fail-closed 拒绝。
+
+字节 init 缺失表示声明；全零定义必须保留初值。表达式用单字节 tag 编码：
+`0` 为无表达式，`1` 为已求值，`2` 为链接期；后两者跟字符串表索引。
+v16 的 tag 2 在文本后编码重定位数量，每项为 varint 字节偏移与递归表达式。
+表达式先编码 varint 位宽，再编码单字节种类：0 为 Big 整数，1 为符号字符串索引
+及 varint 地址空间，2 为符号扩展标志（0／1）及子表达式，3 为运算种类及左右子树，
+4 为尚未实现语义的原因字符串索引。二元操作码 0–12 依次为 add、sub、mul、and、
+or、xor、shl、lshr、ashr、udiv、sdiv、urem、srem。未知 tag、零位宽、非整数载荷、
+二元位宽不一致或递归深度达到 256 时解码失败；不实现的语义可传输，但执行时拒绝。
+链接期状态覆盖嵌套聚合／转换中的符号，不能将占位字节当成已求值初值执行。
+文本只负责保真，消费者不得搜索文本来猜测是否需要重定位；字段按目标端序分别写入。
+整数算术沿用 IR 的全定义语义：零除的商全一、余数为原值；超宽逻辑移位得零，
+算术右移得全符号位。符号地址须先适合节点指针宽度，显式转换后才允许截断。
 
 ### 7.6 MODULE
 
@@ -243,6 +306,17 @@ header 为奇：回引段，长度 = header / 2 + 4，随后跟 varint(距离 - 
   | 4 | 删 `Instruction::isel_strategy`（后端零读点）；**无兼容读取** |
   | 5 | 浮点类型按**格式**编码：tag 1 的载荷由"总位宽"改为 `exp_bits: u8 + mant_bits: varint`（符号位恒 1 位不入参）；删除 `BFloat` tag 2（bf16 = `Float{8,7}`），旧 tag 2 解码**明确报错**；**无兼容读取**（v27 M5 任意浮点格式） |
   | 6 | **CONSTS 改为带 tag 单流**：`int`/`float` 两通道合并为 `bits`（位模式 + 位宽）；聚合并入 `ConstId`（新 tag 值 3，`AggId` 删除）；`Immediate` 去 `Agg`（聚合操作数走 `Const` 的 tag）；`ConstantPool` 无预置槽。**无兼容读取**（v28 新常量池） |
+  | 7 | 独立 AtomicLoad/AtomicStore；原子指令统一保留内存序、同步范围与对齐；删除 MemFlags acquire/release 提示。旧缓存直接拒绝 |
+  | 8 | OutgoingArgAddr 显式传出参数区地址 |
+  | 9 | Alloca 统一元素、数量、对齐、地址空间四字段 |
+  | 10 | 四种整数除法统一除零和有符号溢出的定值语义 |
+  | 11 | AsmBr 终结符显式记录输入、正常出口、命名 Block 出口和各边实参；InlineAsm 不再携带隐式整数块号。旧缓存直接拒绝 |
+  | 12 | 新增 AsmResult：无操作数、一个结果、Uint 输出序号；必须按序位于 AsmBr 专用出口的块首。旧缓存直接拒绝 |
+  | 13 | 布局对齐与对象分配步长；删除最大对齐上限和推测的向量能力字段，旧缓存直接拒绝 |
+  | 14 | 全局表达式区分已求值和链接期状态；保留聚合内符号，旧占位字节缓存直接拒绝 |
+  | 15 | CallSite 保存约定、显式固定前缀、返回属性、变参转发与 musttail；旧整数标记契约直接拒绝 |
+  | 16 | 链接期全局初值携带结构表达式和目标字段偏移 |
+  | 17 | FptosiSat/FptouiSat 显式定义向零截断、饱和与 NaN 为零；AddrSpaceCast 采用指针转换类型契约。旧缓存直接拒绝 |
 
 ## 10. 验证基线
 

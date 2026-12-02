@@ -1,48 +1,61 @@
 //! 对象文件写入器 — 将编译结果写入 ELF / PE / Mach-O 格式。
 //!
-//! 需要启用 `object-file` feature。
+//! # 示例
+//! 目标格式、架构和端序显式声明；只读数据示例不依赖宿主指令集或全局输出路径。
+//! ```
+//! use forge_object::{ObjectWriter, TargetConfig};
+//! use forge_object::target::{Architecture, BinaryFormat, Endianness};
+//! use object::{Object, ObjectSection};
 //!
-//! # Example
-//! ```ignore
-//! use codegen_lib::prelude::*;
-//! use codegen_lib::object_writer::ObjectWriter;
-//! use codegen_lib::target::TargetConfig;
-//!
-//! let config = TargetConfig::host()?;
+//! let config = TargetConfig::new(BinaryFormat::Elf, Architecture::I386, Endianness::Little)?;
 //! let mut writer = ObjectWriter::new(&config)?;
-//! writer.add_function("add", &compiled_func)?;
-//! writer.write_to_file("output.o")?;
+//! writer.add_rodata("message", b"hello", 1)?;
+//! let bytes = writer.write_to_vec()?;
+//! let file = object::File::parse(bytes.as_slice())?;
+//! assert_eq!(file.architecture(), Architecture::I386);
+//! assert_eq!(file.section_by_name(".rodata").expect("只读段").data()?, b"hello");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use forge_codegen::{CompiledFunction, RelocKind};
 use forge_ir::ImmStr;
 use forge_ir::IrError;
-use object::write::{
-    Object, Relocation, SectionId, StandardSegment, Symbol, SymbolId, SymbolSection,
-};
+use object::write::{Relocation, SectionId, StandardSegment, Symbol, SymbolId, SymbolSection};
 use object::{
-    Architecture, BinaryFormat, Endianness, RelocationEncoding, RelocationFlags,
-    RelocationKind as ObjRelocKind, SectionKind, SymbolFlags, SymbolKind, SymbolScope,
+    BinaryFormat, Endianness, RelocationEncoding, RelocationFlags, RelocationKind as ObjRelocKind,
+    SectionKind, SymbolFlags, SymbolKind, SymbolScope,
 };
 use std::path::Path;
-use target_lexicon::Triple;
+
+mod anchor;
+mod builder;
+mod comdat;
+mod tls;
 
 /// 将编译完成的函数写入标准对象文件。
 pub struct ObjectWriter<'a> {
-    obj: Object<'a>,
+    comdats: comdat::Plan,
+    // 整模块出口先完成所有定义，再应用重定位；普通逐项 API 保留立即诊断。
+    pending: Option<Vec<PendingRelocation>>,
+    target: crate::TargetConfig,
+    obj: builder::Builder<'a>,
     text_section: SectionId,
     data_section: Option<SectionId>,
     rodata_section: Option<SectionId>,
+    relro_section: Option<SectionId>,
+    bss_section: Option<SectionId>,
+    tls_section: Option<SectionId>,
+    tbss_section: Option<SectionId>,
+    /// 编码器不公开 BSS size，且 append 使用非受检加法；在统一跨度目录中先规划。
+    /// 顺序对应段创建次序，也供 Mach-O 最终统一虚拟地址范围检查。
+    storage: Vec<(SectionId, crate::storage::Layout)>,
     /// 目标文件格式。
     format: BinaryFormat,
-    /// 目标架构。
-    arch: Architecture,
+    endian: Endianness,
     /// **链接层重定位表**（目标约定数据，v27 M6-98）：`(格式, ISA 语义名)` →
-    /// 链接器重定位类型 + 需清零的位段。空表 = 全部走 [`map_reloc_flags`] 的
-    /// Generic 兜底（x86 现状）。
+    /// 字段编码契约。显式 Integer 与未命名的完整整数字段走
+    /// [`map_reloc_flags`]；缺少命名条目不能抹除指令的编码语义。
     link: forge_abi_model::LinkRelocTable,
-    /// 已写入的函数名集合（防止重复符号）。
-    written_symbols: std::collections::HashSet<ImmStr>,
     /// 已声明的外部符号名 -> SymbolId 映射（避免重复创建 UNDEF 条目）。
     declared_externs: std::collections::HashMap<ImmStr, SymbolId>,
     /// 已定义的符号名 -> SymbolId（本文件内 add_function/add_data 定义；
@@ -52,43 +65,62 @@ pub struct ObjectWriter<'a> {
     defined_symbols: std::collections::HashMap<ImmStr, SymbolId>,
 }
 
+/// 已解析符号身份的代码重定位。立即写入与模块延迟写入消费同一份字段契约，
+/// 避免排队时丢失端序、再由对象目标或宿主补猜。
+struct CodeRelocation {
+    section: SectionId,
+    offset: u64,
+    kind: RelocKind,
+    endian: forge_ir::Endianness,
+    name: ImmStr,
+    target: SymbolId,
+    addend: i64,
+}
+
+enum PendingRelocation {
+    Code(CodeRelocation),
+    Data {
+        section: SectionId,
+        base: u64,
+        record: crate::data_emission::Record,
+    },
+}
+
 impl<'a> ObjectWriter<'a> {
     /// 创建新的对象文件写入器。
     ///
-    /// 根据目标三元组自动选择格式（ELF/PE/Mach-O）和架构。
+    /// 使用调用方的显式对象目标，禁止根据宿主或后端名称推断属性。
     pub fn new(config: &crate::target::TargetConfig) -> Result<Self, IrError> {
-        let (format, arch, endianness) = map_triple(&config.triple)?;
+        let format = config.format();
+        let endianness = config.endianness();
+        let mut obj = builder::Builder::new(config)?;
 
-        let mut obj = Object::new(format, arch, endianness);
-
-        // 创建标准的 text / data / rodata 段
-        let text_section = obj.add_section(
-            obj.segment_name(StandardSegment::Text).to_vec(),
-            b".text".to_vec(),
-            SectionKind::Text,
-        );
-
-        let data_section = obj.add_section(
-            obj.segment_name(StandardSegment::Data).to_vec(),
-            b".data".to_vec(),
-            SectionKind::Data,
-        );
-
-        let rodata_section = obj.add_section(
-            obj.segment_name(StandardSegment::Data).to_vec(),
-            b".rodata".to_vec(),
-            SectionKind::ReadOnlyData,
-        );
+        // 委托对象格式选择整组标准段的段名、段组和属性。写死 .text/.data 会令
+        // Mach-O 的定义脱离 Clang 和 ld64 使用的 __TEXT,__text 与 __DATA,__data。
+        use object::write::StandardSection;
+        let text_section = obj.section_id(StandardSection::Text);
+        let data_section = obj.section_id(StandardSection::Data);
+        let rodata_section = obj.section_id(StandardSection::ReadOnlyData);
 
         Ok(Self {
+            comdats: Default::default(),
+            pending: None,
+            target: config.clone(),
             obj,
             text_section,
             data_section: Some(data_section),
             rodata_section: Some(rodata_section),
+            relro_section: None,
+            bss_section: None,
+            tls_section: None,
+            tbss_section: None,
+            storage: [text_section, data_section, rodata_section]
+                .into_iter()
+                .map(|id| (id, Default::default()))
+                .collect(),
             format,
-            arch,
+            endian: endianness,
             link: forge_abi_model::LinkRelocTable::default(),
-            written_symbols: std::collections::HashSet::new(),
             declared_externs: std::collections::HashMap::new(),
             defined_symbols: std::collections::HashMap::new(),
         })
@@ -97,15 +129,96 @@ impl<'a> ObjectWriter<'a> {
     /// 挂上**链接层重定位表**（目标约定数据；v27 M6-98）。
     ///
     /// 表来自 `conventions/*.toml` 的 `[link.<format>]`，由宿主解析后传入。
-    /// 未挂表（或表里没有某条语义名）→ 该重定位走 [`map_reloc_flags`] 的
-    /// 与架构无关的兜底路径（x86 现状）。**本 crate 不感知任何具体 ISA**。
+    /// 未命名或显式 Integer 的完整整数 fixup 交给 object 映射目标类型。
+    /// 命名 fixup 必须提供对应格式的表项，不能靠字段宽度推断指令位域编码。
     pub fn with_link_table(mut self, link: forge_abi_model::LinkRelocTable) -> Self {
         self.link = link;
         self
     }
 
+    pub(crate) fn defer_relocations(&mut self) {
+        self.pending = Some(Vec::new());
+    }
+
+    fn target_data_endian(&self) -> forge_ir::Endianness {
+        match self.endian {
+            Endianness::Little => forge_ir::Endianness::Little,
+            Endianness::Big => forge_ir::Endianness::Big,
+        }
+    }
+
+    fn plan_storage(
+        &self,
+        section: SectionId,
+        size: u64,
+        alignment: u64,
+    ) -> Result<crate::storage::Layout, IrError> {
+        self.storage
+            .iter()
+            .find(|(id, _)| *id == section)
+            .map(|(_, l)| *l)
+            .unwrap_or_default()
+            .append(size, alignment)
+    }
+
+    fn record_storage(&mut self, section: SectionId, layout: crate::storage::Layout) {
+        if let Some((_, old)) = self.storage.iter_mut().find(|(id, _)| *id == section) {
+            *old = layout;
+        } else {
+            self.storage.push((section, layout));
+        }
+    }
+
+    /// 仅整模块私有 writer 调用，失败由调用者丢弃整个 writer。
+    pub(crate) fn finish_relocations(&mut self) -> Result<(), IrError> {
+        for relocation in self.pending.take().unwrap_or_default() {
+            match relocation {
+                PendingRelocation::Code(record) => {
+                    self.add_relocation_to_section(record)?;
+                }
+                PendingRelocation::Data {
+                    section,
+                    base,
+                    record,
+                } => {
+                    self.add_data_relocation(section, base, record)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn declare(&mut self, name: &str, kind: SymbolKind) -> SymbolId {
+        let id = self.find_or_declare_symbol(name);
+        let symbol = self.obj.symbol_mut(id);
+        symbol.kind = kind;
+        // 完整属性统一由 apply_symbol 设置；这里只登记种类，不复制格式映射。
+        id
+    }
+
+    pub(crate) fn apply_symbol(
+        &mut self,
+        name: &str,
+        info: &forge_ir::ir::symbol::SymbolInfo,
+        declaration: bool,
+    ) -> Result<(), IrError> {
+        let id = self.find_or_declare_symbol(name);
+        let attrs =
+            crate::symbol::attributes(self.format, info, self.obj.symbol(id).kind, declaration)?;
+        let symbol = self.obj.symbol_mut(id);
+        symbol.scope = attrs.scope;
+        symbol.flags = attrs.flags;
+        // COFF 组成员通过 COMDAT 表达；没有组的 WeakAny 保留原生弱回退定义。
+        symbol.weak = attrs.weak
+            && (self.format != BinaryFormat::Coff
+                || declaration
+                || (info.linkage == forge_ir::ir::symbol::Linkage::WeakAny
+                    && !self.comdats.sections.contains_key(&ImmStr::from(name))));
+        Ok(())
+    }
+
     /// 创建或升级符号为定义（Text/Data）：
-    /// - 已定义（defined_symbols）→ 复用（防御；add_function 前有 duplicate 检查）；
+    /// - 已定义（defined_symbols）→ 复用（防御；全部公开定义入口已检查 duplicate）；
     /// - 已声明 UNDEF（declared_externs，reloc 先引用）→ **升级复用**（改
     ///   section/kind/size），避免 COFF 同名定义+UNDEF 重复；
     /// - 否则新建定义符号。
@@ -127,7 +240,8 @@ impl<'a> ObjectWriter<'a> {
                 s.kind = kind;
                 s.size = size;
                 s.value = 0;
-                s.scope = SymbolScope::Linkage;
+                s.scope = SymbolScope::Dynamic;
+                s.flags = SymbolFlags::None;
                 id
             }
             None => self.obj.add_symbol(Symbol {
@@ -135,7 +249,7 @@ impl<'a> ObjectWriter<'a> {
                 value: 0,
                 size,
                 kind,
-                scope: SymbolScope::Linkage,
+                scope: SymbolScope::Dynamic,
                 section: SymbolSection::Section(section),
                 flags: SymbolFlags::None,
                 weak: false,
@@ -147,26 +261,125 @@ impl<'a> ObjectWriter<'a> {
 
     /// 添加一个已编译函数到对象文件的 `.text` 段。
     ///
-    /// 函数名将成为对象文件中的全局符号。
+    /// 函数名将成为对象文件中的全局符号；入口对齐取自机器码产物。
+    /// 返回错误不改变代码、符号或已有引用，修正输入后可用同名重试。
     pub fn add_function(&mut self, name: &str, func: &CompiledFunction) -> Result<(), IrError> {
-        self.add_function_with_alignment(name, func, 1)
+        self.check_definition(name, u64::from(func.alignment))?;
+        if self.pending.is_none() && !func.relocations.is_empty() {
+            // 使用同一目标编码器与发射路径预检晚期错误。保留已有 text 的实际
+            // 长度，局部锚点、对齐及格式对 P 的修正都必须包含真实段偏移。
+            // 只复制这一段，不复制整对象；整模块事务由 finish 消费并丢弃失败状态，
+            // 不需要为每个函数再复制前缀。对象能力始终由编码器判断，不列举 ISA。
+            let mut probe = Self::new(&self.target)?.with_link_table(self.link.clone());
+            probe.obj.append_section_data(
+                probe.text_section,
+                self.obj.section(self.text_section).data(),
+                1,
+            );
+            if let Some((_, layout)) = self.storage.iter().find(|(id, _)| *id == self.text_section)
+            {
+                probe.record_storage(probe.text_section, *layout);
+            }
+            probe.add_function_inner(name, func)?;
+        }
+        self.add_function_inner(name, func)
     }
 
-    /// 添加一个已编译函数并指定对齐要求。
-    pub fn add_function_with_alignment(
+    pub(crate) fn prepare_object_function(
+        &mut self,
+        name: &str,
+        info: &forge_ir::ir::symbol::SymbolInfo,
+        declaration: bool,
+    ) -> Result<(), IrError> {
+        crate::symbol::attributes(self.format, info, SymbolKind::Text, declaration)?;
+        if let Some(&section) = self.comdats.sections.get(&ImmStr::from(name)) {
+            // 段已由完整组布局统一登记，字节与已定义状态由正式发射填写。
+            let id = self.declare(name, SymbolKind::Text);
+            self.obj.symbol_mut(id).section = SymbolSection::Section(section);
+        } else {
+            self.declare(name, SymbolKind::Text);
+        }
+        self.apply_symbol(name, info, declaration)
+    }
+
+    pub(crate) fn add_object_function(
         &mut self,
         name: &str,
         func: &CompiledFunction,
-        alignment: u64,
+        info: &forge_ir::ir::symbol::SymbolInfo,
     ) -> Result<(), IrError> {
-        if self.written_symbols.contains(name) {
-            return Err(IrError::Emit(format!(
-                "duplicate symbol: '{name}' already exists in this object file"
-            )));
+        crate::symbol::attributes(self.format, info, SymbolKind::Text, false)?;
+        if let Some(&section) = self.comdats.sections.get(&ImmStr::from(name)) {
+            // COMDAT 选择以整个段为单位，不能把弱函数与其他强定义放在共享 text 段。
+            // 临时切换仅用于当前事务；失败的 ObjectLayout 会整体丢弃 writer。
+            let text = self.text_section;
+            self.text_section = section;
+            let result = self.add_function(name, func);
+            self.text_section = text;
+            result?;
+        } else {
+            self.add_function(name, func)?;
+        }
+        self.apply_symbol(name, info, false)
+    }
+
+    fn add_function_inner(&mut self, name: &str, func: &CompiledFunction) -> Result<(), IrError> {
+        func.validate_relocation_model()?;
+        self.link.validate()?;
+        if func.target.object_target().map(AsRef::as_ref) != Some(&self.target) {
+            return Err(IrError::Emit(
+                "function has no matching captured object target".into(),
+            ));
+        }
+        // 数据端序属于产物，字段编码端序仍由各重定位单独提供。
+        // 不拿对象容器位宽推导 IR 指针，也不按 ISA 名猜对象架构。
+        if func.target.endian() != self.target_data_endian() {
+            return Err(IrError::Emit(
+                "function and object data endianness differ".into(),
+            ));
+        }
+        let alignment = u64::from(func.alignment);
+        self.check_definition(name, alignment)?;
+        let mut anchors = Vec::with_capacity(func.relocations.len());
+        for reloc in &func.relocations {
+            check_reloc_range(reloc.offset, reloc.kind, func.code.len())?;
+            let encoding = self.link_entry(&reloc.reloc)?;
+            crate::relocation_bits::validate(&encoding, reloc.kind.width_bytes())?;
+            anchors.push(
+                if let forge_abi_model::LinkEncoding::Anchored { anchor, offset, .. } = &encoding {
+                    Some(anchor::source(func, reloc, anchor, *offset)?)
+                } else {
+                    None
+                },
+            );
+            let integer = matches!(encoding, forge_abi_model::LinkEncoding::Integer {});
+            if integer {
+                map_reloc_flags(&reloc.kind)?;
+            }
+            // 通用整数由 object 按文件端序写隐式 addend，不能表达相反端序。
+            // 原生重定位的字段编码由目标表和系统链接器负责，允许指令与数据异序。
+            if integer && reloc.endian != self.target_data_endian() {
+                return Err(IrError::Emit(
+                    "generic object relocation endianness differs from target".into(),
+                ));
+            }
+            let local = reloc.symbol.code_address(0, func.code.len())?;
+            if let Some(offset) = local {
+                i64::try_from(offset)
+                    .ok()
+                    .and_then(|offset| reloc.addend.checked_add(offset))
+                    .ok_or_else(|| IrError::Emit("local code relocation addend overflow".into()))?;
+            } else if reloc.symbol.name().is_none() {
+                return Err(IrError::Emit(format!(
+                    "object export requires resolved symbol identity: {}",
+                    reloc.symbol
+                )));
+            }
         }
 
         // 创建符号（value/size 占位，后续由 add_symbol_data 更新）——
         // 已声明 UNDEF（reloc 先引用）则升级复用，避免同名定义+UNDEF 重复
+        let layout = self.plan_storage(self.text_section, func.code.len() as u64, alignment)?;
         let sym_id = self.define_symbol(
             name,
             self.text_section,
@@ -179,40 +392,136 @@ impl<'a> ObjectWriter<'a> {
         let actual_offset =
             self.obj
                 .add_symbol_data(sym_id, self.text_section, &func.code, alignment);
+        self.record_storage(self.text_section, layout);
 
         // 处理重定位条目（偏移基于 actual_offset）
-        for reloc in &func.relocations {
-            self.add_relocation_to_section(
-                self.text_section,
-                actual_offset + reloc.offset as u64,
-                &reloc.kind,
-                &reloc.reloc,
-                &reloc.symbol,
-                reloc.addend,
-            )?;
+        for (reloc, anchor) in func.relocations.iter().zip(anchors) {
+            // CodeOffset 是本函数内部地址，不能引用可被 DSO 抢占的公开函数符号。
+            // 用局部段符号 + 实际函数偏移锚定；命名引用仍保留其正常抢占语义。
+            // 消费预检解析的局部位置，写入阶段不重新扫描或重配对。
+            let (target, addend) = if let Some(position) = anchor {
+                let value = actual_offset
+                    .checked_add(u64::try_from(position).map_err(|_| {
+                        IrError::Emit("anchor position exceeds address capacity".into())
+                    })?)
+                    .ok_or_else(|| IrError::Emit("anchor address overflow".into()))?;
+                let target = self.obj.add_symbol(Symbol {
+                    name: Vec::new(),
+                    value,
+                    size: 0,
+                    kind: SymbolKind::Label,
+                    scope: SymbolScope::Compilation,
+                    weak: false,
+                    section: SymbolSection::Section(self.text_section),
+                    flags: SymbolFlags::None,
+                });
+                (target, 0)
+            } else {
+                match reloc.symbol.code_address(0, func.code.len())? {
+                    Some(offset) => {
+                        let addend = actual_offset
+                            .checked_add(offset)
+                            .and_then(|offset| i64::try_from(offset).ok())
+                            .and_then(|offset| reloc.addend.checked_add(offset))
+                            .ok_or_else(|| {
+                                IrError::Emit("local code relocation addend overflow".into())
+                            })?;
+                        (self.obj.section_symbol(self.text_section), addend)
+                    }
+                    None => (
+                        self.find_or_declare_symbol(
+                            reloc.symbol.name().expect("validated named symbol"),
+                        ),
+                        reloc.addend,
+                    ),
+                }
+            };
+            if matches!(reloc.symbol, forge_codegen::SymbolRef::Runtime(_))
+                && reloc.kind.tls_kind().is_some()
+            {
+                // 目标声明的运行时 TLS 身份可以由链接器定义；类型由 TLS 位置契约提供，
+                // 不按架构、名字或指针宽度猜测。已有普通符号不能被这种引用改写成 TLS。
+                let symbol = self.obj.symbol_mut(target);
+                if symbol.kind == SymbolKind::Unknown && symbol.section == SymbolSection::Undefined
+                {
+                    symbol.kind = SymbolKind::Tls;
+                    self.apply_symbol(
+                        reloc.symbol.name().expect("validated runtime symbol"),
+                        &forge_ir::ir::symbol::SymbolInfo::default(),
+                        true,
+                    )?;
+                }
+            }
+            let record = CodeRelocation {
+                section: self.text_section,
+                offset: actual_offset + reloc.offset as u64,
+                kind: reloc.kind,
+                endian: reloc.endian,
+                name: reloc.reloc.clone(),
+                target,
+                addend,
+            };
+            if let Some(pending) = &mut self.pending {
+                pending.push(PendingRelocation::Code(record));
+                continue;
+            }
+            self.add_relocation_to_section(record)?;
         }
 
-        self.written_symbols.insert(ImmStr::from(name));
         Ok(())
     }
 
-    /// 添加只读数据到 `.rodata` 段。
-    ///
-    /// **故意没有 relocs 变体**（v27 M4-T4 / `WA-01` 的结论）：MSVC 链接器**不应用**
-    /// `.rodata` 段里的 ADDR64 重定位（实测链接后全 0）⇒ "只读段 + 重定位"这个组合
-    /// 在本工具链下**没有可用实现**。与其让调用方能写出"链接后变成 0"的对象，
-    /// 不如让这种形态**不可表达**：带重定位的数据（vtable 指针表等）必须走
-    /// [`Self::add_data_with_relocs`]（`.data`，运行期可写）。见 `WORKAROUNDS.md` 的 `WA-01`。
-    pub fn add_rodata(&mut self, name: &str, data: &[u8], alignment: u64) -> Result<(), IrError> {
-        let section = self.rodata_section.ok_or_else(|| {
-            IrError::Emit("rodata section not available (use new() not new_text_only())".into())
-        })?;
-
-        let sym_id = self.define_symbol(name, section, SymbolKind::Data, data.len() as u64);
-        let offset = self.obj.add_symbol_data(sym_id, section, data, alignment);
-        self.written_symbols.insert(ImmStr::from(name));
-        let _ = offset;
+    fn check_definition(&self, name: &str, alignment: u64) -> Result<(), IrError> {
+        if name.is_empty() {
+            return Err(IrError::Emit("empty object symbol name".into()));
+        }
+        if self.defined_symbols.contains_key(name) {
+            return Err(IrError::Emit(format!(
+                "duplicate symbol: '{name}' already exists in this object file"
+            )));
+        }
+        if !alignment.is_power_of_two() {
+            return Err(IrError::Emit(format!(
+                "invalid alignment {alignment} for '{name}'"
+            )));
+        }
         Ok(())
+    }
+
+    /// 添加只读数据到目标格式的标准只读段。
+    pub fn add_rodata(&mut self, name: &str, data: &[u8], alignment: u64) -> Result<(), IrError> {
+        self.add_rodata_with_relocs(name, data, &[], alignment)
+    }
+
+    /// 链接器在发布只读映射之前应用重定位；可变性与是否含指针互相独立。
+    pub fn add_rodata_with_relocs(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        relocs: &[forge_ir::DataRelocation],
+        alignment: u64,
+    ) -> Result<(), IrError> {
+        self.check_definition(name, alignment)?;
+        let prepared = crate::data_emission::prepare(&self.target, name, data, relocs)?;
+        // 含实际链接字段的只读对象需要先可重定位、后只读的标准段。对象编码器
+        // 决定 ELF .data.rel.ro、Mach-O __const 和 COFF .rdata，不硬编码架构或段名。
+        // 常量折叠后没有重定位的对象仍使用普通只读段，避免无意义的可写映射。
+        let section = if prepared.relocations.is_empty() {
+            self.rodata_section
+                .ok_or_else(|| IrError::Emit("rodata section not available".into()))?
+        } else {
+            match self.relro_section {
+                Some(section) => section,
+                None => {
+                    let section = self
+                        .obj
+                        .section_id(object::write::StandardSection::ReadOnlyDataWithRel);
+                    self.relro_section = Some(section);
+                    section
+                }
+            }
+        };
+        self.add_prepared_data(section, name, prepared, alignment, SymbolKind::Data)
     }
 
     /// 添加可读写数据到 `.data` 段。
@@ -220,90 +529,450 @@ impl<'a> ObjectWriter<'a> {
         self.add_data_with_relocs(name, data, &[], alignment)
     }
 
+    /// 导出模块编译得到的单个全局对象，保留访问大小之外的尾填充和局部可见性。
+    /// 一个 writer 对应一个源模块作用域；跨模块对象应通过 compose_objects 合成，
+    /// 不能把两个模块的同名 private 定义直接塞进同一个名字目录。
+    pub fn add_global(&mut self, global: &forge_codegen::CompiledGlobal) -> Result<(), IrError> {
+        let endian = match self.endian {
+            Endianness::Little => forge_ir::Endianness::Little,
+            Endianness::Big => forge_ir::Endianness::Big,
+        };
+        if global.contract.endianness() != endian {
+            return Err(IrError::Emit(
+                "global layout and object endianness differ".into(),
+            ));
+        }
+        self.add_object_data(&global.into())
+    }
+
+    /// 所有前端共用存储验证和发射，避免各适配器自行填充或弱化符号属性。
+    pub(crate) fn add_object_data(
+        &mut self,
+        global: &crate::ObjectData<'_>,
+    ) -> Result<(), IrError> {
+        use crate::ObjectInitializer;
+        use forge_codegen::DataAccess;
+        use forge_ir::ir::symbol::Linkage;
+        if global.name.is_empty() {
+            return Err(IrError::Emit("empty global object symbol".into()));
+        }
+        let kind = crate::symbol::data_kind(global.symbol);
+        if global.symbol.comdat.is_some()
+            && !self
+                .comdats
+                .sections
+                .contains_key(&ImmStr::from(global.name))
+        {
+            return Err(IrError::Emit(
+                "global group requires complete ObjectInput directory".into(),
+            ));
+        }
+        crate::symbol::attributes(
+            self.format,
+            global.symbol,
+            kind,
+            matches!(global.initializer, ObjectInitializer::Declaration),
+        )?;
+        if global.addr_space != 0 || global.is_ifunc {
+            return Err(IrError::Unsupported(
+                "global requires a specialized object symbol model".into(),
+            ));
+        }
+        if global.size > global.allocation_size || !global.alignment.is_power_of_two() {
+            return Err(IrError::Emit("invalid global storage layout".into()));
+        }
+        forge_ir::DataRelocation::validate_all(global.relocations, global.size)?;
+        let initial = match &global.initializer {
+            ObjectInitializer::Declaration => {
+                if !global.relocations.is_empty() || global.symbol.linkage != Linkage::External {
+                    return Err(IrError::Emit("invalid global declaration".into()));
+                }
+                self.declare(global.name, kind);
+                return self.apply_symbol(global.name, global.symbol, true);
+            }
+            ObjectInitializer::Zero => &[][..],
+            ObjectInitializer::Bytes(bytes) => {
+                if bytes.len() as u64 != global.size {
+                    return Err(IrError::Emit("global initializer size mismatch".into()));
+                }
+                *bytes
+            }
+        };
+        if let Some(&section) = self.comdats.sections.get(&ImmStr::from(global.name)) {
+            return self.add_group_data(global, initial, section);
+        }
+        if kind == SymbolKind::Tls {
+            return self.add_tls(global, initial);
+        }
+        // 只有无待应用字段的可写零定义能放 BSS。全零字节中的指针占位仍需链接，
+        // 只读零定义也不能悄悄变成可写段。allocation_size 包含不可省略的尾填充。
+        if global.access == DataAccess::ReadWrite
+            && global.relocations.is_empty()
+            && initial.iter().all(|&b| b == 0)
+        {
+            self.add_bss(global.name, global.allocation_size, global.alignment)?;
+            return self.apply_symbol(global.name, global.symbol, false);
+        }
+        let len = usize::try_from(global.allocation_size)
+            .map_err(|_| IrError::Emit("global exceeds host storage capacity".into()))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|e| IrError::Emit(e.to_string()))?;
+        bytes.extend_from_slice(initial);
+        bytes.resize(len, 0);
+        match global.access {
+            DataAccess::ReadOnly => self.add_rodata_with_relocs(
+                global.name,
+                &bytes,
+                global.relocations,
+                global.alignment,
+            )?,
+            DataAccess::ReadWrite => self.add_data_with_relocs(
+                global.name,
+                &bytes,
+                global.relocations,
+                global.alignment,
+            )?,
+        }
+        self.apply_symbol(global.name, global.symbol, false)
+    }
+
     /// 添加可读写数据到 `.data` 段，并附加数据内符号引用重定位。
-    /// 注：vtable 指针表用 .data（而非 .rodata）——MSVC 链接器对 .rodata
-    /// 段的 ADDR64 重定位不应用（实测链接后全 0），.data 段正常。
     pub fn add_data_with_relocs(
         &mut self,
         name: &str,
         data: &[u8],
-        relocs: &[(usize, RelocKind, &str, i64)],
+        relocs: &[forge_ir::DataRelocation],
         alignment: u64,
     ) -> Result<(), IrError> {
         let section = self.data_section.ok_or_else(|| {
             IrError::Emit("data section not available (use new() not new_text_only())".into())
         })?;
 
-        let sym_id = self.define_symbol(name, section, SymbolKind::Data, data.len() as u64);
+        self.add_data_to_section(section, name, data, relocs, alignment)
+    }
 
-        let actual_offset = self.obj.add_symbol_data(sym_id, section, data, alignment);
+    /// 添加可写零定义，无宿主零缓冲区。标准段名与容量由实际对象编码器决定。
+    pub fn add_bss(&mut self, name: &str, size: u64, alignment: u64) -> Result<(), IrError> {
+        self.check_definition(name, alignment)?;
+        let layout = match self.bss_section {
+            Some(id) => self.plan_storage(id, size, alignment)?,
+            None => crate::storage::Layout::default().append(size, alignment)?,
+        };
+        crate::storage::validate_bss(&self.target, layout)?;
+        let section = match self.bss_section {
+            Some(id) => id,
+            None => {
+                let id = self
+                    .obj
+                    .section_id(object::write::StandardSection::UninitializedData);
+                self.bss_section = Some(id);
+                id
+            }
+        };
+        let symbol = self.define_symbol(name, section, SymbolKind::Data, size);
+        self.obj.add_symbol_bss(symbol, section, size, alignment);
+        self.record_storage(section, layout);
+        Ok(())
+    }
 
-        for (off, kind, sym, addend) in relocs {
-            self.add_relocation_to_section(
-                section,
-                actual_offset + *off as u64,
-                kind,
-                "",
-                sym,
-                *addend,
-            )?;
+    fn add_data_to_section(
+        &mut self,
+        section: SectionId,
+        name: &str,
+        data: &[u8],
+        relocs: &[forge_ir::DataRelocation],
+        alignment: u64,
+    ) -> Result<(), IrError> {
+        self.check_definition(name, alignment)?;
+        // 先归约所有字段并用独立对象检查编码能力，失败不发布定义或外部名字。
+        let prepared = crate::data_emission::prepare(&self.target, name, data, relocs)?;
+        self.add_prepared_data(section, name, prepared, alignment, SymbolKind::Data)
+    }
+
+    /// 预检后的字段与段一起发布，所有调用面共用同一存储规划和重定位提交路径。
+    fn add_prepared_data(
+        &mut self,
+        section: SectionId,
+        name: &str,
+        prepared: crate::data_emission::Prepared,
+        alignment: u64,
+        kind: SymbolKind,
+    ) -> Result<(), IrError> {
+        let layout = self.plan_storage(section, prepared.bytes.len() as u64, alignment)?;
+        let sym_id = self.define_symbol(name, section, kind, prepared.bytes.len() as u64);
+
+        let actual_offset = self
+            .obj
+            .add_symbol_data(sym_id, section, &prepared.bytes, alignment);
+        self.record_storage(section, layout);
+
+        for reloc in prepared.relocations {
+            if let Some(pending) = &mut self.pending {
+                pending.push(PendingRelocation::Data {
+                    section,
+                    base: actual_offset,
+                    record: reloc,
+                });
+            } else {
+                self.add_data_relocation(section, actual_offset, reloc)?;
+            }
         }
         Ok(())
     }
 
+    fn add_data_relocation(
+        &mut self,
+        section: SectionId,
+        base: u64,
+        reloc: crate::data_emission::Record,
+    ) -> Result<(), IrError> {
+        let target = self.find_or_declare_symbol(&reloc.symbol);
+        let subtractor = reloc
+            .subtractor
+            .as_ref()
+            .map(|s| self.find_or_declare_symbol(s));
+        self.obj
+            .add_relocation_with_subtractor(
+                section,
+                Relocation {
+                    offset: base + reloc.offset,
+                    symbol: target,
+                    addend: reloc.addend,
+                    flags: reloc.flags,
+                },
+                subtractor,
+            )
+            .map_err(|e| IrError::Emit(e.to_string()))
+    }
+
     /// 将对象文件写入字节缓冲区。
     pub fn write(&self, writer: impl std::io::Write) -> Result<(), IrError> {
+        if self.pending.is_some() {
+            return Err(IrError::Emit(
+                "module object has unapplied relocations".into(),
+            ));
+        }
+        if self.format == BinaryFormat::MachO {
+            // Mach-O 把所有普通段和 BSS 排进一个虚拟地址空间，不能仅核验各段大小。
+            // 编码器按普通段在前、BSS 在后排列，先检查其 u64 加法避免编码时溢出。
+            let mut span = crate::storage::Layout::default();
+            for bss in [false, true] {
+                for &(id, layout) in &self.storage {
+                    if self.obj.section(id).is_bss() == bss {
+                        span = span.append(layout.size, layout.alignment)?;
+                    }
+                }
+            }
+        }
         self.obj
-            .write_stream(writer)
+            .write_stream(writer, &self.storage)
             .map_err(|e| IrError::Emit(format!("failed to write object file: {e}")))
     }
 
-    /// 添加 DWARF 段（C1 DebugInfo line-tables-only）。
-    ///
-    /// `sections` 为 `(段名, 数据, reloc: (段内偏移, 符号名))` 列表。
-    /// 调试段的地址属性（low_pc/行号 set_address）占位 0 + ADDR64 重定位
-    /// 到函数符号——object crate 的 `add_relocation` 对 COFF 调试段同样
-    /// 发射 section reloc（IMAGE_REL_AMD64_ADDR64），链接器解析为函数
-    /// 地址。符号必须已定义（add_function 已登记）。
-    #[allow(clippy::type_complexity)]
-    pub fn add_dwarf(
+    /// 从已定义函数到代码段末尾的实际跨度，包含函数间对齐与别名副本。
+    /// 调试信息不能用代码长度之和加固定余量猜测范围，窄地址目标尤其如此。
+    pub fn text_span_from(&self, name: &str) -> Result<u64, IrError> {
+        let id = self
+            .defined_symbols
+            .get(&ImmStr::from(name))
+            .ok_or_else(|| IrError::Emit(format!("unknown text symbol {name}")))?;
+        let symbol = self.obj.symbol(*id);
+        let SymbolSection::Section(section) = symbol.section else {
+            return Err(IrError::Emit(format!("not a text symbol: {name}")));
+        };
+        if symbol.kind != SymbolKind::Text {
+            return Err(IrError::Emit(format!("not a text symbol: {name}")));
+        }
+        (self.obj.section(section).data().len() as u64)
+            .checked_sub(symbol.value)
+            .ok_or_else(|| IrError::Emit("text symbol outside section".into()))
+    }
+
+    /// 一批 CU 调试段先声明后链接，段间引用只指向本批局部段符号。
+    /// 字段宽度由每条引用携带；COFF 段偏移用 SECREL，ELF 用调试段绝对重定位。
+    /// 包括目标编码器拒绝在内，任何返回错误均不改变已有对象，可修正后重试。
+    pub fn add_dwarf<'section>(
         &mut self,
-        sections: &[(&str, Vec<u8>, Vec<(usize, String)>)],
+        sections: impl IntoIterator<Item = &'section crate::DebugSection>,
     ) -> Result<(), IrError> {
-        for (name, data, relocs) in sections {
-            let seg = self.obj.segment_name(StandardSegment::Data).to_vec();
+        // 只收集借用引用；对象自己的帧段与前端调试段可组成一次原子批次，不复制段字节。
+        let sections: Vec<_> = sections.into_iter().collect();
+        self.add_dwarf_batch(&sections, None)
+    }
+
+    /// 组内帧贡献通过原生组目录关联，选择失败或丢弃组不会留下失去定义者的调试引用。
+    pub(crate) fn add_group_dwarf(
+        &mut self,
+        owner: usize,
+        section: &crate::DebugSection,
+    ) -> Result<(), IrError> {
+        self.validate_debug_group(owner)?;
+        self.add_dwarf_batch(&[section], Some(owner))
+    }
+
+    fn add_dwarf_batch(
+        &mut self,
+        sections: &[&crate::DebugSection],
+        owner: Option<usize>,
+    ) -> Result<(), IrError> {
+        if sections.is_empty() {
+            return Ok(());
+        }
+        // 字段/格式能力先在私有批次走同一发射路径；引用保留声明或定义身份，
+        // 这里不解析地址或序列化，编码器的 add_relocation 不消费其值与属性。
+        let mut probe = Self::new(&self.target)?;
+        for section in sections {
+            for relocation in &section.relocations {
+                if let crate::DebugTarget::Symbol(name) = &relocation.target {
+                    if self.defined_symbols.contains_key(name.as_str()) {
+                        probe.define_symbol(name, probe.text_section, SymbolKind::Text, 0);
+                    } else if let Some(&id) = self.declared_externs.get(name.as_str()) {
+                        probe.declare(name, self.obj.symbol(id).kind);
+                    }
+                }
+            }
+        }
+        probe.add_dwarf_inner(sections)?;
+        let ids = self.add_dwarf_inner(sections)?;
+        if let Some(owner) = owner {
+            self.attach_debug_sections(owner, ids);
+        }
+        Ok(())
+    }
+
+    fn add_dwarf_inner(
+        &mut self,
+        sections: &[&crate::DebugSection],
+    ) -> Result<Vec<SectionId>, IrError> {
+        use crate::DebugTarget;
+        let mut names = std::collections::HashSet::new();
+        for section in sections {
+            if section.name.is_empty() || !names.insert(section.name.as_str()) {
+                return Err(IrError::Emit(
+                    "empty or duplicate debug section name".into(),
+                ));
+            }
+        }
+        // 整批预检下面列出的输入错误，检查失败不改变已有对象。字段必须为零，
+        // 不允许从目标字节再猜一份 addend，也不允许两个引用覆盖同一字段。
+        for section in sections {
+            let mut ranges = Vec::new();
+            for reloc in &section.relocations {
+                if !matches!(reloc.width, 1 | 2 | 4 | 8) {
+                    return Err(IrError::Emit("invalid debug relocation width".into()));
+                }
+                let end = reloc
+                    .offset
+                    .checked_add(usize::from(reloc.width))
+                    .filter(|end| *end <= section.data.len())
+                    .ok_or_else(|| IrError::Emit("debug relocation outside section".into()))?;
+                if section.data[reloc.offset..end].iter().any(|b| *b != 0) {
+                    return Err(IrError::Emit(
+                        "debug relocation placeholder must be zero".into(),
+                    ));
+                }
+                if reloc.addend < 0
+                    || (reloc.width < 8 && reloc.addend as u64 >= 1u64 << (reloc.width * 8))
+                {
+                    return Err(IrError::Emit(
+                        "debug relocation addend exceeds field".into(),
+                    ));
+                }
+                // DWARF 可跨对象引用数据或函数；显式声明与本对象定义都持有
+                // 正式 SymbolId。未登记名字仍拒绝，不凭调试文本创建未知导入。
+                match &reloc.target {
+                    DebugTarget::Symbol(name)
+                        if !self
+                            .defined_symbols
+                            .contains_key(&ImmStr::from(name.as_str()))
+                            && !self
+                                .declared_externs
+                                .contains_key(&ImmStr::from(name.as_str())) =>
+                    {
+                        return Err(IrError::Emit(format!(
+                            "undefined debug address symbol '{name}'"
+                        )));
+                    }
+                    DebugTarget::Section(name) if !names.contains(name.as_str()) => {
+                        return Err(IrError::Emit(format!("missing debug section '{name}'")));
+                    }
+                    _ => {}
+                }
+                ranges.push((reloc.offset, end));
+            }
+            ranges.sort_unstable();
+            if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+                return Err(IrError::Emit("overlapping debug relocations".into()));
+            }
+        }
+        let mut ids = std::collections::HashMap::new();
+        for section in sections {
+            let seg = self.obj.segment_name(StandardSegment::Debug).to_vec();
+            let name = if self.format == BinaryFormat::MachO {
+                section.name.replacen('.', "__", 1)
+            } else {
+                section.name.clone()
+            };
             let id = self
                 .obj
-                .add_section(seg, name.as_bytes().to_vec(), SectionKind::Debug);
-            let offset = self.obj.append_section_data(id, data, 1);
-            for (off, sym) in relocs {
-                let sym_id = self
-                    .defined_symbols
-                    .get(&ImmStr::from(sym.as_str()))
-                    .copied();
-                let Some(sym_id) = sym_id else {
-                    return Err(IrError::Emit(format!(
-                        "add_dwarf: symbol '{sym}' not defined (add_function first)"
-                    )));
+                .add_section(seg, name.into_bytes(), SectionKind::Debug);
+            self.obj.append_section_data(id, &section.data, 1);
+            self.record_storage(
+                id,
+                crate::storage::Layout {
+                    size: section.data.len() as u64,
+                    alignment: 1,
+                },
+            );
+            let symbol = self.obj.section_symbol(id);
+            ids.insert(section.name.as_str(), (id, symbol));
+        }
+        for section in sections {
+            let id = ids[section.name.as_str()].0;
+            for reloc in &section.relocations {
+                let (symbol, kind) = match &reloc.target {
+                    DebugTarget::Symbol(name) => (
+                        *self
+                            .defined_symbols
+                            .get(&ImmStr::from(name.as_str()))
+                            .or_else(|| self.declared_externs.get(&ImmStr::from(name.as_str())))
+                            .expect("debug relocation target was prevalidated"),
+                        ObjRelocKind::Absolute,
+                    ),
+                    DebugTarget::Section(name) => (
+                        ids[name.as_str()].1,
+                        if self.format == BinaryFormat::Coff {
+                            ObjRelocKind::SectionOffset
+                        } else {
+                            ObjRelocKind::Absolute
+                        },
+                    ),
                 };
                 self.obj
                     .add_relocation(
                         id,
                         Relocation {
-                            offset: offset + *off as u64,
-                            symbol: sym_id,
-                            addend: 0,
+                            offset: reloc.offset as u64,
+                            symbol,
+                            addend: reloc.addend,
                             flags: RelocationFlags::Generic {
-                                kind: ObjRelocKind::Absolute,
+                                kind,
                                 encoding: RelocationEncoding::Generic,
-                                size: 64,
+                                size: reloc.width * 8,
                             },
                         },
                     )
-                    .map_err(|e| IrError::Emit(format!("add_dwarf reloc for '{sym}': {e}")))?;
+                    .map_err(|e| {
+                        IrError::Emit(format!("debug relocation in '{}': {e}", section.name))
+                    })?;
             }
         }
-        Ok(())
+        Ok(sections
+            .iter()
+            .map(|section| ids[section.name.as_str()].0)
+            .collect())
     }
 
     /// 将对象文件写入磁盘。
@@ -324,108 +993,114 @@ impl<'a> ObjectWriter<'a> {
 
     /// 本对象格式对应的**链接层表键**（与 `[link.<format>]` 段名一致）。
     fn link_format(&self) -> Option<forge_abi_model::LinkFormat> {
-        match self.format {
-            BinaryFormat::Elf => Some(forge_abi_model::LinkFormat::Elf),
-            BinaryFormat::Coff => Some(forge_abi_model::LinkFormat::Coff),
-            BinaryFormat::MachO => Some(forge_abi_model::LinkFormat::MachO),
-            _ => None,
-        }
+        crate::target::link_format(self.format)
     }
 
-    fn add_relocation_to_section(
-        &mut self,
-        section: SectionId,
-        offset: u64,
-        kind: &RelocKind,
-        reloc_name: &str,
-        symbol_name: &str,
-        addend: i64,
-    ) -> Result<(), IrError> {
-        // 确保目标符号已声明（外部符号）
-        let target_sym = self.find_or_declare_symbol(symbol_name);
+    fn link_entry(&self, name: &str) -> Result<forge_abi_model::LinkEncoding, IrError> {
+        if name.is_empty() {
+            return Ok(forge_abi_model::LinkEncoding::Integer {});
+        }
+        self.link_format()
+            .and_then(|format| self.link.lookup(format, name))
+            .map(|entry| entry.encoding.clone())
+            .ok_or_else(|| {
+                IrError::Emit(format!(
+                    "missing {:?} object relocation mapping for '{name}'",
+                    self.format
+                ))
+            })
+    }
 
-        // 目标约定数据里有没有这条语义名的链接器类型？有 → 用数据；没有 → 兜底。
-        let link_entry = self
-            .link_format()
-            .and_then(|f| self.link.lookup(f, reloc_name))
-            .map(|e| (e.rtype, e.clear_mask));
-        let flags = match link_entry {
-            Some((rtype, _)) => map_link_flags(rtype, self.format, kind)?,
-            None => map_reloc_flags(kind, self.format, self.arch),
+    fn add_relocation_to_section(&mut self, record: CodeRelocation) -> Result<(), IrError> {
+        let CodeRelocation {
+            section,
+            offset,
+            kind,
+            endian,
+            name: reloc_name,
+            target: target_sym,
+            addend,
+        } = record;
+        kind.validate()?;
+        // TLS 符号只能消费 TLS 位置，反向也须检查；普通地址重定位会丢失线程身份。
+        let tls_symbol = self.obj.symbol(target_sym).kind == SymbolKind::Tls;
+        if kind.tls_kind().is_some() {
+            if self.format != BinaryFormat::Elf {
+                return Err(IrError::Emit(
+                    "native TLS relocation requires an ELF TLS linker".into(),
+                ));
+            }
+            if !tls_symbol {
+                return Err(IrError::Emit(
+                    "TLS code relocation must reference a declared TLS symbol".into(),
+                ));
+            }
+        } else if tls_symbol {
+            return Err(IrError::Emit(
+                "ordinary code relocation cannot reference a TLS symbol".into(),
+            ));
+        }
+        // 命名字段只能消费显式表项；名称未知不能退化为完整整数并覆盖 opcode。
+        let link_entry = self.link_entry(&reloc_name)?;
+        crate::relocation_bits::validate(&link_entry, kind.width_bytes())?;
+        let flags = match &link_entry {
+            forge_abi_model::LinkEncoding::Native { rtype, .. }
+            | forge_abi_model::LinkEncoding::Anchored { rtype, .. } => {
+                map_link_flags(*rtype, self.format, &kind)?
+            }
+            forge_abi_model::LinkEncoding::Integer {} => map_reloc_flags(&kind)?,
+        };
+        // 完整整数 fixup 由 object 按实际架构编码；清除原占位值，避免 ELF REL/COFF
+        // 将它当作第二份 addend。位域 fixup 只清除目标表明确声明的逻辑位段。
+        let generic = matches!(flags, RelocationFlags::Generic { .. });
+        if generic {
+            let data = self.obj.section_mut(section).data_mut();
+            let start = usize::try_from(offset)
+                .map_err(|_| IrError::Emit("relocation offset overflow".into()))?;
+            check_reloc_range(start, kind, data.len())?;
+            data[start..start + kind.width_bytes() as usize].fill(0);
+        }
+
+        // 逻辑位号由字段最低有效位起算，不能把对象头端序或 u32/u64 当作指令布局。
+        // 清除重定位占位位后保留 opcode；不把原占位内容叠加成第二份 addend。
+        if let forge_abi_model::LinkEncoding::Native { clear_bits, .. }
+        | forge_abi_model::LinkEncoding::Anchored { clear_bits, .. } = &link_entry
+        {
+            let section = self.obj.section_mut(section);
+            let data = section.data_mut();
+            let start = usize::try_from(offset)
+                .map_err(|_| IrError::Emit("relocation offset overflow".into()))?;
+            check_reloc_range(start, kind, data.len())?;
+            crate::relocation_bits::clear(
+                &mut data[start..start + kind.width_bytes() as usize],
+                clear_bits,
+                endian,
+            );
+        }
+        // 与内存链接一致：A 和 PC 基准修正只合并一次，格式自身偏置由 object 处理。
+        let addend = if matches!(link_entry, forge_abi_model::LinkEncoding::Anchored { .. }) {
+            0
+        } else {
+            addend
+                .checked_add(i64::from(kind.adjustment()))
+                .ok_or_else(|| IrError::Emit("relocation addend overflow".into()))?
         };
 
-        // COFF 重定位的 addend 是**隐式**的——存在被重定位字段的原始数据里
-        // （链接器按 S + A - P 系列公式计算，A 取字段初值）。我们的编码器在
-        // 重定位槽写入占位值（call/jmp 的 rel32 槽 = -(f+1)；GlobalAddr 的
-        // imm64 槽 = -(g+1)；均为 -1 量级），该占位会作为隐式 addend 残留：
-        // - REL32：目标偏 -1（实测 0x10d0 vs wrapping_add 实际 0x10d1）；
-        // - ADDR64：符号地址偏 -1（实测 0x140002fff vs .rodata 起始 0x3000）。
-        //
-        // 修复分两步（对 COFF 重定位统一清零字段 + 补偿 addend）：
-        // 1. 清零被重定位字段（覆盖编码器占位，使隐式 addend = 0）；
-        // 2. REL32 传 addend-4 给 object crate：其 coff_adjust_addend 对 REL32
-        //    自动 +4（适配 MSVC target = S + A - (P+4) 公式），净 addend = 0 →
-        //    不覆盖字段（write_relocation_addend 仅在 addend != 0 时写）→ 字段
-        //    保持 0。若不反向补偿 -4，addend=4 会被写入，链接目标偏 +4。
-        //    ADDR64/ADDR32 的 coff_adjust 为 0 → addend 不变（0）→ 同样不覆盖。
-        let coff_flags = if self.format == BinaryFormat::Coff {
-            match flags {
-                RelocationFlags::Coff { typ } => Some(typ),
-                _ => None,
-            }
+        // object 的部分格式会把 addend 写回字段。原生指令允许与文件头异序，
+        // 但这种回写仍按文件端序；观察编码器实际行为，不能维护另一份架构名单。
+        // 显式 addend 或零回写不修改字段，可正常保留目标已声明的指令端序。
+        let before = if endian != self.target_data_endian() {
+            let data = self.obj.section(section).data();
+            let start = usize::try_from(offset)
+                .map_err(|_| IrError::Emit("relocation offset overflow".into()))?;
+            check_reloc_range(start, kind, data.len())?;
+            Some((
+                start,
+                data[start..start + kind.width_bytes() as usize].to_vec(),
+            ))
         } else {
             None
         };
-        // **位段清零**（v27 M6-98，数据驱动）：目标约定给出 `clear_mask` = 链接器
-        // 要重写的位段（A64 `BL` 的 imm26 = `0x03FF_FFFF`）。编码器在槽里留的是
-        // "函数符号负编号"占位（`0x97FF_FFFF`）——链接器按 `R_AARCH64_CALL26`
-        // **加法叠加**字段里的 addend ⇒ 必须清零、只留 opcode（`0x9400_0000`）。
-        if let Some((_, mask)) = link_entry
-            && mask != 0
-        {
-            if kind.width_bytes() != 4 {
-                return Err(IrError::Emit(format!(
-                    "reloc '{reloc_name}': clear_mask {mask:#x} 只支持 4 字节位段，\
-                     实际宽度 {} 字节",
-                    kind.width_bytes()
-                )));
-            }
-            let section = self.obj.section_mut(section);
-            let data = section.data_mut();
-            let start = offset as usize;
-            if start + 4 <= data.len() {
-                let mut word = u32::from_le_bytes([
-                    data[start],
-                    data[start + 1],
-                    data[start + 2],
-                    data[start + 3],
-                ]);
-                word &= !mask;
-                data[start..start + 4].copy_from_slice(&word.to_le_bytes());
-            }
-        }
-        if let Some(typ) = coff_flags {
-            let bytes = match typ {
-                object::pe::IMAGE_REL_AMD64_REL32 => Some(4),
-                object::pe::IMAGE_REL_AMD64_ADDR64 => Some(8),
-                object::pe::IMAGE_REL_AMD64_ADDR32 => Some(4),
-                _ => None,
-            };
-            if let Some(n) = bytes {
-                let section = self.obj.section_mut(section);
-                let data = section.data_mut();
-                let start = offset as usize;
-                if start + n <= data.len() {
-                    data[start..start + n].copy_from_slice(&vec![0u8; n]);
-                }
-            }
-        }
-        let addend = if coff_flags == Some(object::pe::IMAGE_REL_AMD64_REL32) {
-            addend - 4
-        } else {
-            addend
-        };
-
         // 添加重定位到 section
         self.obj
             .add_relocation(
@@ -437,7 +1112,15 @@ impl<'a> ObjectWriter<'a> {
                     flags,
                 },
             )
-            .map_err(|e| IrError::Emit(format!("failed to add relocation: {e}")))
+            .map_err(|e| IrError::Emit(format!("failed to add relocation: {e}")))?;
+        if let Some((start, before)) = before
+            && self.obj.section(section).data()[start..start + before.len()] != before
+        {
+            return Err(IrError::Emit(
+                "object encoder cannot preserve opposite-endian implicit addend".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn find_or_declare_symbol(&mut self, name: &str) -> SymbolId {
@@ -451,12 +1134,18 @@ impl<'a> ObjectWriter<'a> {
         match self.declared_externs.entry(key) {
             Entry::Occupied(entry) => *entry.get(), // 已存在，复用 SymbolId
             Entry::Vacant(entry) => {
+                // object 只为已知 Text/Data/Tls 种类添加全局前缀。未定义引用
+                // 尚不知道种类，但必须与之后定义同名；前缀来自编码器，不按 ISA 猜。
+                let mut object_name = name.as_bytes().to_vec();
+                if let Some(prefix) = self.obj.mangling().global_prefix() {
+                    object_name.insert(0, prefix);
+                }
                 let sym_id = self.obj.add_symbol(Symbol {
-                    name: name.as_bytes().to_vec(),
+                    name: object_name,
                     value: 0,
                     size: 0,
                     kind: SymbolKind::Unknown,
-                    scope: SymbolScope::Linkage,
+                    scope: SymbolScope::Dynamic,
                     weak: false,
                     section: SymbolSection::Undefined,
                     flags: SymbolFlags::None,
@@ -468,150 +1157,60 @@ impl<'a> ObjectWriter<'a> {
     }
 }
 
+fn check_reloc_range(offset: usize, kind: RelocKind, len: usize) -> Result<(), IrError> {
+    let width = usize::try_from(kind.width_bytes())
+        .map_err(|_| IrError::Emit("object relocation width exceeds host capacity".into()))?;
+    if width == 0 {
+        return Err(IrError::Emit(format!(
+            "unsupported object relocation width: {width}"
+        )));
+    }
+    if offset.checked_add(width).is_none_or(|end| end > len) {
+        return Err(IrError::Emit(format!(
+            "relocation outside definition: {offset}+{width} exceeds {len}"
+        )));
+    }
+    Ok(())
+}
+
 // ============================================================
 // 辅助函数
 // ============================================================
 
-/// 将 target_lexicon::Triple 映射到 object crate 的类型。
-fn map_triple(triple: &Triple) -> Result<(BinaryFormat, Architecture, Endianness), IrError> {
-    let format = match triple.binary_format {
-        target_lexicon::BinaryFormat::Elf => BinaryFormat::Elf,
-        target_lexicon::BinaryFormat::Coff => BinaryFormat::Coff,
-        target_lexicon::BinaryFormat::Macho => BinaryFormat::MachO,
-        target_lexicon::BinaryFormat::Xcoff => BinaryFormat::Xcoff,
-        // `*-none` 这类裸机三元组在 target_lexicon 里是 `Unknown`；rustc 对
-        // `aarch64-unknown-none` 等产出的就是 **ELF** 对象 ⇒ 明确按 ELF 处理
-        //（v27 M6-98 首光实测：不认它就只能写出 host 格式）。
-        target_lexicon::BinaryFormat::Unknown => BinaryFormat::Elf,
-        _ => {
-            return Err(IrError::Unsupported(format!(
-                "unsupported binary format in triple: {}",
-                triple
-            )));
-        }
-    };
-
-    let arch = map_architecture(&triple.architecture)?;
-
-    let endianness = match triple
-        .endianness()
-        .unwrap_or(target_lexicon::Endianness::Little)
-    {
-        target_lexicon::Endianness::Little => Endianness::Little,
-        target_lexicon::Endianness::Big => Endianness::Big,
-    };
-
-    Ok((format, arch, endianness))
-}
-
-/// 将 target_lexicon 的架构映射到 object crate。
-fn map_architecture(arch: &target_lexicon::Architecture) -> Result<Architecture, IrError> {
-    match arch {
-        target_lexicon::Architecture::X86_64 => Ok(Architecture::X86_64),
-        target_lexicon::Architecture::Aarch64(_) => Ok(Architecture::Aarch64),
-        target_lexicon::Architecture::Arm(_) => Ok(Architecture::Arm),
-        target_lexicon::Architecture::Riscv64(_) => Ok(Architecture::Riscv64),
-        target_lexicon::Architecture::Riscv32(_) => Ok(Architecture::Riscv32),
-        target_lexicon::Architecture::X86_32(_) => Ok(Architecture::I386),
-        _ => Err(IrError::Unsupported(format!(
-            "unsupported architecture: {:?}",
-            arch
-        ))),
-    }
-}
-
 /// 将 codegen-lib 的 RelocKind 映射到 object crate 的 RelocationFlags。
 ///
-/// 这里只做**与架构无关**的 Generic/COFF-x64 兜底；目标相关的链接器重定位类型
-/// 由**目标约定数据**经 [`Self::with_link_table`] 传入（v27 M6-98）——本函数
-/// 不再出现任何 `Architecture::` 分支，新增指令集不需要改 `forge-object`。
-fn map_reloc_flags(kind: &RelocKind, format: BinaryFormat, _arch: Architecture) -> RelocationFlags {
-    /// 位宽（bits）映射：object crate 的 `size` 字段是 u8 位宽。
-    /// 宽度由 ISA 声明（`RelocKind` 是字节数）；超出 8 字节的 fixup 在目标
-    /// 文件里没有对应的 `size` 编码（>64 位）——退回 64 位并不截断补丁值本身
-    /// （补丁值由 `RelocKind::encode_value` 按宽度写出，这里只影响 COFF/ELF
-    /// 的 `size` 标注）。
-    fn size_from_width(w: u32) -> u8 {
-        match w {
-            1 => 8,
-            2 => 16,
-            4 => 32,
-            _ => 64,
-        }
+/// 整数重定位交给 object 按格式和架构映射；不再给 i386/ARM 套 AMD64 类型号。
+/// 指令位域由目标链接表提供，调用者已验证宽度，禁止静默回退到 64 位。
+fn map_reloc_flags(kind: &RelocKind) -> Result<RelocationFlags, IrError> {
+    if kind.tls_kind().is_some() {
+        return Err(IrError::Emit(
+            "TLS relocation requires a target native relocation mapping".into(),
+        ));
     }
-    match kind {
-        RelocKind::Absolute(w) => {
-            if format == BinaryFormat::Coff {
-                RelocationFlags::Coff {
-                    typ: match w {
-                        4 => object::pe::IMAGE_REL_AMD64_ADDR32,
-                        8 => object::pe::IMAGE_REL_AMD64_ADDR64,
-                        _ => object::pe::IMAGE_REL_AMD64_ADDR32,
-                    },
-                }
-            } else if format == BinaryFormat::MachO {
-                RelocationFlags::MachO {
-                    r_type: object::macho::X86_64_RELOC_UNSIGNED,
-                    r_pcrel: false,
-                    r_length: match w {
-                        4 => 2, // 32-bit
-                        8 => 3, // 64-bit
-                        _ => 2,
-                    },
-                }
-            } else {
-                RelocationFlags::Generic {
-                    kind: ObjRelocKind::Absolute,
-                    encoding: RelocationEncoding::Generic,
-                    size: size_from_width(*w),
-                }
-            }
-        }
-        RelocKind::Relative(w, _) => {
-            if format == BinaryFormat::Coff {
-                RelocationFlags::Coff {
-                    typ: match w {
-                        4 => object::pe::IMAGE_REL_AMD64_REL32,
-                        _ => object::pe::IMAGE_REL_AMD64_REL32,
-                    },
-                }
-            } else if format == BinaryFormat::MachO {
-                RelocationFlags::MachO {
-                    r_type: object::macho::X86_64_RELOC_BRANCH,
-                    r_pcrel: true,
-                    r_length: match w {
-                        4 => 2, // 32-bit
-                        _ => 2,
-                    },
-                }
-            } else {
-                RelocationFlags::Generic {
-                    kind: ObjRelocKind::Relative,
-                    encoding: RelocationEncoding::Generic,
-                    size: size_from_width(*w),
-                }
-            }
-        }
-        // ISA-specific fixups are now plain PC-relative; the backend's
-        // RelocPatcher handles the encoding, so object output treats them
-        // like any relative branch.
-        #[allow(unreachable_patterns)]
-        _ => {
-            if format == BinaryFormat::MachO {
-                RelocationFlags::MachO {
-                    r_type: object::macho::X86_64_RELOC_BRANCH,
-                    r_pcrel: true,
-                    r_length: 2,
-                }
-            } else {
-                RelocationFlags::Generic {
-                    kind: ObjRelocKind::Relative,
-                    encoding: RelocationEncoding::Generic,
-                    size: 32,
-                }
-            }
-        }
+    if kind.page_bits() != 0 {
+        return Err(IrError::Emit(
+            "page address relocation requires a target native relocation mapping".into(),
+        ));
     }
+    // Generic 的位数载体是 u8；原生格式记录没有这个共同限制，应各自验证。
+    let size = kind
+        .width_bytes()
+        .checked_mul(8)
+        .filter(|&bits| bits != 0)
+        .and_then(|bits| u8::try_from(bits).ok())
+        .ok_or_else(|| {
+            IrError::Emit("generic object relocation width exceeds record carrier".into())
+        })?;
+    Ok(RelocationFlags::Generic {
+        kind: match (kind.needs_got(), kind.is_relative()) {
+            (false, false) => ObjRelocKind::Absolute,
+            (false, true) => ObjRelocKind::Relative,
+            (true, false) => ObjRelocKind::Got,
+            (true, true) => ObjRelocKind::GotRelative,
+        },
+        encoding: RelocationEncoding::Generic,
+        size,
+    })
 }
 
 /// **目标约定数据 → object crate flags**（v27 M6-98）。
@@ -635,23 +1234,34 @@ fn map_link_flags(
             })
         }
         BinaryFormat::MachO => {
+            if rtype > 0xf {
+                return Err(IrError::Emit(
+                    "MachO relocation type exceeds its four-bit field".into(),
+                ));
+            }
             let r_type = u8::try_from(rtype).map_err(|_| {
                 IrError::Emit(format!(
                     "MachO 重定位类型 {rtype} 超出 u8（约定数据写错？）"
                 ))
             })?;
+            let width = kind.width_bytes();
+            if !width.is_power_of_two() || width.trailing_zeros() > 3 {
+                return Err(IrError::Emit(
+                    "MachO relocation length exceeds its two-bit exponent".into(),
+                ));
+            }
             Ok(RelocationFlags::MachO {
                 r_type: object::macho::RelocationType(r_type),
-                r_pcrel: matches!(kind, RelocKind::Relative(..)),
-                r_length: match kind.width_bytes() {
-                    8 => 3,
-                    _ => 2,
-                },
+                r_pcrel: kind.is_relative(),
+                r_length: width.trailing_zeros() as u8,
             })
         }
-        _ => Ok(RelocationFlags::Elf {
+        BinaryFormat::Elf => Ok(RelocationFlags::Elf {
             r_type: object::elf::RelocationType(rtype),
         }),
+        _ => Err(IrError::Unsupported(format!(
+            "named relocation table is not modeled for {format:?}"
+        ))),
     }
 }
 
@@ -664,22 +1274,78 @@ mod tests {
     use super::*;
     use forge_codegen::CompiledFunction;
 
-    fn make_test_func(code: Vec<u8>) -> CompiledFunction {
+    fn make_test_func(config: &crate::TargetConfig, code: Vec<u8>) -> CompiledFunction {
         CompiledFunction {
+            target: std::sync::Arc::new(
+                forge_codegen::TargetSpec::new(
+                    "object-test".into(),
+                    None,
+                    forge_ir::DataLayout::x86_64_linux(),
+                    vec![64],
+                    forge_codegen::TargetFeatures::new(),
+                )
+                .unwrap()
+                .with_object_target(Some(std::sync::Arc::new(config.clone())))
+                .unwrap(),
+            ),
+            alignment: 1,
             code,
             relocations: Vec::new(),
             code_size: 0,
             line_entries: Vec::new(),
             cfi: None,
+            stack_objects: Vec::new(),
         }
     }
 
-    /// **链接层重定位由数据驱动**（v27 M6-98）：`forge-object` 里没有
-    /// `Architecture::` 分支——同一 `RelocKind`，ELF/COFF 的类型各自由
-    /// 目标约定声明的 `rtype` 决定；未挂表的相对重定位仍走 Generic。
+    #[test]
+    fn emitted_symbols_live_in_format_native_text_and_data_sections() {
+        use object::{Architecture, Object, ObjectSection, ObjectSymbol};
+        for (format, architecture, code, data) in [
+            (
+                BinaryFormat::MachO,
+                Architecture::Aarch64,
+                "__text",
+                "__data",
+            ),
+            (BinaryFormat::Coff, Architecture::X86_64, ".text", ".data"),
+            (BinaryFormat::Elf, Architecture::X86_64, ".text", ".data"),
+        ] {
+            let config =
+                crate::TargetConfig::new(format, architecture, Endianness::Little).unwrap();
+            let mut writer = ObjectWriter::new(&config).unwrap();
+            writer
+                .add_function("work", &make_test_func(&config, vec![1, 2, 3, 4]))
+                .unwrap();
+            writer.add_data("value", &[5, 6], 2).unwrap();
+            let raw = writer.write_to_vec().unwrap();
+            let obj = object::File::parse(raw.as_slice()).unwrap();
+            for (symbol, section, contents) in [
+                ("work", code, &[1, 2, 3, 4][..]),
+                ("value", data, &[5, 6][..]),
+            ] {
+                // 通过真实符号找段，不让 object 对 .text 的便捷别名掩盖 Mach-O 段名错误。
+                let name = if format == BinaryFormat::MachO {
+                    format!("_{symbol}")
+                } else {
+                    symbol.to_owned()
+                };
+                let sym = obj
+                    .symbols()
+                    .find(|s| s.name() == Ok(name.as_str()))
+                    .unwrap();
+                let actual = obj.section_by_index(sym.section_index().unwrap()).unwrap();
+                assert_eq!(actual.name().unwrap(), section);
+                assert_eq!(actual.data().unwrap(), contents);
+            }
+        }
+    }
+
+    /// 显式表项只包装格式，不重新推断 ISA；未挂表的整数相对重定位走 Generic，
+    /// 随后由 object 的目标 writer 选择真正的重定位类型。
     #[test]
     fn link_table_drives_object_reloc_types() {
-        let elf = super::map_link_flags(283, BinaryFormat::Elf, &RelocKind::Relative(4, 0))
+        let elf = super::map_link_flags(283, BinaryFormat::Elf, &RelocKind::relative(4, 0))
             .expect("ELF flags");
         assert!(matches!(
             elf,
@@ -688,58 +1354,45 @@ mod tests {
         let coff = super::map_link_flags(
             u32::from(object::pe::IMAGE_REL_ARM64_BRANCH26.0),
             BinaryFormat::Coff,
-            &RelocKind::Relative(4, 0),
+            &RelocKind::relative(4, 0),
         )
         .expect("COFF flags");
         assert!(matches!(
             coff,
             RelocationFlags::Coff { typ } if typ == object::pe::IMAGE_REL_ARM64_BRANCH26
         ));
-        // 未挂表 ⇒ 与架构无关的 Generic（x86 现状；架构参数不影响结果）。
-        // 三种 `Architecture` 传进来必须得到**同一个** flags —— 这就是"没有
-        // 按架构分派"的语义守卫（不靠 grep 源码）。
-        let reference = super::map_reloc_flags(
-            &RelocKind::Relative(4, 0),
-            BinaryFormat::Elf,
-            Architecture::X86_64,
-        );
-        for arch in [
-            Architecture::Aarch64,
-            Architecture::Riscv64,
-            Architecture::X86_64,
-        ] {
-            let f = super::map_reloc_flags(&RelocKind::Relative(4, 0), BinaryFormat::Elf, arch);
-            assert_eq!(
-                std::mem::discriminant(&f),
-                std::mem::discriminant(&reference),
-                "map_reloc_flags 不得按架构分派（{arch:?} 与其他架构结果不同）"
-            );
-            assert!(
-                matches!(f, RelocationFlags::Generic { .. }),
-                "无约定数据时应为 Generic"
-            );
-        }
+        assert!(matches!(
+            super::map_reloc_flags(&RelocKind::relative(4, 0)).unwrap(),
+            RelocationFlags::Generic { size: 32, .. }
+        ));
     }
 
-    /// `*-none` 裸机三元组在 target_lexicon 里 binary format 是 `Unknown`；
-    /// rustc 对这类目标产 **ELF**（v27 M6-98 首光实测）。
     #[test]
-    fn bare_metal_triple_defaults_to_elf() {
-        let config =
-            crate::target::TargetConfig::from_triple("aarch64-unknown-none").expect("valid triple");
-        let writer = ObjectWriter::new(&config).expect("aarch64-unknown-none 应能建 ELF 对象");
-        assert_eq!(writer.format, BinaryFormat::Elf);
-        assert_eq!(writer.arch, Architecture::Aarch64);
+    fn macho_record_length_preserves_small_fields_and_rejects_unrepresentable_widths() {
+        for (width, exponent) in [(1, 0), (2, 1), (4, 2), (8, 3)] {
+            assert!(matches!(
+                map_link_flags(0, BinaryFormat::MachO, &RelocKind::absolute(width)).unwrap(),
+                RelocationFlags::MachO { r_length, .. } if r_length == exponent
+            ));
+        }
+        for width in [0, 3, 16] {
+            assert!(map_link_flags(0, BinaryFormat::MachO, &RelocKind::absolute(width)).is_err());
+        }
+        assert!(map_link_flags(16, BinaryFormat::MachO, &RelocKind::absolute(4)).is_err());
     }
 
     #[test]
     fn test_create_elf_object() {
-        let config = crate::target::TargetConfig::from_triple("x86_64-unknown-linux-gnu")
-            .expect("valid triple");
+        let config = crate::target::TargetConfig::new(
+            object::BinaryFormat::Elf,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        )
+        .expect("valid target");
 
         let mut writer = ObjectWriter::new(&config).expect("create writer");
 
-        let func = make_test_func(vec![0x90, 0xc3]); // nop; ret
+        let func = make_test_func(&config, vec![0x90, 0xc3]); // nop; ret
         writer
             .add_function("test_func", &func)
             .expect("add function");
@@ -752,12 +1405,16 @@ mod tests {
 
     #[test]
     fn test_create_macho_object() {
-        let config =
-            crate::target::TargetConfig::from_triple("x86_64-apple-darwin").expect("valid triple");
+        let config = crate::target::TargetConfig::new(
+            object::BinaryFormat::MachO,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        )
+        .expect("valid target");
 
         let mut writer = ObjectWriter::new(&config).expect("create writer");
 
-        let func = make_test_func(vec![0x90, 0xc3]);
+        let func = make_test_func(&config, vec![0x90, 0xc3]);
         writer
             .add_function("test_func", &func)
             .expect("add function");
@@ -774,12 +1431,16 @@ mod tests {
 
     #[test]
     fn test_create_pe_object() {
-        let config = crate::target::TargetConfig::from_triple("x86_64-pc-windows-msvc")
-            .expect("valid triple");
+        let config = crate::target::TargetConfig::new(
+            object::BinaryFormat::Coff,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        )
+        .expect("valid target");
 
         let mut writer = ObjectWriter::new(&config).expect("create writer");
 
-        let func = make_test_func(vec![0x90, 0xc3]);
+        let func = make_test_func(&config, vec![0x90, 0xc3]);
         writer
             .add_function("test_func", &func)
             .expect("add function");
@@ -791,12 +1452,16 @@ mod tests {
 
     #[test]
     fn test_duplicate_symbol() {
-        let config = crate::target::TargetConfig::from_triple("x86_64-unknown-linux-gnu")
-            .expect("valid triple");
+        let config = crate::target::TargetConfig::new(
+            object::BinaryFormat::Elf,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        )
+        .expect("valid target");
 
         let mut writer = ObjectWriter::new(&config).expect("create writer");
 
-        let func = make_test_func(vec![0x90, 0xc3]);
+        let func = make_test_func(&config, vec![0x90, 0xc3]);
         writer.add_function("dup_func", &func).expect("first add");
         let err = writer.add_function("dup_func", &func).unwrap_err();
         assert!(format!("{err}").contains("duplicate symbol"));
@@ -804,8 +1469,12 @@ mod tests {
 
     #[test]
     fn test_add_rodata() {
-        let config = crate::target::TargetConfig::from_triple("x86_64-unknown-linux-gnu")
-            .expect("valid triple");
+        let config = crate::target::TargetConfig::new(
+            object::BinaryFormat::Elf,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        )
+        .expect("valid target");
 
         let mut writer = ObjectWriter::new(&config).expect("create writer");
 
@@ -820,49 +1489,108 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_architecture() {
-        let result = map_architecture(&target_lexicon::Architecture::Unknown);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn test_map_reloc_flags() {
         // ELF: Generic flags
-        let flags = map_reloc_flags(&RelocKind::ABS4, BinaryFormat::Elf, Architecture::X86_64);
+        let flags = map_reloc_flags(&RelocKind::ABS4).unwrap();
         assert!(matches!(flags, RelocationFlags::Generic { .. }));
 
-        let flags = map_reloc_flags(&RelocKind::REL4, BinaryFormat::Elf, Architecture::X86_64);
+        let flags = map_reloc_flags(&RelocKind::REL4).unwrap();
         assert!(matches!(flags, RelocationFlags::Generic { .. }));
     }
 
     #[test]
     fn test_map_reloc_flags_coff() {
-        // PE/COFF: X86_64 specific flags
-        let flags = map_reloc_flags(&RelocKind::ABS8, BinaryFormat::Coff, Architecture::X86_64);
-        if cfg!(windows) {
-            assert!(matches!(flags, RelocationFlags::Coff { .. }));
-        }
+        // 格式适配由 object 完成，输入契约保持 Generic。
+        let flags = map_reloc_flags(&RelocKind::ABS8).unwrap();
+        assert!(matches!(flags, RelocationFlags::Generic { size: 64, .. }));
 
-        let flags = map_reloc_flags(&RelocKind::REL4, BinaryFormat::Coff, Architecture::X86_64);
-        assert!(matches!(flags, RelocationFlags::Coff { .. }));
+        let flags = map_reloc_flags(&RelocKind::REL4).unwrap();
+        assert!(matches!(flags, RelocationFlags::Generic { size: 32, .. }));
     }
 
     /// 构造一个模拟 x86 call 的函数：`e8 ?? ?? ?? ??`（rel32 槽占位 -1，
     /// 即编码器对函数符号写入的 -(f+1)）+ 一条 reloc（offset 1，REL4，
     /// 指向 callee 符号，addend 0）。
-    fn make_call_func(callee: &str) -> forge_codegen::CompiledFunction {
+    fn make_call_func(
+        config: &crate::TargetConfig,
+        callee: &str,
+    ) -> forge_codegen::CompiledFunction {
         forge_codegen::CompiledFunction {
+            target: std::sync::Arc::new(
+                forge_codegen::TargetSpec::new(
+                    "x86_64".into(),
+                    None,
+                    forge_ir::DataLayout::x86_64_linux(),
+                    vec![64],
+                    forge_codegen::TargetFeatures::new(),
+                )
+                .unwrap()
+                .with_object_target(Some(std::sync::Arc::new(config.clone())))
+                .unwrap(),
+            ),
+            alignment: 1,
             code: vec![0xe8, 0xff, 0xff, 0xff, 0xff, 0xc3],
             relocations: vec![forge_codegen::Relocation {
+                endian: forge_ir::Endianness::Little,
                 offset: 1,
                 kind: RelocKind::REL4,
                 reloc: ImmStr::default(),
-                symbol: ImmStr::from(callee),
+                symbol: forge_codegen::SymbolRef::named(callee),
                 addend: 0,
             }],
             code_size: 0,
             line_entries: vec![],
             cfi: None,
+            stack_objects: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unresolved_local_references_do_not_define_partial_functions() {
+        use forge_codegen::SymbolRef;
+        use forge_ir::{FuncRef, GlobalId};
+        // 写对象无需执行目标代码；同时覆盖 32/64 位容器。
+        for target in [
+            (
+                object::BinaryFormat::Elf,
+                object::Architecture::I386,
+                object::Endianness::Little,
+            ),
+            (
+                object::BinaryFormat::Elf,
+                object::Architecture::X86_64,
+                object::Endianness::Little,
+            ),
+        ] {
+            for symbol in [
+                SymbolRef::Function(FuncRef::new(0)),
+                SymbolRef::Global(GlobalId::new(0)),
+            ] {
+                let config =
+                    crate::target::TargetConfig::new(target.0, target.1, target.2).unwrap();
+                let mut writer = ObjectWriter::new(&config).unwrap();
+                let mut function = make_call_func(&config, "G0");
+                function.relocations[0].symbol = symbol;
+                assert!(writer.add_function("caller", &function).is_err());
+                assert!(writer.obj.section(writer.text_section).data().is_empty());
+                // 同名函数仍可重试；真正的 G0/@0 保持精确名字。
+                writer
+                    .add_function("caller", &make_call_func(&config, "G0"))
+                    .unwrap();
+                writer
+                    .add_function("caller2", &make_call_func(&config, "@0"))
+                    .unwrap();
+                let bytes = writer.write_to_vec().unwrap();
+                use object::{Object, ObjectSymbol};
+                let parsed = object::read::File::parse(bytes.as_slice()).unwrap();
+                for name in ["G0", "@0"] {
+                    assert!(
+                        parsed
+                            .symbols()
+                            .any(|s| s.is_undefined() && s.name() == Ok(name))
+                    );
+                }
+            }
         }
     }
 
@@ -873,17 +1601,21 @@ mod tests {
         // rel32 槽写入占位 -(f+1)（本测试 -1），若不显式清零，该占位作为隐式
         // addend 残留，链接后 call 目标偏 -1（实测 0x10d0 vs wrapping_add 实际
         // 0x10d1）。修复：add_relocation_to_section 对 COFF REL32 显式清零槽。
-        let config = crate::target::TargetConfig::from_triple("x86_64-pc-windows-msvc")
-            .expect("valid triple");
+        let config = crate::target::TargetConfig::new(
+            object::BinaryFormat::Coff,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        )
+        .expect("valid target");
 
         let mut writer = ObjectWriter::new(&config).expect("create writer");
         // callee 先定义（作为 .text 第一个函数），caller 后添加（其 rel32 槽
         // 相对 callee 偏移固定，便于断言）
         writer
-            .add_function("callee", &make_test_func(vec![0x90, 0xc3]))
+            .add_function("callee", &make_test_func(&config, vec![0x90, 0xc3]))
             .expect("add callee");
         writer
-            .add_function("caller", &make_call_func("callee"))
+            .add_function("caller", &make_call_func(&config, "callee"))
             .expect("add caller");
 
         // 读取 .text 段数据 + 重定位表，验证 rel32 槽被清零
@@ -924,14 +1656,18 @@ mod tests {
     fn test_coff_rel32_addend_compensation_passes_neg4() {
         // 补偿验证：COFF REL32 必须传 addend-4 给 object crate（其 coff_adjust
         // +4 抵消后净 0，避免 write_relocation_addend 覆盖已清零的槽）。
-        let config = crate::target::TargetConfig::from_triple("x86_64-pc-windows-msvc")
-            .expect("valid triple");
+        let config = crate::target::TargetConfig::new(
+            object::BinaryFormat::Coff,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        )
+        .expect("valid target");
         let mut writer = ObjectWriter::new(&config).expect("create writer");
         writer
-            .add_function("callee", &make_test_func(vec![0x90, 0xc3]))
+            .add_function("callee", &make_test_func(&config, vec![0x90, 0xc3]))
             .expect("add callee");
         writer
-            .add_function("caller", &make_call_func("callee"))
+            .add_function("caller", &make_call_func(&config, "callee"))
             .expect("add caller");
         let data = writer.write_to_vec().expect("write to vec");
         // 序列化后解析回来，rel32 槽仍应为 0（addend 净 0 → 不覆盖）
@@ -953,8 +1689,8 @@ mod tests {
 
     #[test]
     fn test_map_reloc_flags_macho() {
-        // Mach-O: x86_64 specific flags
-        let flags = map_reloc_flags(&RelocKind::ABS8, BinaryFormat::MachO, Architecture::X86_64);
-        assert!(matches!(flags, RelocationFlags::MachO { .. }));
+        // Mach-O 也由 object 消费通用重定位。
+        let flags = map_reloc_flags(&RelocKind::ABS8).unwrap();
+        assert!(matches!(flags, RelocationFlags::Generic { size: 64, .. }));
     }
 }

@@ -1,0 +1,64 @@
+# 16位地址、大端40位指令：重定位位段在指令中部，不是尾部地址整数。
+[meta]
+name = "probe16"
+endian = "big"
+mode = 16
+[encoding]
+kind = "fixed"
+bits = 40
+[reg.gpr16]
+names = ["P0", "P1", "P2", "P3"]
+[operand.r]
+kind = "reg"
+class = "gpr16"
+[operand.address]
+kind = "imm"
+bits = 16
+[form.M]
+fields = ["opcode[39:32]", "rd[31:30]", "imm[23:8]", "tag[7:0]"]
+[asm.reloc.probe_address]
+semantics = "absolute"
+operand = "address"
+addend = 7
+[inst.ADDRESS]
+form = "M"
+opcode = 1
+match = { tag = 165 }
+asm = "address {dst:r:out}, {imm:address}"
+reloc = "probe_address"
+[inst.SIZE]
+form = "M"
+opcode = 2
+match = { tag = 90 }
+asm = "size {dst:r:out}, {imm:address}"
+[inst.CALL]
+form = "M"
+opcode = 3
+match = { imm = 0, tag = 195 }
+asm = "call {dst:r}"
+effect = ["Call"]
+[inst.RET]
+form = "M"
+opcode = 4
+match = { rd = 0, imm = 0, tag = 60 }
+asm = "ret"
+roles = ["ret"]
+effect = ["Ret"]
+[machine]
+int_widths = [16]
+gpr = "gpr16"
+addr = "gpr16"
+value_gpr = "gpr16"
+[machine.frame]
+sp = "P3"
+fp = "P2"
+[machine.frame.stack_probe]
+threshold = 32
+setup = ["ADDRESS P0, {symbol}", "SIZE P1, {size}"]
+[machine.frame.stack_probe.call]
+symbol = "external_probe"
+instruction = "CALL P0"
+inputs = ["P1"]
+clobbers = ["P0", "P1"]
+stack_align = 1
+stack_residue = 0

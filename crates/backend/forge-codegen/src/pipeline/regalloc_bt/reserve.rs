@@ -35,7 +35,7 @@ impl<'a> BtState<'a> {
                 continue;
             }
             let class = self.vreg_class(vreg);
-            if crate::pipeline::trace::knob("FORGE_TRACE_ALLOC") {
+            if self.config.diagnostics.enabled(crate::Trace::Allocate) {
                 eprintln!("[reserve] v{} at {point:?} (start {start:?})", vreg.index());
             }
             let preg = self.assign_reg(vreg, OperandConstraint::Any, class, &[], true)?;

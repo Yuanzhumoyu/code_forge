@@ -159,6 +159,8 @@ fn insert_expression(func: &mut Function, block: Block, expr_key: &ExprKey) -> O
         &[expr_key.ty],
         InstFlags::default(),
     );
+    // 键中记录的属性必须随表达式重建，不能丢失端序等内存语义。
+    func.dfg.inst_mut(new_inst).mem_flags = expr_key.mem_flags;
 
     func.dfg.inst_data(new_inst).results.first().copied()
 }
@@ -178,6 +180,7 @@ fn number_expressions(func: &Function) -> (HashMap<ExprKey, ExprId>, Vec<ExprKey
                     operands: inst.operands.iter().copied().collect(),
                     immediates: inst.immediates.iter().copied().collect(),
                     ty: func.dfg.value_data(v).ty,
+                    mem_flags: inst.mem_flags,
                 };
                 expr_to_id.entry(key.clone()).or_insert_with(|| {
                     id_to_expr.push(key);
@@ -213,22 +216,15 @@ fn compute_gen_kill(
                     operands: inst.operands.iter().copied().collect(),
                     immediates: inst.immediates.iter().copied().collect(),
                     ty: func.dfg.value_data(v).ty,
+                    mem_flags: inst.mem_flags,
                 };
                 if let Some(&id) = expr_to_id.get(&key) {
                     gen_set.insert(id);
                 }
             }
 
-            // P0-4：内存写 kill 集合覆盖全部 may-write（Fstore/Call/原子）。
-            if matches!(
-                inst.opcode,
-                Opcode::Store
-                    | Opcode::Fstore
-                    | Opcode::Call
-                    | Opcode::CallIndirect
-                    | Opcode::AtomicRmw
-                    | Opcode::Cmpxchg
-            ) {
+            let effects = forge_ir::MemoryEffects::of(inst);
+            if effects.writes || effects.ordered {
                 for (key, &id) in expr_to_id {
                     if matches!(key.opcode, Opcode::Load | Opcode::Fload) {
                         kill.insert(id);

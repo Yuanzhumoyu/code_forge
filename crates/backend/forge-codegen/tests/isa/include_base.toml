@@ -4,6 +4,7 @@
 # 以及 `[[override]]` 显式覆盖（根文件把 base 的 `[meta].version` 改掉）。
 
 [reg.gpr32]
+views = ["gpr8", "gpr16"]
 names = ["R0", "R1", "R2", "R3"]
 
 [operand.r]
@@ -13,9 +14,9 @@ roles = "inout"
 
 [form.RR]
 fields = [
-  "u4[15:12]:opcode",
-  "u4[11:8]:rd",
-  "u4[7:4]:rs1",
+  "opcode[15:12]",
+  "rd[11:8]",
+  "rs1[7:4]",
 ]
 
 [inst.IADD]

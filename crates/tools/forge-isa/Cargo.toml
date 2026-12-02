@@ -16,3 +16,4 @@ forge-isa-dsl = { path = "../../frontend/forge-isa-dsl" }
 forge-abi = { path = "../../foundation/forge-abi" }
 # v23 M2：`AbiTarget::reg_class` 的返回面是 `forge_ir::RegClass`（谱里的类名串还原成它）。
 forge-ir = { path = "../../foundation/forge-ir" }
+serde_json = "1"

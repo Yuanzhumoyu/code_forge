@@ -23,6 +23,9 @@ fn text_of(path: &str, _krate: Option<&str>) -> String {
         name: None,
         parts: Parts::all(),
         params: Default::default(),
+        host_abi: None,
+        default_abi_target: None,
+        runtime_symbols: None,
     };
     expand_file(path, &opts)
         .unwrap_or_else(|e| panic!("展开 {path} 失败：{e}"))

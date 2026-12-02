@@ -139,7 +139,8 @@ fn run_test(build: fn(&mut FunctionBuilder)) -> Result<i64, String> {
     let compiled = CompileSession::new(x86::TargetMachine::new())
         .compile(&func)
         .map_err(|e| format!("{}", e))?;
-    let mem = ExecutableMemory::new(&compiled.code).map_err(|e| format!("alloc: {}", e))?;
+    let mem =
+        ExecutableMemory::new(&compiled.function.code).map_err(|e| format!("alloc: {}", e))?;
     let f: extern "C" fn() -> i64 = unsafe { mem.get_fn(0).unwrap() };
     Ok(f())
 }

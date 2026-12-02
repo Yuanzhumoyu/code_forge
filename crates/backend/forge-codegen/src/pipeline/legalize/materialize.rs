@@ -13,18 +13,15 @@
 //! 不需要"搬"，也就没有"漏搬"。
 //!
 //! 生成指令的**捕获方式**：`make_inst` 一律追加到块尾，所以比较处理前后块序的长度即可捕获
-//! "这条指令生成的"那些（这也让复用既有助手——例如 `memoryize_from_segs`——不必改签名）。
+//! "这条指令生成的"那些，所有使用点只读取统一的对象地址。
 //!
-//! ## 归属（搬迁期）
-//!
-//! 本相目前接管 `extractvalue` 与 `store`（内存档与段值档都管）；`call`/`ret`/`insertvalue`
-//! 与 `extractvalue`/`store`/`call` 一样由本相接管（旧函数已随 v24 M1 退场）。
+//! 本相处理位置表中的 `extractvalue`、`store`、`insertvalue`，并衔接已规划的
+//! call/ret 载体。输入 load 的外部读取在入口快照化，此处只读取值的对象表示。
 //!
 //! 判据见文件末尾两条守卫：生成指令**先于**其消费者、以及本相**幂等**。
 
 use crate::IrError;
-use crate::pipeline::agg_expand::{ChangeSet, IrSize, Place, Places, UsePos, memoryize_from_segs};
-use forge_ir::entity::map::SecondaryMap;
+use crate::pipeline::agg_expand::{ChangeSet, IrSize, Place, Places};
 use forge_ir::*;
 
 /// **物化相主入口**：把 `Places` 里登记过的聚合值，其 `extractvalue` / `store` 使用
@@ -34,9 +31,17 @@ use forge_ir::*;
 pub(crate) fn materialize_memory_uses(
     func: &mut Function,
     places: &mut Places,
-    shadow_agg: &SecondaryMap<Value, TypeId>,
 ) -> Result<ChangeSet, IrError> {
     let before = IrSize::of(func);
+    // 只处理下面三类对象使用；ABI 收尾会重复调用，无候选时不取快照。
+    if !func.dfg.insts().any(|(_, inst)| {
+        matches!(
+            inst.opcode,
+            Opcode::ExtractValue | Opcode::Store | Opcode::InsertValue
+        )
+    }) {
+        return Ok(ChangeSet::default());
+    }
     // 读路径纪律：整个 pass 只取**一次**读锁（`types` 是 Arc 克隆，不与 `func` 的可变借用冲突）。
     let types = func.types.clone();
     let store = types.borrow();
@@ -46,7 +51,7 @@ pub(crate) fn materialize_memory_uses(
         let mut new_order: Vec<Inst> = Vec::with_capacity(order.len());
         for ii in order {
             let tail_before = func.dfg.block(b).inst_order.len();
-            handle_inst(func, &store, places, shadow_agg, b, ii)?;
+            handle_inst(func, &store, places, b, ii)?;
             let after = func.dfg.block(b).inst_order.clone();
             // **生成指令天生排在消费者之前**（构造式，而不是"事后搬"）。
             new_order.extend_from_slice(&after[tail_before..]);
@@ -54,55 +59,33 @@ pub(crate) fn materialize_memory_uses(
         }
         func.dfg.block_mut(b).inst_order = new_order;
     }
-    // **终结符**（`ret`）：段值档的聚合返回值就地展开成多个返回值；内存档**不动**——
-    // 它由 `expand_large_agg_ret` 按约定写进 sret 缓冲（或拆成多返回值）。
-    for b in func.dfg.blocks().map(|(b, _)| b).collect::<Vec<_>>() {
-        let Some(values) = func.dfg.term_return_values(b) else {
-            continue;
-        };
-        if !values
-            .iter()
-            .any(|v| matches!(places.get(*v), Some(Place::Segs(_))))
-        {
-            continue;
-        }
-        let mut new_vals: Vec<Value> = Vec::with_capacity(values.len());
-        for &v in values.iter() {
-            match places.get(v) {
-                Some(Place::Segs(segs)) => new_vals.extend(segs.iter().copied()),
-                _ => new_vals.push(v),
-            }
-        }
-        func.set_return_values(b, &new_vals);
-    }
     Ok(IrSize::of(func).delta_to(before, false))
 }
 
-/// 单条指令的使用改写分派（目前只有 `extractvalue` / `store` 两类）。
+/// 单条指令按其语义消费已登记的对象表示。
 fn handle_inst(
     func: &mut Function,
     store: &forge_isa_runtime::ir::ir::types::TypeStore,
     places: &mut Places,
-    shadow_agg: &SecondaryMap<Value, TypeId>,
     block: Block,
     ii: Inst,
 ) -> Result<(), IrError> {
     match func.dfg.inst_data(ii).opcode {
-        Opcode::ExtractValue => expand_extract(func, store, places, shadow_agg, block, ii),
-        Opcode::Store => expand_store(func, store, places, shadow_agg, block, ii),
-        Opcode::Call | Opcode::CallIndirect => expand_call(func, places, ii),
-        Opcode::InsertValue => memoryize_insertvalue(func, store, places, shadow_agg, block, ii),
+        Opcode::ExtractValue => expand_extract(func, store, places, block, ii),
+        Opcode::Store => expand_store(func, store, places, block, ii),
+        Opcode::InsertValue => memoryize_insertvalue(func, store, places, block, ii),
         _ => Ok(()),
     }
 }
 
 /// **沿定义链求一个聚合值的内存地址**（v24 M3 的共享助手）：拿到地址 ⇒ 它的字节就在那儿。
 ///
-/// 三种情形：
+/// 按已有表示或定义处理：
 ///
 /// * `places` 里已有地址（形参 / call 结果 / 已物化过的链）⇒ 直接返回；
 /// * 定义是 `insertvalue` ⇒ **先物化它**（递归，因为它的基值也可能是链），再取地址；
-/// * `undef` / `poison` / 其它未知来源 ⇒ `None`（由调用方决定"补 0"还是 fail-closed）。
+/// * `load` 指向已捕获的快照，聚合常量可以写入新槽；
+/// * 尚未有地址表示的值 ⇒ `None`；调用方仅能为 `undef` / `poison` 选择任意字节。
 ///
 /// 为什么要"沿链"而不是只看一步：`%t1 = insertvalue undef, 4, 0` → `%t2 = insertvalue %t1, 7, 1`
 /// 这种构造里，**`%t2` 的基值 `%t1` 自己就是链**。只看一步会拿到 `None`、把 `%t1` 的字段
@@ -111,19 +94,31 @@ pub(crate) fn ensure_value_addr(
     func: &mut Function,
     store: &forge_isa_runtime::ir::ir::types::TypeStore,
     places: &mut Places,
-    shadow_agg: &SecondaryMap<Value, TypeId>,
     block: Block,
     v: Value,
 ) -> Result<Option<Value>, IrError> {
     if let Some(a) = places.addr(v) {
         return Ok(Some(a));
     }
+    if let ValueDef::AggConst(cid) = func.dfg.value_data(v).def {
+        let agg = func
+            .constants
+            .agg(cid)
+            .ok_or_else(|| IrError::Internal("aggregate constant missing".into()))?;
+        let bytes = crate::pipeline::agg_const::pack_agg_bytes(func, agg)?;
+        let align = store.alignment(func.dfg.value_type(v).unwrap());
+        let (_, slot) = super::common::place_addr_of_slot(func, block, bytes.len(), align);
+        super::object_memory::write_bytes(func, block, slot, &bytes, None);
+        // 按使用点生成的地址不登记为全局表示，避免另一分支引用不支配它的槽。
+        return Ok(Some(slot));
+    }
     let ValueDef::Inst(def, _) = func.dfg.value_data(v).def else {
         return Ok(None);
     };
     match func.dfg.inst_data(def).opcode {
+        Opcode::Load => Ok(func.dfg.inst_data(def).operands.first().copied()),
         Opcode::InsertValue => {
-            memoryize_insertvalue(func, store, places, shadow_agg, block, def)?;
+            memoryize_insertvalue(func, store, places, block, def)?;
             Ok(places.addr(v))
         }
         _ => Ok(None),
@@ -141,7 +136,6 @@ pub(crate) fn memoryize_insertvalue(
     func: &mut Function,
     store: &forge_isa_runtime::ir::ir::types::TypeStore,
     places: &mut Places,
-    shadow_agg: &SecondaryMap<Value, TypeId>,
     block: Block,
     ii: Inst,
 ) -> Result<(), IrError> {
@@ -159,7 +153,7 @@ pub(crate) fn memoryize_insertvalue(
         };
         (agg_v, elem, res, *idx as u32)
     };
-    let Some(agg_ty) = agg_ty_of(func, store, shadow_agg, agg_v) else {
+    let Some(agg_ty) = agg_ty_of(func, store, agg_v) else {
         return Ok(());
     };
     let size = store.size_bytes(agg_ty) as usize;
@@ -169,76 +163,35 @@ pub(crate) fn memoryize_insertvalue(
     let fty = store
         .aggregate_elem_type(agg_ty, idx)
         .ok_or_else(|| IrError::Internal(format!("insertvalue 字段类型缺失：{idx}")))?;
-    let field_is_fp = store.is_float(fty);
-    // **沿定义链求来源地址**（v24 M3）：基值可能是另一个 `insertvalue`（链式构造）或 `undef`
-    //（全 0）。以前只看 `places` 里有没有现成的地址，于是链式场景里基值的字段会**静默丢掉**
-    //（症状：v23 那条 `main_ins` 返回 `72198297058681447` 而非 11）。现在递归地把基值也
-    // 内存化，拿到地址后再搬；`undef`/`poison` 与"没有来源"一样按**补 0** 处理。
-    let src = ensure_value_addr(func, store, places, shadow_agg, block, agg_v)?.map(Place::Mem);
-    // 1) 新槽 + 把来源字节搬进去（内存档逐段 load；段值档直接 store；无来源则**补 0**——
-    //    保守且确定，不读未初始化内存）。
-    let (_alloca, slot) = crate::pipeline::legalize::common::place_addr_of_slot(func, block, size);
-    let n_segs = size.div_ceil(8);
-    let mut cur = slot;
-    for k in 0..n_segs {
-        let seg = match &src {
-            Some(Place::Mem(src_addr)) => {
-                let p = if k == 0 {
-                    *src_addr
-                } else {
-                    add_const(func, block, *src_addr, (k * 8) as u32)
-                };
-                let ld = func.make_inst(
-                    Opcode::Load,
-                    block,
-                    smallvec::smallvec![p],
-                    smallvec::smallvec![],
-                    &[TypeId::I64],
-                    InstFlags::NONE,
-                );
-                func.dfg.inst_data(ld).results[0]
-            }
-            Some(Place::Segs(segs)) => match segs.get(k) {
-                Some(v) => *v,
-                None => const_i64(func, block, 0),
-            },
-            _ => const_i64(func, block, 0),
-        };
-        func.make_inst(
-            Opcode::Store,
-            block,
-            smallvec::smallvec![seg, cur],
-            smallvec::smallvec![],
-            &[],
-            InstFlags::SIDE_EFFECT,
-        );
-        if k + 1 < n_segs {
-            cur = add_const(func, block, cur, 8);
-        }
-    }
-    // 2) 把插入的字段写进槽内对应偏移（浮点字段先位转换为 i64 再存）。
-    let store_v = if field_is_fp {
-        let bc = func.make_inst(
-            Opcode::Bitcast,
-            block,
-            smallvec::smallvec![elem],
-            smallvec::smallvec![],
-            &[TypeId::I64],
-            InstFlags::NONE,
-        );
-        func.dfg.inst_data(bc).results[0]
+    let src = ensure_value_addr(func, store, places, block, agg_v)?;
+    let (_, slot) = super::common::place_addr_of_slot(func, block, size, store.alignment(agg_ty));
+    if let Some(src) = src {
+        super::object_memory::copy(func, block, src, slot, size, None, None);
+    } else if matches!(func.dfg.value_data(agg_v).def, ValueDef::Inst(id, _)
+        if matches!(func.dfg.inst_data(id).opcode, Opcode::Undef | Opcode::Poison))
+    {
+        super::object_memory::write_bytes(func, block, slot, &vec![0; size], None);
     } else {
-        elem
-    };
+        return Err(super::object_memory::missing_representation(
+            "insertvalue 基值缺少对象表示",
+        ));
+    }
     let field_addr = field_addr_of(func, block, slot, foff)?;
-    func.make_inst(
-        Opcode::Store,
-        block,
-        smallvec::smallvec![store_v, field_addr],
-        smallvec::smallvec![],
-        &[],
-        InstFlags::SIDE_EFFECT,
-    );
+    if store.is_aggregate(fty) {
+        let src = ensure_value_addr(func, store, places, block, elem)?
+            .ok_or_else(|| IrError::Internal("aggregate field has no representation".into()))?;
+        super::object_memory::copy(
+            func,
+            block,
+            src,
+            field_addr,
+            store.size_bytes(fty) as usize,
+            None,
+            None,
+        );
+    } else {
+        super::object_memory::store_scalar(func, block, field_addr, elem);
+    }
     // 3) 结果值登记成"住在该槽"，原指令墓碑化。
     if !places.contains(res) {
         places.set(res, Place::Mem(slot));
@@ -247,59 +200,15 @@ pub(crate) fn memoryize_insertvalue(
     Ok(())
 }
 
-/// 展开 `call`/`call_indirect` 的**聚合实参**：`Mem(addr)` ⇒ 换成指针；
-/// `Segs(segs)` ⇒ 就地展开成多个段实参（与旧就地改写函数的 Call 臂同形）。
-///
-/// 注：**by-ref 的"调用方副本 + `byval` 属性"**不在这里——那是 `expand_agg_call_args` 的职责
-/// （它在聚合族里跑、早于本相，并且会自己把实参换成指向副本的指针）。
-fn expand_call(func: &mut Function, places: &Places, ii: Inst) -> Result<(), IrError> {
-    let (ops, skip) = {
-        let inst = func.dfg.inst_data(ii);
-        (
-            inst.operands.clone(),
-            usize::from(inst.opcode == Opcode::CallIndirect),
-        )
-    };
-    let mut new_ops: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::with_capacity(ops.len());
-    let mut changed = false;
-    for (k, &v) in ops.iter().enumerate() {
-        if k < skip {
-            new_ops.push(v);
-            continue;
-        }
-        match places.get(v) {
-            Some(Place::Mem(addr)) => {
-                new_ops.push(*addr);
-                changed = true;
-            }
-            Some(Place::Segs(segs)) => {
-                new_ops.extend(segs.iter().copied());
-                changed = true;
-            }
-            _ => new_ops.push(v),
-        }
-    }
-    if changed {
-        func.dfg.inst_mut(ii).operands = new_ops;
-        // 就地改写操作数后必须重登记 use-lists（否则留下指向旧操作数的陈旧 use）。
-        func.refresh_inst_uses(ii);
-    }
-    Ok(())
-}
-
 /// 展开一条 `%r = extractvalue <聚合> %agg, idx`，其中 `%agg` 在 `Places` 里有位置。
 ///
-/// - **内存档**（`Mem(addr)`）：字段就在 `addr + foff`。标量字段 ⇒ `Iadd`+`Load`，原指令改
+/// - **内存档**（`Mem(addr)`）：字段就在 `addr + foff`。标量字段按精确字节恢复，原指令改
 ///   `Copy`；嵌套聚合字段 ⇒ **直接登记子地址**并墓碑化（**不拷贝**——旧实现在这里会新开一个槽
 ///   再把字节搬一遍，纯冗余）。
-/// - **段值档**（`Segs(segs)`）：字段落在第 `off/8` 段 + `off%8` 字节处。标量字段 ⇒ 必要时
-///   `Ushr` 移出、浮点再 `Bitcast`，原指令改 `Copy`；嵌套聚合字段 ⇒ 寄存器里没有地址，
-///   只能**开槽写进去**（复用 `memoryize_from_segs`，它自己会登记 + 墓碑化）。
 fn expand_extract(
     func: &mut Function,
     store: &forge_isa_runtime::ir::ir::types::TypeStore,
     places: &mut Places,
-    shadow_agg: &SecondaryMap<Value, TypeId>,
     block: Block,
     ii: Inst,
 ) -> Result<(), IrError> {
@@ -320,10 +229,9 @@ fn expand_extract(
     let Some(place) = places.get(agg_v).cloned() else {
         return Ok(());
     };
-    // 聚合类型：先看值自己的 IR 类型；**by-ref 形参被重映射成 `ptr` 之后**该信息只剩桥表还记着
-    // （`shadow_agg`，见 `LegalizeCtx` 的说明）——那时必须在桥表里查，否则这条 extractvalue
-    // 会被漏掉（实测：它一路掉到 lowering 报 `Unsupported("DSL lowering")`）。
-    let Some(agg_ty) = agg_ty_of(func, store, shadow_agg, agg_v) else {
+    // ABI 参数可以改成指针或寄存器片段，但对象值仍保留原始聚合类型。
+    // 字段布局只从该类型读取，不能从载体宽度或指针类型反推。
+    let Some(agg_ty) = agg_ty_of(func, store, agg_v) else {
         return Ok(());
     };
     let foff = store
@@ -344,153 +252,47 @@ fn expand_extract(
                 func.tombstone_inst(ii);
                 return Ok(());
             }
-            let ld = func.make_inst(
-                Opcode::Load,
-                block,
-                smallvec::smallvec![field_addr],
-                smallvec::smallvec![],
-                &[fty],
-                InstFlags::NONE,
-            );
-            let lv = func.dfg.inst_data(ld).results[0];
+            let lv = super::object_memory::load_scalar(func, block, field_addr, fty);
             rewrite_to_copy(func, ii, lv);
             Ok(())
         }
-        Place::Segs(segs) => {
-            let off = foff as usize;
-            if store.is_aggregate(fty) {
-                let use_pos = UsePos { block, inst: ii };
-                return memoryize_from_segs(func, &use_pos, fty, off, &segs, places);
-            }
-            let base = segs
-                .get(off / 8)
-                .copied()
-                .ok_or_else(|| IrError::Internal("extractvalue 段值缺失".into()))?;
-            let inner = (off % 8) as u32;
-            let mut v = base;
-            if inner > 0 {
-                let k = const_i64(func, block, i64::from(inner * 8));
-                let sh = func.make_inst(
-                    Opcode::Ushr,
-                    block,
-                    smallvec::smallvec![base, k],
-                    smallvec::smallvec![],
-                    &[TypeId::I64],
-                    InstFlags::NONE,
-                );
-                v = func.dfg.inst_data(sh).results[0];
-            }
-            if store.is_float(fty) {
-                // 浮点字段：段值是位模式 ⇒ Bitcast 到字段类型（movq_to_xmm 的 IR 形态）。
-                let bc = func.make_inst(
-                    Opcode::Bitcast,
-                    block,
-                    smallvec::smallvec![v],
-                    smallvec::smallvec![],
-                    &[fty],
-                    InstFlags::NONE,
-                );
-                v = func.dfg.inst_data(bc).results[0];
-            }
-            rewrite_to_copy(func, ii, v);
-            Ok(())
-        }
     }
 }
 
-/// 展开一条 `store <聚合> %v, ptr %dst`（`%v` 在 `Places` 里有位置）：逐 8 字节搬运，
-/// 原指令墓碑化（不静默丢数据）。
+/// 将聚合快照写到目标，仅目标侧继承原 store 的可观察性。
 fn expand_store(
     func: &mut Function,
-    store: &forge_isa_runtime::ir::ir::types::TypeStore,
+    store: &TypeStore,
     places: &Places,
-    shadow_agg: &SecondaryMap<Value, TypeId>,
     block: Block,
     ii: Inst,
 ) -> Result<(), IrError> {
-    let (src_v, dst) = {
-        let inst = func.dfg.inst_data(ii);
-        let (Some(&src_v), Some(&dst)) = (inst.operands.first(), inst.operands.get(1)) else {
-            return Ok(());
-        };
-        (src_v, dst)
-    };
-    let Some(place) = places.get(src_v).cloned() else {
+    let original = func.dfg.inst_data(ii).clone();
+    let (Some(&value), Some(&dst)) = (original.operands.first(), original.operands.get(1)) else {
         return Ok(());
     };
+    let Some(place) = places.get(value) else {
+        return Ok(());
+    };
+    let ty = agg_ty_of(func, store, value)
+        .ok_or_else(|| IrError::Internal("aggregate object type missing".into()))?;
+    let size = store.size_bytes(ty) as usize;
     match place {
         Place::Mem(src) => {
-            // 字节数：优先取值的 IR 类型；by-ref 重映射之后取桥表（与 extractvalue 同一口径）。
-            let size = agg_ty_of(func, store, shadow_agg, src_v)
-                .map(|t| store.size_bytes(t) as usize)
-                .ok_or_else(|| {
-                    IrError::Internal("聚合 store：内存档值缺字节数（类型未知）".into())
-                })?;
-            let mut cur_src = src;
-            let mut cur_dst = dst;
-            let mut off = 0usize;
-            while off < size {
-                let ld = func.make_inst(
-                    Opcode::Load,
-                    block,
-                    smallvec::smallvec![cur_src],
-                    smallvec::smallvec![],
-                    &[TypeId::I64],
-                    InstFlags::NONE,
-                );
-                let lv = func.dfg.inst_data(ld).results[0];
-                func.make_inst(
-                    Opcode::Store,
-                    block,
-                    smallvec::smallvec![lv, cur_dst],
-                    smallvec::smallvec![],
-                    &[],
-                    InstFlags::SIDE_EFFECT,
-                );
-                off += 8;
-                if off < size {
-                    cur_src = add_const(func, block, cur_src, 8);
-                    cur_dst = add_const(func, block, cur_dst, 8);
-                }
-            }
-            func.tombstone_inst(ii);
-            Ok(())
-        }
-        Place::Segs(segs) => {
-            if segs.is_empty() {
-                return Err(IrError::Internal("聚合 store：段值档却没有段值".into()));
-            }
-            let mut addr = dst;
-            for (k, s) in segs.iter().enumerate() {
-                func.make_inst(
-                    Opcode::Store,
-                    block,
-                    smallvec::smallvec![*s, addr],
-                    smallvec::smallvec![],
-                    &[],
-                    InstFlags::SIDE_EFFECT,
-                );
-                if k + 1 < segs.len() {
-                    addr = add_const(func, block, addr, 8);
-                }
-            }
-            func.tombstone_inst(ii);
-            Ok(())
+            super::object_memory::copy(func, block, *src, dst, size, None, Some(&original))
         }
     }
+    func.tombstone_inst(ii);
+    Ok(())
 }
 
-/// 一个值代表的聚合类型：先看它自己的 IR 类型，再退回"重映射桥表"（by-ref 形参的情形）。
+/// 对象类型始终来自原始聚合值；ABI 载体和对象地址不替换它的类型身份。
 fn agg_ty_of(
     func: &Function,
     store: &forge_isa_runtime::ir::ir::types::TypeStore,
-    shadow_agg: &SecondaryMap<Value, TypeId>,
     v: Value,
 ) -> Option<TypeId> {
-    func.dfg
-        .value_type(v)
-        .filter(|t| store.is_aggregate(*t))
-        .or_else(|| shadow_agg.get(v).copied())
+    func.dfg.value_type(v).filter(|t| store.is_aggregate(*t))
 }
 
 /// 字段地址 = `addr + foff`（`foff == 0` 时就是 `addr`，省掉一条常量与一条加法）。
@@ -506,32 +308,9 @@ fn field_addr_of(
     Ok(add_const(func, block, addr, foff))
 }
 
-/// `addr + k`（PTR 算术；`k` 以 i64 常量参与——与既有代码同形）。
+/// 地址偏移取目标指针宽度，不依赖 ABI 整数段。
 fn add_const(func: &mut Function, block: Block, addr: Value, k: u32) -> Value {
-    let c = const_i64(func, block, i64::from(k));
-    let add = func.make_inst(
-        Opcode::Iadd,
-        block,
-        smallvec::smallvec![addr, c],
-        smallvec::smallvec![],
-        &[TypeId::PTR],
-        InstFlags::NONE,
-    );
-    func.dfg.inst_data(add).results[0]
-}
-
-/// `i64` 常量值（常量池去重）。
-fn const_i64(func: &mut Function, block: Block, v: i64) -> Value {
-    let cid = func.constants.intern_int(i128::from(v), 64);
-    let ci = func.make_inst(
-        Opcode::Iconst,
-        block,
-        smallvec::smallvec![],
-        smallvec::smallvec![Immediate::Const(cid)],
-        &[TypeId::I64],
-        InstFlags::NONE,
-    );
-    func.dfg.inst_data(ci).results[0]
+    super::object_memory::offset(func, block, addr, k as usize)
 }
 
 /// 把一条指令就地改成 `Copy <v>`（值由生成指令承载，原指令保留以便其使用者不必改）。
@@ -581,8 +360,7 @@ mod tests {
         let (mut f, agg_v, slot) = fixture();
         let mut places = Places::default();
         places.set(agg_v, Place::Mem(slot));
-        let cs =
-            materialize_memory_uses(&mut f, &mut places, &Default::default()).expect("materialize");
+        let cs = materialize_memory_uses(&mut f, &mut places).expect("materialize");
         assert!(cs.total() > 0, "夹具必须真的改动了东西");
         for (b, bd) in f.dfg.blocks() {
             let order: Vec<Inst> = bd.inst_order.clone();
@@ -610,9 +388,9 @@ mod tests {
         }
     }
 
-    /// **段值档**也要走本相（`Place::Segs`）：字段从段值里取（第二个字段在 `off%8` 处 ⇒ 要移位）。
+    /// ABI 片段在入口恢复对象后，字段使用与普通内存对象走同一条物化路径。
     #[test]
-    fn segment_resident_extract_is_materialized() {
+    fn register_parameter_extract_has_valid_ssa_after_materialization() {
         let ctx = TypeContext::new();
         let agg = ctx
             .borrow_mut()
@@ -624,21 +402,15 @@ mod tests {
         let e1 = b.extract_value(ps[0], 1);
         b.ret(&[e1]);
         let mut f = b.finish().expect("build");
-        // 段值档：`{i32,i32}` 合 8 字节 ⇒ 一段。夹具里拿不到真实段值，用一个占位值充当
-        //（本用例只关心"段值档的 extractvalue 是否被物化"，不关心机器码）。
-        let seg = f.dfg.make_value(TypeId::I64, ValueDef::Param(f.entry(), 1));
+        let machine = crate::arch::x86::TargetMachine::new();
+        let registry = forge_abi::builtin::registry().unwrap();
+        let edges =
+            super::super::plan::plan_abi_edges(&f, &machine, &registry, "win64", None).unwrap();
         let mut places = Places::default();
-        places.set(ps[0], Place::Segs(smallvec::smallvec![seg]));
-        materialize_memory_uses(&mut f, &mut places, &Default::default()).expect("materialize");
-        let ops: Vec<Opcode> = f.dfg.insts().map(|(_, d)| d.opcode).collect();
-        assert!(
-            !ops.contains(&Opcode::ExtractValue),
-            "段值档的 extractvalue 也必须被物化：{ops:?}"
-        );
-        assert!(
-            ops.contains(&Opcode::Ushr),
-            "字段在 off%8 != 0 处 ⇒ 必须移位取出：{ops:?}"
-        );
+        super::super::agg_param::expand_large_agg_params(&mut f, &edges, &mut places).unwrap();
+        materialize_memory_uses(&mut f, &mut places).expect("materialize");
+        Verifier::with_ctx(f.types.clone()).verify(&f).unwrap();
+        assert_eq!(f.param_types(), vec![TypeId::I64]);
     }
 
     /// **物化相幂等**：同一函数跑第二遍零改动。
@@ -647,11 +419,9 @@ mod tests {
         let (mut f, agg_v, slot) = fixture();
         let mut places = Places::default();
         places.set(agg_v, Place::Mem(slot));
-        let first =
-            materialize_memory_uses(&mut f, &mut places, &Default::default()).expect("first");
+        let first = materialize_memory_uses(&mut f, &mut places).expect("first");
         assert!(first.total() > 0);
-        let second =
-            materialize_memory_uses(&mut f, &mut places, &Default::default()).expect("second");
+        let second = materialize_memory_uses(&mut f, &mut places).expect("second");
         assert_eq!(second.total(), 0, "第二遍不应再有改动：{second:?}");
     }
 }

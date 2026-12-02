@@ -151,7 +151,7 @@ fn float_arith() {
     );
     assert_eq!(
         first_op(
-            "define double @f(double %a) {\n  %e:\n    %r = round double %a\n    ret double %r\n}\n"
+            "define double @f(double %a) {\n  %e:\n    %r = roundeven double %a\n    ret double %r\n}\n"
         ),
         Opcode::Fround
     );

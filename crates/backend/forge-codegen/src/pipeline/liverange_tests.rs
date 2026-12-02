@@ -113,7 +113,7 @@ fn test_unconditional_branch_has_no_fallthrough_edge() {
         smallvec::smallvec![bind(OperandRole::Def)],
     ];
 
-    let intervals = compute_live_intervals(&vcode, &inst_ops, &[], "cfg_test");
+    let intervals = compute_live_intervals(&vcode, &inst_ops, &[], "cfg_test", &Default::default());
     let iv = intervals.get(&v1).expect("v1 应有区间");
     assert_eq!(
         iv.start_point(),
@@ -179,7 +179,13 @@ fn test_live_out_covers_the_whole_block_even_before_its_last_def() {
         smallvec::smallvec![bind(OperandRole::Use)],
     ];
 
-    let intervals = compute_live_intervals(&vcode, &inst_ops, &[], "live_out_block_start");
+    let intervals = compute_live_intervals(
+        &vcode,
+        &inst_ops,
+        &[],
+        "live_out_block_start",
+        &Default::default(),
+    );
     let iv = intervals.get(&v1).expect("v1 应有区间");
     assert!(
         iv.contains(ProgPoint::new(0, 0)),

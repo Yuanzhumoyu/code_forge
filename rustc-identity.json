@@ -1,0 +1,6 @@
+{
+  "release": "1.102.0-nightly",
+  "commit-hash": "8eb778d04094d3af4b26580cab327e0413eb1e02",
+  "commit-date": "2026-11-12",
+  "LLVM version": "23.1.5"
+}

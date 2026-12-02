@@ -7,7 +7,15 @@ edition = "2024"
 description = "Forge rustc backend: use code-forge as a rustc codegen backend"
 
 [lib]
-crate-type = ["dylib"]
+# rustc 按显式入口加载动态库；Rust 下游通过 rlib 使用公开接口。
+# dylib 会把静态依赖的 Rust 符号一并导出，超过 MSVC 导入库的成员上限。
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 code-forge = { path = "../../..", features = ["object-file", "plugins"] }
+forge-abi = { path = "../../foundation/forge-abi" }
+
+[dev-dependencies]
+forge-test-model = { path = "../../foundation/forge-test-model" }
+object_file = { package = "object", version = "0.41.0" }
+toml = "1.2"

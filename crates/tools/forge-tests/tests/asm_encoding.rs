@@ -25,30 +25,35 @@
 
 use forge_tests::asm::report::{EncodingFileRow, EncodingReport};
 use forge_tests::asm::{self, SUITES};
+#[path = "common/asm_targets.rs"]
+mod asm_targets;
 
 /// 三架构的"上游字节 oracle"对拍 + 棘轮。
 #[test]
 fn encodings_of_parsable_corpus_lines_match_upstream() {
-    if !asm::corpus::corpus_present() {
-        eprintln!(
+    forge_test_model::report_test(
+        "encodings_of_parsable_corpus_lines_match_upstream",
+        check_corpus,
+    );
+}
+
+fn check_corpus() -> forge_test_model::Outcome {
+    if !asm::corpus::corpus_present().unwrap_or_else(|error| panic!("{error}")) {
+        panic!(
             "ASM-CORPUS-MISSING: asm/parse 下没有语料（B1 起语料是**本地缓存**，不入 git）——\
-             先跑 `node crates/tools/forge-tests/asm/fetch.mjs` 拉取；本测试跳过"
+             先跑 `node crates/tools/forge-tests/asm/fetch.mjs` 拉取"
         );
-        return;
     }
     let mut reports: Vec<EncodingReport> = Vec::new();
-    let mut checked_total = 0usize;
-    for isa in ["x86", "riscv64", "aarch64"] {
-        let target = asm::targets::target_for(isa).expect("三架构都有适配器");
+    for (isa, target) in asm_targets::corpus_targets() {
         let mut r = EncodingReport {
             isa: isa.to_string(),
             ..Default::default()
         };
         let mut variants: Vec<String> = Vec::new();
         for suite in SUITES.iter().filter(|s| s.isa == isa) {
-            let Ok(files) = asm::corpus::read_suite(suite) else {
-                continue;
-            };
+            let files = asm::corpus::read_suite(suite)
+                .unwrap_or_else(|e| panic!("{isa}/{}: 必需语料读取失败：{e}", suite.key));
             // 逐文件**并行**计算（文件多、逐例汇编+反汇编是主要开销）；结果按文件序回放，
             // 记分板/棘轮/事件序与串行**逐字节一致**（序由 `asm::par::map_parallel` 保证）。
             struct EncFileOut {
@@ -86,8 +91,8 @@ fn encodings_of_parsable_corpus_lines_match_upstream() {
                         }
                     }
                     let mut __verdict = "extracted".to_string();
-                    let got = match asm::targets::assemble_to_bytes(isa, &text) {
-                        Ok(b) => b,
+                    let got = match target.assemble(&text) {
+                        Ok(function) => function.code,
                         Err(e) => {
                             o.known.push(format!(
                                 "{}:{} `{}` 解析通过却汇编失败：{e}",
@@ -114,11 +119,10 @@ fn encodings_of_parsable_corpus_lines_match_upstream() {
                     );
                     // 同一指令的两种合法编码不算缺陷：两边都喂给**我们自己的解码器**，
                     // 渲染文本相同即等价（解不出来 ⇒ 不能算等价，见 `known`）。
-                    let ours_dis = asm::targets::disassemble_bytes(isa, &got);
-                    let upstream_dis = asm::targets::disassemble_bytes(isa, &case.bytes);
+                    let ours_dis = target.disassemble(&got);
+                    let upstream_dis = target.disassemble(&case.bytes);
                     match (&ours_dis, &upstream_dis) {
                         (Ok(a), Ok(b)) if a == b => {
-                            o.row.variants += 1;
                             o.row.variants += 1;
                             o.variants.push(format!("{what} —— 同为 `{a}`"));
                         }
@@ -156,7 +160,6 @@ fn encodings_of_parsable_corpus_lines_match_upstream() {
             println!("ASM-ENCODING-SKIP {why}");
             asm::report::emit_event("ASM-ENCODING-SKIP", &why);
         }
-        checked_total += r.checked;
         for v in &variants {
             println!("ASM-ENCODING-VARIANT {v}");
             asm::report::emit_event("ASM-ENCODING-VARIANT", v);
@@ -185,10 +188,20 @@ fn encodings_of_parsable_corpus_lines_match_upstream() {
         asm::report::emit_event("ASM-FAIL", "编码对拍棘轮不一致");
         panic!("{e}");
     }
-    assert!(
-        checked_total > 0,
-        "一条都没对拍上——上游 oracle 没接上（看上面的 ASM-ENCODING-SKIP）"
-    );
+    for report in &reports {
+        assert!(
+            report.checked > 0,
+            "{} 没有实际字节对拍，其他语料的结果不能代替本套证据",
+            report.isa
+        );
+    }
+    if std::env::var_os("FORGE_ASM_WRITE_RATCHET").is_some() {
+        forge_test_model::Outcome::Unavailable {
+            reason: "已更新编码棘轮，未比较原基线；需要独立运行验证".into(),
+        }
+    } else {
+        forge_test_model::Outcome::Checked
+    }
 }
 
 /// 字节串的十六进制打印（`0x13,0x9b,…`），失败信息里对齐上游写法。

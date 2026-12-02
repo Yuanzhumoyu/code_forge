@@ -1,0 +1,21 @@
+# 本清单是目标数据；增加目标或更换链接器无需改动测试和执行器代码。
+# 未声明sysroot时使用当前固定rustc的sysroot，先安装清单中的目标标准库。
+version = 1
+
+[[targets]]
+target = 'x86_64-unknown-linux-musl'
+rustc_arguments = ['-Ctarget-feature=+crt-static', '-Clinker-flavor=gnu-lld']
+[targets.execution]
+kind = 'linux'
+config = '../target/linux-abi-tools/config.toml'
+profile = 0
+
+[[targets]]
+target = 'aarch64-unknown-linux-musl'
+# 传统GD/LD需要GNU松弛；链接契约声明在数据中，不按目标名字分派。
+linker = '${FORGE_AARCH64_GNU_BIN}/aarch64-none-elf-ld'
+rustc_arguments = ['-Ctarget-feature=+crt-static', '-Clinker-flavor=ld', '-Clink-arg=-maarch64linux']
+[targets.execution]
+kind = 'linux'
+config = '../target/linux-abi-tools/config.toml'
+profile = 1

@@ -117,45 +117,45 @@ pub enum DllStorageClass {
 // TlsModel
 // ============================================================
 
-/// Thread-local storage model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TlsModel {
-    /// General dynamic — most general, works for all TLS access patterns.
-    /// Slower, uses `__tls_get_addr`.
-    GeneralDynamic,
-    /// Local dynamic — optimized for access within the local DSO.
-    LocalDynamic,
-    /// Initial exec — the TLS block is allocated at load time.
-    /// Faster, but the variable must be in the main executable.
-    InitialExec,
-    /// Local exec — the fastest model, for TLS in the main executable only.
-    LocalExec,
-}
+/// 与目标声明共用的访问模型，符号属性不再维护独立枚举。
+pub use super::tls::TlsModel;
 
 // ============================================================
 // ComdatKind
 // ============================================================
 
-/// Comdat selection kind.
+/// 源 COMDAT 的选择规则；对应 LLVM IR，不直接等于某个对象格式的数字编码。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComdatKind {
-    /// Any — the linker may choose any copy.
+    /// 链接器可任选一个完整组副本，所有成员共同保留或丢弃。
     Any,
-    /// Exact match — all copies must be identical (bitwise).
+    /// 所有副本必须逐位相同，否则链接失败。
     ExactMatch,
-    /// Largest — the linker chooses the largest copy.
+    /// 按组的主段大小选择最大副本；关联段跟随主段，不能各自选择。
     Largest,
-    /// No duplicates — duplicates are an error.
-    NoDuplicates,
-    /// Same size — all copies must have the same size.
+    /// 不执行去重；COFF 投影为 NODUPLICATES，ELF 对应非去重的段组。
+    NoDeduplicate,
+    /// 所有副本的主段大小必须相同，否则链接失败。
     SameSize,
+}
+
+impl std::fmt::Display for ComdatKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Any => "any",
+            Self::ExactMatch => "exactmatch",
+            Self::Largest => "largest",
+            Self::NoDeduplicate => "nodeduplicate",
+            Self::SameSize => "samesize",
+        })
+    }
 }
 
 // ============================================================
 // ComdatId
 // ============================================================
 
-/// Handle to a comdat group in the Module.
+/// 所属模块内的组编号；必须与该模块的组目录一起传递。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct ComdatId(pub u32);
 
@@ -163,16 +163,13 @@ pub struct ComdatId(pub u32);
 // Comdat
 // ============================================================
 
-/// A comdat group — allows the linker to deduplicate sections.
-///
-/// Used for C++ inline functions, template instantiations, and
-/// other cases where multiple translation units may define the
-/// same symbol.
+/// 源段组的身份与选择契约，供多个编译单元共同定义的符号使用。
+/// 函数和数据通过 ComdatId 引用同一目录；组内成员共用链接生存期。
 #[derive(Clone, Debug)]
 pub struct Comdat {
-    /// Name of the comdat group.
+    /// 组名提供跨对象选择身份，不要求等于每个成员的名字。
     pub name: ImmStr,
-    /// Selection kind.
+    /// 源选择规则，由对象出口核对目标格式是否能准确表达。
     pub kind: ComdatKind,
 }
 
@@ -192,7 +189,7 @@ pub struct SymbolInfo {
     pub dll_storage_class: DllStorageClass,
     /// Custom section name (if placed in a specific section).
     pub section: Option<ImmStr>,
-    /// Comdat group reference.
+    /// 所属模块组目录中的编号，函数和数据共用该目录。
     pub comdat: Option<ComdatId>,
     /// Thread-local storage model (if TLS).
     pub tls_model: Option<TlsModel>,

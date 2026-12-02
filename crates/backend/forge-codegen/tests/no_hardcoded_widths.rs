@@ -6,9 +6,8 @@
 //! 防止回潮：`src/**`（`#[cfg(test)]` 之前的部分）里出现写死类字面量即失败；
 //! 2026-09-23（v19 V1）：生成物运行面（`machine/*`、`LowerCtx`、`AllocResult`）已迁到
 //! `forge-isa-runtime`，对应的白名单条目随之迁入该 crate 的同名守卫；本文件只保留
-//! 仍住在 forge-codegen 的文件（`pipeline/alloc_config.rs` 等）。
-//! 允许的少数"历史缺省/占位"必须逐条白名单化（含理由），且每条必须被命中
-//! 一次（防白名单腐烂）。
+//! 仍住在 forge-codegen 的文件。生产路径没有寄存器类字面量豁免；
+//! 测试夹具通过 `#[cfg(test)]` 与生产能力模型分开。
 //!
 //! 正路：`TargetRegInfo::{addr_class, value_gpr_class, value_fpr_class,
 //! slot_bytes, vector_tiers, class_for_type, default_*_class}` 或
@@ -18,9 +17,8 @@
 ///
 /// **已知覆盖边界**：只匹配**类字面量**；裸数字宽度（栈槽步长 `8`、帧开销
 /// `16`、sret 槽 `72` 等）不在范围内——见
-/// `docs/reference/isa-dsl.md` 的「宽度元数据」节（那些由 `[stack].slot` /
-/// `[stack].fp_save` 派生，其中**栈参数**（`roles = ["stack_arg_load"]`）与
-/// `wide_vec_*` / `frame_rbp_addr` 路径的角色目前只有 x86 声明）。
+/// `docs/reference/isa-dsl.md` 的「宽度元数据」节（槽单位与保存布局从目标声明派生）；
+/// 本守卫不能证明所有地址和访存宽度正确。
 const FORBIDDEN: &[&str] = &[
     "RegClass::GPR(8)",
     "RegClass::GPR(16)",
@@ -49,25 +47,6 @@ const FORBIDDEN: &[&str] = &[
     "RegClass::KReg(512)",
 ];
 
-/// 白名单：(相对 `src/` 的路径, 该行 trim 后的内容, 理由)。
-const ALLOWED: &[(&str, &str, &str)] = &[
-    (
-        "pipeline/alloc_config.rs",
-        "RegClass::GPR64,",
-        "RegAllocConfig::new：测试辅助构造（生产路径走 build_regalloc_config）",
-    ),
-    ("pipeline/alloc_config.rs", "RegClass::FPR64,", "同上"),
-    (
-        "pipeline/alloc_config.rs",
-        "main_gpr_class: RegClass::GPR64,",
-        "同上",
-    ),
-    (
-        "pipeline/alloc_config.rs",
-        "main_fpr_class: RegClass::FPR64,",
-        "同上",
-    ),
-];
 /// 该文件是不是**测试专属模块**（声明它的 `mod` 带 `#[cfg(test)]`）？
 ///
 /// v25 M4 把 `#[cfg(test)] mod tests` 搬成独立文件后，文件内不再有 `#[cfg(test)]` 可截断；
@@ -90,7 +69,7 @@ fn is_test_only_module(path: &std::path::Path) -> bool {
         }
     }
     for c in cands {
-        let Ok(text) = std::fs::read_to_string(&c) else {
+        let Some(text) = forge_test_model::filesystem::optional_text(&c) else {
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
@@ -119,12 +98,10 @@ fn is_test_only_module(path: &std::path::Path) -> bool {
 }
 
 fn scan_dir(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, usize, String)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             scan_dir(root, &p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             // **测试专属文件整份跳过**（v25 M4 把 `#[cfg(test)] mod tests` 从原文件搬成独立
@@ -133,9 +110,7 @@ fn scan_dir(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String
             if is_test_only_module(&p) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
+            let text = forge_test_model::filesystem::read_text(&p);
             let rel = p
                 .strip_prefix(root)
                 .unwrap_or(&p)
@@ -162,14 +137,10 @@ fn no_hardcoded_register_classes_in_host_pipeline() {
     let mut hits = Vec::new();
     scan_dir(&root, &root, &mut hits);
 
-    let mut used_allow: Vec<usize> = Vec::new();
-    let mut violations: Vec<String> = Vec::new();
-    for (file, line, text) in &hits {
-        match ALLOWED.iter().position(|(f, t, _)| file == f && text == t) {
-            Some(i) => used_allow.push(i),
-            None => violations.push(format!("{file}:{line}: {text}")),
-        }
-    }
+    let violations: Vec<_> = hits
+        .iter()
+        .map(|(file, line, text)| format!("{file}:{line}: {text}"))
+        .collect();
     assert!(
         violations.is_empty(),
         "宿主生产代码出现写死的寄存器类（请改为 TargetRegInfo::addr_class/\
@@ -177,10 +148,4 @@ fn no_hardcoded_register_classes_in_host_pipeline() {
          或 LowerCtx 同名字段）：\n{}",
         violations.join("\n")
     );
-    for (i, (f, t, why)) in ALLOWED.iter().enumerate() {
-        assert!(
-            used_allow.contains(&i),
-            "白名单条目已失效（未被命中），请删除：{f} :: `{t}`（理由曾是：{why}）"
-        );
-    }
 }

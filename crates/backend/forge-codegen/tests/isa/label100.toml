@@ -1,0 +1,51 @@
+# 16 位指针、大端 100 位指令，标签位段跨过第 64 位；addend 故意超过 i8。
+[meta]
+name = "label100"
+endian = "big"
+mode = 16
+
+[encoding]
+kind = "fixed"
+bits = 100
+
+[reg.gpr16]
+names = ["r0", "r1"]
+
+[operand.target]
+kind = "label"
+bits = 16
+signed = true
+unit = 2
+
+[form.B]
+fields = ["opcode[99:92]", "target[79:64]"]
+
+[asm.reloc.branch]
+semantics = "pc_relative"
+addend = 257
+
+[inst.B]
+form = "B"
+opcode = 1
+effect = ["Jump"]
+asm = "b {target:target}"
+reloc = "branch"
+
+[machine]
+int_widths = [16]
+addr = "gpr16"
+value_gpr = "gpr16"
+
+[operand.address]
+kind = "imm"
+bits = 16
+
+[asm.reloc.absolute]
+semantics = "absolute"
+operand = "address"
+
+[inst.ADDRESS]
+form = "B"
+opcode = 2
+asm = "address {target:address}"
+reloc = "absolute"

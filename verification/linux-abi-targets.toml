@@ -1,0 +1,42 @@
+# 具体系统执行夹具；通用驱动消费配置，不根据这些目标名字推断布局或 ABI。
+[[targets]]
+triple = 'x86_64-unknown-linux-gnu'
+machine = 'x86_64'
+startup = 'crates/tools/forge-rustc/tests/fixtures/linux_abi/x86_64.S'
+runner = 'qemu-system-x86_64'
+kernel_url = 'https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/netboot/vmlinuz-virt'
+kernel_sha256 = '8ce908a8cb28d55adcacacf8a16609fa400e07a8826f0084ae5b13b8cb91b9ab'
+runner_args = ['-M', 'q35', '-accel', 'tcg', '-cpu', 'max', '-m', '256', '-display', 'none', '-monitor', 'none', '-serial', 'stdio', '-no-reboot', '-kernel', '{kernel}', '-initrd', '{initramfs}', '-append', 'console=ttyS0 rdinit=/init quiet panic=-1']
+
+[[targets]]
+triple = 'aarch64-unknown-linux-gnu'
+machine = 'aarch64'
+startup = 'crates/tools/forge-rustc/tests/fixtures/linux_abi/aarch64.S'
+runner = 'qemu-system-aarch64'
+kernel_url = 'https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/aarch64/netboot/vmlinuz-virt'
+kernel_sha256 = 'ebf299aa6829b15166008db24b076ac0a8b3e778c72ed66be488742aaf05d741'
+runner_args = ['-M', 'virt', '-accel', 'tcg', '-cpu', 'cortex-a57', '-m', '256', '-display', 'none', '-monitor', 'none', '-serial', 'stdio', '-no-reboot', '-kernel', '{kernel}', '-initrd', '{initramfs}', '-append', 'console=ttyAMA0 rdinit=/init quiet panic=-1']
+
+# 内核及摘要沿用 QEMU 官方 TuxRun 测试；真实系统执行与裸机夹具分别验收。
+# RV32/RV64 的 Linux 通用系统调用入口共用寄存器协议，位宽由汇编目标决定。
+[[targets]]
+triple = 'riscv32gc-unknown-linux-gnu'
+clang_target = 'riscv32-unknown-linux-gnu'
+# Clang 正式选项保留 Rust u128 的独立 C ABI 检查；ISA 与浮点 ABI 由配置显式选择。
+clang_args = ['-march=rv32gc', '-mabi=ilp32d', '-fforce-enable-int128']
+machine = 'riscv32'
+startup = 'crates/tools/forge-rustc/tests/fixtures/linux_abi/riscv.S'
+runner = 'qemu-system-riscv32'
+kernel_url = 'https://storage.tuxboot.com/buildroot/20241119/riscv32/Image'
+kernel_sha256 = '872bc8f8e0d4661825d5f47f7bec64988e9d0a8bd5db8917d57e16f66d83b329'
+runner_args = ['-M', 'virt', '-accel', 'tcg', '-cpu', 'max', '-m', '256', '-display', 'none', '-monitor', 'none', '-serial', 'stdio', '-no-reboot', '-kernel', '{kernel}', '-initrd', '{initramfs}', '-append', 'console=ttyS0 rdinit=/init quiet panic=-1']
+
+# A64 指令仍按 ISA 的小端字编码；目标的数据端序由 rustc、ELF 与 ABI 布局提供。
+[[targets]]
+triple = 'aarch64_be-unknown-linux-gnu'
+machine = 'aarch64_be'
+startup = 'crates/tools/forge-rustc/tests/fixtures/linux_abi/aarch64.S'
+runner = 'qemu-system-aarch64'
+kernel_url = 'https://storage.tuxboot.com/buildroot/20241119/arm64be/Image'
+kernel_sha256 = 'fd6af4f16689d17a2c24fe0053cc212edcdf77abdcaf301800b8d38fa9f6e109'
+runner_args = ['-M', 'virt', '-accel', 'tcg', '-cpu', 'cortex-a57', '-m', '256', '-display', 'none', '-monitor', 'none', '-serial', 'stdio', '-no-reboot', '-kernel', '{kernel}', '-initrd', '{initramfs}', '-append', 'console=ttyAMA0 rdinit=/init quiet panic=-1']

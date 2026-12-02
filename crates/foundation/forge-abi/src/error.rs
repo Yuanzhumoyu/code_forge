@@ -4,6 +4,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum AbiError {
+    /// 布局必须可被目标地址和下游帧坐标完整表示，禁止溢出、截断或饱和。
+    #[error("约定 `{conv}` 的栈布局不可表示：{what}")]
+    StackLayout { conv: String, what: String },
     /// 规则里引用了绑定中不存在的池。
     #[error(
         "约定 `{conv}` 引用了池 `{pool}`，但绑定 `{binding}` 里没有它——请在 AbiBinding 里补上（或改规则里的池名）"
@@ -32,16 +35,6 @@ pub enum AbiError {
         conv: String,
         arg: usize,
         pool: String,
-    },
-
-    /// 目标缺少该约定需要的能力（ISA 侧的缺口）。
-    #[error(
-        "约定 `{conv}` 需要能力 `{cap}`（宽度 {bits} 位），但目标 ISA 未声明它——请在 ISA 谱里补一条承担该角色的指令"
-    )]
-    CapabilityGap {
-        conv: String,
-        cap: String,
-        bits: u16,
     },
 
     /// 数据表达的形态之外（需要宿主钩子或尚未建模）。

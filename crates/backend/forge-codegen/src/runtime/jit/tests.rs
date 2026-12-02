@@ -1,10 +1,13 @@
+//! 执行测试的信任边界：各用例定义被执行的 IR；传入缓冲区在调用期间存活且
+//! 具备所需长度，外部符号由用例注册。unsafe call 依赖这些具体条件，绑定本身
+//! 只验证 ABI。硬件相关指令另有执行前检测。
 use super::*;
 use crate::arch::x86::{self, ensure_registered};
 use forge_ir::{FuncRef, TypeContext, TypeId};
 
 /// `FORGE_ASSUME_AVX512` 作用域守卫（Drop 时清除，**panic 安全**）——
 /// 必须与 `crate::AVX512_ENV_LOCK` 配对：env 只放开"能否发射 EVEX"的
-/// 生成期门；**执行** EVEX 的测试用 `avx512_hardware_available()` 判 skip。
+/// 生成期门；执行 EVEX 的测试另检查真实硬件，并交付结构化执行或缺测记录。
 struct AssumeAvx512;
 
 impl AssumeAvx512 {
@@ -43,8 +46,8 @@ fn jit_big_frame_probe_touches_stack() {
         b.ret(&[v]);
     })
     .expect("大帧 JIT 函数应能编译（绝对地址 thunk 无距离限制）");
-    let f: extern "C" fn() -> i32 = jit.get("bigframe").expect("get_fn");
-    assert_eq!(f(), 0);
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("bigframe").expect("get_fn");
+    assert_eq!(unsafe { f.call() }, 0);
 }
 
 #[test]
@@ -64,12 +67,10 @@ fn test_jit_register_external() {
 #[test]
 fn test_jit_function_names() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
-    // 注册符号（不实际编译）。注意 `new()` 会**预注册栈探测符号**（`__chkstk`，
-    // v27 M6-79：JIT 没有链接器，大帧函数的序言调它）⇒ 断言按"基线 + 2"写。
-    let base = jit.symbols.len();
+    // 后端运行时独立持有；用户定义目录只包含显式注册或成功发布的名字。
     jit.register_external("foo", 0x1000).unwrap();
     jit.register_external("bar", 0x2000).unwrap();
-    assert_eq!(jit.symbols.len(), base + 2);
+    assert_eq!(jit.symbols.len(), 2);
 }
 
 #[test]
@@ -116,8 +117,8 @@ fn test_jit_compile_and_call_constant() {
     })
     .expect("compile");
 
-    let answer: extern "C" fn() -> i32 = jit.get("answer").expect("get_fn");
-    assert_eq!(answer(), 42);
+    let answer: JitFn<'_, extern "C" fn() -> i32> = jit.bind("answer").expect("get_fn");
+    assert_eq!(unsafe { answer.call() }, 42);
 }
 
 /// E2E: 编译 8+ 函数 Module（触发 compile_module 的并行路径——每个函数
@@ -142,12 +143,12 @@ fn test_jit_parallel_module_compile() {
     }
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     jit.compile_module(&m).expect("parallel module compile");
-    let f0: extern "C" fn() -> i32 = jit.get("f0").expect("f0");
-    assert_eq!(f0(), 10, "f0");
-    let f3: extern "C" fn() -> i32 = jit.get("f3").expect("f3");
-    assert_eq!(f3(), 40, "f3");
-    let f7: extern "C" fn() -> i32 = jit.get("f7").expect("f7");
-    assert_eq!(f7(), 80, "f7");
+    let f0: JitFn<'_, extern "C" fn() -> i32> = jit.bind("f0").expect("f0");
+    assert_eq!(unsafe { f0.call() }, 10, "f0");
+    let f3: JitFn<'_, extern "C" fn() -> i32> = jit.bind("f3").expect("f3");
+    assert_eq!(unsafe { f3.call() }, 40, "f3");
+    let f7: JitFn<'_, extern "C" fn() -> i32> = jit.bind("f7").expect("f7");
+    assert_eq!(unsafe { f7.call() }, 80, "f7");
 }
 
 /// E2E: 编译 `fn add(a: i32, b: i32) -> i32 { a + b }` 并通过 JitLoader 调用。
@@ -166,9 +167,9 @@ fn test_jit_compile_and_call_add() {
     })
     .expect("compile");
 
-    let add: extern "C" fn(i32, i32) -> i32 = jit.get("add").expect("get_fn");
-    assert_eq!(add(3, 4), 7);
-    assert_eq!(add(100, 50), 150);
+    let add: JitFn<'_, extern "C" fn(i32, i32) -> i32> = jit.bind("add").expect("get_fn");
+    assert_eq!(unsafe { add.call(3, 4) }, 7);
+    assert_eq!(unsafe { add.call(100, 50) }, 150);
 }
 
 /// E2E: 编译多个函数并通过 JitLoader 调用。
@@ -203,11 +204,11 @@ fn test_jit_multiple_functions() {
 
     assert_eq!(jit.len(), 2);
 
-    let answer: extern "C" fn() -> i32 = jit.get("answer").expect("get_fn");
-    assert_eq!(answer(), 99);
+    let answer: JitFn<'_, extern "C" fn() -> i32> = jit.bind("answer").expect("get_fn");
+    assert_eq!(unsafe { answer.call() }, 99);
 
-    let double: extern "C" fn(i32) -> i32 = jit.get("double").expect("get_fn");
-    assert_eq!(double(21), 42);
+    let double: JitFn<'_, extern "C" fn(i32) -> i32> = jit.bind("double").expect("get_fn");
+    assert_eq!(unsafe { double.call(21) }, 42);
 }
 
 // ============================================================
@@ -252,10 +253,11 @@ fn test_jit_multi_block_if_else() {
     })
     .expect("compile is_positive");
 
-    let is_positive: extern "C" fn(i32) -> i32 = jit.get("is_positive").expect("get_fn");
-    assert_eq!(is_positive(5), 1, "5 is positive");
-    assert_eq!(is_positive(0), 0, "0 is not positive");
-    assert_eq!(is_positive(-3), 0, "-3 is not positive");
+    let is_positive: JitFn<'_, extern "C" fn(i32) -> i32> =
+        jit.bind("is_positive").expect("get_fn");
+    assert_eq!(unsafe { is_positive.call(5) }, 1, "5 is positive");
+    assert_eq!(unsafe { is_positive.call(0) }, 0, "0 is not positive");
+    assert_eq!(unsafe { is_positive.call(-3) }, 0, "-3 is not positive");
 }
 
 /// Multi-block CFG: compile if-else with multiple blocks and JIT execution.
@@ -305,11 +307,20 @@ fn test_jit_multi_block_cfg() {
     })
     .expect("compile choose");
 
-    let choose: extern "C" fn(i32, i32, i32) -> i32 = jit.get("choose").expect("get_fn");
-    assert_eq!(choose(1, 42, 99), 42, "flag=1 should return a=42");
-    assert_eq!(choose(0, 42, 99), 99, "flag=0 should return b=99");
+    let choose: JitFn<'_, extern "C" fn(i32, i32, i32) -> i32> =
+        jit.bind("choose").expect("get_fn");
     assert_eq!(
-        choose(-1, 10, 20),
+        unsafe { choose.call(1, 42, 99) },
+        42,
+        "flag=1 should return a=42"
+    );
+    assert_eq!(
+        unsafe { choose.call(0, 42, 99) },
+        99,
+        "flag=0 should return b=99"
+    );
+    assert_eq!(
+        unsafe { choose.call(-1, 10, 20) },
         10,
         "flag=-1 (non-zero) should return a=10"
     );
@@ -352,11 +363,12 @@ fn test_jit_stack_frame_many_locals() {
     })
     .expect("compile compute");
 
-    let compute: extern "C" fn(i64, i64, i64) -> i64 = jit.get("compute").expect("get_fn");
+    let compute: JitFn<'_, extern "C" fn(i64, i64, i64) -> i64> =
+        jit.bind("compute").expect("get_fn");
     // 1²+2²+3² = 1+4+9 = 14
-    assert_eq!(compute(1, 2, 3), 14);
+    assert_eq!(unsafe { compute.call(1, 2, 3) }, 14);
     // 3²+4²+5² = 9+16+25 = 50
-    assert_eq!(compute(3, 4, 5), 50);
+    assert_eq!(unsafe { compute.call(3, 4, 5) }, 50);
 }
 
 // ============================================================
@@ -382,8 +394,8 @@ fn test_jit_boundary_constants() {
     })
     .expect("compile max_i32");
 
-    let max_i32: extern "C" fn() -> i32 = jit.get("max_i32").expect("get_fn");
-    assert_eq!(max_i32(), i32::MAX);
+    let max_i32: JitFn<'_, extern "C" fn() -> i32> = jit.bind("max_i32").expect("get_fn");
+    assert_eq!(unsafe { max_i32.call() }, i32::MAX);
 
     // fn min_i32() -> i32 { i32::MIN }
     jit.add_function("min_i32", &sig, |b| {
@@ -394,8 +406,8 @@ fn test_jit_boundary_constants() {
     })
     .expect("compile min_i32");
 
-    let min_i32: extern "C" fn() -> i32 = jit.get("min_i32").expect("get_fn");
-    assert_eq!(min_i32(), i32::MIN);
+    let min_i32: JitFn<'_, extern "C" fn() -> i32> = jit.bind("min_i32").expect("get_fn");
+    assert_eq!(unsafe { min_i32.call() }, i32::MIN);
 
     // fn max_i64() -> i64 { i64::MAX }
     let sig64 = FunctionSignature::new(&[], &[TypeId::I64]);
@@ -407,8 +419,8 @@ fn test_jit_boundary_constants() {
     })
     .expect("compile max_i64");
 
-    let max_i64: extern "C" fn() -> i64 = jit.get("max_i64").expect("get_fn");
-    assert_eq!(max_i64(), i64::MAX);
+    let max_i64: JitFn<'_, extern "C" fn() -> i64> = jit.bind("max_i64").expect("get_fn");
+    assert_eq!(unsafe { max_i64.call() }, i64::MAX);
 }
 
 // ============================================================
@@ -464,11 +476,11 @@ fn test_jit_loop_countdown() {
     })
     .expect("compile countdown");
 
-    let countdown: extern "C" fn(i32) -> i32 = jit.get("countdown").expect("get_fn");
+    let countdown: JitFn<'_, extern "C" fn(i32) -> i32> = jit.bind("countdown").expect("get_fn");
     // For n=0: loop→done immediately → return 0
-    assert_eq!(countdown(0), 0, "countdown(0) = 0");
+    assert_eq!(unsafe { countdown.call(0) }, 0, "countdown(0) = 0");
     // For n=5: loop→body once → return 5-1 = 4
-    assert_eq!(countdown(5), 4, "countdown(5) = 4");
+    assert_eq!(unsafe { countdown.call(5) }, 4, "countdown(5) = 4");
 }
 
 /// B1: V256（>128 位）参数按引用传参（by-ref）——ABI 传 GPR 指针，
@@ -509,17 +521,16 @@ fn test_jit_v256_byref_param() {
         .expect("compile v256_first");
     // extern "C" fn(*const f32) -> i32：指针在 RCX（首个 GPR 参数槽），
     // 被调方 move_args 从 [RCX] load 32 字节到 YMM（vmovups 非对齐 load）。
-    let f: extern "C" fn(*const f32) -> i32 =
-        unsafe { jit.get_unchecked("v256_first") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*const f32) -> i32> =
+        unsafe { jit.bind_raw("v256_first") }.expect("get_fn");
     let data = [1.5f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-    let got = f(data.as_ptr());
+    let got = unsafe { f.call(data.as_ptr()) };
     assert_eq!(got, 1, "lane0 f32 1.5 → fptosi → 1");
 }
 
 /// A1′：**按值聚合形参**（24 字节；win64 `aggregate size_gt 8 ⇒ indirect`）——
-/// IR 侧形参展开成 `ptr`（`expand_large_agg_params` 的 by-ref 档）+ 使用处按地址读
-/// （`extractvalue` → 偏移 + load）；Rust 侧按 `extern "C" fn(*const u64)` 调，
-/// 正对应 Win64 psABI 的"指向调用方副本的指针"。
+/// IR和Rust调用者都显式选择Win64，按指向调用方副本的指针传递。
+/// 本机C入口另调用该Win64函数，覆盖不同默认ABI间的按值聚合调用。
 ///
 /// 用 `compile_module`（而非 `add_function`）：后者的 ctx 在内部新建，
 /// 聚合类型必须是**同一个 store** 里的条目。
@@ -530,7 +541,7 @@ fn test_jit_agg_by_value_param_win64() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     // 24 字节按值聚合：取中间那个 i64 原样返回
     let src = r#"
-define i64 @agg_mid({i64, i64, i64} %s) {
+define win64 i64 @agg_mid({i64, i64, i64} %s) {
   %entry:
     %v = extractvalue {i64, i64, i64} %s, 1
     ret i64 %v
@@ -538,22 +549,24 @@ define i64 @agg_mid({i64, i64, i64} %s) {
 "#;
     let module = forge_ir::text::parse_module(src).expect("parse");
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn(*const u64) -> i64 =
-        unsafe { jit.get_unchecked("agg_mid") }.expect("get_fn");
+    let f: JitFn<'_, extern "win64" fn(*const u64) -> i64> =
+        unsafe { jit.bind_raw("agg_mid") }.expect("get_fn");
     let data = [11u64, 22, 33];
-    assert_eq!(f(data.as_ptr()), 22, "按值聚合的第 1 个字段应原样返回");
+    // 显式外部约定由Rust生成调用；装载器及24字节参数副本在调用期间存活。
+    let invoke = unsafe { f.raw() };
+    assert_eq!(invoke(data.as_ptr()), 22, "按值聚合的第 1 个字段应原样返回");
 
     // 调用方一侧：聚合**字面量**按值传给同一个被调方（走 `expand_agg_call_args` 的
     // by-ref 档：帧内副本 + 逐段 store + 传指针），真跑验证。
     let src_caller = r#"
-define i64 @agg_mid({i64, i64, i64} %s) {
+define win64 i64 @agg_mid({i64, i64, i64} %s) {
   %entry:
     %v = extractvalue {i64, i64, i64} %s, 1
     ret i64 %v
 }
 define i64 @caller() {
   %entry:
-    %r = call i64 @agg_mid({i64, i64, i64} {i64 11, i64 22, i64 33})
+    %r = call win64 i64 @agg_mid({i64, i64, i64} {i64 11, i64 22, i64 33})
     ret i64 %r
 }
 "#;
@@ -562,8 +575,12 @@ define i64 @caller() {
     jit_caller
         .compile_module(&module_caller)
         .expect("compile module caller");
-    let g: extern "C" fn() -> i64 = jit_caller.get("caller").expect("get_fn");
-    assert_eq!(g(), 22, "调用方按值聚合实参应原样传到被调方");
+    let g: JitFn<'_, extern "C" fn() -> i64> = jit_caller.bind("caller").expect("get_fn");
+    assert_eq!(
+        unsafe { g.call() },
+        22,
+        "调用方按值聚合实参应原样传到被调方"
+    );
 }
 
 /// A2′：sysv64 的 `>16B` 聚合**按值整块进传出参数区**（`ArgPlace::StackByVal`）——
@@ -602,8 +619,13 @@ define i64 @main() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     jit.compile_module(&module)
         .expect("compile module (sysv64, StackByVal)");
-    let f: extern "C" fn() -> i64 = unsafe { jit.get_unchecked("main") }.expect("get_fn main");
-    assert_eq!(f(), 22, "sysv64 按值聚合应整块进传出区并被被调方读到");
+    let f: JitFn<'_, extern "C" fn() -> i64> =
+        unsafe { jit.bind_raw("main") }.expect("get_fn main");
+    assert_eq!(
+        unsafe { f.call() },
+        22,
+        "sysv64 按值聚合应整块进传出区并被被调方读到"
+    );
 }
 
 /// **A2′ 的独立裁判**（CI 的 ubuntu runner 上才跑）：Linux 上 Rust 的 `extern "C"`
@@ -643,15 +665,17 @@ define i64 @agg_second({i64, i64, i64} %s) {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     jit.compile_module(&module)
         .expect("compile module (sysv64)");
-    let f: extern "C" fn(Agg24) -> i64 =
-        unsafe { jit.get_unchecked("agg_second") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(Agg24) -> i64> =
+        unsafe { jit.bind_raw("agg_second") }.expect("get_fn");
     // 平台 C ABI（sysv64）把 24 字节按值放进传出参数区 ⇒ 我们编的被调方要读到 22
     assert_eq!(
-        f(Agg24 {
-            a: 11,
-            b: 22,
-            c: 33
-        }),
+        unsafe {
+            f.call(Agg24 {
+                a: 11,
+                b: 22,
+                c: 33,
+            })
+        },
         22
     );
 }
@@ -675,9 +699,10 @@ define {i64, i64, i64} @agg_make() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     jit.compile_module(&module)
         .expect("compile module sret ret");
-    let f: extern "C" fn(*mut u64) = unsafe { jit.get_unchecked("agg_make") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut u64)> =
+        unsafe { jit.bind_raw("agg_make") }.expect("get_fn");
     let mut out = [0u64; 3];
-    f(out.as_mut_ptr());
+    unsafe { f.call(out.as_mut_ptr()) };
     assert_eq!(out, [11, 22, 33], "sret 返回应写进调用方缓冲");
 }
 
@@ -702,8 +727,8 @@ define i64 @main() {
     let m = forge_ir::text::parse_module(src_probe).expect("parse");
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     jit.compile_module(&m).expect("compile probe");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn probe");
-    assert_eq!(f(), 0, "只调不取结果应先跑通");
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn probe");
+    assert_eq!(unsafe { f.call() }, 0, "只调不取结果应先跑通");
 
     // 正例：调用后 extractvalue 取第 2 个字段
     let src_caller = r#"
@@ -723,8 +748,12 @@ define i64 @main() {
     jit_caller
         .compile_module(&module_caller)
         .expect("compile module sret caller");
-    let g: extern "C" fn() -> i64 = jit_caller.get("main").expect("get_fn main");
-    assert_eq!(g(), 33, "调用方应从自己的缓冲里取到第 2 个字段");
+    let g: JitFn<'_, extern "C" fn() -> i64> = jit_caller.bind("main").expect("get_fn main");
+    assert_eq!(
+        unsafe { g.call() },
+        33,
+        "调用方应从自己的缓冲里取到第 2 个字段"
+    );
 }
 
 /// B1: IR Call 传宽向量实参（>16 字节）——调用方侧 by-ref 栈拷贝 + 传
@@ -761,8 +790,8 @@ fn test_jit_wide_vector_call_byref() {
     bm.ret(&r);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("编译 main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
+    let got = unsafe { f.call() };
     assert_eq!(got, 1, "lane0 f32 1.5 → fptosi → 1（by-ref 栈拷贝往返）");
 }
 
@@ -788,9 +817,10 @@ fn test_jit_v256_byref_return() {
     })
     .expect("compile v256_ret");
     // sret_ptr 在 RCX：extern "C" fn(*mut f32)，被调方 vmovups [rcx], ymm
-    let f: extern "C" fn(*mut f32) = unsafe { jit.get_unchecked("v256_ret") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut f32)> =
+        unsafe { jit.bind_raw("v256_ret") }.expect("get_fn");
     let mut data = [0f32; 8];
-    f(data.as_mut_ptr());
+    unsafe { f.call(data.as_mut_ptr()) };
     assert_eq!(
         data,
         [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
@@ -832,8 +862,8 @@ fn test_jit_wide_vector_call_sret() {
     bm.ret(&[int]);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("编译 main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
+    let got = unsafe { f.call() };
     assert_eq!(got, 1, "sret 返回 lane0 f32 1.5 → fptosi → 1");
 }
 
@@ -867,8 +897,12 @@ fn test_jit_vec_mem_slot_roundtrip() {
         b.ret(&[int]);
     })
     .expect("compile v128_slot");
-    let f: extern "C" fn() -> i32 = jit.get("v128_slot").expect("get_fn");
-    assert_eq!(f(), 7, "V128 store/load 栈槽全宽 lane3=7.5 → 7");
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("v128_slot").expect("get_fn");
+    assert_eq!(
+        unsafe { f.call() },
+        7,
+        "V128 store/load 栈槽全宽 lane3=7.5 → 7"
+    );
 
     // V64 槽往返（8B movsd 全宽低 64）
     let mut jit2 = JitLoader::new(x86::TargetMachine::new());
@@ -891,110 +925,11 @@ fn test_jit_vec_mem_slot_roundtrip() {
         b.ret(&[int]);
     })
     .expect("compile v64_slot");
-    let g: extern "C" fn() -> i32 = jit2.get("v64_slot").expect("get_fn");
-    assert_eq!(g(), 6, "V64 store/load 栈槽 lane1=6.5 → 6");
+    let g: JitFn<'_, extern "C" fn() -> i32> = jit2.bind("v64_slot").expect("get_fn");
+    assert_eq!(unsafe { g.call() }, 6, "V64 store/load 栈槽 lane1=6.5 → 6");
 }
 
-/// W3（2026-09-12）：**V256（32B）向量经栈槽 store/load 全宽往返**——
-/// `rd_vec/rs1_vec = 32` → VEX.256 `vmovups`（gpr 基址形式
-/// VMOVUPS_256_R_MEM/MEM_R）。旧实现把 >16B 的 IR Load/Store 一律
-/// fail-closed 拒绝（"ISA 缺 YMM 槽类"）；若曾落到默认 8 字节规则，
-/// lane7 必丢。VEX.256 需 AVX，无则跳过（本机 AVX2 → 真跑）。
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn test_jit_v256_slot_roundtrip() {
-    use forge_ir::{FunctionSignature, TypeId};
-
-    ensure_registered();
-    if !crate::avx_available() {
-        eprintln!("[jit] 无 AVX——跳过 V256 槽往返测试");
-        return;
-    }
-    let mut jit = JitLoader::new(x86::TargetMachine::new());
-    let vt256 = {
-        let store = TypeContext::new();
-        store.vector_ty(TypeId::F32, 8)
-    };
-    // main: () -> i32 = store V256 → 槽 -48; load 回; lane7 → fptosi
-    let sig = FunctionSignature::new(&[], &[TypeId::I32]);
-    jit.add_function("v256_slot", &sig, |b| {
-        let entry = b.create_block();
-        b.switch_to_block(entry);
-        let addr = b.stack_addr(-48);
-        let v = b.const_vector(vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 16.5]);
-        b.store(v, addr);
-        let vl = b.load(addr, vt256);
-        let idx = b.constant(7i32);
-        let lane = b.vextract(vl, idx);
-        let wide = b.fpext(lane, TypeId::F64);
-        let int = b.fptosi(wide, TypeId::I32);
-        b.ret(&[int]);
-    })
-    .expect("compile v256_slot");
-    let f: extern "C" fn() -> i32 = jit.get("v256_slot").expect("get_fn");
-    assert_eq!(
-        f(),
-        16,
-        "V256 store/load 栈槽全宽 lane7=16.5 → 16（8 字节截断会得垃圾/0）"
-    );
-}
-
-/// **必须驱逐活跃值**的正例（v23 M5 第五步：Belady + 槽权威语义）。
-///
-/// 构造：N=17 个 V256 值逐个消费（`vneg → vextract → fptosi → iadd`），
-/// 17 > 16 个架构寄存器 ⇒ **必然**要驱逐一个**活跃**值（死值不够用）。
-///
-/// 改动前这里是**已知限制记录**：分配器只驱逐死值，无死值就报
-/// `instruction needs 3 scratch regs …`（WA-46 附带发现）。现在必须编得过且算得对：
-/// 返回值 = Σ -(1+i)（i = 0..17）= **-153**。
-///
-/// 这条用例同时是"**槽是权威副本**"的守卫：被驱逐的活跃值不靠"把寄存器内容写回槽"
-/// 来保命（那条路会用**陈旧寄存器内容覆盖槽**，实测把本用例算成 -163），而是靠
-/// 发射侧"最终有槽 ⇒ 每次 def 走 scratch 并写回槽、每次 use 从槽读"。
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn test_jit_v256_high_pressure_spill_evicts_live_values() {
-    use forge_ir::{FunctionSignature, TypeId};
-
-    ensure_registered();
-    if !crate::avx_available() {
-        eprintln!("[jit] 无 AVX——跳过 V256 高压力 spill 用例");
-        return;
-    }
-    const N: usize = 17;
-    let sig = FunctionSignature::new(&[], &[TypeId::I32]);
-    let mut b = FunctionBuilder::new("v256_spill", TypeContext::new(), sig);
-    let (blk, _p) = b.create_block_with_params(&[]);
-    b.switch_to_block(blk);
-    let vals: Vec<_> = (0..N)
-        .map(|i| b.const_vector(vec![1.0f32 + i as f32; 8]))
-        .collect();
-    let mut acc = b.constant(0i32);
-    for v in &vals {
-        let neg = b.vneg(*v);
-        let idx = b.constant(7i32);
-        let lane = b.vextract(neg, idx);
-        let wide = b.fpext(lane, TypeId::F64);
-        let int = b.fptosi(wide, TypeId::I32);
-        acc = b.iadd(acc, int);
-    }
-    b.ret(&[acc]);
-    let func = b.finish().expect("build v256 spill");
-
-    let mut module = Module::new();
-    module.add_function(func);
-    let mut jit = JitLoader::new(x86::TargetMachine::new());
-    jit.compile_module(&module)
-        .unwrap_or_else(|e| panic!("N={N} 个 32B 值应当靠驱逐活跃值编过（Belady）：{e}"));
-    let f: extern "C" fn() -> i32 = jit.get("v256_spill").expect("get_fn");
-    assert_eq!(
-        f(),
-        -153,
-        "被驱逐的活跃 V256 值必须走槽权威路径，否则 lane7 语义读回垃圾"
-    );
-}
-
-/// M1-D3（WA-37 D3）：V128（4×f32，≤16B）按值参数——XMM 全宽收参。
+/// M1-D3（WA-37 D3）：Forge 内部调用须保留 V128 按值参数的全部通道。
 /// 两次调用传不同向量验证高半 lane3 不依赖寄存器遗留值（修复前收参走
 /// MOVSD 8 字节 + 调用方 GPR 槽，值靠遗留 XMM 高半偶然存活）。
 #[cfg(target_arch = "x86_64")]
@@ -1032,8 +967,8 @@ fn test_jit_v128_byval_param_lane3() {
     bm.ret(&[s]);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("编译 main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
+    let got = unsafe { f.call() };
     assert_eq!(
         got, 17,
         "V128 按值参数 lane3=4.5→4 与 13.5→13 两次往返（高半全宽）"
@@ -1071,8 +1006,8 @@ fn test_jit_v128_byval_return_lane3() {
     bm.ret(&[int]);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("编译 main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
+    let got = unsafe { f.call() };
     assert_eq!(got, 7, "V128 按值返回 lane3=7.5 → 7（返回 XMM0 全宽）");
 }
 
@@ -1108,8 +1043,8 @@ fn test_jit_v64_byval_param_lane1() {
     bm.ret(&r);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("编译 main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
+    let got = unsafe { f.call() };
     assert_eq!(got, 6, "V64 按值参数 lane1=6.5 → 6");
 }
 
@@ -1144,14 +1079,13 @@ fn test_jit_v64_byval_return_lane1() {
     bm.ret(&[int]);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("编译 main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
+    let got = unsafe { f.call() };
     assert_eq!(got, 8, "V64 按值返回 lane1=8.5 → 8");
 }
 
-/// M1-D3：混合位置——callee(i32, v128) -> i32：i32→RCX（位置 0）、
-/// v128→XMM1（位置 1）；callee 读 lane2（XMM1 高半中间）验证按值
-/// by-position 槽位与全宽收参。
+/// M1-D3：Forge 内部混合传参 `(i32, v128)`，被调方同时读取整数和高半的 lane2。
+/// 两端共用同一分类器，本例不证明原生 C 使用哪个寄存器。
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn test_jit_v128_byval_mixed_int_pos() {
@@ -1186,8 +1120,8 @@ fn test_jit_v128_byval_mixed_int_pos() {
     bm.ret(&r);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("编译 main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
+    let got = unsafe { f.call() };
     assert_eq!(got, 13, "i32(位置0)+v128(位置1) lane2=3.5→3 → 13");
 }
 
@@ -1227,8 +1161,8 @@ fn test_jit_mixed_scalar_and_byref_args() {
     bm.ret(&r);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("编译 main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
+    let got = unsafe { f.call() };
     assert_eq!(got, 11, "标量 RCX + by-ref v256 RDX 混合槽位");
 }
 
@@ -1267,74 +1201,11 @@ fn test_jit_sret_with_byref_arg() {
     bm.ret(&[int]);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("编译 main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
+    let got = unsafe { f.call() };
     assert_eq!(
         got, 1,
         "sret(RCX) + by-ref(RDX) 混合：输入 lane0 1.5 往返 → 1"
-    );
-}
-
-/// S4 / WA-37 D5：V512（64 字节）by-ref 传参——EVEX 指令需 AVX-512F，无则跳过。
-///
-/// **断言 lane15（不是 lane0）**：D5 的缺陷正是"被调方只 load 32B"（lane8..15
-/// 丢失），lane0 断言对它是盲区。类型建在**同一个** TypeContext 上（跨上下文
-/// TypeId 会越界 panic：`forge-ir/src/ir/types.rs` 的 `get()`；旧写法用另一个 store
-/// 建 `vt`，在本机无 AVX-512 时直接 return 因而从未跑到）。
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn test_jit_v512_byref_param() {
-    use forge_ir::{FunctionBuilder, FunctionSignature, TypeContext, TypeId};
-
-    // **硬件**判据（不读 FORGE_ASSUME_AVX512）：本测试要**执行** EVEX，
-    // 生成期开关放开不了 CPU 能力——若按 avx512_available() 判断，
-    // 别的测试留下的 env 会让本机真的跑 EVEX → STATUS_ILLEGAL_INSTRUCTION
-    // （2026-09-12 实测 0xC000001D）。
-    if !crate::avx512_hardware_available() {
-        // 可见性事件（`FORGE_JIT_EVENTS`）：skip 与真跑过在 libtest 日志里
-        // 都是 `... ok`，只有落盘事件能区分（CI 有 if: always() 打印步骤）。
-        crate::jit_event("AVX512-SKIP", "test_jit_v512_byref_param");
-        eprintln!("[jit] 无 AVX-512F 硬件——跳过 V512 by-ref 测试");
-        return;
-    }
-    crate::jit_event("AVX512-RUN", "test_jit_v512_byref_param");
-    ensure_registered();
-    let mut jit = JitLoader::new(x86::TargetMachine::new());
-    // callee: (v512) -> i32（提取 lane15 = 16.0）
-    let tc = TypeContext::new();
-    let vt = tc.vector_ty(TypeId::F32, 16);
-    let sig_c = FunctionSignature::new(&[(vt, "v")], &[TypeId::I32]);
-    let mut bc = FunctionBuilder::new("callee", tc, sig_c);
-    let (blk, p) = bc.create_block_with_params(&[(vt, "v")]);
-    bc.switch_to_block(blk);
-    let idx = bc.constant(15i32);
-    let lane = bc.vextract(p[0], idx);
-    let wide = bc.fpext(lane, TypeId::F64);
-    let int = bc.fptosi(wide, TypeId::I32);
-    bc.ret(&[int]);
-    let mut module = Module::new();
-    let callee_ref = module.add_function(bc.finish().expect("callee"));
-    // main: call callee(vconst([1.5, ...16])) → lane15 = 16
-    let sig_m = FunctionSignature::new(&[], &[TypeId::I32]);
-    let mut bm = FunctionBuilder::new("main", TypeContext::new(), sig_m);
-    bm.create_block_here();
-    let v = bm.const_vector(vec![
-        1.5f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
-    ]);
-    let r = bm.call(callee_ref, &[v], &[TypeId::I32]);
-    bm.ret(&r);
-    module.add_function(bm.finish().expect("main"));
-    jit.compile_module(&module).expect("编译 main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    // 该缺陷**偶发**（CI 观察：同一提交多数 run 绿、少数红，~3/10；高半区/中间
-    // lane 读到的是**残留**内容）。单次调用可能恰好正确 ⇒ **连测 8 次**并报告
-    // 全部取值：既提高检出率，也让失败信息直接给出"是否每次不同"（区分
-    // "残留内容"与"确定性错码"）。
-    let got: Vec<i32> = (0..8).map(|_| f()).collect();
-    assert!(
-        got.iter().all(|&v| v == 16),
-        "V512 by-ref 全宽拷贝：lane15 = 16.0 → 16（旧实现按类宽只 load 32B → 该 lane 丢失）。\
-             连测 8 次实测 = {got:?}"
     );
 }
 
@@ -1378,9 +1249,9 @@ fn test_jit_v256_byref_high_lane() {
     bm.ret(&r);
     module.add_function(bm.finish().expect("v256_hi_main"));
     jit.compile_module(&module).expect("编译 v256_hi+main");
-    let f: extern "C" fn() -> i32 = jit.get("v256_hi_main").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("v256_hi_main").expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         85,
         "V256 全宽 lane 提取：lane7=8.0、lane4=5.0 → 8*10+5=85（旧实现按 rd 判定 → \
              V256 规则永不命中 → 高半区 lane 取到低半区值）"
@@ -1417,7 +1288,9 @@ fn test_jit_call_indirect_wide_vector_byref() {
     let (mb, mp) = bm.create_block_with_params(&[(TypeId::I64, "fp")]);
     bm.switch_to_block(mb);
     let v = bm.const_vector(vec![1.5f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
-    let r = bm.call_indirect(mp[0], &[v], &[TypeId::I32]);
+    // 外部测试接口接收整数地址；IR 间接调用必须显式转换为指针。
+    let target = bm.inttoptr(mp[0], TypeId::PTR);
+    let r = bm.call_indirect(target, &[v], &[TypeId::I32]);
     bm.ret(&r);
 
     let mut module = Module::new();
@@ -1425,8 +1298,8 @@ fn test_jit_call_indirect_wide_vector_byref() {
     module.add_function(bm.finish().expect("ci_main"));
     jit.compile_module(&module).expect("编译 ci_callee+ci_main");
     let callee_addr = jit.lookup_symbol("ci_callee").expect("ci_callee 符号地址");
-    let f: extern "C" fn(u64) -> i32 = jit.get("ci_main").expect("get_fn ci_main");
-    let got = f(callee_addr);
+    let f: JitFn<'_, extern "C" fn(u64) -> i32> = jit.bind("ci_main").expect("get_fn ci_main");
+    let got = unsafe { f.call(callee_addr) };
     assert_eq!(
         got, 1,
         "CallIndirect 宽向量 by-ref 实参：lane0 1.5 → fptosi → 1"
@@ -1471,6 +1344,7 @@ fn test_v512_byref_caller_copy_is_64b_generation() {
         1.5f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
     ]);
     let ptr = bm.constant(0i64);
+    let ptr = bm.inttoptr(ptr, TypeId::PTR);
     let _ = bm.call_indirect(ptr, &[v], &[TypeId::I32]);
     let zero = bm.constant(0i32);
     bm.ret(&[zero]);
@@ -1486,7 +1360,8 @@ fn test_v512_byref_caller_copy_is_64b_generation() {
     // 被调方：收参 load 必须 EVEX 64B，不得只 load 32B。
     let cf_callee = CompileSession::new(x86::TargetMachine::new())
         .compile(&callee_func)
-        .expect("compile callee（FORGE_ASSUME_AVX512 下应过守卫）");
+        .expect("compile callee（FORGE_ASSUME_AVX512 下应过守卫）")
+        .function;
     // **V512 lane15 提取路径**（2026-09-13 定位的真实缺陷）：必须用 EVEX
     // `VEXTRACTF32X4` 取第 3 个 128 位段 + 段内 `PSHUFD 0xFF`（广播 dword3）
     // ——旧实现无 V512 规则，落到 128 位通用回退 `PSHUFD …, imm0`，而 PSHUFD
@@ -1537,7 +1412,8 @@ fn test_v512_byref_caller_copy_is_64b_generation() {
     // 调用方：宽向量实参 by-ref 栈拷贝的 store 必须 EVEX 64B。
     let cf_main = CompileSession::new(x86::TargetMachine::new())
         .compile(&main_func)
-        .expect("compile main（宽向量实参 by-ref）");
+        .expect("compile main（宽向量实参 by-ref）")
+        .function;
     assert!(
         is_evex(&cf_main.code, 0x11),
         "调用方 V512 by-ref 拷贝应为 EVEX zmm store（62 … 11）：{:02x?}",
@@ -1575,7 +1451,8 @@ fn test_jit_call_indirect_wide_vector_sret_return() {
     let (mb, mp) = bm.create_block_with_params(&[(TypeId::I64, "fp")]);
     bm.switch_to_block(mb);
     let n = bm.constant(0i32);
-    let r = bm.call_indirect(mp[0], &[n], &[vt]);
+    let target = bm.inttoptr(mp[0], TypeId::PTR);
+    let r = bm.call_indirect(target, &[n], &[vt]);
     let idx = bm.constant(0i32);
     let lane = bm.vextract(r[0], idx);
     let wide = bm.fpext(lane, TypeId::F64);
@@ -1590,8 +1467,9 @@ fn test_jit_call_indirect_wide_vector_sret_return() {
     let callee_addr = jit
         .lookup_symbol("ci_ret_callee")
         .expect("ci_ret_callee 符号地址");
-    let f: extern "C" fn(u64) -> i32 = jit.get("ci_ret_main").expect("get_fn ci_ret_main");
-    let got = f(callee_addr);
+    let f: JitFn<'_, extern "C" fn(u64) -> i32> =
+        jit.bind("ci_ret_main").expect("get_fn ci_ret_main");
+    let got = unsafe { f.call(callee_addr) };
     assert_eq!(
         got, 3,
         "CallIndirect 宽向量 sret 返回：lane0 3.5 → fptosi → 3"
@@ -1621,9 +1499,9 @@ fn test_jit_select_cmov_path() {
         b.ret(&[sel]);
     })
     .expect("compile sel_bool");
-    let f: extern "C" fn(i64) -> i64 = jit.get("sel_bool").expect("get_fn");
-    assert_eq!(f(1), 100, "cond=true（x≠0）→ then 臂 100");
-    assert_eq!(f(0), 7, "cond=false（x==0）→ else 臂 7");
+    let f: JitFn<'_, extern "C" fn(i64) -> i64> = jit.bind("sel_bool").expect("get_fn");
+    assert_eq!(unsafe { f.call(1) }, 100, "cond=true（x≠0）→ then 臂 100");
+    assert_eq!(unsafe { f.call(0) }, 7, "cond=false（x==0）→ else 臂 7");
 
     // g(x: i32) -> i32 = select(x != 0, 42, 9)——I32 cond
     let sig2 = FunctionSignature::new(&[(TypeId::I32, "x")], &[TypeId::I32]);
@@ -1638,9 +1516,9 @@ fn test_jit_select_cmov_path() {
         b.ret(&[sel]);
     })
     .expect("compile sel_i32");
-    let g: extern "C" fn(i32) -> i32 = jit.get("sel_i32").expect("get_fn");
-    assert_eq!(g(5), 42, "i32 cond=true → 42");
-    assert_eq!(g(0), 9, "i32 cond=false → 9");
+    let g: JitFn<'_, extern "C" fn(i32) -> i32> = jit.bind("sel_i32").expect("get_fn");
+    assert_eq!(unsafe { g.call(5) }, 42, "i32 cond=true → 42");
+    assert_eq!(unsafe { g.call(0) }, 9, "i32 cond=false → 9");
 }
 
 /// Unreachable terminator → trap 指令（effect=Trap 标签，x86 ud2）——
@@ -1706,8 +1584,12 @@ fn test_jit_fib_recursive_call() {
     bm.ret(&r);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("compile fib module");
-    let f: extern "C" fn(i64) -> i64 = jit.get("fib").expect("get_fn fib");
-    assert_eq!(f(10), 55, "fib(10) = 55（递归 call lowering）");
+    let f: JitFn<'_, extern "C" fn(i64) -> i64> = jit.bind("fib").expect("get_fn fib");
+    assert_eq!(
+        unsafe { f.call(10) },
+        55,
+        "fib(10) = 55（递归 call lowering）"
+    );
 }
 
 /// e2e 值错隔离：float_args 主库等价——f64 参数（XMM 传参）+ fadd +
@@ -1734,9 +1616,9 @@ fn test_jit_float_args_fcmp_branch() {
         b.ret(&[sel]);
     })
     .expect("compile float_gt");
-    let f: extern "C" fn(f64, f64) -> i32 = jit.get("float_gt").expect("get_fn");
-    assert_eq!(f(1.5, 2.0), 1, "1.5+2.0=3.5 > 3.0 → 1");
-    assert_eq!(f(1.0, 1.0), 0, "1.0+1.0=2.0 ≤ 3.0 → 0");
+    let f: JitFn<'_, extern "C" fn(f64, f64) -> i32> = jit.bind("float_gt").expect("get_fn");
+    assert_eq!(unsafe { f.call(1.5, 2.0) }, 1, "1.5+2.0=3.5 > 3.0 → 1");
+    assert_eq!(unsafe { f.call(1.0, 1.0) }, 0, "1.0+1.0=2.0 ≤ 3.0 → 0");
 }
 
 /// **`Fcmp` 全条件矩阵（16 个 `FloatCC`）**，含 NaN 的六种操作数组合。
@@ -1824,9 +1706,9 @@ fn test_jit_fcmp_all_conditions_matrix() {
     let mut bad: Vec<String> = Vec::new();
     for (i, cc) in CCS.iter().enumerate() {
         let name = format!("fcmp_{i}");
-        let f: extern "C" fn(f64, f64) -> i32 = jit.get(&name).expect("get_fn");
+        let f: JitFn<'_, extern "C" fn(f64, f64) -> i32> = jit.bind(&name).expect("get_fn");
         for (a, b) in pairs {
-            let got = f(a, b);
+            let got = unsafe { f.call(a, b) };
             let want = oracle(*cc, a, b);
             if got != want {
                 bad.push(format!("{cc:?}({a}, {b}) 得 {got} 期望 {want}"));
@@ -1873,9 +1755,13 @@ fn test_jit_mixed_int_float_args() {
         b.ret(&[r]);
     })
     .expect("compile mixed");
-    let f: extern "C" fn(i32, f64, i32) -> i32 = jit.get("mixed").expect("get_fn");
-    assert_eq!(f(1, 1.0, 2), 13, "b=1.0>0.5 → 1+2+10（XMM1 位置槽读对）");
-    assert_eq!(f(1, 0.1, 2), 3, "b=0.1≤0.5 → 1+2+0");
+    let f: JitFn<'_, extern "C" fn(i32, f64, i32) -> i32> = jit.bind("mixed").expect("get_fn");
+    assert_eq!(
+        unsafe { f.call(1, 1.0, 2) },
+        13,
+        "b=1.0>0.5 → 1+2+10（XMM1 位置槽读对）"
+    );
+    assert_eq!(unsafe { f.call(1, 0.1, 2) }, 3, "b=0.1≤0.5 → 1+2+0");
 }
 
 /// e2e float_args 隔离：f64 常量实参传参（f(1.5, 2.0) 的 fconst 实参
@@ -1909,8 +1795,12 @@ fn test_jit_f64_const_arg_call() {
     bm.ret(&r);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("compile main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
-    assert_eq!(f(), 0, "callee(2.5)：2.5 ≤ 3.0 → 0（fconst 实参路径）");
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
+    assert_eq!(
+        unsafe { f.call() },
+        0,
+        "callee(2.5)：2.5 ≤ 3.0 → 0（fconst 实参路径）"
+    );
 }
 
 /// e2e float_args 隔离：fcmp → **branch**（rustc 的 if 生成 switchInt →
@@ -1942,9 +1832,13 @@ fn test_jit_fcmp_branch_if_else() {
         b.ret(&[c0]);
     })
     .expect("compile f_branch");
-    let f: extern "C" fn(f64, f64) -> i32 = jit.get("f_branch").expect("get_fn");
-    assert_eq!(f(1.5, 2.0), 1, "1.5+2.0=3.5 > 3.0 → 1（fcmp→branch）");
-    assert_eq!(f(1.0, 1.0), 0, "1.0+1.0=2.0 ≤ 3.0 → 0");
+    let f: JitFn<'_, extern "C" fn(f64, f64) -> i32> = jit.bind("f_branch").expect("get_fn");
+    assert_eq!(
+        unsafe { f.call(1.5, 2.0) },
+        1,
+        "1.5+2.0=3.5 > 3.0 → 1（fcmp→branch）"
+    );
+    assert_eq!(unsafe { f.call(1.0, 1.0) }, 0, "1.0+1.0=2.0 ≤ 3.0 → 0");
 }
 
 /// e2e float_args 完整组合：fconst 常量实参 + branch callee
@@ -1986,9 +1880,9 @@ fn test_jit_fconst_args_branch_callee() {
     bm.ret(&r);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("compile main+callee");
-    let f: extern "C" fn() -> i32 = jit.get("main").expect("get_fn main");
+    let f: JitFn<'_, extern "C" fn() -> i32> = jit.bind("main").expect("get_fn main");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         1,
         "callee(1.5, 2.0)：3.5 > 3.0 → 1（fconst 实参+branch）"
     );
@@ -2026,9 +1920,13 @@ fn test_jit_f64_param_via_stack_slot() {
         b.ret(&[c0]);
     })
     .expect("compile f_slot");
-    let f: extern "C" fn(f64) -> i32 = jit.get("f_slot").expect("get_fn");
-    assert_eq!(f(4.0), 1, "4.0 > 3.0 → 1（Fstore/Fload 栈槽中转）");
-    assert_eq!(f(2.0), 0, "2.0 ≤ 3.0 → 0");
+    let f: JitFn<'_, extern "C" fn(f64) -> i32> = jit.bind("f_slot").expect("get_fn");
+    assert_eq!(
+        unsafe { f.call(4.0) },
+        1,
+        "4.0 > 3.0 → 1（Fstore/Fload 栈槽中转）"
+    );
+    assert_eq!(unsafe { f.call(2.0) }, 0, "2.0 ≤ 3.0 → 0");
 }
 
 /// e2e i64_wrapping_add 隔离：**int 常量实参** + 跨函数 call
@@ -2060,8 +1958,12 @@ fn test_jit_i64_const_arg_call() {
     bm.ret(&r);
     module.add_function(bm.finish().expect("main"));
     jit.compile_module(&module).expect("compile main+callee");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn main");
-    assert_eq!(f(), 3000, "callee(5, 2995) = 3000（iconst 常量实参）");
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn main");
+    assert_eq!(
+        unsafe { f.call() },
+        3000,
+        "callee(5, 2995) = 3000（iconst 常量实参）"
+    );
 }
 
 /// e2e wrapping_add 最后隔离：i64 参数经**栈槽中转**（rustc MIR 的
@@ -2088,8 +1990,12 @@ fn test_jit_i64_param_via_stack_slot() {
         b.ret(&[sum]);
     })
     .expect("compile i64_slot");
-    let f: extern "C" fn(i64, i64) -> i64 = jit.get("i64_slot").expect("get_fn");
-    assert_eq!(f(1000, 2000), 3000, "i64 参数 Store/Load 栈槽中转");
+    let f: JitFn<'_, extern "C" fn(i64, i64) -> i64> = jit.bind("i64_slot").expect("get_fn");
+    assert_eq!(
+        unsafe { f.call(1000, 2000) },
+        3000,
+        "i64 参数 Store/Load 栈槽中转"
+    );
 }
 
 /// 调试：uextend_i16_to_i64（movzx 16 位合并验证）——ireduce I16 后 uextend I64。
@@ -2109,8 +2015,8 @@ fn test_jit_uextend_i16() {
         b.ret(&[v]);
     })
     .expect("compile uext16");
-    let f: extern "C" fn(i64) -> i64 = jit.get("uext16").expect("get_fn");
-    let got = f(0xFFFFFFFFFFFF1234u64 as i64);
+    let f: JitFn<'_, extern "C" fn(i64) -> i64> = jit.bind("uext16").expect("get_fn");
+    let got = unsafe { f.call(0xFFFFFFFFFFFF1234u64 as i64) };
     assert_eq!(got, 0x1234, "movzx 16 位源应零扩展到 0x1234");
 }
 
@@ -2126,21 +2032,21 @@ fn test_jit_atomic_rmw_basic() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
 
     // f(ptr: *mut i32) -> i32：atomic_rmw(Add, ptr, 3) 返回旧值
-    let sig = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I32]);
+    let sig = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I32]);
     jit.add_function("atomic_add", &sig, |b| {
-        let (entry, params) = b.create_block_with_params(&[(TypeId::I64, "ptr")]);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "ptr")]);
         b.switch_to_block(entry);
         let p = params[0];
-        let three = b.const_int(3, TypeId::I64);
+        // 原子访问宽度来自值类型，须与宿主的 i32 对象一致，不能读写邻接字节。
+        let three = b.const_int(3, TypeId::I32);
         let old = b.atomic_rmw(AtomicRmwOp::Add, p, three, Ordering::Monotonic);
-        let old32 = b.ireduce(old, TypeId::I32);
-        b.ret(&[old32]);
+        b.ret(&[old]);
     })
     .expect("compile");
 
-    let f: extern "C" fn(*mut i32) -> i32 = jit.get("atomic_add").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut i32) -> i32> = jit.bind("atomic_add").expect("get_fn");
     let mut x: i32 = 5;
-    let old = f(&mut x);
+    let old = unsafe { f.call(&mut x) };
     assert_eq!(old, 5, "atomic_add returns old value");
     assert_eq!(x, 8, "atomic_add writes new value");
 }
@@ -2163,10 +2069,10 @@ fn test_jit_mem_width_i16_i32_i64_neighbor() {
         (8, TypeId::I64),
     ] {
         let store_name = format!("sto_w{w}");
-        let sig = FunctionSignature::new(&[(TypeId::I64, "dst"), (TypeId::I64, "val")], &[]);
+        let sig = FunctionSignature::new(&[(TypeId::PTR, "dst"), (TypeId::I64, "val")], &[]);
         jit.add_function(&store_name, &sig, |b| {
             let (entry, params) =
-                b.create_block_with_params(&[(TypeId::I64, "dst"), (TypeId::I64, "val")]);
+                b.create_block_with_params(&[(TypeId::PTR, "dst"), (TypeId::I64, "val")]);
             b.switch_to_block(entry);
             let d = params[0];
             let v = b.ireduce(params[1], ty);
@@ -2176,9 +2082,9 @@ fn test_jit_mem_width_i16_i32_i64_neighbor() {
         .expect("compile store");
 
         let load_name = format!("lod_w{w}");
-        let sig = FunctionSignature::new(&[(TypeId::I64, "src")], &[TypeId::I64]);
+        let sig = FunctionSignature::new(&[(TypeId::PTR, "src")], &[TypeId::I64]);
         jit.add_function(&load_name, &sig, |b| {
-            let (entry, params) = b.create_block_with_params(&[(TypeId::I64, "src")]);
+            let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "src")]);
             b.switch_to_block(entry);
             let v = b.load(params[0], ty);
             let v64 = b.uextend(v, TypeId::I64);
@@ -2190,25 +2096,41 @@ fn test_jit_mem_width_i16_i32_i64_neighbor() {
     // 哨兵缓冲：两端填充 0x5A——越界写会破坏。
     let mut buf = [0x5Au8; 24];
     // u8（8 位独立 opcode 8A/88——gprx 排除 gpr1，按 rd/rs1_width==8 分派）
-    let store: extern "C" fn(*mut u8, i64) = jit.get("sto_w1").expect("sto_w1");
-    let load: extern "C" fn(*const u8) -> i64 = jit.get("lod_w1").expect("lod_w1");
-    store(buf[4..].as_mut_ptr(), 0xAB);
-    assert_eq!(load(buf[4..].as_ptr()), 0xAB, "i8 roundtrip");
+    let store: JitFn<'_, extern "C" fn(*mut u8, i64)> = jit.bind("sto_w1").expect("sto_w1");
+    let load: JitFn<'_, extern "C" fn(*const u8) -> i64> = jit.bind("lod_w1").expect("lod_w1");
+    unsafe { store.call(buf[4..].as_mut_ptr(), 0xAB) };
+    assert_eq!(
+        unsafe { load.call(buf[4..].as_ptr()) },
+        0xAB,
+        "i8 roundtrip"
+    );
     assert_eq!(buf[5], 0x5A, "i8 store 1 字节不越界");
-    let store: extern "C" fn(*mut u8, i64) = jit.get("sto_w2").expect("sto_w2");
-    let load: extern "C" fn(*const u8) -> i64 = jit.get("lod_w2").expect("lod_w2");
-    store(buf[4..].as_mut_ptr(), 0x1234);
-    assert_eq!(load(buf[4..].as_ptr()), 0x1234, "i16 roundtrip");
+    let store: JitFn<'_, extern "C" fn(*mut u8, i64)> = jit.bind("sto_w2").expect("sto_w2");
+    let load: JitFn<'_, extern "C" fn(*const u8) -> i64> = jit.bind("lod_w2").expect("lod_w2");
+    unsafe { store.call(buf[4..].as_mut_ptr(), 0x1234) };
+    assert_eq!(
+        unsafe { load.call(buf[4..].as_ptr()) },
+        0x1234,
+        "i16 roundtrip"
+    );
     assert_eq!(buf[6], 0x5A, "i16 store 2 字节不越界");
-    let store: extern "C" fn(*mut u8, i64) = jit.get("sto_w4").expect("sto_w4");
-    let load: extern "C" fn(*const u8) -> i64 = jit.get("lod_w4").expect("lod_w4");
-    store(buf[4..].as_mut_ptr(), 0x12345678);
-    assert_eq!(load(buf[4..].as_ptr()), 0x12345678, "i32 roundtrip");
+    let store: JitFn<'_, extern "C" fn(*mut u8, i64)> = jit.bind("sto_w4").expect("sto_w4");
+    let load: JitFn<'_, extern "C" fn(*const u8) -> i64> = jit.bind("lod_w4").expect("lod_w4");
+    unsafe { store.call(buf[4..].as_mut_ptr(), 0x12345678) };
+    assert_eq!(
+        unsafe { load.call(buf[4..].as_ptr()) },
+        0x12345678,
+        "i32 roundtrip"
+    );
     assert_eq!(buf[8], 0x5A, "i32 store 4 字节不越界");
-    let store: extern "C" fn(*mut u8, i64) = jit.get("sto_w8").expect("sto_w8");
-    let load: extern "C" fn(*const u8) -> i64 = jit.get("lod_w8").expect("lod_w8");
-    store(buf[4..].as_mut_ptr(), 0x0123456789ABCDEF);
-    assert_eq!(load(buf[4..].as_ptr()), 0x0123456789ABCDEF, "i64 roundtrip");
+    let store: JitFn<'_, extern "C" fn(*mut u8, i64)> = jit.bind("sto_w8").expect("sto_w8");
+    let load: JitFn<'_, extern "C" fn(*const u8) -> i64> = jit.bind("lod_w8").expect("lod_w8");
+    unsafe { store.call(buf[4..].as_mut_ptr(), 0x0123456789ABCDEF) };
+    assert_eq!(
+        unsafe { load.call(buf[4..].as_ptr()) },
+        0x0123456789ABCDEF,
+        "i64 roundtrip"
+    );
     assert_eq!(buf[12], 0x5A, "i64 store 8 字节不越界");
 }
 
@@ -2224,9 +2146,9 @@ fn test_jit_cmpxchg_i8_loop() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
 
     // f(ptr: *mut u8) -> u8：cmpxchg 循环 fetch_and(ptr, 0b1010)
-    let sig = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I8]);
+    let sig = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I8]);
     jit.add_function("cmpxchg_and8", &sig, |b| {
-        let (entry, params) = b.create_block_with_params(&[(TypeId::I64, "ptr")]);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "ptr")]);
         b.switch_to_block(entry);
         let p = params[0];
         let val = b.const_int(0b1010, TypeId::I8);
@@ -2246,10 +2168,10 @@ fn test_jit_cmpxchg_i8_loop() {
     })
     .expect("compile");
 
-    let f: extern "C" fn(*mut u8) -> u8 = jit.get("cmpxchg_and8").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut u8) -> u8> = jit.bind("cmpxchg_and8").expect("get_fn");
     // 邻字节哨兵：越界写会破坏 buf[1]
     let mut buf = [12u8, 0xAA, 0xBB, 0xCC];
-    let old = f(&mut buf[0]);
+    let old = unsafe { f.call(&mut buf[0]) };
     assert_eq!(old, 12, "fetch_and returns old value");
     assert_eq!(buf[0], 8, "fetch_and writes new value (12 & 10)");
     assert_eq!(buf[1], 0xAA, "no byte overrun into neighbor");
@@ -2333,9 +2255,9 @@ fn test_jit_cmpxchg_and_loop_i64() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
 
     // f(ptr: *mut i64) -> i64：cmpxchg 循环 fetch_and(ptr, 0b1010)
-    let sig = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I64]);
+    let sig = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I64]);
     jit.add_function("cmpxchg_and64", &sig, |b| {
-        let (entry, params) = b.create_block_with_params(&[(TypeId::I64, "ptr")]);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "ptr")]);
         b.switch_to_block(entry);
         let p = params[0];
         let val = b.const_int(0b1010, TypeId::I64);
@@ -2355,9 +2277,9 @@ fn test_jit_cmpxchg_and_loop_i64() {
     })
     .expect("compile");
 
-    let f: extern "C" fn(*mut i64) -> i64 = jit.get("cmpxchg_and64").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut i64) -> i64> = jit.bind("cmpxchg_and64").expect("get_fn");
     let mut x: i64 = 12;
-    let old = f(&mut x);
+    let old = unsafe { f.call(&mut x) };
     assert_eq!(old, 12, "fetch_and returns old value");
     assert_eq!(x, 8, "fetch_and writes new value");
 }
@@ -2374,9 +2296,9 @@ fn test_jit_cmpxchg_and_loop() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
 
     // f(ptr: *mut i32) -> i32：cmpxchg 循环 fetch_and(ptr, 0b1010)
-    let sig = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I32]);
+    let sig = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I32]);
     jit.add_function("cmpxchg_and", &sig, |b| {
-        let (entry, params) = b.create_block_with_params(&[(TypeId::I64, "ptr")]);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "ptr")]);
         b.switch_to_block(entry);
         let p = params[0];
         let val = b.const_int(0b1010, TypeId::I32);
@@ -2396,10 +2318,10 @@ fn test_jit_cmpxchg_and_loop() {
     })
     .expect("compile");
 
-    let f: extern "C" fn(*mut i32) -> i32 = jit.get("cmpxchg_and").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut i32) -> i32> = jit.bind("cmpxchg_and").expect("get_fn");
     // 邻字节哨兵：越界 64 位写会破坏 buf[1]
     let mut buf = [12i32, 0x55555555];
-    let old = f(&mut buf[0]);
+    let old = unsafe { f.call(&mut buf[0]) };
     assert_eq!(old, 12, "fetch_and returns old value");
     assert_eq!(buf[0], 8, "fetch_and writes new value");
     assert_eq!(buf[1], 0x55555555, "no 64-bit overrun into neighbor");
@@ -2418,12 +2340,12 @@ fn test_jit_cmpxchg_i32_param() {
 
     // f(ptr: *mut i32, val: i32)：old=12（load），cmpxchg(12 → val & old)
     let sig = FunctionSignature::new(
-        &[(TypeId::I64, "ptr"), (TypeId::I32, "val")],
+        &[(TypeId::PTR, "ptr"), (TypeId::I32, "val")],
         &[TypeId::I32],
     );
     jit.add_function("cmpxchg_param32", &sig, |b| {
         let (entry, params) =
-            b.create_block_with_params(&[(TypeId::I64, "ptr"), (TypeId::I32, "val")]);
+            b.create_block_with_params(&[(TypeId::PTR, "ptr"), (TypeId::I32, "val")]);
         b.switch_to_block(entry);
         let p = params[0];
         let val = params[1];
@@ -2438,9 +2360,10 @@ fn test_jit_cmpxchg_i32_param() {
     })
     .expect("compile");
 
-    let f: extern "C" fn(*mut i32, i32) -> i32 = jit.get("cmpxchg_param32").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut i32, i32) -> i32> =
+        jit.bind("cmpxchg_param32").expect("get_fn");
     let mut buf = [12i32, 0x55555555];
-    let r = f(&mut buf[0], 0b1010);
+    let r = unsafe { f.call(&mut buf[0], 0b1010) };
     assert_eq!(r, 0, "compare 成功（12 → 12&10）");
     assert_eq!(buf[0], 8, "cmpxchg writes new on match");
     assert_eq!(buf[1], 0x55555555, "no overrun");
@@ -2457,9 +2380,9 @@ fn test_jit_cmpxchg_i32_single() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
 
     // f(ptr: *mut i32) -> i32：old=12, new=8 单发 cmpxchg
-    let sig = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I32]);
+    let sig = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I32]);
     jit.add_function("cmpxchg_single32", &sig, |b| {
-        let (entry, params) = b.create_block_with_params(&[(TypeId::I64, "ptr")]);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "ptr")]);
         b.switch_to_block(entry);
         let p = params[0];
         let old = b.const_int(12, TypeId::I32);
@@ -2469,9 +2392,10 @@ fn test_jit_cmpxchg_i32_single() {
     })
     .expect("compile");
 
-    let f: extern "C" fn(*mut i32) -> i32 = jit.get("cmpxchg_single32").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut i32) -> i32> =
+        jit.bind("cmpxchg_single32").expect("get_fn");
     let mut buf = [12i32, 0x55555555];
-    let old = f(&mut buf[0]);
+    let old = unsafe { f.call(&mut buf[0]) };
     assert_eq!(old, 12, "cmpxchg returns old");
     assert_eq!(buf[0], 8, "cmpxchg writes new on match");
     assert_eq!(buf[1], 0x55555555, "no overrun");
@@ -2487,9 +2411,9 @@ fn test_jit_cmpxchg_i32_single_load() {
     ensure_registered();
     let mut jit = JitLoader::new(x86::TargetMachine::new());
 
-    let sig = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I32]);
+    let sig = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I32]);
     jit.add_function("cmpxchg_single32l", &sig, |b| {
-        let (entry, params) = b.create_block_with_params(&[(TypeId::I64, "ptr")]);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "ptr")]);
         b.switch_to_block(entry);
         let p = params[0];
         let old = b.load(p, TypeId::I32);
@@ -2505,9 +2429,10 @@ fn test_jit_cmpxchg_i32_single_load() {
     })
     .expect("compile");
 
-    let f: extern "C" fn(*mut i32) -> i32 = jit.get("cmpxchg_single32l").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut i32) -> i32> =
+        jit.bind("cmpxchg_single32l").expect("get_fn");
     let mut buf = [12i32, 0x55555555];
-    let r = f(&mut buf[0]);
+    let r = unsafe { f.call(&mut buf[0]) };
     assert_eq!(r, 0, "ok=1 → select(1→0): 比较应成功");
     assert_eq!(buf[0], 8, "cmpxchg writes new on match");
     assert_eq!(buf[1], 0x55555555, "no overrun");
@@ -2522,9 +2447,9 @@ fn test_jit_atomic_rmw_spill_pressure() {
     ensure_registered();
     let mut jit = JitLoader::new(x86::TargetMachine::new());
 
-    let sig = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I32]);
+    let sig = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I32]);
     jit.add_function("atomic_spill", &sig, |b| {
-        let (entry, params) = b.create_block_with_params(&[(TypeId::I64, "ptr")]);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "ptr")]);
         b.switch_to_block(entry);
         let p = params[0];
         // 10 个存活标量（占寄存器，制造 spill 压力）
@@ -2532,10 +2457,10 @@ fn test_jit_atomic_rmw_spill_pressure() {
         for i in 0..10 {
             vals.push(b.const_int(i as i64, TypeId::I64));
         }
-        let three = b.const_int(3, TypeId::I64);
+        let three = b.const_int(3, TypeId::I32);
         let old = b.atomic_rmw(AtomicRmwOp::Add, p, three, Ordering::Monotonic);
         // 消费所有存活值 + old（防死代码消除）
-        let mut acc = old;
+        let mut acc = b.uextend(old, TypeId::I64);
         for v in vals {
             acc = b.iadd(acc, v);
         }
@@ -2544,9 +2469,9 @@ fn test_jit_atomic_rmw_spill_pressure() {
     })
     .expect("compile");
 
-    let f: extern "C" fn(*mut i32) -> i32 = jit.get("atomic_spill").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut i32) -> i32> = jit.bind("atomic_spill").expect("get_fn");
     let mut x: i32 = 5;
-    let r = f(&mut x);
+    let r = unsafe { f.call(&mut x) };
     // old(5) + 0+1+...+9(45) = 50；x 应 = 8
     assert_eq!(r, 50, "sum of old + 0..9");
     assert_eq!(x, 8, "atomic write");
@@ -2572,9 +2497,9 @@ fn test_jit_store_load_value_under_pressure() {
     //   10 个存活常量（spill 压力）+ val 复用
     //   back = load(槽A)         // Some(copy _5) 读 _5 槽
     //   返回 acc + back（back 必须 = val，否则槽写错位）
-    let sig = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I64]);
+    let sig = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I64]);
     jit.add_function("store_spill", &sig, |b| {
-        let (entry, params) = b.create_block_with_params(&[(TypeId::I64, "ptr")]);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "ptr")]);
         b.switch_to_block(entry);
         let p = params[0];
         let val = b.load(p, TypeId::I64);
@@ -2592,9 +2517,9 @@ fn test_jit_store_load_value_under_pressure() {
     })
     .expect("compile");
 
-    let f: extern "C" fn(*mut i64) -> i64 = jit.get("store_spill").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(*mut i64) -> i64> = jit.bind("store_spill").expect("get_fn");
     let mut x: i64 = 100;
-    let r = f(&mut x);
+    let r = unsafe { f.call(&mut x) };
     // val(100) + 0+1+...+9(45) + back(100) = 245
     assert_eq!(
         r, 245,
@@ -2616,9 +2541,9 @@ fn test_jit_cross_call_writeback() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
 
     // callee(ptr: *mut i64) -> i64：val = load(ptr); store(val+1, ptr); ret(val)
-    let sig_c = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I64]);
+    let sig_c = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I64]);
     let mut callee_fn = FunctionBuilder::new("callee", TypeContext::new(), sig_c.clone());
-    let (ce, cp) = callee_fn.create_block_with_params(&[(TypeId::I64, "ptr")]);
+    let (ce, cp) = callee_fn.create_block_with_params(&[(TypeId::PTR, "ptr")]);
     callee_fn.switch_to_block(ce);
     let val = callee_fn.load(cp[0], TypeId::I64);
     let one = callee_fn.const_int(1, TypeId::I64);
@@ -2646,8 +2571,8 @@ fn test_jit_cross_call_writeback() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
+    let got = unsafe { f.call() };
     // a = 0（x=0 返回 0、写 1）、b = 1（x=1 返回 1、写 2）→ 0*100+1 = 1
     assert_eq!(
         got, 1,
@@ -2745,36 +2670,30 @@ ret_int = ["RAX"]
 
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = unsafe { jit.get_unchecked("main") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = unsafe { jit.bind_raw("main") }.expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         13,
         "自定义约定的参数寄存器必须真的被用上（写死 RCX/RDX 就会错值）"
     );
 }
 
-/// **变参 V1（调用方）+ D6（调用点知道被调方是变参）**：win64 的
-/// `variadic_stack_only = true` ⇒ 未命名实参必须走**栈**，而调用点只看得见实参形状、
-/// 判不出这件事——它靠 `LowerCtx::module_sigs`（模块级签名表）查到被调方是变参。
-///
-/// **IR 形态照 LLVM**：变参被调方的签名**只列命名参数**（`@printf(ptr, ...)`），
-/// 调用方可以多传实参（`Call` 不校验个数）。被调方今天还读不出那些多余实参
-/// （要 `va_start`/`va_arg`，见 varargs-plan 的 V2/V4）——所以这条用例的验收是
-/// **落点/帧尺寸**（可观察的发射决策）而不是"算出来的值"：
-///
-/// ① 装了签名表 ⇒ 未命名实参走栈 ⇒ 调用方的传出栈区 = shadow(32) + 2×8 = 48；
-/// ② 不装（单函数编译）⇒ 三个实参都在寄存器 ⇒ 传出栈区 = 0；
-/// ③ JIT 真跑一遍，确认"按变参布局往传出区写实参"这条路径不崩、返回值正确。
+/// Win64变参的三个整数实参仍走寄存器，调用方必须预留32字节home区。
+/// 定义和调用点显式声明约定；模块签名表只提供可变性，不决定本机默认C环境。
+/// 有表和无表分别核对传出区，本机C入口实际调用Win64变参函数读取命名参数。
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn test_jit_variadic_unnamed_args_use_registers() {
-    use forge_ir::{FunctionSignature, TypeId};
+    use forge_ir::{CallConvId, CallSite, ConvName, FunctionSignature, TypeId};
 
     ensure_registered();
     let machine = x86::TargetMachine::new();
+    let convention = CallConvId::Builtin(ConvName::Win64);
 
     // callee(n) —— **变参**：签名只列命名参数（照 LLVM 的 `...`）。
-    let sig_c = FunctionSignature::new(&[(TypeId::I64, "n")], &[TypeId::I64]).with_variadic(true);
+    let sig_c = FunctionSignature::new(&[(TypeId::I64, "n")], &[TypeId::I64])
+        .with_variadic(true)
+        .with_calling_convention(convention.clone());
     let mut callee = FunctionBuilder::new("callee", TypeContext::new(), sig_c);
     let (ce, cp) = callee.create_block_with_params(&[(TypeId::I64, "n")]);
     callee.switch_to_block(ce);
@@ -2790,15 +2709,24 @@ fn test_jit_variadic_unnamed_args_use_registers() {
     let n = main_fn.const_int(3, TypeId::I64);
     let a = main_fn.const_int(4, TypeId::I64);
     let b = main_fn.const_int(5, TypeId::I64);
-    let r = main_fn.call(cref, &[n, a, b], &[TypeId::I64])[0];
+    let r = main_fn.call_with_site(
+        cref,
+        &[n, a, b],
+        &[TypeId::I64],
+        &[],
+        CallSite {
+            convention: Some(convention),
+            ..Default::default()
+        },
+    )[0];
     main_fn.ret(&[r]);
     module.add_function(main_fn.finish().expect("main"));
 
-    // ① / ② 落点差异（两者都编同一个 `main`，只差"装不装模块签名表"）。
+    // ① / ② 两者都编同一个 main，验证是否携带变参签名都不影响必需的 home 区。
     let main_ref = FuncRef::new(1);
     let mfunc = module.get_function(main_ref);
     let with_sigs = crate::CompileSession::new(x86::TargetMachine::new())
-        .with_module_sigs(ModuleSigs::from_pairs(vec![(true, 1), (false, 0)]))
+        .with_module_sigs(module.signature_table().unwrap())
         .compile_with_alloc(mfunc)
         .expect("装表编译")
         .1;
@@ -2807,19 +2735,23 @@ fn test_jit_variadic_unnamed_args_use_registers() {
         .expect("不装表编译")
         .1;
     assert_eq!(
-        with_sigs.stack_arg_bytes, 0,
-        "变参：未命名实参在 Win64 寄存器保存区 ⇒ 传出栈区为 0"
+        with_sigs.stack_arg_bytes, 32,
+        "Win64 变参的寄存器实参同样要求 32 字节 shadow space"
     );
     assert_eq!(
-        without_sigs.stack_arg_bytes, 0,
-        "非变参：三个实参都在寄存器 ⇒ 传出栈区为 0"
+        without_sigs.stack_arg_bytes, 32,
+        "Win64 非变参的寄存器实参同样要求 32 字节 shadow space"
     );
 
-    // ③ JIT 真跑：按变参布局写传出区这条路径不崩、值对。
+    // ③ JIT 真跑：调用方保留传出区，按计划传递命名参数并读取返回值。
     let mut jit = JitLoader::new(machine);
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
-    assert_eq!(f(), 3, "被调方只读命名参数（多余实参要 V2/V4 才能读）");
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
+    assert_eq!(
+        unsafe { f.call() },
+        3,
+        "被调方只读命名参数（多余实参要 V2/V4 才能读）"
+    );
 }
 /// **变参 V3/V4：被调方真的读到未命名实参**（win64）——`va_start` **物化 `va_list`
 /// 对象**，`va_arg` 逐个取值并**原地推进**游标。
@@ -2864,9 +2796,9 @@ fn test_jit_va_arg_reads_unnamed_stack_args() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         47,
         "被调方必须能从 va_start 给出的地址读到两个未命名实参（win64 栈式）"
     );
@@ -2919,8 +2851,9 @@ fn tmp_diag_va_agg_field0() {
         b: i64,
     }
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn(Agg16) -> i64 = unsafe { jit.get_unchecked("main") }.expect("get_fn");
-    let r = f(Agg16 { a: 4, b: 7 });
+    let f: JitFn<'_, extern "C" fn(Agg16) -> i64> =
+        unsafe { jit.bind_raw("main") }.expect("get_fn");
+    let r = unsafe { f.call(Agg16 { a: 4, b: 7 }) };
     println!("[diag] e0 = {r} (0x{r:x})");
 }
 
@@ -2988,9 +2921,10 @@ fn test_jit_va_arg_reads_unnamed_aggregate_arg() {
         b: i64,
     }
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn(Agg16) -> i64 = unsafe { jit.get_unchecked("main") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(Agg16) -> i64> =
+        unsafe { jit.bind_raw("main") }.expect("get_fn");
     assert_eq!(
-        f(Agg16 { a: 4, b: 7 }),
+        unsafe { f.call(Agg16 { a: 4, b: 7 }) },
         11,
         "按引用形参转发：被调方必须能用 va_arg(聚合) 读回未命名聚合实参\\
              （win64：调用方副本 + 指针）"
@@ -3038,9 +2972,9 @@ fn test_jit_va_arg_reads_unnamed_aggregate_arg() {
     let mut jit2 = JitLoader::new(x86::TargetMachine::new());
     jit2.compile_module(&module2)
         .expect("`insertvalue` 链作为聚合实参：v24 M1 两相物化之后必须能编");
-    let f2: extern "C" fn() -> i64 = jit2.get("main_ins").expect("get_fn");
+    let f2: JitFn<'_, extern "C" fn() -> i64> = jit2.bind("main_ins").expect("get_fn");
     assert_eq!(
-        f2(),
+        unsafe { f2.call() },
         11,
         "`insertvalue` 链搭出来的聚合作为未命名实参：被调方必须读回 4 + 7 = 11。\
              来历：v23 曾编出 `72198297058681447` ⇒ 当时按\"宁可明确拒绝也不要静默错值\"\
@@ -3121,16 +3055,16 @@ fn test_jit_va_arg_reads_unnamed_aggregate_arg_sysv64() {
 
     jit.compile_module(&module)
         .expect("compile module (sysv64 变参聚合)");
-    let f: extern "C" fn() -> i64 = unsafe { jit.get_unchecked("main") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = unsafe { jit.bind_raw("main") }.expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         22,
         "sysv64：未命名聚合实参按值整块进传出区，va_arg(聚合) 必须能读回它的第二个字段"
     );
 }
 
 /// **变参 V4：浮点未命名实参**（win64）——调用方把 **f64** 栈实参写进传出区（
-/// `{ role = "stack_arg_store", class = "fpr" }`）、被调方用 `va_arg(ap, f64)` 读回
+/// 有类型的 Fstore）、被调方用 `va_arg(ap, f64)` 读回
 /// （`{ role = "ptr_load", class = "fpr" }`）。
 ///
 /// 这条同时钉住两半：**只做被调方一半是不够的**——调用方若拿整数 store 搬 XMM，
@@ -3171,9 +3105,9 @@ fn test_jit_va_arg_reads_unnamed_float_args() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         11,
         "调用方要把 f64 未命名实参按浮点写进传出区（XMM → 内存），被调方按 fpr 取值"
     );
@@ -3221,9 +3155,9 @@ fn test_jit_va_arg_narrows_promoted_f32() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         5,
         "f32 未命名实参按默认提升传（f64），`va_arg(ap, f32)` 必须取 f64 再窄回"
     );
@@ -3278,22 +3212,16 @@ fn test_jit_float_params_beyond_xmm_registers_come_from_the_stack() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         7,
         "第 5+ 个浮点形参从栈上收参（XMM0-3 之外的浮点参数）"
     );
 }
 
-/// **栈上的浮点形参「直接收进寄存器」那条路**（v23 M5 新增的收参分支）。
-///
-/// 背景：收参以前是**条件式**的——只有形参 vreg 没拿到寄存器时才走"按位搬运进溢出槽"，
-/// 池一有余量整条收参就被跳过（静默错值）。现在改成由分配结果驱动：拿到寄存器 ⇒
-/// 用类限定的 `{ role = "stack_arg_load", class = "fpr" }`（x86 = MOVSD）**直接收进寄存器**。
-///
-/// 本用例让**六个形参全参与运算**，配 16 个 XMM 的池 ⇒ 栈上的第 5/6 个形参也应拿到
-/// 寄存器（即走直接收参那条），断言和值正确 —— 这是那条新分支的**唯一直接覆盖**。
+/// 六个命名浮点参数全参与运算，覆盖寄存器与栈参数边界。
+/// 栈参数通过 Fload 物化，不能因分配到寄存器而跳过入口读取。
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn test_jit_stack_float_params_are_received_into_registers() {
@@ -3338,9 +3266,9 @@ fn test_jit_stack_float_params_are_received_into_registers() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         63,
         "栈上浮点形参直接收进寄存器那条路（1+2+4+8+16+32 = 63；错值即收参槽/收参寄存器错）"
     );
@@ -3388,8 +3316,12 @@ fn test_jit_stack_float_param_is_received_into_a_register() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
-    assert_eq!(f(), 9, "第 5 个浮点形参（栈上）必须按浮点直接收进寄存器");
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
+    assert_eq!(
+        unsafe { f.call() },
+        9,
+        "第 5 个浮点形参（栈上）必须按浮点直接收进寄存器"
+    );
 }
 
 /// **变参 V3：sysv64 的寄存器保存区 + `va_list` 对象物化**（真跑）。
@@ -3464,9 +3396,9 @@ fn test_jit_va_start_materializes_the_sysv64_register_save_area() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = unsafe { jit.get_unchecked("main") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = unsafe { jit.bind_raw("main") }.expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         47,
         "sysv64：序言把 RSI/RDX 存进保存区、va_start 物化对象（gp_offset=8 + reg_save_area）"
     );
@@ -3519,9 +3451,9 @@ fn test_jit_sysv64_seventh_integer_arg_comes_from_the_stack() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = unsafe { jit.get_unchecked("main") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = unsafe { jit.bind_raw("main") }.expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         7,
         "sysv64 第 7 个整数形参在 [rbp+16]（返回地址 + 保存的帧指针各占一槽）"
     );
@@ -3570,9 +3502,9 @@ fn test_jit_va_arg_sysv64_reads_the_register_save_area() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = unsafe { jit.get_unchecked("main") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = unsafe { jit.bind_raw("main") }.expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         47,
         "sysv64：va_arg 从保存区取（gp_offset 8 → RSI 槽、16 → RDX 槽）"
     );
@@ -3619,9 +3551,9 @@ fn test_jit_va_arg_sysv64_overflows_to_the_stack_arg_area() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = unsafe { jit.get_unchecked("main") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = unsafe { jit.bind_raw("main") }.expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         42,
         "sysv64：第 6 个未命名实参超出 GP 池 ⇒ va_arg 改取溢出区并推进溢出游标"
     );
@@ -3684,9 +3616,9 @@ fn test_jit_va_arg_sysv64_coexists_with_frontend_locals() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = unsafe { jit.get_unchecked("main") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = unsafe { jit.bind_raw("main") }.expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         4 * 10 + 4 * 100 + 7,
         "局部槽（x=4）与 ABI 槽（保存区 + va_list 对象）不得重叠"
     );
@@ -3733,9 +3665,9 @@ fn test_jit_multi_value_return_is_read_back() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
     assert_eq!(
-        f(),
+        unsafe { f.call() },
         67,
         "两个返回值必须分别落在 RAX/RDX 并被调用方读回（v20 A6 多值返回）"
     );
@@ -3752,9 +3684,9 @@ fn test_jit_cross_call_writeback_two_level() {
     let mut jit = JitLoader::new(x86::TargetMachine::new());
 
     // callee2(ptr: *mut i64) -> i64：val = load(ptr); store(val+1, ptr); ret(val)
-    let sig2 = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I64]);
+    let sig2 = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I64]);
     let mut f2 = FunctionBuilder::new("callee2", TypeContext::new(), sig2.clone());
-    let (e2, p2) = f2.create_block_with_params(&[(TypeId::I64, "ptr")]);
+    let (e2, p2) = f2.create_block_with_params(&[(TypeId::PTR, "ptr")]);
     f2.switch_to_block(e2);
     let val2 = f2.load(p2[0], TypeId::I64);
     let one2 = f2.const_int(1, TypeId::I64);
@@ -3765,9 +3697,9 @@ fn test_jit_cross_call_writeback_two_level() {
     let callee2_ref = module.add_function(f2.finish().expect("callee2"));
 
     // callee1(ptr) -> i64：调 callee2(ptr) 返回结果（next 包装形态）
-    let sig1 = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I64]);
+    let sig1 = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I64]);
     let mut f1 = FunctionBuilder::new("callee1", TypeContext::new(), sig1.clone());
-    let (e1, p1) = f1.create_block_with_params(&[(TypeId::I64, "ptr")]);
+    let (e1, p1) = f1.create_block_with_params(&[(TypeId::PTR, "ptr")]);
     f1.switch_to_block(e1);
     let r1 = f1.call(callee2_ref, &[p1[0]], &[TypeId::I64])[0];
     f1.ret(&[r1]);
@@ -3791,8 +3723,8 @@ fn test_jit_cross_call_writeback_two_level() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
+    let got = unsafe { f.call() };
     // a = 0、b = 1 → 1
     assert_eq!(got, 1, "两层调用链跨调用写回");
 }
@@ -3820,9 +3752,9 @@ fn test_jit_writeback_with_inner_call() {
 
     // callee2(ptr: *mut i64) -> i64：val = load(ptr); _ = callee3(val);
     // store(val+1, ptr); ret(val)（中间调用模拟 forward_unchecked）
-    let sig2 = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I64]);
+    let sig2 = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I64]);
     let mut f2 = FunctionBuilder::new("callee2", TypeContext::new(), sig2.clone());
-    let (e2, p2) = f2.create_block_with_params(&[(TypeId::I64, "ptr")]);
+    let (e2, p2) = f2.create_block_with_params(&[(TypeId::PTR, "ptr")]);
     f2.switch_to_block(e2);
     let val2 = f2.load(p2[0], TypeId::I64);
     let _junk = f2.call(callee3_ref, &[val2], &[TypeId::I64])[0];
@@ -3850,8 +3782,8 @@ fn test_jit_writeback_with_inner_call() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
+    let got = unsafe { f.call() };
     // a = 0、b = 1 → 1（中间调用不得破坏跨调用写回）
     assert_eq!(got, 1, "内部中间调用后跨调用写回");
 }
@@ -3884,9 +3816,9 @@ fn test_jit_double_deref_across_call() {
     //   v2 = load(ptr)          // 第二次 deref（模拟写回地址重取）
     //   store(v2+1, ptr)        // 写回
     //   ret(v1)
-    let sig2 = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I64]);
+    let sig2 = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I64]);
     let mut f2 = FunctionBuilder::new("callee2", TypeContext::new(), sig2.clone());
-    let (e2, p2) = f2.create_block_with_params(&[(TypeId::I64, "ptr")]);
+    let (e2, p2) = f2.create_block_with_params(&[(TypeId::PTR, "ptr")]);
     f2.switch_to_block(e2);
     let v1 = f2.load(p2[0], TypeId::I64);
     let _junk = f2.call(callee3_ref, &[v1], &[TypeId::I64])[0];
@@ -3915,8 +3847,8 @@ fn test_jit_double_deref_across_call() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
+    let got = unsafe { f.call() };
     // a = 0、b = 1 → 1（中间调用前后两次 deref 必须一致）
     assert_eq!(got, 1, "中间调用前后两次 deref 一致性");
 }
@@ -3950,21 +3882,22 @@ fn test_jit_param_slot_spill_across_call() {
     //   _ = callee3(v1)                    // 中间调用
     //   a2 = load(slot_p)                  // 第二次 deref（写回地址）
     //   store(v1+1, a2); ret(v1)
-    let sig2 = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I64]);
+    let sig2 = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I64]);
     let mut f2 = FunctionBuilder::new("callee2", TypeContext::new(), sig2.clone());
-    let (e2, p2) = f2.create_block_with_params(&[(TypeId::I64, "ptr")]);
+    let (e2, p2) = f2.create_block_with_params(&[(TypeId::PTR, "ptr")]);
     f2.switch_to_block(e2);
     let slot_p = f2.stack_addr(-16);
     f2.store(p2[0], slot_p);
-    let mut acc = p2[0];
+    // 此用例执行于 x86_64，地址参与整数校验前显式转换。
+    let mut acc = f2.ptrtoint(p2[0], TypeId::I64);
     for i in 0..12 {
         let c = f2.const_int(i as i64, TypeId::I64);
         acc = f2.iadd(acc, c);
     }
-    let a1 = f2.load(slot_p, TypeId::I64);
+    let a1 = f2.load(slot_p, TypeId::PTR);
     let v1 = f2.load(a1, TypeId::I64);
     let _junk = f2.call(callee3_ref, &[v1], &[TypeId::I64])[0];
-    let a2 = f2.load(slot_p, TypeId::I64);
+    let a2 = f2.load(slot_p, TypeId::PTR);
     let one2 = f2.const_int(1, TypeId::I64);
     let nv2 = f2.iadd(v1, one2);
     f2.store(nv2, a2);
@@ -3993,8 +3926,8 @@ fn test_jit_param_slot_spill_across_call() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
+    let got = unsafe { f.call() };
     // b 的 v1 必须 = a 的 v1 + 1（第二次调用读到第一次写入的新值）
     assert_eq!(got, 1, "参数槽中转 + spill 压力 + 中间调用后跨调用写回");
 }
@@ -4027,17 +3960,17 @@ fn test_jit_two_inner_calls_param_slot() {
     //   _ = callee3(v1)              // 第二次中间调用（forward 等价）
     //   a2 = load(slot_p)            // 写回地址
     //   store(v1+1, a2); ret(v1)
-    let sig2 = FunctionSignature::new(&[(TypeId::I64, "ptr")], &[TypeId::I64]);
+    let sig2 = FunctionSignature::new(&[(TypeId::PTR, "ptr")], &[TypeId::I64]);
     let mut f2 = FunctionBuilder::new("callee2", TypeContext::new(), sig2.clone());
-    let (e2, p2) = f2.create_block_with_params(&[(TypeId::I64, "ptr")]);
+    let (e2, p2) = f2.create_block_with_params(&[(TypeId::PTR, "ptr")]);
     f2.switch_to_block(e2);
     let slot_p = f2.stack_addr(-16);
     f2.store(p2[0], slot_p);
-    let a1 = f2.load(slot_p, TypeId::I64);
+    let a1 = f2.load(slot_p, TypeId::PTR);
     let v1 = f2.load(a1, TypeId::I64);
     let _j1 = f2.call(callee3_ref, &[v1], &[TypeId::I64])[0];
     let _j2 = f2.call(callee3_ref, &[v1], &[TypeId::I64])[0];
-    let a2 = f2.load(slot_p, TypeId::I64);
+    let a2 = f2.load(slot_p, TypeId::PTR);
     let one2 = f2.const_int(1, TypeId::I64);
     let nv2 = f2.iadd(v1, one2);
     f2.store(nv2, a2);
@@ -4063,8 +3996,8 @@ fn test_jit_two_inner_calls_param_slot() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
+    let got = unsafe { f.call() };
     // b 的 v1 = a 的 v1 + 1（双中间调用 + 参数槽中转后写回仍生效）
     assert_eq!(got, 1, "双中间调用 + 参数槽中转跨调用写回");
 }
@@ -4130,8 +4063,8 @@ fn test_jit_scalar_pair_narrow_field_no_clobber() {
     module.add_function(main_fn.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get_fn");
-    let got = f();
+    let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn");
+    let got = unsafe { f.call() };
     // value 正确（v_i=1 → 4）+ guard 未破坏（g_i=1）→ 5
     assert_eq!(
         got, 5,
@@ -4175,10 +4108,14 @@ fn test_jit_select_strict_matrix() {
         b.ret(&[sel]);
     })
     .expect("compile sel_var");
-    let f: extern "C" fn(i64, i64, i64) -> i64 = jit.get("sel_var").expect("get_fn");
-    assert_eq!(f(100, 7, 1), 100, "cond=true → then（x）");
-    assert_eq!(f(100, 7, 0), 7, "cond=false → else（y）");
-    assert_eq!(f(100, 7, -1), 100, "cond=负值 → then（test 非零）");
+    let f: JitFn<'_, extern "C" fn(i64, i64, i64) -> i64> = jit.bind("sel_var").expect("get_fn");
+    assert_eq!(unsafe { f.call(100, 7, 1) }, 100, "cond=true → then（x）");
+    assert_eq!(unsafe { f.call(100, 7, 0) }, 7, "cond=false → else（y）");
+    assert_eq!(
+        unsafe { f.call(100, 7, -1) },
+        100,
+        "cond=负值 → then（test 非零）"
+    );
 
     // 2. g(x, y, c: i32) -> i32 = (c != 0) ? x : y——I32 cond + 变量臂
     let sig2 = FunctionSignature::new(
@@ -4198,9 +4135,9 @@ fn test_jit_select_strict_matrix() {
         b.ret(&[sel]);
     })
     .expect("compile sel_i32v");
-    let g: extern "C" fn(i32, i32, i32) -> i32 = jit.get("sel_i32v").expect("get_fn");
-    assert_eq!(g(42, 9, 5), 42, "i32 cond=true → then");
-    assert_eq!(g(42, 9, 0), 9, "i32 cond=false → else");
+    let g: JitFn<'_, extern "C" fn(i32, i32, i32) -> i32> = jit.bind("sel_i32v").expect("get_fn");
+    assert_eq!(unsafe { g.call(42, 9, 5) }, 42, "i32 cond=true → then");
+    assert_eq!(unsafe { g.call(42, 9, 0) }, 9, "i32 cond=false → else");
 
     // 3. h(a, b: i64) -> i64 = select(a != 0, select(b != 0, 3, 4), 5)
     //    ——链式：内层 select 结果作外层 then 臂
@@ -4219,11 +4156,11 @@ fn test_jit_select_strict_matrix() {
         b.ret(&[outer]);
     })
     .expect("compile sel_chain");
-    let h: extern "C" fn(i64, i64) -> i64 = jit.get("sel_chain").expect("get_fn");
-    assert_eq!(h(1, 1), 3, "a≠0,b≠0 → 3");
-    assert_eq!(h(1, 0), 4, "a≠0,b==0 → 4");
-    assert_eq!(h(0, 1), 5, "a==0 → 5（外层 else）");
-    assert_eq!(h(0, 0), 5, "a==0,b==0 → 5");
+    let h: JitFn<'_, extern "C" fn(i64, i64) -> i64> = jit.bind("sel_chain").expect("get_fn");
+    assert_eq!(unsafe { h.call(1, 1) }, 3, "a≠0,b≠0 → 3");
+    assert_eq!(unsafe { h.call(1, 0) }, 4, "a≠0,b==0 → 4");
+    assert_eq!(unsafe { h.call(0, 1) }, 5, "a==0 → 5（外层 else）");
+    assert_eq!(unsafe { h.call(0, 0) }, 5, "a==0,b==0 → 5");
 
     // 4. k(x, c: i64) -> i64 = (c != 0 ? 100 : 7) + x——select 结果参与算术
     let sig4 = FunctionSignature::new(&[(TypeId::I64, "x"), (TypeId::I64, "c")], &[TypeId::I64]);
@@ -4239,9 +4176,9 @@ fn test_jit_select_strict_matrix() {
         b.ret(&[sum]);
     })
     .expect("compile sel_arith");
-    let k: extern "C" fn(i64, i64) -> i64 = jit.get("sel_arith").expect("get_fn");
-    assert_eq!(k(1, 1), 101, "100+1");
-    assert_eq!(k(1, 0), 8, "7+1");
+    let k: JitFn<'_, extern "C" fn(i64, i64) -> i64> = jit.bind("sel_arith").expect("get_fn");
+    assert_eq!(unsafe { k.call(1, 1) }, 101, "100+1");
+    assert_eq!(unsafe { k.call(1, 0) }, 8, "7+1");
 
     // 5. m(x: i64) -> i64 = select(x & 1, 10, 20) * select(x & 2, 30, 40)
     //    ——两个独立 select，结果相乘（多 XReg 压力）
@@ -4266,15 +4203,15 @@ fn test_jit_select_strict_matrix() {
         b.ret(&[prod]);
     })
     .expect("compile sel_pressure");
-    let m: extern "C" fn(i64) -> i64 = jit.get("sel_pressure").expect("get_fn");
+    let m: JitFn<'_, extern "C" fn(i64) -> i64> = jit.bind("sel_pressure").expect("get_fn");
     // x=3: bit0=1 → 10；bit1=1 → 30 → 300
-    assert_eq!(m(3), 300, "x=3 → 10*30");
+    assert_eq!(unsafe { m.call(3) }, 300, "x=3 → 10*30");
     // x=1: bit0=1 → 10；bit1=0 → 40 → 400
-    assert_eq!(m(1), 400, "x=1 → 10*40");
+    assert_eq!(unsafe { m.call(1) }, 400, "x=1 → 10*40");
     // x=2: bit0=0 → 20；bit1=1 → 30 → 600
-    assert_eq!(m(2), 600, "x=2 → 20*30");
+    assert_eq!(unsafe { m.call(2) }, 600, "x=2 → 20*30");
     // x=0: 20*40 → 800
-    assert_eq!(m(0), 800, "x=0 → 20*40");
+    assert_eq!(unsafe { m.call(0) }, 800, "x=0 → 20*40");
 }
 
 /// **装载前的 ISA 核对**（M1）：产物与装载器的目标 ISA 不一致 ⇒ 明确拒绝，
@@ -4291,6 +4228,7 @@ fn install_rejects_a_module_built_for_another_isa() {
     m.add_function(b.finish().expect("f"));
 
     let compiled = crate::CompileSession::for_module(x86::TargetMachine::new(), &m)
+        .unwrap()
         .compile_module(&m)
         .expect("x86 整模块编译");
     assert_eq!(compiled.isa(), "x86_64");
@@ -4388,14 +4326,14 @@ fn test_jit_spill_pressure_loop_with_call() {
     })
     .expect("compile stress");
 
-    let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-        unsafe { jit.get_unchecked("sp_stress_call") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64> =
+        unsafe { jit.bind_raw("sp_stress_call") }.expect("get_fn");
     for (a, n) in [
         ([1i64, 2, 3, 4, 5, 6, 7, 8], 0i64),
         ([1i64, 2, 3, 4, 5, 6, 7, 8], 1i64),
     ] {
         assert_eq!(
-            f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], n),
+            unsafe { f.call(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], n) },
             expected(a, n)
         );
     }
@@ -4503,8 +4441,8 @@ fn test_jit_spill_pressure_loop_inline() {
     })
     .expect("compile stress");
 
-    let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-        unsafe { jit.get_unchecked("sp_stress") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64> =
+        unsafe { jit.bind_raw("sp_stress") }.expect("get_fn");
 
     // 多组输入：小/大、正负混合、n=0
     // 先只跑 n=0（零次迭代）：如果这里就崩，问题在**入口/收参**而不在循环体。
@@ -4516,7 +4454,7 @@ fn test_jit_spill_pressure_loop_inline() {
         ([100, 200, 300, 400, 500, 600, 700, 800], 64),
     ];
     for (a, n) in cases {
-        let got = f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], n);
+        let got = unsafe { f.call(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], n) };
         assert_eq!(
             got,
             expected(a, n),
@@ -4590,15 +4528,28 @@ fn test_jit_block_param_alias_minimal() {
     })
     .expect("compile bisect5");
 
-    let f: extern "C" fn(i64, i64, i64, i64, i64) -> i64 = jit.get("bisect5").expect("get_fn");
+    // 公开签名保留全部五个参数，内部入口仅保留 ABI 寄存器载体。
+    let signature = jit.signature("bisect5").unwrap();
+    assert_eq!(signature.source.params.len(), 5);
+    assert_eq!(signature.abi.as_ref().unwrap().params.len(), 5);
+    assert_eq!(signature.original_entry_plan.args.len(), 5);
+    assert!(
+        signature
+            .entry_plan
+            .args
+            .iter()
+            .all(|a| a.place.stack_offset().is_none())
+    );
+    let f: JitFn<'_, extern "C" fn(i64, i64, i64, i64, i64) -> i64> =
+        jit.bind("bisect5").expect("get_fn");
     for (a, n) in [([10i64, 1, 100, 2], 1i64), ([10i64, 1, 100, 2], 3i64)] {
-        let got = f(a[0], a[1], a[2], a[3], n);
+        let got = unsafe { f.call(a[0], a[1], a[2], a[3], n) };
         assert_eq!(got, expected(a, n), "5 形参版不符（a={a:?}, n={n}）");
     }
 }
 
-/// **跨函数调用（带实参）**：回归 `@N` 符号注册——`add_function` 曾经不注册
-/// `@N` 别名，跨函数 `Call` 的重定位永远解析不到（`E8` 位移停在 -1 ⇒ 跳垃圾地址 ⇒ AV）。
+/// 跨函数调用（带实参）：add_function 必须登记 Function 身份，
+/// 否则 Call 重定位无法解析，位移停留在占位值。
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn jit_cross_function_call_with_arg() {
@@ -4626,8 +4577,8 @@ fn jit_cross_function_call_with_arg() {
         b.ret(&[s]);
     })
     .expect("once");
-    let f: extern "C" fn(i64) -> i64 = jit.get("a_once").expect("get_fn");
-    assert_eq!(f(100), 122, "7*3+1 + 100");
+    let f: JitFn<'_, extern "C" fn(i64) -> i64> = jit.bind("a_once").expect("get_fn");
+    assert_eq!(unsafe { f.call(100) }, 122, "7*3+1 + 100");
 }
 
 /// **跨函数调用（无实参）**：同一回归的最小形态（排除实参搬运的干扰）。
@@ -4654,8 +4605,8 @@ fn jit_cross_function_call_no_args() {
         b.ret(&[s]);
     })
     .expect("caller");
-    let f: extern "C" fn(i64) -> i64 = jit.get("c0_caller").expect("get_fn");
-    assert_eq!(f(100), 142);
+    let f: JitFn<'_, extern "C" fn(i64) -> i64> = jit.bind("c0_caller").expect("get_fn");
+    assert_eq!(unsafe { f.call(100) }, 142);
 }
 
 /// **栈形参 × 调用**（无循环）：9 个形参里后 5 个走栈，函数体里再调一次被调方。
@@ -4705,10 +4656,14 @@ fn jit_stack_params_with_call() {
     })
     .expect("caller");
 
-    let f: extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64 =
-        unsafe { jit.get_unchecked("sp_call_sum") }.expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64> =
+        unsafe { jit.bind_raw("sp_call_sum") }.expect("get_fn");
     // 1-2+3-4+5-6+7-8 = -4；step(10) = 31 ⇒ 27
-    assert_eq!(f(1, 2, 3, 4, 5, 6, 7, 8, 10), 27, "栈形参 + 调用");
+    assert_eq!(
+        unsafe { f.call(1, 2, 3, 4, 5, 6, 7, 8, 10) },
+        27,
+        "栈形参 + 调用"
+    );
 }
 
 /// **循环携带值 × 调用**（形参全在寄存器：`a` 与上界 `n` 都走寄存器）。
@@ -4759,9 +4714,13 @@ fn jit_loop_with_call_register_params() {
     })
     .expect("caller");
 
-    let f: extern "C" fn(i64, i64) -> i64 = jit.get("lp_stress").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(i64, i64) -> i64> = jit.bind("lp_stress").expect("get_fn");
     // i=0,1,2 时 step=1,4,7 ⇒ 12；每轮再加 a=10 ⇒ 12+30=42
-    assert_eq!(f(10, 3), 42, "循环携带值 × 调用（形参全在寄存器）");
+    assert_eq!(
+        unsafe { f.call(10, 3) },
+        42,
+        "循环携带值 × 调用（形参全在寄存器）"
+    );
 }
 
 /// **栈形参 + 循环 + 调用，但上界是常量**：把"`n` 的槽在循环里被重读"这一项单独摘出来。
@@ -4819,9 +4778,14 @@ fn jit_stack_param_loop_const_bound_with_call() {
     })
     .expect("stress");
 
-    let f: extern "C" fn(i64, i64, i64, i64, i64) -> i64 = jit.get("sb_stress").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(i64, i64, i64, i64, i64) -> i64> =
+        jit.bind("sb_stress").expect("get_fn");
     // step(0,1,2)=1,4,7 ⇒ 12；每轮再加 a=10 ⇒ 42
-    assert_eq!(f(10, 1, 0, 0, 99), 42, "栈形参 + 循环 + 调用（常量上界）");
+    assert_eq!(
+        unsafe { f.call(10, 1, 0, 0, 99) },
+        42,
+        "栈形参 + 循环 + 调用（常量上界）"
+    );
 }
 
 /// **只累加 `step(i)`**（9 形参签名保留、上界来自栈形参 `n`、循环内调用）。
@@ -4878,9 +4842,14 @@ fn jit_stack_param_loop_call_only_step() {
     })
     .expect("stress");
 
-    let f: extern "C" fn(i64, i64, i64, i64, i64) -> i64 = jit.get("so_stress").expect("get_fn");
+    let f: JitFn<'_, extern "C" fn(i64, i64, i64, i64, i64) -> i64> =
+        jit.bind("so_stress").expect("get_fn");
     // i=0,1,2 ⇒ step=1,4,7 ⇒ 12
-    assert_eq!(f(0, 0, 0, 0, 3), 12, "纯 step 累加（上界来自栈形参）");
+    assert_eq!(
+        unsafe { f.call(0, 0, 0, 0, 3) },
+        12,
+        "纯 step 累加（上界来自栈形参）"
+    );
 }
 
 /// **IR 层 `*add_overflow` 的 8 位标志恒 0**（v27 M6-㊻ 的最小复现，0.01s）。
@@ -4932,9 +4901,9 @@ fn jit_wide_phi_splits_limbs() {
         b.ret(&[lo]);
     })
     .expect("widephi");
-    let f: extern "C" fn(i64) -> i64 = jit.get("widephi").expect("get_fn");
-    assert_eq!(f(1), 8, "分支 A：7+1");
-    assert_eq!(f(-1), 9, "分支 B：9");
+    let f: JitFn<'_, extern "C" fn(i64) -> i64> = jit.bind("widephi").expect("get_fn");
+    assert_eq!(unsafe { f.call(1) }, 8, "分支 A：7+1");
+    assert_eq!(unsafe { f.call(-1) }, 9, "分支 B：9");
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -4993,28 +4962,35 @@ fn jit_uadd_overflow_flag_is_correct() {
     })
     .expect("ovfs8");
 
-    let fs8: extern "C" fn(i64, i64) -> i64 = jit.get("ovfs8").expect("get_fn ovfs8");
+    let fs8: JitFn<'_, extern "C" fn(i64, i64) -> i64> = jit.bind("ovfs8").expect("get_fn ovfs8");
     // 有符号：100+100 = 200 超出 i8 ⇒ 值 200（零扩展），标志 1
     assert_eq!(
-        fs8(100, 100),
+        unsafe { fs8.call(100, 100) },
         200 + 1000,
         "8 位 sadd_overflow：值 200 + 标志"
     );
-    let f8: extern "C" fn(i64, i64) -> i64 = jit.get("ovf8").expect("get_fn ovf8");
+    let f8: JitFn<'_, extern "C" fn(i64, i64) -> i64> = jit.bind("ovf8").expect("get_fn ovf8");
     // 200+100 = 300 ⇒ 截到 8 位 = 44，溢出标志应为 1 ⇒ 44 + 1000
-    assert_eq!(f8(200, 100), 1044, "8 位 uadd_overflow：值 44 + 标志 1000");
-    assert_eq!(f8(10, 20), 30, "8 位不溢出：值 30 + 标志 0");
-    let f32: extern "C" fn(i64, i64) -> i64 = jit.get("ovf32").expect("get_fn ovf32");
+    assert_eq!(
+        unsafe { f8.call(200, 100) },
+        1044,
+        "8 位 uadd_overflow：值 44 + 标志 1000"
+    );
+    assert_eq!(unsafe { f8.call(10, 20) }, 30, "8 位不溢出：值 30 + 标志 0");
+    let f32: JitFn<'_, extern "C" fn(i64, i64) -> i64> = jit.bind("ovf32").expect("get_fn ovf32");
     // **无符号 32 位**：3e9 + 2e9 = 5e9 > `u32::MAX` ⇒ 值 = 5e9 - 2^32 = 705032704，标志 1。
     //（2e9+2e9 = 4e9 < 2^32 **不溢出**——一开始把期望写错在这里，白追了一轮。）
     assert_eq!(
-        f32(3_000_000_000, 2_000_000_000),
+        unsafe { f32.call(3_000_000_000, 2_000_000_000) },
         705_032_704 + 1000,
         "32 位 uadd_overflow：值 705032704 + 标志 1000"
     );
     assert_eq!(
-        f32(2_000_000_000, 2_000_000_000),
+        unsafe { f32.call(2_000_000_000, 2_000_000_000) },
         4_000_000_000,
         "32 位不溢出：值 4e9 + 标志 0"
     );
 }
+
+#[cfg(target_arch = "x86_64")]
+mod hardware;

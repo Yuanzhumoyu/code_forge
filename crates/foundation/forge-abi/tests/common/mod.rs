@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use forge_abi::{AbiTarget, Capability, Elem, Signature, TyView};
+use forge_abi::{AbiTarget, Elem, Signature, TyView};
 
 /// 一个物理寄存器条目。
 struct Reg {
@@ -20,7 +20,7 @@ struct Reg {
     pinned: bool,
 }
 
-/// 合成目标：寄存器表 + 可分配集 + 能力集。
+/// 合成目标只提供寄存器资源；指令选择由实际后端验证。
 pub struct TestTarget {
     isa: &'static str,
     regs: Vec<Reg>,
@@ -29,7 +29,6 @@ pub struct TestTarget {
     allocatable: Vec<u32>,
     scratch: Vec<u32>,
     link: Option<u32>,
-    caps: Vec<(Capability, u16)>,
 }
 
 impl std::fmt::Debug for TestTarget {
@@ -83,6 +82,8 @@ pub fn x86_64() -> TestTarget {
     }
     regs[4].pinned = true; // RSP
     regs[5].pinned = true; // RBP
+    // 元信息必须能指向真实的 AL 窄视图，不能把别名解析回整宽 RAX。
+    push(&mut regs, &["AL"], "GPR(1)", 1);
     TestTarget {
         isa: "x86_64",
         allocatable: (0..16)
@@ -91,19 +92,6 @@ pub fn x86_64() -> TestTarget {
             .collect(),
         scratch: vec![10, 11],
         link: None,
-        caps: vec![
-            (Capability::GprMov, 64),
-            (Capability::FprMov, 64),
-            (Capability::VecMov, 128),
-            (Capability::SpAdjust, 64),
-            (Capability::StackArgLoad, 64),
-            (Capability::StackArgStore, 64),
-            (Capability::FrameAddr, 64),
-            (Capability::WideVecMove, 512),
-            (Capability::Call, 64),
-            (Capability::CallIndirect, 64),
-            (Capability::Ret, 64),
-        ],
         aliases: x86_aliases(),
         regs,
     }
@@ -176,13 +164,6 @@ pub fn riscv64() -> TestTarget {
             .collect(),
         scratch: vec![5, 6],
         link: Some(1),
-        // 谱里只声明了 gpr_mov / frame_alloc / frame_free / call / jump / ret / branch。
-        caps: vec![
-            (Capability::GprMov, 64),
-            (Capability::SpAdjust, 64),
-            (Capability::Call, 64),
-            (Capability::Ret, 64),
-        ],
         aliases: Vec::new(),
         regs,
     }
@@ -220,12 +201,6 @@ pub fn arm64() -> TestTarget {
         allocatable: (0..31).filter(|i| ![18, 29, 30].contains(i)).collect(),
         scratch: vec![16, 17],
         link: Some(30),
-        // 谱里只声明了 gpr_mov / frame_alloc / frame_free / jump / epilogue_jump / ret / branch。
-        caps: vec![
-            (Capability::GprMov, 64),
-            (Capability::SpAdjust, 64),
-            (Capability::Ret, 64),
-        ],
         aliases,
         regs,
     }
@@ -236,6 +211,7 @@ pub fn target_for(isa: &str) -> Option<TestTarget> {
     match isa {
         "x86_64" => Some(x86_64()),
         "riscv64" => Some(riscv64()),
+        "riscv32" => Some(riscv32()),
         // v20 A5：真实 arm64 谱已有 `[reg.fpr8]`（V0..V31），合成目标跟着带上——
         // 绑定里的 `float`/`ret_float` 池要能在它上面解析。
         "arm64" => Some(arm64_with_fpr()),
@@ -243,24 +219,37 @@ pub fn target_for(isa: &str) -> Option<TestTarget> {
     }
 }
 
-/// **合成** arm64 + FPR 组（V0-V31 → 32..63）：用来验证"浮点池补齐之后"的
-/// AAPCS64 路径（HFA 1/2/4 成员的槽数、4 成员的 `RegGroup`、浮点返回）。
-///
-/// 真实的 `isa/arm64.toml` **还没有** FPR 组（A5 才加），所以这份目标只属于测试：
-/// 它证明"缺的只是谱里的寄存器组与指令角色，模型与引擎早已能表达"。
+/// 合成规则目标复用同一寄存器目录；只有 GPR 容量变为 XLEN=32，FPR 保持 FLEN=64。
+/// 实际指令、帧和系统执行另由 rv32_native 验证，不能由本模型推断支持。
+pub fn riscv32() -> TestTarget {
+    let mut target = riscv64();
+    target.isa = "riscv32";
+    for reg in &mut target.regs {
+        if reg.class.starts_with("GPR") {
+            reg.class = "GPR(4)";
+            reg.width = 4;
+        }
+    }
+    target
+}
+
+/// 合成 AAPCS64 数据目标：参数目录 Q0-Q7 为完整 128 位视图。
+/// 它只服务规则测试；真实别名拓扑及保存宽度由 codegen 的实际后端测试覆盖。
 pub fn arm64_with_fpr() -> TestTarget {
     let mut t = arm64();
     for i in 0..32 {
         t.regs.push(Reg {
-            name: v_name(i),
+            name: if i < 8 {
+                ["Q0", "Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7"][i as usize]
+            } else {
+                v_name(i)
+            },
             class: "FPR(16)",
             width: 16,
             pinned: false,
         });
     }
     t.allocatable.extend(32..64);
-    t.caps.push((Capability::FprMov, 64));
-    t.caps.push((Capability::VecMov, 128));
     t
 }
 
@@ -281,12 +270,12 @@ conv = "aapcs64"
 [pools]
 int = ["X0", "X1", "X2", "X3", "X4", "X5", "X6", "X7"]
 sret = ["X8"]
-float = ["V0", "V1", "V2", "V3", "V4", "V5", "V6", "V7"]
+float = ["Q0", "Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7"]
 cs_gpr = ["X19", "X20", "X21", "X22", "X23", "X24", "X25", "X26", "X27", "X28"]
 # v20 A5-2：规则侧 `pools = ["cs_gpr", "cs_fpr"]` 要求这份测试绑定也给 `cs_fpr`。
 cs_fpr = ["V8", "V9", "V10", "V11", "V12", "V13", "V14", "V15"]
 ret_int = ["X0", "X1"]
-ret_float = ["V0", "V1", "V2", "V3"]
+ret_float = ["Q0", "Q1", "Q2", "Q3"]
 "#;
 
 fn x_name(i: u32) -> &'static str {
@@ -317,6 +306,27 @@ fn f_name(i: u32) -> &'static str {
 }
 
 impl AbiTarget for TestTarget {
+    fn register_topology(&self) -> forge_ir::RegTopology {
+        // 此测试机器的每个目录项是独立资源；编号相同不表示跨文件别名。
+        forge_ir::RegTopology::new((0..self.reg_count()).map(|i| {
+            let class = self.reg_class(i);
+            let resource = if self.regs[i as usize].name == "AL" {
+                0
+            } else {
+                i
+            };
+            let region = forge_ir::RegRegion::new(resource, 0, u32::from(class.bits()));
+            (
+                forge_ir::PReg::new(self.reg_slot(i), class),
+                forge_ir::RegStorage::new(region, region),
+            )
+        }))
+        .unwrap()
+    }
+    // 本夹具只表示发行的 x64/A64/RV64 数据模型；窄指针矩阵使用独立目标。
+    fn pointer_layout(&self) -> TyView {
+        TyView::ptr(8)
+    }
     fn isa_name(&self) -> &str {
         self.isa
     }
@@ -331,14 +341,22 @@ impl AbiTarget for TestTarget {
 
     /// 寄存器类：测试替身的条目里是**类名串**（`GPR(8)`/`FPR(16)`），按 `Debug` 形态还原。
     fn reg_class(&self, index: u32) -> forge_ir::RegClass {
-        self.regs
-            .get(index as usize)
-            .and_then(|r| forge_ir::RegClass::from_name(r.class))
-            .unwrap_or(forge_ir::RegClass::GPR(8))
+        // 夹具旧类名串的数字是字节，RegClass 的数字是位，须按声明容量转换。
+        let r = &self.regs[index as usize];
+        let bits = u16::from(r.width) * 8;
+        match forge_ir::RegClass::from_name(r.class).unwrap() {
+            forge_ir::RegClass::GPR(_) => forge_ir::RegClass::GPR(bits),
+            forge_ir::RegClass::FPR(_) => forge_ir::RegClass::FPR(bits),
+            forge_ir::RegClass::VEC(_) => forge_ir::RegClass::VEC(bits),
+            forge_ir::RegClass::KReg(_) => forge_ir::RegClass::KReg(bits),
+        }
     }
 
     /// 类内号：测试替身把整数区放前面（`regs` 的序即物理号）。
     fn reg_slot(&self, index: u32) -> u32 {
+        if self.regs[index as usize].name == "AL" {
+            return 0;
+        }
         if self.reg_class(index).is_fp() {
             let gpr = self
                 .regs
@@ -361,10 +379,6 @@ impl AbiTarget for TestTarget {
             .map(|(_, i)| *i)
     }
 
-    fn reg_width(&self, index: u32) -> u8 {
-        self.regs.get(index as usize).map(|r| r.width).unwrap_or(0)
-    }
-
     fn pinned(&self, index: u32) -> bool {
         self.regs
             .get(index as usize)
@@ -383,13 +397,6 @@ impl AbiTarget for TestTarget {
     fn link_reg(&self) -> Option<u32> {
         self.link
     }
-
-    fn cap(&self, cap: Capability) -> Option<u16> {
-        self.caps
-            .iter()
-            .find(|(c, _)| *c == cap)
-            .map(|(_, bits)| *bits)
-    }
 }
 
 // ─────────────────────────── 类型语料 ───────────────────────────
@@ -403,11 +410,11 @@ pub fn i64_() -> TyView {
 }
 
 pub fn f32_() -> TyView {
-    TyView::float(4)
+    TyView::float(forge_ir::ir::types::FloatFmt::F32, 4, 4)
 }
 
 pub fn f64_() -> TyView {
-    TyView::float(8)
+    TyView::float(forge_ir::ir::types::FloatFmt::F64, 8, 8)
 }
 
 pub fn ptr_() -> TyView {
@@ -416,12 +423,24 @@ pub fn ptr_() -> TyView {
 
 /// `<4 x f32>`（16 字节）。
 pub fn v128() -> TyView {
-    TyView::vector(Elem::Float, 4, 4)
+    TyView::vector(
+        Elem::Float {
+            format: forge_ir::ir::types::FloatFmt::F32,
+        },
+        4,
+        4,
+    )
 }
 
 /// `<8 x f32>`（32 字节，>16B 走引用/byval 路径）。
 pub fn v256() -> TyView {
-    TyView::vector(Elem::Float, 8, 4)
+    TyView::vector(
+        Elem::Float {
+            format: forge_ir::ir::types::FloatFmt::F32,
+        },
+        8,
+        4,
+    )
 }
 
 /// `struct { i64; i64 }`（16 字节、**整数**聚合——不是 HFA）。

@@ -1,0 +1,32 @@
+# 32 位地址/寄存器、大端 16 位指令、2 字节分支单位：三条宽度轴独立。
+[meta]
+name = "label32"
+endian = "big"
+mode = 32
+
+[encoding]
+kind = "fixed"
+bits = 16
+
+[reg.gpr32]
+names = ["r0", "r1", "r2", "r3"]
+
+[operand.target]
+kind = "label"
+bits = 8
+signed = true
+unit = 2
+
+[form.B]
+fields = ["opcode[15:8]", "target[7:0]"]
+
+[inst.B]
+form = "B"
+opcode = 1
+effect = ["Jump"]
+asm = "b {target:target}"
+
+[machine]
+int_widths = [32]
+addr = "gpr32"
+value_gpr = "gpr32"

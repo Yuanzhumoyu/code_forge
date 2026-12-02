@@ -1,3 +1,4 @@
+#![cfg(feature = "jit")]
 #![cfg(windows)]
 //! v32 M1b：sysv64 i128 形参的 JIT 内部调用（结果收窄为 i64）。
 use forge_codegen::jit::JitLoader;
@@ -45,7 +46,8 @@ fn i128_sysv_call_narrow_result_runs() {
     module.add_function(m.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = unsafe { jit.get_unchecked("main") }.expect("unchecked");
-    assert_eq!(f(), 5, "sysv64 i128 形参调用应收窄返回 5");
+    // SAFETY: 本用例显式设置 SysV ABI，main 没有参数并返回 i64。
+    let f = unsafe { jit.bind_raw::<extern "C" fn() -> i64>("main") }.expect("bind raw");
+    assert_eq!(unsafe { f.call() }, 5, "sysv64 i128 形参调用应收窄返回 5");
     println!("i128_sysv_call_narrow(2,3)=5");
 }

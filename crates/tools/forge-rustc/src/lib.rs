@@ -2,8 +2,8 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo +nightly build --release
-//! rustc +nightly -Zcodegen-backend=./target/release/forge_rustc.dll hello.rs
+//! cargo build --release
+//! rustc -Zcodegen-backend=./target/release/forge_rustc.dll hello.rs
 //! ```
 
 #![feature(rustc_private)]
@@ -20,9 +20,11 @@
     clippy::needless_lifetimes
 )]
 
+extern crate object as rustc_object;
 extern crate rustc_abi;
 // v27 M2：global_asm! 的模板/选项类型在 rustc_ast（`InlineAsmTemplatePiece` 等）。
 extern crate rustc_ast;
+extern crate rustc_attr_ir;
 extern crate rustc_codegen_ssa;
 extern crate rustc_data_structures;
 extern crate rustc_driver;
@@ -42,13 +44,23 @@ mod alloc_runtime;
 mod backend;
 mod compile;
 mod dwarf;
+mod entry;
 mod error;
 mod func_ref;
 mod global_asm;
 mod global_data;
+mod heap_runtime;
 mod layout;
+mod link_runtime;
+mod memory_runtime;
+mod object_output;
+mod object_target;
 mod prelude;
+mod runtime_layout;
 mod rustc_compat;
+mod source_location;
+mod symbols;
+mod target_features;
 mod tls_runtime;
 mod trace;
 mod types;
@@ -73,7 +85,7 @@ pub fn codegen_backend_name() -> &'static str {
 
 // P1.7 模块化后 re-export：forge-tests 等下游 crate 仍通过 crate 根引用
 //（compile.rs 为私有 mod，pub fn 不自动暴露到 crate 根）
-pub use crate::compile::{auto_register_isa_for_target, isa_name_for_target};
+pub use crate::compile::backend_for_target;
 
 // ============================================================
 // MIR → code-forge IR 转换

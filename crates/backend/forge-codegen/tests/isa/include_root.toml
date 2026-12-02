@@ -32,5 +32,6 @@ opcode = 2
 asm = "isub {dst:r:out}, {src:r}"
 
 [machine]
+int_widths = [32]
 addr = "gpr32"
 value_gpr = "gpr32"

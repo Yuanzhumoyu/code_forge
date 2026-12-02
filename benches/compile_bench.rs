@@ -880,6 +880,7 @@ fn compile_fn(func: &Function) -> CompiledFunction {
     CompileSession::new(TargetMachine::new())
         .compile(func)
         .unwrap()
+        .function
 }
 
 fn bench_codegen(c: &mut Criterion, name: &str, func: &Function) {

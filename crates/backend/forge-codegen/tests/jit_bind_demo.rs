@@ -39,9 +39,11 @@ fn bind_scalar_and_bool() {
     let add = jit
         .bind::<extern "C" fn(i64, i64) -> i64>("add")
         .expect("bind add");
-    assert!(add.is_host_compatible(), "x86_64 宿主应可安全调用");
-    println!("add(2,3)={}", add.call(2, 3));
-    assert_eq!(add.call(2, 3), 5);
+    assert!(add.is_host_compatible(), "目标须与宿主一致");
+    // SAFETY: callee 只执行整数加法，没有外部访问。
+    let sum = unsafe { add.call(2, 3) };
+    println!("add(2,3)={sum}");
+    assert_eq!(sum, 5);
 
     // bool：not(i1) -> i1；ABI 槽是 8 位整数（C99 `_Bool`）
     let sig = FunctionSignature::new(&[(TypeId::BOOL, "a")], &[TypeId::BOOL]);
@@ -56,8 +58,10 @@ fn bind_scalar_and_bool() {
     let not = jit
         .bind::<extern "C" fn(bool) -> bool>("not")
         .expect("bind not");
-    println!("not(true)={}", not.call(true));
-    assert!(!not.call(true));
+    // SAFETY: i1 取反返回规范化的 0/1，满足 Rust bool 的值约束。
+    let result = unsafe { not.call(true) };
+    println!("not(true)={result}");
+    assert!(!result);
 
     // source 模式：`u8` 与 IR 的 `i1` 语义不同，必须报错而不是静默放宽。
     let err = jit
@@ -86,20 +90,20 @@ fn bind_scalar_and_bool() {
 
     // 非变参 bind 必须拒绝；变参 bind 校验固定前缀后返回 raw 指针。
     assert!(jit.bind::<extern "C" fn(i64) -> i64>("vsum").is_err());
-    let vsum = unsafe { jit.bind_variadic::<unsafe extern "C" fn(i64, ...) -> i64>("vsum") }
+    let vsum = jit
+        .bind_variadic::<unsafe extern "C" fn(i64, ...) -> i64>("vsum")
         .expect("bind_variadic vsum");
     let r = unsafe { (vsum.raw())(1i64, 2i64, 3i64) };
     assert_eq!(r, 7, "变参函数固定前缀 + 额外实参应正常调用");
     println!("variadic_sum(1,2,3)={r}");
 
     // 显式长度契约：Counted 校验固定前缀第 0 个形参是整数。
-    let counted = unsafe {
-        jit.bind_variadic_with_termination::<unsafe extern "C" fn(i64, ...) -> i64>(
+    let counted = jit
+        .bind_variadic_with_termination::<unsafe extern "C" fn(i64, ...) -> i64>(
             "vsum",
             VariadicTermination::Counted { param: 0 },
         )
-    }
-    .expect("Counted termination");
+        .expect("Counted termination");
     assert_eq!(
         counted.termination(),
         VariadicTermination::Counted { param: 0 }
@@ -107,20 +111,15 @@ fn bind_scalar_and_bool() {
 
     // Sentinel/Format 只记录契约；越界的 Counted 形参必须 ParamCount。
     for term in [VariadicTermination::Sentinel, VariadicTermination::Format] {
-        let f = unsafe {
-            jit.bind_variadic_with_termination::<unsafe extern "C" fn(i64, ...) -> i64>(
-                "vsum", term,
-            )
-        }
-        .expect("sentinel/format termination");
+        let f = jit
+            .bind_variadic_with_termination::<unsafe extern "C" fn(i64, ...) -> i64>("vsum", term)
+            .expect("sentinel/format termination");
         assert_eq!(f.termination(), term);
     }
-    let bad = match unsafe {
-        jit.bind_variadic_with_termination::<unsafe extern "C" fn(i64, ...) -> i64>(
-            "vsum",
-            VariadicTermination::Counted { param: 1 },
-        )
-    } {
+    let bad = match jit.bind_variadic_with_termination::<unsafe extern "C" fn(i64, ...) -> i64>(
+        "vsum",
+        VariadicTermination::Counted { param: 1 },
+    ) {
         Err(e) => e,
         Ok(_) => panic!("越界计数形参应拒绝"),
     };
@@ -178,8 +177,14 @@ fn variadic_counted_loop() {
     module.add_function(m.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get main");
-    assert_eq!(f(), 60, "n=3 决定读取 10+20+30，而不是编译期固定个数");
+    let f = jit
+        .bind::<extern "C" fn() -> i64>("main")
+        .expect("bind main");
+    assert_eq!(
+        unsafe { f.call() },
+        60,
+        "n=3 决定读取 10+20+30，而不是编译期固定个数"
+    );
     println!("variadic_counted(3,10,20,30)=60");
 }
 
@@ -227,8 +232,10 @@ fn variadic_sentinel_loop() {
     module.add_function(m.finish().expect("main"));
 
     jit.compile_module(&module).expect("compile module");
-    let f: extern "C" fn() -> i64 = jit.get("main").expect("get main");
-    assert_eq!(f(), 60, "哨兵 0 之前的 10+20+30 应求和");
+    let f = jit
+        .bind::<extern "C" fn() -> i64>("main")
+        .expect("bind main");
+    assert_eq!(unsafe { f.call() }, 60, "哨兵 0 之前的 10+20+30 应求和");
     println!("variadic_sentinel(10,20,30,0)=60");
 }
 
@@ -268,7 +275,8 @@ fn slice_ptr_len_safe() {
     let s = jit
         .bind_slice::<i64, i64>("sum_slice")
         .expect("bind_slice sum_slice");
-    let got = s.call(&[10, 20, 30]);
+    // SAFETY: callee 按传入长度读取三个 i64，且不保留切片指针。
+    let got = unsafe { s.call(&[10, 20, 30]) };
     assert_eq!(got, 60, "ptr+len 安全切片应求和 10+20+30");
     println!("slice_sum(10,20,30)={got}");
 }
@@ -310,7 +318,8 @@ fn slice_mut_ptr_len_safe() {
         .bind_slice_mut::<i64, i64>("fill_slice")
         .expect("bind_slice_mut fill_slice");
     let mut buf = [0i64; 4];
-    let n = s.call(&mut buf);
+    // SAFETY: callee 按长度写入有效 i64，buf 独占且在调用期间存活。
+    let n = unsafe { s.call(&mut buf) };
     assert_eq!(n, 4);
     assert_eq!(buf, [7i64; 4], "原地写回应全部为 7");
     println!("slice_fill(4)={buf:?}");

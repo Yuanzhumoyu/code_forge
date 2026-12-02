@@ -1,0 +1,43 @@
+# 地址/主 GPR 为 16 位；扩展只影响搬运选择，指令字为 32 位。
+include = ["demo16.toml"]
+
+[inst.EXT_MOVE]
+data_width = 16
+form = "RR"
+opcode = 0x60
+requires = ["move.fast", "move.state"]
+# 与基线的字段名不同，不能把基线构造器硬套在扩展变体上。
+asm = "extmove {destination:a16:out}, {source:a16}"
+
+[reg.fpr48]
+base_index = 16
+names = ["F0", "F1", "F2", "F3"]
+views = ["fpr24"]
+
+[operand.f48]
+kind = "reg"
+class = "fpr48"
+registers = { F0 = 0, F1 = 1, F2 = 2, F3 = 3 }
+roles = "inout"
+bits = 48
+
+[inst.FLOAT24]
+data_width = 24
+form = "RR"
+opcode = 0x61
+requires = ["move.float24"]
+asm = "float24 {dst:f48:out}, {src:f48}"
+
+[inst.FLOAT48]
+data_width = 48
+form = "R"
+opcode = 0x62
+# 重复源必须全部绑定，不能假定搬运恒为两个字段。
+asm = "float48 {dst:f48:out}, {src:f48}, {same:f48}"
+
+[inst.CROSS16]
+data_width = 16
+form = "R"
+opcode = 0x63
+# 跨文件搬运同样可能有重复源，入口不得直接拼两字段构造器。
+asm = "cross16 {dst:f48:out}, {src:a16}, {same:a16}"

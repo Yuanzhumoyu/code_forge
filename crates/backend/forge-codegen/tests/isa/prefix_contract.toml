@@ -1,0 +1,116 @@
+# 同一前缀格式使用不同字节，验证声明确实控制编解码，无需新增 ISA 分派。
+[meta]
+name = "prefix_contract"
+mode = 32
+endian = "little"
+[encoding]
+kind = "prefix_scan"
+default_opsize = 32
+[reg.gpr16]
+base_index = 70
+names = ["A16", "B16"]
+[reg.gpr24]
+base_index = 80
+names = ["A24", "B24"]
+[reg.gpr32]
+base_index = 90
+names = ["A32", "B32", "C32"]
+[reg.gpr64]
+base_index = 110
+names = ["A64", "B64"]
+[reg.fpr128]
+base_index = 130
+names = ["V0", "V1"]
+[operand.r]
+kind = "reg"
+class = ["gpr16", "gpr24", "gpr32", "gpr64"]
+registers = { A16 = 1, B16 = 9, A24 = 1, B24 = 9, A32 = 1, B32 = 9, C32 = 17, A64 = 1, B64 = 9 }
+[operand.single]
+kind = "reg"
+class = "gpr32"
+registers = { A32 = 1, B32 = 9, C32 = 17 }
+[operand.v]
+kind = "reg"
+class = "fpr128"
+registers = { V0 = 1, V1 = 9 }
+[operand.mem]
+kind = "mem"
+class = ["gpr16", "gpr32"]
+registers = { A16 = 1, B16 = 9, A32 = 1, B32 = 9 }
+text = ["[{base}+{index}*{scale}+{disp}]"]
+[[conventions.prefix_scan]]
+byte = 0xA0
+effects = ["opsize16"]
+[[conventions.prefix_scan]]
+byte = 0xA1
+effects = ["opsize24"]
+[[conventions.prefix_scan]]
+byte = 0xA2
+effects = ["addr16"]
+[[conventions.prefix_scan]]
+range = "0xA3..=0xA4"
+effects = ["marker"]
+[[conventions.prefix_scan]]
+range = "0xB0..0xC0"
+effects = ["rex"]
+[[conventions.prefix_scan]]
+byte = 0xA5
+effects = ["rex2"]
+[inst.MOVE]
+opcode = 0x89
+opsize = "dst"
+modrm = { reg = "src", rm = "dst" }
+asm = "move {dst:r:out}, {src:r}"
+[inst.PLAIN]
+opcode = 0x20
+prefix = "0"
+asm = "plain"
+[inst.WIDTH24]
+opcode = 0x22
+opsize = 24
+asm = "width24"
+[inst.WIDTH32]
+opcode = 0x22
+opsize = 32
+asm = "width32"
+[inst.FIRST]
+opcode = 0x20
+prefix = "0xA3"
+asm = "first"
+[inst.SECOND]
+opcode = 0x20
+prefix = "0xA4"
+asm = "second"
+[inst.PAIR]
+opcode = 0x21
+prefix = ["0xA4", "0xA3"]
+asm = "pair"
+[inst.LITERAL]
+opcode = 0x21
+prefix = ["0x70", "0x71"]
+asm = "literal"
+[inst.SINGLE]
+opcode_reg = 0x50
+opsize = "reg"
+prefix = "0xA3"
+asm = "single {reg:r}"
+[inst.ESCAPED]
+opcode_reg = 0x58
+escape = [0x0F]
+asm = "escaped {reg:single}"
+[inst.VECTOR]
+opcode = 0x58
+prefix = "0xA4"
+vex = { map = "1", pp = "0", w = "0", l = "0" }
+modrm = { reg = "dst", rm = "rhs" }
+asm = "vector {dst:v:out}, {rhs:v}"
+[inst.LOAD]
+opcode = 0x8B
+opsize = "dst"
+modrm = { reg = "dst", rm = "[address]" }
+asm = "load {dst:r:out}, {address:mem}"
+[machine]
+int_widths = [16, 24, 32, 64]
+gpr = "gpr32"
+addr = "gpr32"
+value_gpr = "gpr32"

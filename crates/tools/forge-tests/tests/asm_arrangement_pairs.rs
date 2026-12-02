@@ -8,7 +8,8 @@
 //!
 //! 未实现的一侧（例如语料没给字节、因而没生成的排列）**跳过而不失败** ✓：本测试只保证
 //! "两边都在时一定一致"，覆盖面由 `pairs` 下限兜底 ✓。
-use forge_tests::asm::targets::assemble_to_bytes;
+#[path = "common/asm_targets.rs"]
+mod asm_targets;
 
 /// 族 + 排列：新拼法（排列写在寄存器后缀上）对 助记符后缀拼法（排列写在助记符上）。
 fn pairs() -> Vec<(String, String)> {
@@ -31,12 +32,13 @@ fn pairs() -> Vec<(String, String)> {
 
 #[test]
 fn neon_new_spelling_matches_mnemonic_suffix_siblings() {
+    let target = asm_targets::aarch64();
     let mut compared = 0usize;
     let mut skipped = 0usize;
     let mut bad: Vec<String> = Vec::new();
     for (new_spelling, old_spelling) in pairs() {
-        let a = assemble_to_bytes("aarch64", &new_spelling);
-        let b = assemble_to_bytes("aarch64", &old_spelling);
+        let a = target.assemble(&new_spelling).map(|function| function.code);
+        let b = target.assemble(&old_spelling).map(|function| function.code);
         match (a, b) {
             (Ok(a), Ok(b)) => {
                 compared += 1;

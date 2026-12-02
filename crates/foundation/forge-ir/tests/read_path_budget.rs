@@ -14,9 +14,8 @@
 //! - `display.rs`：2 处是入口（`Module::fmt` / `function_to_string`），其余 12 处在
 //!   `#[cfg(test)] mod tests` 的测试辅助函数里（每个测试各取一次，不影响生产路径）。
 //! - `verify.rs`：只剩 `verify()` 入口 1 处。
-//! - `semantics.rs`：24 处都在**同时 intern 的函数**里（`to_type`/`build_inst`/
-//!   `operand_to_value` 等有 `borrow_mut`）——读写交错，不能持有长读锁（`RwLock`
-//!   不可重入 ⇒ 自锁死），只能保留逐段取锁。
+//! - `semantics.rs`：9 处在类型驻留、构建和操作数转换的读写交错阶段；
+//!   写入后取快照，避免读取旧快照或逐字段重复查询。初值与 GEP 的预算单独登记。
 //! - `types.rs`：13 处是 `TypeContext` 的**一次性查询封装**（`ctx.size_bytes(ty)`
 //!   这类），每次调用恰好 1 次读锁；多查询调用方应改用 `&TypeStore`（见
 //!   `type_store_read_path.rs` 的 `one_shot_type_context_accessors_take_one_lock`）。
@@ -43,6 +42,11 @@ use std::path::PathBuf;
 /// `(仓库相对路径, 预算处数, 为什么还剩这些)`
 const BUDGETS: &[(&str, usize, &str)] = &[
     (
+        "crates/foundation/forge-ir/src/ir/comparison.rs",
+        1,
+        "比较构造入口一次快照核对类型；标量直接返回 i1，向量在释放快照后驻留谓词类型",
+    ),
+    (
         "crates/foundation/forge-ir/src/text/display.rs",
         14,
         "2 处入口 + 12 处测试辅助",
@@ -54,8 +58,23 @@ const BUDGETS: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/foundation/forge-ir/src/text/parser/semantics.rs",
-        15,
-        "4 个纯读助手（pack_*_init / int_init_bytes / float_init_bytes）各一次 + `to_type*` 的命名查询 + `build_inst` 的 3 处单点读 + 3 个只读助手；读数段已按 v3 S3 余项② 合并（operand_to_value 9 → 1、extractvalue 索引链 1、vconst/agg_const 各 1）",
+        9,
+        "类型查询、构建与操作数转换分阶段取快照；全局初值编码及常量 GEP 已拆出单列预算",
+    ),
+    (
+        "crates/foundation/forge-ir/src/text/parser/semantics/global_init.rs",
+        2,
+        "初值入口一个快照，bitcast 在驻留源类型后取一个快照；聚合递归复用快照",
+    ),
+    (
+        "crates/foundation/forge-ir/src/text/parser/semantics/const_gep.rs",
+        1,
+        "常量 GEP 在表达式和类型驻留完成后一次快照，全部索引复用布局",
+    ),
+    (
+        "crates/foundation/forge-ir/src/ir/type_layout.rs",
+        2,
+        "TypeContext 可失败的单类型查询与整表校验各一次；求值递归只读同一 TypeStore 快照",
     ),
     (
         "crates/foundation/forge-ir/src/ir/types.rs",
@@ -69,8 +88,13 @@ const BUDGETS: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/backend/forge-codegen/src/pipeline/precheck.rs",
-        1,
-        "前置能力门：整个 pass 只取一次类型快照（v30 M2 从 compiler/mod.rs 外提）",
+        2,
+        "入口能力门与合法化后活值门各一次；内部值池检查与逐值向量判据复用所属阶段快照",
+    ),
+    (
+        "crates/backend/forge-codegen/src/pipeline/legalize/vector_scalarize.rs",
+        3,
+        "needed/expand 各取一次输入快照；shape 在布局驻留阶段读取，required 与逐值分类不取锁",
     ),
     (
         "crates/backend/forge-codegen/src/pipeline/compiler/state.rs",
@@ -104,25 +128,23 @@ const BUDGETS: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/backend/forge-codegen/src/pipeline/legalize/agg_param.rs",
-        8,
-        "被调方聚合形参展开：入口取一次锁（v25 M1：形参循环改读计划后少一处）",
+        2,
+        "形参签名读取一次；聚合快照位置收集读取一次，类型与大小随作业保存，删除旧使用点分派后由 8 降至 2",
     ),
     (
         "crates/backend/forge-codegen/src/pipeline/legalize/agg_store.rs",
-        1,
-        "聚合字面量 store 展开：入口取一次锁",
+        0,
+        "对象常量统一经 pack_agg_bytes；固定 I64 的调用实参路径已删除",
     ),
     (
         "crates/backend/forge-codegen/src/pipeline/legalize/gep.rs",
-        1,
-        "GEP 展开：入口取一次锁",
+        0,
+        "GEP 展开：整趟一次写守卫，需 intern 各地址空间对应的整数类型",
     ),
     (
         "crates/backend/forge-codegen/src/pipeline/agg_expand.rs",
-        2,
-        "单一触发判据 `needs_agg_expand`（入口一次）+ 段值→槽的内存化（入口一次）。\n\
-         v23 M3 删掉 7 个 `has_*` 后由 14 降到 6；**v24 M1 把按值驱动的就地改写整族删掉**\n\
-         （使用处改写搬进 `legalize::materialize`，按指令序单遍）⇒ 6 降到 2",
+        1,
+        "仅触发判据入口读取；旧 Segs 表示及段值恢复助手已删除",
     ),
     (
         "crates/backend/forge-codegen/src/pipeline/legalize/materialize.rs",

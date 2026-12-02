@@ -1,0 +1,12 @@
+# 16 位地址和 GPR、48 位浮点文件；搬运有效位仍为 16。
+include = ["move_features16.toml"]
+
+[machine.classes]
+f16 = "fpr48"
+
+[inst.REVERSE16]
+data_width = 16
+form = "RR"
+opcode = 0x64
+requires = ["bitcast.reverse16"]
+asm = "reverse16 {dst:a16:out}, {src:f48}"

@@ -32,7 +32,7 @@ fn addrspacecast_compile_rejected() {
     assert!(
         result.is_err(),
         "addrspacecast 无机器指令，compile 应报错，got: {:?}",
-        result.map(|c| c.code.len())
+        result.map(|c| c.function.code.len())
     );
 }
 
@@ -71,7 +71,7 @@ fn invoke_landingpad_compile_rejected() {
     assert!(
         result.is_err(),
         "含 invoke/landingpad/resume 的异常函数应编译期拒绝，got: {:?}",
-        result.map(|c| c.code.len())
+        result.map(|c| c.function.code.len())
     );
 }
 
@@ -103,7 +103,7 @@ define i32 @main() {
     assert!(
         ok.is_ok(),
         "win64 上 32B 聚合按值形参应走「副本 + 指针」，got: {:?}",
-        ok.map(|c| c.code.len())
+        ok.map(|c| c.function.code.len())
     );
     // win64：调用方（副本 + 逐段 store + 传指针）也能编译
     let caller = module.iter_functions().nth(1).unwrap().clone();
@@ -111,7 +111,7 @@ define i32 @main() {
     assert!(
         ok_caller.is_ok(),
         "win64 上 32B 聚合按值实参应走「调用方副本 + 指针」，got: {:?}",
-        ok_caller.map(|c| c.code.len())
+        ok_caller.map(|c| c.function.code.len())
     );
     // sysv64：**被调方**已接（按值整块进传出区 ⇒ 形参保留、值从 `[fp + offset]` 读），
     // 所以被调方现在**能**编译；**调用方**仍 fail-closed（发射侧形状透传待做）。
@@ -130,7 +130,7 @@ define i32 @main() {
     assert!(
         ok_sysv.is_ok(),
         "sysv64 上 32B 聚合的**被调方**应能按 [fp+offset] 读，got: {:?}",
-        ok_sysv.map(|c| c.code.len())
+        ok_sysv.map(|c| c.function.code.len())
     );
     let mut sysv_caller = caller.clone();
     sysv_caller.calling_convention = CallConvId::Builtin(ConvName::SysV64);
@@ -146,6 +146,6 @@ define i32 @main() {
         ok_sysv_caller.is_ok(),
         "sysv64 的**调用方**一侧已接（本地副本 + `byval(聚合类型)` 属性 + 逐段拷进传出区），\
          应能编译，got: {:?}",
-        ok_sysv_caller.map(|c| c.code.len())
+        ok_sysv_caller.map(|c| c.function.code.len())
     );
 }

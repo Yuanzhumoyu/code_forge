@@ -2,11 +2,11 @@
 //!
 //! 将 IR 操作码和终止指令降低为微指令包（InstPacket）。
 //! 输入包含 XReg（临时寄存器）操作数，输出为指令包：微指令数组 +
-//! 临时寄存器分配器 + XReg→微指令寄存器字段映射 + 输入/输出。
+//! XReg→微指令寄存器字段映射 + 输入/输出；虚拟编号由函数上下文统一分配。
 
 use crate::{LowerCtx, VBlockId};
 use forge_ir::entity::map::SecondaryMap;
-use forge_ir::{Block, IrError, Opcode, Value, XReg, XRegAllocator};
+use forge_ir::{Block, IrError, Opcode, Value, XReg};
 
 /// **一次 vreg → 字段的绑定**（管线的操作数表项，v23 M4）。
 ///
@@ -64,10 +64,10 @@ impl OperandBind {
 /// 指令包 — DSL 中间指令（IR op）映射到微指令的返回结构，取代旧的 `Vec<Inst>`。
 ///
 /// 各字段语义：
-/// - `xregs`：临时寄存器分配器。指令包内新分配的 XReg 由它管理；
-///   组合/展开多个指令包时，子包分配器可并入父包。
-/// - `insts`：微指令数组。寄存器字段（Ireg/Freg）在构造时以**默认寄存器**占位
-///   （对应类型的 0 号物理寄存器），由寄存器分配器分配后回填真正寄存器。
+/// - 虚拟寄存器身份统一由函数的 [`LowerCtx`] 分配；指令包只携带已分配的身份，
+///   不拥有第二个编号域。规则临时值与输入、输出都从同一上下文取得。
+/// - `insts`：微指令数组。虚拟操作数使用编码槽接受的声明寄存器占位，
+///   由寄存器分配器分配后回填；占位编号不表示虚拟值最终物理身份。
 /// - `inst_ops`：vreg → 微指令寄存器字段的**绑定表**（v23 M4 由 `xreg_map` 改名并
 ///   类型化：`(XReg, u8, bool)` → `OperandBind { vreg, field, role }`），与 `insts`
 ///   **平行**：每项是该微指令的 Ireg/Freg 字段对应的绑定列表（按字段声明顺序）。
@@ -76,9 +76,7 @@ impl OperandBind {
 ///   供指令包组合/展开时连接（A 的 output 连 B 的 input 为同一 XReg）。
 #[derive(Clone, Debug, Default)]
 pub struct InstPacket<I> {
-    /// 临时寄存器分配器。
-    pub xregs: XRegAllocator,
-    /// 微指令数组（寄存器字段以默认物理寄存器占位）。
+    /// 微指令数组（虚拟操作数的寄存器字段暂用合法物理视图占位）。
     pub insts: Vec<I>,
     /// vreg → 寄存器字段的绑定表（与 `insts` 平行，见类型级文档）。
     pub inst_ops: Vec<smallvec::SmallVec<[OperandBind; 2]>>,
@@ -89,10 +87,44 @@ pub struct InstPacket<I> {
 }
 
 impl<I> InstPacket<I> {
+    /// 将固定物理片段折成一条后期编码指令。先验证再改包，错误时保留原指令和绑定。
+    /// 虚拟临时值需要分配器访问每个定义点，不能封进分配器不可见的片段。
+    pub fn bundle_fixed(
+        &mut self,
+        range: std::ops::Range<usize>,
+        call_clobbers: Option<Vec<forge_ir::RegClobber>>,
+        branches: Vec<[usize; 2]>,
+        wrap: impl FnOnce(super::fixed_sequence::FixedSequence<I>) -> I,
+    ) -> Result<(), IrError>
+    where
+        I: super::inst::MachineInst,
+    {
+        if self.insts.len() != self.inst_ops.len()
+            || range.start >= range.end
+            || range.end > self.insts.len()
+        {
+            return Err(IrError::Semantic(
+                "固定编码片段的范围或寄存器绑定表无效".into(),
+            ));
+        }
+        if self.inst_ops[range.clone()].iter().any(|b| !b.is_empty()) {
+            return Err(IrError::Semantic(
+                "固定编码片段不能包含虚拟寄存器绑定".into(),
+            ));
+        }
+        let sequence = super::fixed_sequence::FixedSequence::new(
+            self.insts[range.clone()].to_vec(),
+            call_clobbers,
+            branches,
+        )?;
+        self.insts.splice(range.clone(), [wrap(sequence)]);
+        self.inst_ops.splice(range, [smallvec::SmallVec::new()]);
+        Ok(())
+    }
+
     /// 创建空的指令包。
     pub fn new() -> Self {
         Self {
-            xregs: XRegAllocator::new(),
             insts: Vec::new(),
             inst_ops: Vec::new(),
             inputs: Vec::new(),
@@ -148,56 +180,13 @@ impl<I> InstPacket<I> {
         }
     }
 
-    /// 追加另一指令包的微指令与映射（组合展开；xregs 并入）。
-    ///
-    /// 子包若通过自己的 `xregs`（XRegAllocator）分配过临时寄存器（编号从 0 起），
-    /// 合并时必须以本包分配器的续接编号对子包 XReg **偏移重映射**，并重写子包
-    /// `inst_ops` / inputs / outputs 中的编号——否则多个包的同编号 XReg 在合并后的
-    /// `inst_ops` 里互相重叠，regalloc 会把不同包的同编号 XReg 当作同一个 XReg
-    /// 处理（活区间/寄存器位置错乱）。
+    /// 组合同一函数上下文生成的指令包，完整保留已有虚拟值身份和边界绑定。
+    /// 包内没有分配器，也不能按指令数推进函数编号或重写调用方传入的身份。
     pub fn append(&mut self, other: InstPacket<I>) {
-        let other_count = other.xregs.next_index();
-        if other_count > 0 {
-            let base = self.xregs.next_index();
-            let mut other = other;
-            other.remap_internal(base);
-            // 并入子包分配器的编号空间
-            for _ in 0..other_count {
-                self.xregs.alloc_default(forge_ir::RegClass::GPR64);
-            }
-            self.insts.extend(other.insts);
-            self.inst_ops.extend(other.inst_ops);
-        } else {
-            self.insts.extend(other.insts);
-            self.inst_ops.extend(other.inst_ops);
-        }
-    }
-
-    /// 把本包内部分配的 XReg（编号 < self.xregs.next_index()）偏移到 `base` 续接，
-    /// 并重写 `inst_ops` / inputs / outputs 中的编号。供 append 与 pipeline 展开处
-    /// （compiler.rs 的 `self.inst_ops.extend(...)`）共用——展开路径若直接 extend
-    /// 而不重映射，包内 XReg 会与函数级 XReg 编号重叠。
-    pub fn remap_internal(&mut self, base: u32) {
-        let count = self.xregs.next_index();
-        if count == 0 {
-            return;
-        }
-        let remap = |x: &mut XReg| {
-            if x.index() < count {
-                *x = XReg::new(x.index() + base, x.class());
-            }
-        };
-        for slot in self.inst_ops.iter_mut() {
-            for b in slot.iter_mut() {
-                remap(&mut b.vreg);
-            }
-        }
-        for x in self.inputs.iter_mut() {
-            remap(x);
-        }
-        for x in self.outputs.iter_mut() {
-            remap(x);
-        }
+        self.insts.extend(other.insts);
+        self.inst_ops.extend(other.inst_ops);
+        self.inputs.extend(other.inputs);
+        self.outputs.extend(other.outputs);
     }
 
     /// 指令包是否为空。
@@ -211,6 +200,17 @@ impl<I> InstPacket<I> {
 /// lowering 阶段运行在寄存器分配之前，所有操作数使用临时寄存器（XReg）。
 pub trait TargetLowering: Send + Sync + 'static {
     type Inst: super::inst::MachineInst;
+
+    /// 查询当前类型、立即数和目标扩展是否匹配一条声明的降低规则。
+    /// 查询不得分配寄存器或发射指令；实际降低必须消费同一裁决结果。
+    /// Call 等由专用协议处理的操作不属于声明规则，不通过此接口推断其能力。
+    fn has_declared_rule(
+        &self,
+        op: &Opcode,
+        args: &[XReg],
+        results: &[XReg],
+        ctx: &LowerCtx,
+    ) -> bool;
 
     /// 将一条 IR 指令降低为微指令包。
     fn lower_inst(
@@ -240,7 +240,8 @@ pub trait TargetLowering: Send + Sync + 'static {
     /// `args` 是按树 DFS 序绑定的叶变量 XReg，`results` 是根指令的结果 XReg。
     ///
     /// lowering 驱动对无 `树型匹配` 的 ISA 永不调用（`patterns()` 空表 →
-    /// 预扫空转），缺省实现返回空包（防御性兜底，正常不可达）。
+    /// 预扫空转），缺省实现明确拒绝。直接调用时也必须先核对模式能力，
+    /// 再分配临时寄存器或改变破坏集。
     fn lower_pattern(
         &self,
         _pattern_name: &str,
@@ -255,7 +256,8 @@ pub trait TargetLowering: Send + Sync + 'static {
     }
 
     /// 已编译的模式规格表（S6）。已按（Op 节点数降, when 叶子数降, 声明序升）
-    /// 排序——驱动 per-root 首个结构+when 全中者生效。无 `树型匹配` → 空表。
+    /// 排序——驱动选择首个结构、when 和扩展条件全部满足的模式。
+    /// 扩展条件必须在消费内部 IR 节点前检查。无 `树型匹配` → 空表。
     fn patterns(&self) -> &'static [crate::machine::pattern::PatternSpec] {
         &[]
     }

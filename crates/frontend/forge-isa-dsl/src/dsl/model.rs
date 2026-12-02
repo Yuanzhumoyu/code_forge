@@ -19,6 +19,14 @@ use std::{
     str::FromStr,
 };
 
+/// 不同变体的整数能力列表。必须覆盖所引用参数的整个声明域；不使用默认猜测。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegerWidthsVariant {
+    pub param: String,
+    pub by: BTreeMap<i64, Vec<u16>>,
+}
+
 /// **机器事实**（v20 A5）：`[machine]` —— 只描述"这台机器是什么样"。
 ///
 /// 两条纪律：① 这里**不放任何约定内容**（参数池 / 返回池 / callee-saved / sret 槽 /
@@ -30,6 +38,9 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MachineSection {
+    /// 源语言汇编约束：寄存器载体、文本视图、可选子集和修饰符均属于目标声明。
+    #[serde(default)]
+    pub asm: BTreeMap<String, AsmRegisterClass>,
     /// 不可分配的**固定用途**寄存器（zero / ra / gp / tp / SP 之外的平台寄存器…）。
     #[serde(default)]
     pub fixed: Vec<String>,
@@ -52,32 +63,24 @@ pub struct MachineSection {
     pub addr: Option<String>,
 
     /// **原生支持的整数位宽**（升序；v27 M5）。legalize 的"最近位宽补位"按它决定升位目标，
-    /// 以及在超过最大位宽时按几个字拆分。缺省 = `[8, 16, 32, 64]`。
+    /// 以及在超过最大位宽时按几个字拆分。缺省为空，仅允许汇编／解码用途。
     ///
-    /// 位宽**无上限**：这里只声明"原生支持"，非原生位宽由 legalize 消除，
-    /// 不需要在谱里为每个位宽写规则。
+    /// 这里只声明原生计算宽度，非原生位宽由 legalize 消除，不必逐一枚举。
+    /// DSL 校验列表形态；宿主编译器另行检查其计算肢实现边界。
     #[serde(default)]
     pub int_widths: Vec<u16>,
+    /// 参数化目标显式覆盖计算能力；默认档仍取 int_widths，不能由 xlen 名字猜测。
+    #[serde(default)]
+    pub int_widths_variant: Option<IntegerWidthsVariant>,
 
     /// **是否有原生进位/借位指令**（x86 `ADC/SBB`、AArch64 `ADCS/SBCS`）。
     /// `true` ⇒ 宽加/宽减优先用进位链；`false` ⇒ 用 `icmp` + `add` 组合。缺省 `false`。
     #[serde(default)]
     pub multiword_carry: bool,
-    /// **哪条指令是"寄存器 ← 寄存器"搬移**（`[inst.<名>]`，v27 M6）。
-    ///
-    /// 用途：块参数拷贝。lowering 过去靠"让块参数复用跳转实参的寄存器"省掉拷贝，
-    /// 但**同一个值喂多个块参数**时这条捷径不成立（两个参数拿到同一个寄存器，
-    /// 语义塌掉）。正解是"参数独立寄存器 + 终结符处发显式拷贝"，而生成器要造一条
-    /// 搬移指令就必须知道谱里哪条是搬移——所以由谱显式声明（x86 = `MOV_R_RM`）。
-    ///
-    /// 缺省 `None` ⇒ 该 ISA 不支持块参数拷贝（调用方必须退回旧的别名路径）。
-    #[serde(default)]
-    pub reg_move: Option<String>,
     /// **整数值池类**（组名）。缺省 = 主 GPR 类。
     #[serde(default)]
     pub value_gpr: Option<String>,
-    /// **浮点值池类**（组名）。缺省 = `fpr64` 组（f64 值池宽），无则 `None`。
-    /// **不得**按"最宽 FPR 组"推导（x86 最宽是 ZMM、`fpr64` 是 MMX 视图）。
+    /// **浮点值池类**（具名组或显式 views）。缺省为主 FPR 类，未声明则 None。
     #[serde(default)]
     pub value_fpr: Option<String>,
     /// **帧形状**（`[machine.frame]`）：栈指针/帧指针寄存器名、帧布局模式、
@@ -85,17 +88,6 @@ pub struct MachineSection {
     /// 这些是"这台机器怎么建帧"，不是约定内容（保存谁、栈参数怎么排才是约定）。
     #[serde(default)]
     pub frame: Option<AbiFrame>,
-    /// **帧填充**（字节，机器事实，v20 A5-3）：`sub rsp` 之外还要多减的字节数，
-    /// 使 call 点的 `rsp` 回到 `[machine.stack].align` 对齐。
-    ///
-    /// 为什么是**机器事实**：它由这台机器的帧机制（fp-outside 的
-    /// `push fp` + 推入 callee-saved 的次数）与入口 `rsp` 的模数共同决定；
-    /// x86（`push rbp` + 7 次 `push` = 8 次偶数推入 ⇒ 入口 `rsp ≡ 8`）需要 8，
-    /// riscv/arm64（fp-inside、显式 `sub sp`）不需要 ⇒ 0。
-    /// **约定侧**的同名字段仍在 `AbiRules::frame_padding`（规则随约定而变，进 plan）；
-    /// 管线优先读 plan，无 plan 时才回退到这里（与 `callee_save_slots` 同一套路）。
-    #[serde(default)]
-    pub padding: Option<i32>,
     /// **寄存器位置的计数规则**（机器事实，v20 A5-3）：`by-class`（缺省；riscv SysV /
     /// AAPCS64 —— int/float 各自独立推进）/ `by-position`（Windows x64 —— int/float
     /// 共用位置游标，参数 i 用 GPR{i}/XMM{i}）。
@@ -129,12 +121,23 @@ pub struct MachineSection {
     pub spill: BTreeMap<String, MachineSpill>,
 }
 
-/// **降级重载展开**（v21 W5，目标第 (4) 项的前置）：一条 `[[lower.<op>]]` 规则**没有 `when`**、
-/// 且它的指令名解析到多条**只在 `word_size` 上不同**的指令时，展开成"每条候选一条规则"，
-/// 各自加 `when = { eq = ["rs1_width", <该候选的 word_size>] }`，并把行首名字换成该候选名。
-///
-/// 作者因此只写一条宽度无关的规则，**不必再手写宽度分派**。有 `when` 的规则不动（作者显式意图）；
-/// 候选缺 `word_size` 或值不唯一时也不动。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsmRegisterClass {
+    pub carrier: String,
+    pub spelling: String,
+    /// 缺省等于载体位宽；受限子寄存器类可收窄，文本名字不参与类型容量判定。
+    #[serde(default)]
+    pub max_bits: Option<u16>,
+    #[serde(default)]
+    pub registers: Vec<String>,
+    #[serde(default)]
+    pub modifiers: BTreeMap<char, String>,
+}
+
+/// 显式 dispatch 将整个 lowering 序列实例化到同一个语义宽度。首条指令的族
+/// 提供候选宽度；序列中其他重载族必须也有对应宽度，非重载指令保持原样。
+/// 只替换完整行首标识符，避免 ADD 误匹配 ADDI；when 中已有宽度选择时不展开。
 pub fn expand_lowering_overloads(m: &mut IsaModel) -> Result<(), String> {
     let mut cands: std::collections::BTreeMap<String, Vec<(String, u16)>> =
         std::collections::BTreeMap::new();
@@ -196,8 +199,7 @@ pub fn expand_lowering_overloads(m: &mut IsaModel) -> Result<(), String> {
                 continue;
             }
         };
-        // 行首名**只从第一条非空非注释行**取，且展开时**只改那一行**——
-        // 否则同一段序列里别的行若恰好以同名开头（如 `ADDI` 以 `ADD` 开头）会被误改。
+        // 首条指令只决定候选集合；序列中每个重载指令都必须使用同一档宽度。
         let head_idx = rule
             .insts
             .iter()
@@ -220,13 +222,23 @@ pub fn expand_lowering_overloads(m: &mut IsaModel) -> Result<(), String> {
             out.push(rule);
             continue;
         };
-        for (name, w) in list {
+        for (_, w) in list {
             let mut r = rule.clone();
-            if let Some(hi) = head_idx {
-                r.insts[hi] = match r.insts[hi].trim_start().strip_prefix(&head) {
-                    Some(rest) => format!("{name}{rest}"),
-                    None => r.insts[hi].clone(),
+            for line in &mut r.insts {
+                let trimmed = line.trim_start();
+                let Some(token) = trimmed.split_whitespace().next() else {
+                    continue;
                 };
+                if token.starts_with('#') {
+                    continue;
+                }
+                let family = name_to_ref.get(token).map(String::as_str).unwrap_or(token);
+                let Some(variants) = cands.get(family) else {
+                    continue;
+                };
+                let name = variants.iter().find(|(_, bits)| *bits == w).map(|(name, _)| name)
+                    .ok_or_else(|| format!("lower.{} dispatch {disp_key}={w}: family `{family}` has no matching width", rule.op))?;
+                *line = format!("{name}{}", &trimmed[token.len()..]);
             }
             // 把 `rs1_width` 叶子**合并**进原有 `when`（原 `when` 作为 `and` 的一项）
             let leaf = toml::Value::Table(
@@ -282,18 +294,10 @@ impl IsaModel {
     /// 帧形状：`[machine].frame`（唯一来源；`[abi.frame]` 已删除）。
     ///
     /// **所有**读帧形状的地方都必须走这里——包括只读其中一两个键的
-    /// （`sp`/`fp`/`layout`/`fp_push_bytes`/`alloc_neg`），免得出现
+    /// （`sp`/`fp`/`layout`/`saved`/`alloc_neg`），免得出现
     /// "一半读新表、一半读旧表"的分裂。
     pub fn machine_frame(&self) -> Option<&AbiFrame> {
         self.machine.as_ref().and_then(|m| m.frame.as_ref())
-    }
-
-    /// 帧填充字节数（机器事实）：`[machine].padding`（v21 W9 改名自 `frame_padding`），缺省 0。
-    ///
-    /// 生成物的 `TargetABI::frame_padding()` 读它（无 plan 的回退值）；有 plan 时
-    /// 管线用 plan 的 `frame_padding`（来源 = 约定侧 `AbiRules::frame_padding`）。
-    pub fn machine_frame_padding(&self) -> i32 {
-        self.machine.as_ref().and_then(|m| m.padding).unwrap_or(0)
     }
 
     /// 寄存器位置的计数规则（机器事实）：`[machine].arg_place`（v21 W9 改名自 `arg_slot`），
@@ -396,7 +400,7 @@ pub struct IsaModel {
     #[serde(default, skip)]
     pub instructions: Vec<Instruction>,
 
-    /// **指令族**（v21 W5，`[family.<名>]`）：唯一复用机制（`body` + `rows` + 将来 `vary`）。
+    /// 指令族（`[family.<名>]`）：共享 ASM 宏与逐行变体，公共属性直接声明。
     /// **族名同时是"多态引用名"**（即指令上的 `group`）——解析期**降级**成一条
     /// [`Template`]，代码生成无需知道 `family` 的存在。
     #[serde(default, rename = "family")]
@@ -532,47 +536,6 @@ impl IsaModel {
         }
     }
 
-    /// 主 GPR 组的**分配池大小**：`[reg.<主 GPR 组>].alloc_count`，缺省 = 组大小。
-    ///
-    /// 见 [`RegGroup::alloc_count`]——APX 的 EGPR（r16..r31）能编码但不进分配池：
-    /// 分配器一旦用了它们，JIT 产物在没有 APX 的机器上就是非法指令。
-    /// 按**寄存器名**反查它所属的组/类（`[reg.<名>]` 的显式 `names` 或 `prefix`+序号）。
-    ///
-    /// v27 M6-108：栈实参收参的"按位写回"需要 scratch 寄存器的**类与宽度**来走统一
-    /// spill 机制——谱里的 scratch 是物理名，这里把它折回类，不写死"就是 GPR64"。
-    pub(crate) fn reg_class_of_name(&self, name: &str) -> Option<RegClass> {
-        for (class, g) in &self.reg {
-            if let Some(names) = &g.names
-                && names.iter().any(|n| n == name)
-            {
-                return Some(*class);
-            }
-            if let Some(prefix) = &g.prefix
-                && let Some(rest) = name.strip_prefix(prefix.as_str())
-                && !rest.is_empty()
-                && rest.chars().all(|c| c.is_ascii_digit())
-            {
-                return Some(*class);
-            }
-        }
-        None
-    }
-    pub(crate) fn gpr_alloc_count(&self) -> Result<u32, String> {
-        let cls = self.main_gpr_class()?;
-        let n = self.names_of(cls)?.len() as u32;
-        let cap = self
-            .reg
-            .get(&cls)
-            .and_then(|g| g.alloc_count)
-            .map_or(n, u32::from);
-        if cap > n {
-            return Err(format!(
-                "[reg.{cls}].alloc_count = {cap} 超过组大小 {n}（分配池不能比寄存器文件大）"
-            ));
-        }
-        Ok(cap)
-    }
-
     /// 主 GPR 类：`[machine].gpr`（组名）> 已声明 GPR 组中最宽者 > Err。
     /// 主 GPR 类是 GPR 名字/索引解析的**唯一锚点**（取代历史 `GPR(8).or(GPR(4))`）。
     /// 宽度只在组名里（`gpr64` = 64 位），不再有 `[meta].default_gpr_width`。
@@ -629,7 +592,7 @@ impl IsaModel {
         self.require_group(rc, key)
     }
 
-    /// 前缀扫描表：`[conventions.prefix_scan]` > 缺省表（x86 风格前缀链）。
+    /// 前缀扫描表只读谱声明；未声明表示空表，没有隐式 ISA 规则。
     pub(crate) fn prefix_scan_entries(&self) -> Vec<PrefixScanEntry> {
         self.conventions.prefix_scan.clone().unwrap_or_default()
     }
@@ -641,8 +604,8 @@ impl IsaModel {
     /// 64 位模式下 `[eax]` 走 32 位地址 ⇒ 发 `0x67`；解码侧看到它就把 base/index 建成
     /// 32 位地址类。一个 ISA **只支持一个**覆盖宽度（声明两个不同的 ⇒ 报错）。
     ///
-    /// **只看谱自己声明的表**（缺省扫描集不含它）：覆盖宽度要落到一个真实的 GPR 组上
-    /// （`require_group`），不能由"缺省 = x86 集"隐式强加给别的 prefix_scan 谱。
+    /// 只看谱声明的表：覆盖宽度要落到一个真实的 GPR 组上（`require_group`），
+    /// 不能把某个已有后端的地址类隐式强加给新谱。
     /// 没声明 ⇒ 该前缀字节不被扫描集认识，解码在这一字节就失败（fail-closed）。
     pub(crate) fn addr_size_override(&self) -> Result<Option<(u8, u16)>, String> {
         let Some(entries) = &self.conventions.prefix_scan else {
@@ -685,14 +648,18 @@ impl IsaModel {
         self.main_gpr_class()
     }
 
-    /// 宿主「浮点值寄存器池」类：`[machine].value_fpr` > `fpr64` 组
-    /// （历史 `FPR64` 语义：f64 值池宽）> None（未声明该宽度组）。
-    /// 注意：**不得**按"最宽 FPR 组"推导（x86 最宽是 ZMM，且 `fpr64` 是 MMX 视图）。
+    /// 值池指向真实来源；允许无独立汇编名的显式视图，不借用同宽编码组。
     pub(crate) fn value_fpr_class(&self) -> Result<Option<RegClass>, String> {
         if let Some(name) = self.machine.as_ref().and_then(|m| m.value_fpr.as_deref()) {
-            return Ok(Some(self.group_by_name(name, "[machine].value_fpr")?));
+            let class = name.parse::<RegClass>()?;
+            if !super::register_alloc::sources(self)?.contains_key(&class) {
+                return Err(format!(
+                    "[machine].value_fpr = {name} has no declared physical view"
+                ));
+            }
+            return Ok(Some(class));
         }
-        Ok(Some(RegClass::FPR(64)).filter(|rc| self.reg.contains_key(rc)))
+        self.main_fpr_class()
     }
 
     /// ABI 栈槽单位（字节）：`[stack].slot` > 地址类**字节**宽。
@@ -708,15 +675,6 @@ impl IsaModel {
         match self.stack.as_ref().and_then(|s| s.align) {
             Some(a) => Ok(a),
             None => Ok(self.slot_bytes()? as u32),
-        }
-    }
-
-    /// 帧指针保存槽字节数：`[stack].fp_save` > 地址类**字节**宽
-    /// （x86/riscv64/arm64/demo 均为 8，与历史常量 `frame_pointer_overhead() = 8` 一致）。
-    pub(crate) fn fp_overhead_bytes(&self) -> Result<u16, String> {
-        match self.stack.as_ref().and_then(|s| s.fp_save) {
-            Some(b) => Ok(b),
-            None => Ok(self.addr_class()?.bytes()),
         }
     }
 
@@ -808,13 +766,22 @@ impl IsaModel {
         out
     }
 
-    /// 向量类字节档位（升序）：`[meta].vector_tiers` > `[16, 32, 64]`
-    /// （x86 XMM/YMM/ZMM 语义；缺省值即历史 `reg_class_for` 的三档硬编码）。
+    /// 向量类字节档位由声明的组或 views 派生，不再隐式增加 XMM/YMM/ZMM 三档。
     pub(crate) fn vector_tiers(&self) -> Vec<u16> {
-        self.meta
-            .vector_tiers
-            .clone()
-            .unwrap_or_else(|| vec![16, 32, 64])
+        self.meta.vector_tiers.clone().unwrap_or_else(|| {
+            let mut tiers: Vec<_> = self
+                .reg
+                .iter()
+                .flat_map(|(class, group)| std::iter::once(class).chain(&group.views))
+                .filter_map(|class| match class {
+                    RegClass::VEC(_) => Some(class.bytes()),
+                    _ => None,
+                })
+                .collect();
+            tiers.sort_unstable();
+            tiers.dedup();
+            tiers
+        })
     }
 
     /// `[types]` 的显式条目 → `(类型名, 目标)`；`None` = 该表未声明。
@@ -871,12 +838,18 @@ impl IsaModel {
         rc: RegClass,
     ) -> Result<std::collections::HashMap<String, u32>, String> {
         let base = self.reg.get(&rc).and_then(|g| g.base_index).unwrap_or(0);
-        Ok(self
-            .names_of(rc)?
+        // 名字解析可能早于拓扑校验；不能依赖后续校验挡住索引溢出。
+        self.names_of(rc)?
             .into_iter()
             .enumerate()
-            .map(|(i, n)| (n, i as u32 + base))
-            .collect())
+            .map(|(i, n)| {
+                u32::try_from(i)
+                    .ok()
+                    .and_then(|i| base.checked_add(i))
+                    .map(|index| (n, index))
+                    .ok_or_else(|| format!("[reg.{rc}].base_index: physical index overflow"))
+            })
+            .collect()
     }
 
     /// 主 GPR 类的 `名字 → 索引` 表（sp/fp/scratch/callee_saved/物理 clobber 解析用）。
@@ -904,6 +877,10 @@ pub struct Meta {
     /// `only_variants` 据此做**只读投影**（丢掉不匹配的条目）。
     #[serde(default)]
     pub variants: Option<BTreeMap<String, Vec<i64>>>,
+    /// 根谱选择的默认变体；显式参数可覆盖，但二者都必须属于声明域。
+    /// 共享编码文件不用指定发行目标，使用者也无需重复传 XLEN 等参数。
+    #[serde(default)]
+    pub variant_defaults: BTreeMap<String, i64>,
     #[serde(default = "default_endian")]
     pub endian: Endian,
     /// 默认模式（x86 64 位模式 = 64）。
@@ -928,7 +905,7 @@ pub struct Meta {
     #[serde(default = "default_directive_prefix")]
     pub directive_prefix: String,
     /// 向量类字节档位（升序；`TargetRegInfo::vector_tiers`）。
-    /// 缺省 = `[16, 32, 64]`（x86 XMM/YMM/ZMM 语义）。向量类型按字节数夹到
+    /// 缺省从声明的向量视图派生。向量类型按字节数夹到
     /// "最小的 ≥ 请求值的档位"，超过最大档 → 生成/编译期 `Unsupported`。
     #[serde(default)]
     pub vector_tiers: Option<Vec<u16>>,
@@ -945,9 +922,6 @@ pub struct MachineStack {
     /// 栈对齐（**位**）。缺省 = `slot`。
     #[serde(default)]
     pub align: Option<u32>,
-    /// 帧指针保存槽（**位**）。缺省 = 地址类宽度。
-    #[serde(default)]
-    pub fp_save: Option<u32>,
 }
 
 /// `[stack]`（v21 W9 起 TOML 面是 `[machine.stack]`，**单位是位**）——内部为字节口径。
@@ -961,10 +935,6 @@ pub struct StackSection {
     /// 栈对齐（**字节**）。缺省 = `slot`。
     #[serde(default)]
     pub align: Option<u32>,
-    /// 帧指针保存槽字节数（`RegInfo::frame_pointer_overhead`）。
-    /// 缺省 = 地址类宽度（x86/riscv64/arm64/demo = 8）。
-    #[serde(default)]
-    pub fp_save: Option<u16>,
 }
 
 fn default_comment_char() -> String {
@@ -1175,6 +1145,13 @@ impl quote::ToTokens for RegClass {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegGroup {
+    /// 同一组编码号可承载的其它值视图。无独立汇编名，存储位置沿用本组；
+    /// 每个值类只能由一个组提供，不能按整数／浮点族隐式借用主组。
+    #[serde(default)]
+    pub views: Vec<RegClass>,
+    /// 物理存储映射；缺省是此声明组自身的独立文件，不按 GPR/FPR 类别猜别名。
+    #[serde(default)]
+    pub storage: Option<RegisterStorage>,
     /// 显式寄存器名；缺省时由 `prefix` + 序号生成。
     #[serde(default)]
     pub names: Option<Vec<String>>,
@@ -1187,7 +1164,8 @@ pub struct RegGroup {
     /// 组内寄存器数（仅 `names` 缺省时需要）。
     #[serde(default)]
     pub count: Option<u16>,
-    /// **进分配池的寄存器个数**（缺省 = 全组）。只对**主 GPR 组**有意义。
+    /// **进分配池的寄存器个数**（缺省 = 全组）。本组及 views 共享此能力上限；
+    /// 0 表示仅供显式编码，不参与值分配。
     ///
     /// 为什么需要：APX 让 x86 的 GPR 文件有 32 个寄存器（r16..r31 = EGPR），但
     /// **能编码 ≠ 该分配**——本后端不假设跑它的 CPU 支持 APX，ABI 也不认它们；
@@ -1204,6 +1182,21 @@ pub struct RegGroup {
     /// `[meta].case_insensitive_regs` 影响。
     #[serde(default)]
     pub aliases: Option<BTreeMap<String, u32>>,
+}
+
+/// 同一个 file 与 index 标识同一物理资源；index 按组内序号递增，
+/// 独立于 base_index 编码号。offset 是值在资源内的低有效位偏移。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterStorage {
+    pub file: String,
+    #[serde(default)]
+    pub index: u32,
+    #[serde(default)]
+    pub offset: u32,
+    /// 写入的半开位区间，缺省只写值区间；有清零扩展的视图必须显式扩大。
+    #[serde(default)]
+    pub write: Option<[u32; 2]>,
 }
 
 // ─────────────────────── [conventions.*] ───────────────────────
@@ -1255,7 +1248,7 @@ pub struct Conventions {
     #[serde(skip)]
     pub imm_names: Option<BTreeMap<String, BTreeMap<String, i64>>>,
     /// 变长解码前缀扫描表：条目 = 单字节或范围 + 效果集
-    /// （"opsize16"/"lock"/"repe"/"repne"/"addr16"/"rex"）。缺省 = x86 扫描集。
+    /// 尺寸、选择标记和寄存器扩展来自声明，缺省为空。
     #[serde(default)]
     pub prefix_scan: Option<Vec<PrefixScanEntry>>,
     /// 内存操作数文本模板（v16；v20 V10 起为**列表**）：
@@ -1569,19 +1562,15 @@ impl IsaModel {
 /// `addr32`/`addr16` 都是"地址尺寸覆盖"，只有位宽不同 ⇒ [`PrefixEffect::AddrSize`]。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefixEffect {
-    /// 操作数尺寸前缀（x86 `0x66`）：`__opsize` 置 16 位。
-    Opsize16,
-    /// LOCK（x86 `0xF0`）。
-    Lock,
-    /// REP / REPE（x86 `0xF3`）。
-    Repe,
-    /// REPNE（x86 `0xF2`）。
-    Repne,
+    /// 操作数尺寸覆盖，位宽由声明给出；发射和解码共享这个值。
+    Opsize(u16),
+    /// 指令选择标记。具体含义由指令前缀声明表达，不在核心枚举助记符。
+    Marker,
     /// 地址尺寸覆盖（x86 `0x67`）：地址改按该**位宽**解（32 或 16）。
     /// 值 = 位宽（与谱里的名字 `addr32`/`addr16` 同一口径；模型内部用**字节**，
     /// 两者在 [`IsaModel::addr_size_override`] 一处换算）。
     AddrSize(u16),
-    /// REX（`0x40..0x4F`）：3 位扩展 + W，另加 `__opsize = 8`。
+    /// REX 载荷：3 位扩展 + W；标识高位由条目的对齐范围决定。
     Rex,
     /// APX 的 REX2（`0xD5` + 1 字节 payload）：**吃两个字节**，5 位寄存器字段
     /// （R4/X4/B4）+ `M0` 映射位（取代 `0F` 字节）。
@@ -1589,19 +1578,14 @@ pub enum PrefixEffect {
 }
 
 impl PrefixEffect {
-    /// 谱里能写的全部**定值**效果名（带值变体另按 `addr<位宽>` 拼）。
-    /// 这是诊断与文档的**唯一**来源。
-    pub const NAMES: [&'static str; 8] = [
-        "opsize16", "lock", "repe", "repne", "addr32", "addr16", "rex", "rex2",
-    ];
+    /// 诊断与文档的语法摘要；带参数效果由 FromStr 解析，不把样例当作合法值穷举。
+    pub const NAMES: [&'static str; 5] = ["opsize<bits>", "marker", "addr<bits>", "rex", "rex2"];
 
     /// 谱里的写法（`AddrSize(n)` ⇒ `addr<n>`，与解析同一套拼法）。
     pub fn name(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Opsize16 => "opsize16".into(),
-            Self::Lock => "lock".into(),
-            Self::Repe => "repe".into(),
-            Self::Repne => "repne".into(),
+            Self::Opsize(bits) => format!("opsize{bits}").into(),
+            Self::Marker => "marker".into(),
             Self::AddrSize(bits) => format!("addr{bits}").into(),
             Self::Rex => "rex".into(),
             Self::Rex2 => "rex2".into(),
@@ -1614,10 +1598,18 @@ impl PrefixEffect {
     }
 }
 
-impl TryFrom<&str> for PrefixEffect {
-    type Error = String;
+impl FromStr for PrefixEffect {
+    type Err = String;
 
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some(digits) = s.strip_prefix("opsize")
+            && let Ok(bits) = digits.parse::<u16>()
+        {
+            if bits == 0 || bits % 8 != 0 {
+                return Err(format!("invalid effect '{s}': 操作数位宽要是 8 的正整数倍"));
+            }
+            return Ok(Self::Opsize(bits));
+        }
         // `addr<位宽>` 是**一支**效果（不是枚举里再加变体）：解析按"前缀 + 位宽"，
         // 位宽必须是 8 的整数倍（下面 `addr_size_override` 要把位换算成字节）；
         // 位宽有没有对应的寄存器组，由模型那边查组时 fail-closed。
@@ -1632,10 +1624,7 @@ impl TryFrom<&str> for PrefixEffect {
             return Ok(Self::AddrSize(bits));
         }
         match s {
-            "opsize16" => Ok(Self::Opsize16),
-            "lock" => Ok(Self::Lock),
-            "repe" => Ok(Self::Repe),
-            "repne" => Ok(Self::Repne),
+            "marker" => Ok(Self::Marker),
             "rex" => Ok(Self::Rex),
             "rex2" => Ok(Self::Rex2),
             other => Err(format!(
@@ -1646,10 +1635,18 @@ impl TryFrom<&str> for PrefixEffect {
     }
 }
 
+impl TryFrom<&str> for PrefixEffect {
+    type Error = String;
+
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        s.parse()
+    }
+}
+
 impl<'de> Deserialize<'de> for PrefixEffect {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        Self::try_from(s.as_str()).map_err(serde::de::Error::custom)
+        s.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -1672,11 +1669,6 @@ pub struct PrefixScanEntry {
     pub effects: Vec<PrefixEffect>,
 }
 
-/// 缺省前缀扫描集（`[conventions.prefix_scan]` 未声明时使用；x86 风格前缀链）。
-///
-/// **不含地址尺寸覆盖**（0x67）：那个效果要落到具体的 GPR 组（`addr32`），是**谱自己
-/// 声明的数据**——由缺省表隐式强加会让别的 prefix_scan 谱去找一个它没有的寄存器组。
-/// 没声明的谱遇到 0x67 会在该字节解码失败（fail-closed，不静默当 64 位地址）。
 /// 命名位域：定宽 ISA 的编码单元。
 ///
 /// 二选一（校验强制）：
@@ -1880,12 +1872,12 @@ pub struct OperandDecl {
     /// 它的 rm 用 64 位名字（`class = "gpr64"`）却按 8 位寄存器编码 ⇒ 这是**槽**的事实。
     #[serde(default)]
     pub byte: Option<bool>,
-    /// 31 号寄存器 = ZR（原 `zr31 = true`）。
+    /// 操作数接受的寄存器名字 → 指令字段值。显式表是完整集合，没有隐式回退。
+    /// 物理身份与编码分离：不同槽可将不同资源映射到相同字段值。
+    /// prefix_scan 还允许 mem 槽用此表映射 base/index；同码可在前缀决定的
+    /// 不同类别间复用，扩展位必须从映射值而非物理编号提取。
     #[serde(default)]
-    pub zero: Option<bool>,
-    /// 31 号寄存器 = SP（`zero` 的反面；原 `zr31 = false`）。
-    #[serde(default)]
-    pub sp: Option<bool>,
+    pub registers: Option<BTreeMap<String, u32>>,
     /// 内存文本形态（原 `[conventions.mem].templates`）：第 0 条 = 渲染形态。
     #[serde(default)]
     pub text: Option<Vec<String>>,
@@ -1928,14 +1920,9 @@ pub struct OperandSlot {
     /// 在 `class` 上（v21 W4/D4 #16）。
     #[serde(default)]
     pub class: Option<RegClass>,
-    /// reg：**该槽把 31 号视为 ZR 而不是 SP**（A64 shifted-register 形态的专属语义）。
-    ///
-    /// 两侧一起变 ✓（**只改匹配会让解码把 `xzr` 渲染回 `sp`，镜像同一个 bug**）：
-    /// 匹配侧拒收 `SP`/`WSP` 两种拼写（`XZR`/`WZR` 照收），渲染侧把 31 号出成 `XZR`/`WZR`。
-    /// 依据：`add w1, wsp, w3` 上游走 extended 形态（`bit21 = 1` + `option = uxtw`），
-    /// 而 shifted 形态里 SP 非法 ⇒ 谱必须能把这类槽钉成 ZR 视图。
+    /// 与声明同源的完整编码表；名字只在生成期解析，运行期匹配真实寄存器身份。
     #[serde(default)]
-    pub zr31: Option<bool>,
+    pub registers: Option<BTreeMap<String, u32>>,
     /// reg：8 位寄存器操作数（spl/bpl/sil/dil 无 REX 时编码为 ah/ch/dh/bh，
     /// 索引 4-7 必须强制 REX 前缀）。
     #[serde(default)]
@@ -2080,6 +2067,10 @@ pub struct OperandSlot {
 }
 
 impl OperandSlot {
+    /// 链接元数据不参与指令字段计数、位覆盖或数值编码。
+    pub fn is_marker(&self) -> bool {
+        self.encode == Some(SlotEncode::Marker)
+    }
     /// 唯一寄存器组：恰好一个类时给出它，0 个或多个 → None
     /// （联合形态由 [`OperandSlot::classes`] 表达）。
     pub fn class(&self) -> Option<RegClass> {
@@ -2117,7 +2108,9 @@ impl OperandSlot {
             return None;
         }
         let w = self.width.unwrap_or(64);
-        let (lo, hi) = if self.signed.unwrap_or(false) && w < 64 {
+        let (lo, hi) = if self.encode == Some(SlotEncode::ReverseUnsigned) {
+            (1, 1i64.checked_shl(w).filter(|v| *v > 0)?)
+        } else if self.signed.unwrap_or(false) && w < 64 {
             let half = 1i64 << (w - 1);
             (-half, half - 1)
         } else if w >= 64 {
@@ -2184,7 +2177,7 @@ pub enum OperandKind {
     Bits,
 }
 
-/// 值的**多字段编码方案**（`[operand.<名字>].encode`）。
+/// 操作数的编码方案（`[operand.<名字>].encode`），包括不占位段的链接元数据。
 ///
 /// 一个操作数的值 → 多个位域（反向亦然）。方案由**谱按名字选择**，实现由 DSL 提供——
 /// 与 `kind = "cond"`/`wrap`/`unit` 同类：能力是声明的，不是隐含的；没声明的谱生成物
@@ -2192,12 +2185,18 @@ pub enum OperandKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SlotEncode {
+    /// 符号关联的链接标记：操作数只携带符号身份，不占指令位段。
+    /// 字节解码无法恢复链接元数据，统一返回零占位；实际发射必须交付符号。
+    /// 标记仍覆盖所属指令，字长和端序从目标编码声明推导。
+    Marker,
     /// **位切片**：按 `fields` 的**声明序**从值的最低位切起，每段长度 = 该位域宽度；
     /// 解码把各段拼回。用于"一个数被拆到不相邻的两个位域"的编码（A64 `tbz`/`tbnz` 的
     /// 位序号 = `b40`[4:0] + `b5`[31]）。
     ///
     /// 前提：各字段宽度之和 == 槽的 `width`（校验期钉死，切完不剩也不缺）。
     Slice,
+    /// N 位无符号字段保存 `2^N - 源值`；可逆地表示正数 1..=2^N。
+    ReverseUnsigned,
     /// **逻辑立即数**（"位掩码立即数"）：值必须是"一段连续 1 循环填充整个宽度"的位模式
     /// （A64/ARM32 的逻辑运算立即数就是这样定义的），编码成三分量
     /// `N`(1 位) / `immr`(6 位) / `imms`(6 位)——`fields` 按这个顺序给三个位域，
@@ -2212,7 +2211,9 @@ impl SlotEncode {
     /// 人类可读名称（诊断用）。
     pub fn name(self) -> &'static str {
         match self {
+            SlotEncode::Marker => "marker",
             SlotEncode::Slice => "slice",
+            SlotEncode::ReverseUnsigned => "reverse_unsigned",
             SlotEncode::LogicalImm => "logical_imm",
         }
     }
@@ -2221,15 +2222,16 @@ impl SlotEncode {
     /// 取最低位单个 1 恒合法）。
     pub fn sample_value(self) -> i64 {
         match self {
+            SlotEncode::Marker => 0,
             SlotEncode::Slice => 0,
-            SlotEncode::LogicalImm => 1,
+            SlotEncode::ReverseUnsigned | SlotEncode::LogicalImm => 1,
         }
     }
 
     /// 是否要生成"立即数边界"风味（lo/hi）：位切片是线性的，边界有意义；
     /// `logical_imm` 可编码集不是区间，按 lo/hi 采样只会取到不可编码的值。
     pub fn wants_boundary_flavors(self) -> bool {
-        matches!(self, SlotEncode::Slice)
+        matches!(self, SlotEncode::Slice | SlotEncode::ReverseUnsigned)
     }
 }
 
@@ -2446,7 +2448,7 @@ pub enum SegKind {
 #[serde(deny_unknown_fields)]
 pub struct SegmentDecl {
     pub kind: SegKind,
-    /// 段内位域（W2 的同一套语法：`"u1[7]:w"`）。
+    /// 段内位域（W2 的同一套语法：`"w[7]"`）。
     #[serde(default)]
     pub fields: Option<Vec<FieldDecl>>,
     /// 固定字节/字节 → 效果名（`prefix`：`{ "0x66" = "opsize" }`；`escape`：`["0x0F"]`）。
@@ -2795,7 +2797,7 @@ pub struct Instruction {
     #[serde(rename = "fields", default)]
     pub field_decls: Option<Vec<FieldDecl>>,
     /// **操作数 → 字段名**的绑定（**内部载体**：`#[serde(skip)]`——TOML 里没有 `bind` 键了）。
-    /// 由 `inline_ops` 抽取 pass 从 `asm` 里的 `{@字段:槽[:角色]}` 回填；变长 ISA 的方向是
+    /// 由 `inline_ops` 抽取 pass 从 `asm` 里的 `{名字:槽[:角色]@字段}` 回填；变长 ISA 的方向是
     /// "字段 → 操作数"、定宽是"操作数 → 字段"（两向都由下游按 `[encoding].kind` 解读）。
     #[serde(skip)]
     pub bind: Option<BTreeMap<String, String>>,
@@ -2829,6 +2831,10 @@ pub struct Instruction {
     /// `is_branch` / `is_call` / `is_ret` / `is_move`（TargetMachine 集成）。
     #[serde(default)]
     pub effect: Vec<Effect>,
+    /// 执行此指令需要的额外 CPU 扩展；空集表示 ISA 基线。
+    /// family 共享属性同样支持，所有派生变体继承，不从指令名或位宽推断。
+    #[serde(default)]
+    pub requires: Vec<String>,
     /// 语义角色声明（见 [`Role`]/[`RoleDecl`]）——生成器按角色查指令，取代 `[abi]`
     /// 的 13 个 `*_inst` 名指针与 v14 的 `tags` 字符串标签。
     /// 无宽度语义的角色全 ISA 唯一；有宽度语义的角色按 **(角色, 位宽)** 唯一。
@@ -2856,7 +2862,7 @@ pub struct Instruction {
     /// 也进 `forge-isa insts`/`explain` 报告。
     ///
     /// 支持 `{}` 插值（固定小集 + 操作数派生，见 `crate::dsl::doc`）；写错占位符
-    /// **报错**。继承顺序：本字段 > family `body.doc`（展开时已写进这里）> `[form].doc`。
+    /// **报错**。继承顺序：本字段 > family `doc`（展开时已写进这里）> `[form].doc`。
     #[serde(default)]
     pub doc: Option<String>,
     /// **字宽**（v21 W5，位）：本条**指令形态**所操作的数据宽度。
@@ -2877,6 +2883,10 @@ pub struct Instruction {
     /// 重定位的"语义"（absolute/pc_relative）与绑定的槽都在表里，指令只写名字。
     #[serde(default, rename = "reloc")]
     pub reloc: Option<String>,
+    /// 符号标签发射的完整序列。纯汇编数值编码仍使用本指令原形；
+    /// 编译发射按最终布局选择长形式，局部标签按实际子指令边界绑定。
+    #[serde(default)]
+    pub label_sequence: Option<LabelSequence>,
     /// **指令字长**（位，v18 S4）：`kind = "mixed"` 时逐指令给；`kind = "fixed"` 时
     /// 可省略（取 `[encoding].bits`），显式给出时必须与之一致。
     #[serde(default)]
@@ -2902,6 +2912,16 @@ pub struct Instruction {
     /// `别名清单（更早的机制）` 就是"几条指令共用同一个族名"。
     #[serde(default, rename = "group")]
     pub reference: Option<String>,
+}
+
+/// 子指令只借用原操作数及显式物理寄存器；不能隐藏新的虚拟值或调用 ABI。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelSequence {
+    pub insts: Vec<String>,
+    /// 局部标签名 → 子指令边界编号；序列末尾也是有效边界。
+    #[serde(default)]
+    pub labels: BTreeMap<String, usize>,
 }
 
 /// `[encoding]` — 指令编码宽度**三态**（v18 S4，取代 `[meta].default_inst_width` /
@@ -2975,10 +2995,6 @@ impl Default for Encoding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// 直接调用（函数符号 reloc）。
-    Call,
-    /// 间接调用（寄存器/内存目标）。
-    CallIndirect,
     /// 返回。
     Ret,
     /// 无条件跳转。
@@ -3009,21 +3025,6 @@ pub enum Role {
     CalleeLoad,
     /// 尾声跳转（缺省用 `jump`；需要不同指令时单独声明）。
     EpilogueJump,
-    /// 帧内 `[FP+disp]` 地址计算（sret / by-ref 临时槽）。
-    FrameAddr,
-    /// 栈参数收参 load（第 5+ 个参数从 `[FP+shadow+…]` 取）。
-    StackArgLoad,
-    /// 栈参数传参 store（调用方把第 5+ 个参数写到 `[SP+shadow+…]`）。
-    StackArgStore,
-    /// **按值栈实参拷贝**用的寄存器地址 load（A2′，x86 `MOV_R_MEM`）：Reg 槽 = 目的、
-    /// 地址寄存器（模板形如 `mov {dst}, [{src}]`）。与 `StackArgLoad` 分工：那条的地址
-    /// 建模成 MemRef（**物理**基址，只够读帧内固定位置），这条的地址是**寄存器槽**
-    /// （可以是被 regalloc 分配的虚拟指针）。
-    ArgBytesLoad,
-    /// 按值栈实参拷贝用的**立即数 → 寄存器**（地址步长；x86 `MOV_REG_IMM64`）。
-    ArgBytesImm,
-    /// 按值栈实参拷贝用的**寄存器加**（推进源地址；x86 `ADD_RM_R`，`dst` 为 inout）。
-    ArgBytesAdd,
 }
 
 impl fmt::Display for Role {
@@ -3037,8 +3038,6 @@ impl fmt::Display for Role {
 /// 角色的 TOML 写法（snake_case）。
 fn serde_json_name(r: &Role) -> &'static str {
     match r {
-        Role::Call => "call",
-        Role::CallIndirect => "call_indirect",
         Role::Ret => "ret",
         Role::Jump => "jump",
         Role::Branch => "branch",
@@ -3051,12 +3050,6 @@ fn serde_json_name(r: &Role) -> &'static str {
         Role::CalleeSave => "callee_save",
         Role::CalleeLoad => "callee_load",
         Role::EpilogueJump => "epilogue_jump",
-        Role::FrameAddr => "frame_addr",
-        Role::StackArgLoad => "stack_arg_load",
-        Role::StackArgStore => "stack_arg_store",
-        Role::ArgBytesLoad => "arg_bytes_load",
-        Role::ArgBytesImm => "arg_bytes_imm",
-        Role::ArgBytesAdd => "arg_bytes_add",
     }
 }
 
@@ -3237,6 +3230,12 @@ pub struct ImmFnBody {
 pub struct RelocBody {
     /// 宿主语义——有限集合，新增语义才需要宿主代码。
     pub semantics: RelocSemantics,
+    /// GOT与TLS槽必须显式声明PC基准；直接absolute／pc_relative已定义基准。
+    #[serde(default)]
+    pub pc_relative: Option<bool>,
+    /// 目标地址计算的页粒度；只用于普通相对地址，不改变指令字段缩放。
+    #[serde(default)]
+    pub page_bits: u8,
     /// 绑定的操作数槽（须是 `kind = "imm"` 的槽）。**省略** = 仅给该指令的
     /// **label 槽**外部引用命名（v27 M6-98：`BL` 的 `call26`），对象层按
     /// `(格式, 名字)` 查目标约定的链接器重定位类型表。
@@ -3250,12 +3249,12 @@ pub struct RelocBody {
     #[serde(default)]
     pub via: Option<String>,
     /// **补丁宽度（字节）**（v27 M6-112，可选）：绝对重定位的补丁区间宽度。
-    /// 缺省 = 槽宽（x86 `MOVABS_GLOBAL` 的 imm64 ⇒ 8）。A64 的 MOVW 族是
-    /// **指令字补丁**（16 位立即数嵌在 4 字节指令里），必须显式写 4。
+    /// 由编码推导：fixed/mixed 为指令字长，prefix_scan 为连续立即数字段。
+    /// 显式值必须与推导一致，不能截取指令而丢掉高位或 opcode。
     #[serde(default)]
     pub width: Option<u32>,
-    /// **fixup 落点**（v27 M6-112，可选）：`slot`（缺省，指令末尾该槽的字节区间）
-    /// 或 `inst`（指令起始，配合 `width` 用——A64 MOVW 重定位指向整条指令）。
+    /// 可选编码形态断言：slot 对应 prefix_scan 尾部整数，inst 对应固定/混合指令字。
+    /// 缺省从编码形态推导，不受目标指针大小或 ISA 名称影响。
     #[serde(default)]
     pub fixup: Option<RelocFixup>,
 }
@@ -3347,6 +3346,12 @@ pub struct RelocDef {
     pub name: String,
     /// 宿主语义——有限集合，新增语义才需要宿主代码。
     pub semantics: RelocSemantics,
+    /// 保留目标声明的GOT／TLS寻址基准，不按名字或宿主架构猜测。
+    #[serde(default)]
+    pub pc_relative: Option<bool>,
+    /// 对齐目标及PC后再相减；0为字节基准，不能从宿主内存页反推。
+    #[serde(default)]
+    pub page_bits: u8,
     /// 绑定的操作数槽（须是 `kind = "imm"` 的槽）。**略 = 仅命名**（label 槽外部
     /// 引用用，v27 M6-98）。
     #[serde(default)]
@@ -3358,18 +3363,18 @@ pub struct RelocDef {
     /// 的 `expr` 再进字段（riscv 的 hi/lo 走这条路，于是宿主补丁器可整条删除）。
     #[serde(default)]
     pub via: Option<String>,
-    /// 见 [`RelocBody::width`]。
+    /// 见 [`RelocDef::width`]。
     #[serde(default)]
     pub width: Option<u32>,
-    /// 见 [`RelocBody::fixup`]。
+    /// 见 [`RelocDef::fixup`]。
     #[serde(default)]
     pub fixup: Option<RelocFixup>,
 }
 
 /// 绝对重定位的 **fixup 落点**（v27 M6-112）。
 ///
-/// - `slot`（缺省）：指令末尾该槽的字节区间——x86 `MOVABS_GLOBAL` 的 imm64；
-/// - `inst`：指令**起始**（补丁宽度由 `width` 给）——A64 的 MOVW/MOVN 族，链接器
+/// - `slot`：指令末尾该槽的字节区间——x86 `MOVABS_GLOBAL` 的 imm64；
+/// - `inst`：指令**起始**（补丁宽度由编码字长给）——A64 的 MOVW/MOVN 族，链接器
 ///   改写整条指令字里的 16 位立即数位段（R_AARCH64_MOVW_UABS_G0..G3）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -3392,10 +3397,64 @@ pub enum RelocFixup {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelocSemantics {
-    /// 绝对地址（宿主 `RelocKind::Absolute(槽字节数)`）。
+    /// 绝对地址（宿主 `RelocKind::absolute(槽字节数)`）。
     Absolute,
-    /// PC 相对（宿主 `RelocKind::Relative(指令字长, 0)`）。
+    /// PC 相对（宿主 `RelocKind::relative(指令字长, 0)`）。
     PcRelative,
+    /// 完整符号地址的GOT槽；寻址基准必须由pc_relative明确声明。
+    Got,
+    /// 线程指针相对偏移，不能传入普通符号地址补丁计算。
+    TlsThreadOffset,
+    /// 定义模块 TLS 块内的符号偏移。
+    TlsModuleOffset,
+    /// 保存线程偏移的 GOT 槽位置；寻址基准由 pc_relative 显式声明。
+    TlsGotThreadOffset,
+    /// 动态解析所需模块编号／块内偏移索引对的位置。
+    TlsGotDynamicIndex,
+    /// 局部动态模型的模块 TLS 块解析索引位置。
+    TlsGotModuleIndex,
+    /// TLS 描述符的解析器及参数槽位置。
+    TlsGotDescriptor,
+    /// 带 TLS 符号身份的描述符调用松弛标记。
+    TlsDescriptorCall,
+}
+
+impl RelocSemantics {
+    /// 目标声明到共享 TLS 位置的唯一投影；不复制边界编号。
+    pub const fn tls_kind(self) -> Option<forge_ir::TlsRelocationKind> {
+        use forge_ir::TlsRelocationKind as T;
+        match self {
+            Self::TlsThreadOffset => Some(T::ThreadOffset),
+            Self::TlsModuleOffset => Some(T::ModuleOffset),
+            Self::TlsGotThreadOffset => Some(T::GotThreadOffset),
+            Self::TlsGotDynamicIndex => Some(T::GotDynamicIndex),
+            Self::TlsGotModuleIndex => Some(T::GotModuleIndex),
+            Self::TlsGotDescriptor => Some(T::GotDescriptor),
+            Self::TlsDescriptorCall => Some(T::DescriptorCall),
+            _ => None,
+        }
+    }
+
+    /// 有直接偏移或标记语义的 TLS 种类不接受 PC 基准；槽寻址必须显式选择。
+    pub fn address_is_relative(self, declaration: Option<bool>) -> Result<bool, String> {
+        if self == Self::Got {
+            return declaration.ok_or_else(|| "GOT relocation must declare pc_relative".into());
+        }
+        if let Some(kind) = self.tls_kind() {
+            return match (kind.allows_pc_relative(), declaration) {
+                (true, Some(relative)) => Ok(relative),
+                (true, None) => Err("TLS GOT relocation must declare pc_relative".into()),
+                (false, None | Some(false)) => Ok(false),
+                (false, Some(true)) => {
+                    Err("TLS block offset or call marker cannot use a PC base".into())
+                }
+            };
+        }
+        if declaration.is_some() {
+            return Err("ordinary relocation already defines its address base".into());
+        }
+        Ok(self == Self::PcRelative)
+    }
 }
 
 /// `[[override]]` 表项（v18 S7d）：`key` = 点分路径，`value` = 新值。
@@ -3432,10 +3491,10 @@ pub struct OperandUse {
 
 // ──────────────────── [lower.<终结 op>] ────────────────────
 
-/// **终结指令的 lowering 序列**（v21 W6）：`[lower.Br]` / `[lower.Jmp]` / `[lower.Ret]`。
+/// 分支终结指令的 lowering 序列：`[lower.Br]` / `[lower.Jmp]`。
 ///
 /// 与 `[[lower.<op>]]` 分家的原因（实测）：分支的 `then`/`else` 块号只有终结层拿得到
-/// （`dfg.term_branch(block)`），per-op 的规则路径没有这个上下文 ⇒ 分支/跳转/返回
+/// （`dfg.term_branch(block)`），per-op 的规则路径没有这个上下文 ⇒ 分支/跳转
 /// 的序列写在终结层谱面里，由终结 lowering 消费。
 ///
 /// `insts` 里的符号值除了既有占位符外，还可用 `{true}` / `{false}`（Br 的两个后继块号）
@@ -3444,92 +3503,6 @@ pub struct OperandUse {
 pub struct TermSeq {
     /// 指令序列（与 `[[lower.<op>]].insts` 同一套占位符/替换语义）。
     pub insts: Vec<String>,
-    /// **返回形态条件**（v21 W6 乙）：终结规则按 **IR 语义** 分支 ✗。
-    ///
-    /// 只有 `[lower.Ret]` 需要它（`Jmp`/`Br` 的序列与返回值无关 ✗）。
-    #[serde(default)]
-    pub when: Option<RetWhen>,
-    /// **多值返回的「整数分量」搬运模板**（v21 W6 乙 ✗）：对每个结果**重复一次** ✗，
-    /// 里面的 `{retN}` = 第 k 个返回槽、`{retN_src}` = 第 k 个结果值 ✗。
-    #[serde(default)]
-    pub r#move: Option<Vec<String>>,
-    /// **多值返回的「浮点分量」搬运模板**（同上 ✗）；按分量的**位宽**选规则 ✗
-    /// （x86：32 位 `MOVSS` / 64 位 `MOVSD` ✗）。
-    #[serde(default)]
-    pub movef: Option<Vec<String>>,
-}
-
-/// `[lower.Ret].when` 的**数据化**条件（v21 W6 乙）。
-///
-/// **不是** `ret_kind = "int"|"f32"|"f64"` 那种枚举——那样把宽度写死了：f8/f16/f128、
-/// i8…i128、任意宽度指针都无法表达，违背本库"**宽度是数据**"的纪律 ✗。
-/// 这里四个键各说一件事，宽度是**任意整数**：
-///
-/// ```toml
-/// [[lower.Ret]]
-/// when = { bank = "fpr", width = 32 }      # 32 位浮点返回
-/// insts = ["MOVSS {retf}, {retf_src}"]
-///
-/// [[lower.Ret]]
-/// when = { bank = "gpr" }                   # 任意整数/指针宽度（不写 width ⇒ 不限）
-/// insts = ["MOV_RM8_R64 {ret_src}, {ret}"]
-/// ```
-///
-/// 规则**具体优先**：(条件键个数降, 声明序升 ✗)——写了 `width` 的赢过没写的 ✗，
-/// 于是"一条通用 + 若干特例"是自然写法（x86 的 GPR 搬运靠 `gprx` 视图天然宽度无关 ✗，
-/// 而 `MOVSS`/`MOVSD` 是两条指令 ⇒ 各写一条 ✗）。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RetWhen {
-    /// 返回值所在的**寄存器银行**（IR 侧封闭集）：`"gpr"` | `"fpr"` | `"vec"`。
-    #[serde(default)]
-    pub bank: Option<String>,
-    /// 返回值的**位宽**（数据，不是枚举）：任意正整数（8/16/32/64/128/…）。
-    #[serde(default)]
-    pub width: Option<u32>,
-    /// 是否**按引用**返回（ABI 的 sret 形态）。
-    #[serde(default)]
-    pub by_ref: Option<bool>,
-    /// 是否**多值**返回。
-    #[serde(default)]
-    pub multi: Option<bool>,
-}
-
-impl RetWhen {
-    /// 条件里实际写了几个键（**具体度**，用于规则裁决 ✗）。
-    pub fn specificity(&self) -> usize {
-        [
-            self.bank.is_some(),
-            self.width.is_some(),
-            self.by_ref.is_some(),
-            self.multi.is_some(),
-        ]
-        .iter()
-        .filter(|b| **b)
-        .count()
-    }
-
-    /// 给诊断用的可读描述。
-    pub fn describe(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(b) = &self.bank {
-            parts.push(format!("bank = \"{b}\""));
-        }
-        if let Some(w) = self.width {
-            parts.push(format!("width = {w}"));
-        }
-        if let Some(b) = self.by_ref {
-            parts.push(format!("by_ref = {b}"));
-        }
-        if let Some(m) = self.multi {
-            parts.push(format!("multi = {m}"));
-        }
-        if parts.is_empty() {
-            "(空条件)".to_string()
-        } else {
-            parts.join(", ")
-        }
-    }
 }
 
 // ──────────────────────── `asm` 写法列表（v21 W7）────────────────────────
@@ -3626,40 +3599,16 @@ impl<'de> Deserialize<'de> for AsmList {
 
 // ──────────────────────── [family.<名>] ────────────────────────
 
-/// 参数化指令模板（v18 S2）：**一处声明 → N 条具体指令**，本 DSL 唯一的"指令分组"机制。
-///
-/// 取代 v17 的三套并行机制（`族变体（更早的机制）` / `别名清单（更早的机制）` / 早期 `[family.<名>]` 的平行
-/// 参数表）——用户明确要求"只能保留一个，不然容易导致使用负担"。
-///
-/// - **行（`[family.<名>].rows`）是唯一的事实载体**：每行一条指令，键值都是 TOML 值
-///   （可嵌套数组/表），不需要人工对齐多列平行列表；
-/// - **`body` 是共享默认值**：行的同名字段覆盖它，表（如 `fields`/`modrm`）**递归合并**；
-///   不给 `body` 就是"一组各自独立的指令"（原先 `别名清单（更早的机制）` 的场景）；
-/// - **插值**：字符串可写 `{键}`（该行的键）与 `{inst}`（实例名），`{键.lower}` 取小写
-///   （原先 `族变体（更早的机制）` 的"变体名小写即助记符"由此显式表达）；
-///   **整串恰为一个占位符**时保留值的类型（`opcode = "{opcode}"` 仍是整数）；
-/// - **`ref`**：行（或 `body`）上的**引用名**——多条指令共用一个 `ref` 即"多态引用"
-///   （lowering/pattern/emit 行首可用，按操作数签名分派）；原先的 `别名清单（更早的机制）` 就是
-///   "几条指令共用同一个 ref"。
-///   **`[family.<名>]`**（v21 W5）：族名来自表键；`body`/`rows` 与 [`Template`] 同形。
-///
-/// 解析期降级：每个族展开成一条 `Template { name: <族名>, … }`，并让族名成为各行的
-/// `group`（行里没显式写时）——"族名即多态引用名"。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// 指令族：共享属性直接声明，`asm` 是唯一模板，`rows` 提供变体参数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FamilyDecl {
-    /// 共享指令体（指令字段的默认值；可省略）。
-    #[serde(default)]
-    pub body: Option<toml::Table>,
-    /// 行：每行一条指令实例（`inst` 必填，其余键即指令字段）。
-    /// 与 `vary` **互斥**（写了 `vary` 就不需要 `rows`）。
-    #[serde(default)]
+    /// 共享汇编模板；整值宏也可以展开成多个汇编别名。
+    pub asm: toml::Value,
+    /// 按源码顺序展开，每行以 `inst` 标识指令。
     pub rows: Vec<TemplateRow>,
-    ///   **`vary` 行表**（v21 W5）：与 `[[lower.<op>]].vary` **同一类型、同一 zip 语义**
-    /// （`Lowering::zip_vary`）。约定：`name` 列表给每行的指令名 `inst`，其余键成为该行的字段。
-    /// 与显式 `rows` **互斥**（同时给会报错）。
-    #[serde(default)]
-    pub vary: Option<BTreeMap<String, Vec<VaryValue>>>,
+    /// 与指令相同的公共属性，由展开器按统一键表严格检查。
+    #[serde(flatten)]
+    pub shared: toml::Table,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3668,7 +3617,7 @@ pub struct Template {
     /// 模板名（诊断用；缺省取首行的 `inst`）。
     #[serde(default)]
     pub name: Option<String>,
-    /// 共享指令体（指令字段的默认值；可省略）。
+    /// 内部共享指令体；作者面没有 body 包装，由族的平铺属性填入。
     #[serde(default)]
     pub body: Option<toml::Table>,
     /// 行：每行一条指令实例（`inst` 必填，其余键即指令字段）。
@@ -3679,10 +3628,9 @@ pub struct Template {
     pub from_family: bool,
 }
 
-/// 模板的一行：`inst` = 实例名，其余键是**任意指令字段**（可含 `ref`）。
+/// 模板的一行：`inst` 是实例名，其余键为指令属性或被共享宏引用的参数。
 ///
-/// 故意**不** `deny_unknown_fields`：行键空间就是指令字段空间，由 `Instruction` 的反序列化
-/// 拒绝拼错的键（错误消息点名哪一行/哪个实例）。
+/// 行参数是开放集合，由宏引用集与指令属性表共同检查；未引用的未知键直接报错。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TemplateRow {
     /// 实例名（进 `Inst` 枚举与指令表；全 ISA 唯一）。
@@ -3692,146 +3640,8 @@ pub struct TemplateRow {
     pub fields: toml::Table,
 }
 
-/// 表递归合并：`src` 覆盖 `dst`；两边都是表时递归，其它情况整体替换。
-pub(crate) fn deep_merge(dst: &mut toml::Table, src: &toml::Table) {
-    for (k, v) in src {
-        match (dst.get_mut(k), v) {
-            (Some(toml::Value::Table(d)), toml::Value::Table(s)) => deep_merge(d, s),
-            _ => {
-                dst.insert(k.clone(), v.clone());
-            }
-        }
-    }
-}
-
-/// 值的文本形态（插值用）：字符串原样，其余用 TOML 文本。
-fn value_text(v: &toml::Value) -> String {
-    match v {
-        toml::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// 把字符串里的 `{键}` / `{键.lower}` 换成该行的取值。
-///
-/// - **只替换"行里真有这个键"的占位符**：其余 `{…}` 原样保留（那是内层 DSL 的占位符，
-///   如 `asm` 里的 `{rd}`/`{imm}`——由操作数校验负责它们的正确性）；
-/// - 整串恰为一个占位符 ⇒ 直接返回该值（**保留类型**）；
-/// - 否则做文本替换后继续递归（支持多个占位符与混合文本）。
-fn subst(v: &toml::Value, vars: &toml::Table, path: &str) -> Result<toml::Value, String> {
-    let _ = path;
-    match v {
-        toml::Value::String(s) => {
-            let mut pos = 0usize;
-            while let Some(rel_open) = s[pos..].find('{') {
-                let open = pos + rel_open;
-                // **按深度**找配对的 `}`：占位符可以**嵌套**（内联声明把"槽名本身是行键插值"
-                // 写进模板，形如 `{src:{slot}}`）。取第一个 `}` 会把外层截成 `src:{slot`
-                // ⇒ 内层的 `{slot}` 永远替换不到 ⇒ 校验报 `operand slot '{slot' is not declared`。
-                let mut depth = 0i32;
-                let mut close = None;
-                for (i, c) in s[open..].char_indices() {
-                    match c {
-                        '{' => depth += 1,
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                close = Some(open + i);
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let Some(close) = close else {
-                    break;
-                };
-                let raw = &s[open + 1..close];
-                let (key, lower) = match raw.strip_suffix(".lower") {
-                    Some(k) => (k, true),
-                    None => (raw, false),
-                };
-                if let Some(val) = vars.get(key) {
-                    let resolved = if lower {
-                        toml::Value::String(value_text(val).to_lowercase())
-                    } else {
-                        val.clone()
-                    };
-                    if open == 0 && close == s.len() - 1 {
-                        return Ok(resolved);
-                    }
-                    let mut next = String::with_capacity(s.len());
-                    next.push_str(&s[..open]);
-                    next.push_str(&value_text(&resolved));
-                    next.push_str(&s[close + 1..]);
-                    return subst(&toml::Value::String(next), vars, path);
-                }
-                // 不是本行的键 ⇒ 可能是**内层**占位符的外层（`{src:{slot}}`）⇒ 进它内部继续找
-                //（`pos = open + 1` 而不是 `close + 1`，否则内层被整块跳过）。
-                pos = open + 1;
-            }
-            Ok(v.clone())
-        }
-        toml::Value::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for it in items {
-                out.push(subst(it, vars, path)?);
-            }
-            Ok(toml::Value::Array(out))
-        }
-        toml::Value::Table(t) => {
-            let mut out = toml::map::Map::new();
-            for (k, val) in t {
-                out.insert(k.clone(), subst(val, vars, path)?);
-            }
-            Ok(toml::Value::Table(out))
-        }
-        other => Ok(other.clone()),
-    }
-}
-
-/// 收集值里引用的插值键（`{key}` / `{key.lower}`），递归进数组与表。
-///
-/// v22：占位符可以**嵌套**——`asm = "{mn} {dst:gprx:out}, {src:{slot}}"` 里的 `{slot}` 在
-/// 外层占位符**内部**（这是内联声明把"槽名本身是行键插值"写进模板后的常态）。按**深度**
-/// 逐层收集，否则 `slot` 会被漏掉，行键 `slot = "r8"` 就被当成指令字段而报
-/// `unknown field`。
-fn referenced_keys(v: &toml::Value, out: &mut std::collections::BTreeSet<String>) {
-    match v {
-        toml::Value::String(s) => {
-            let mut stack: Vec<usize> = Vec::new();
-            for (i, c) in s.char_indices() {
-                match c {
-                    '{' => stack.push(i),
-                    '}' => {
-                        if let Some(open) = stack.pop() {
-                            let raw = s[open + 1..i].trim();
-                            let key = raw.strip_suffix(".lower").unwrap_or(raw).trim();
-                            if !key.is_empty() {
-                                out.insert(key.to_string());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        toml::Value::Array(items) => {
-            for it in items {
-                referenced_keys(it, out);
-            }
-        }
-        toml::Value::Table(t) => {
-            for (_, val) in t {
-                referenced_keys(val, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 impl Template {
-    /// 模板的展示名（诊断用）。
+    /// 模板的展示名只用于诊断，不自动注入指令的语义分组。
     pub fn label(&self, index: usize) -> String {
         self.name
             .clone()
@@ -3839,59 +3649,53 @@ impl Template {
             .unwrap_or_else(|| format!("#{index}"))
     }
 
-    /// 展开为指令列表（每行一条）。
-    ///
-    /// 行键分三类（规则由 `body` 唯一决定）：
-    ///
-    /// - `body` 里**有**这个键 ⇒ 行值覆盖它（表递归合并）；
-    /// - `body` 里**没有**、但 body 的字符串用 `{键}` 引用了它 ⇒ **纯参数**，
-    ///   只参与插值、不进指令字段（如 `slot = "r64"`）；
-    /// - 其余（body 没有、也没被引用）⇒ 当作**指令字段**（拼错会被 `Instruction`
-    ///   的反序列化点名拒绝，例如把 `slot` 写成 `slott`）。
+    /// 先编译共享宏，再按行展开；行内的合法指令属性永远不会被误删成参数。
     pub fn expand(&self, index: usize) -> Result<Vec<Instruction>, String> {
         let label = self.label(index);
-        // v21 W5：族降级来的载体锚到源里真实存在的 `[family.<名>]` 节（否则
-        // `push_anchored` 找不到节、诊断行号退化成 1）。两种来源（族降级 / 直接
-        // 声明）锚的是**同一个** `[family.<名>]` 节——v21 把族节名统一之后这里不再
-        // 有分支（曾是 `[templates.<名>]` 对 `[family.<名>]`）。
         let path = format!("[family.{label}]");
         if self.rows.is_empty() {
             return Err(format!("{path}: rows 不能为空（至少要一行）"));
         }
-        let body = self.body.clone().unwrap_or_default();
-        let mut referenced = std::collections::BTreeSet::new();
-        for (_, v) in &body {
-            referenced_keys(v, &mut referenced);
-        }
-        let mut out = Vec::with_capacity(self.rows.len());
-        for (r, row) in self.rows.iter().enumerate() {
-            if row.inst.trim().is_empty() {
-                return Err(format!("{path}: 第 {r} 行的 `inst` 不能为空"));
+        let shared = self.body.clone().unwrap_or_default();
+        for key in shared.keys() {
+            if !crate::schema::is_instruction_key(key) {
+                return Err(format!(
+                    "{path}: 未知共享属性 `{key}`；公共属性直接写在族内，不再接受 body/vary/params"
+                ));
             }
-            let mut table = body.clone();
-            for (k, v) in &row.fields {
-                if !body.contains_key(k) && referenced.contains(k) {
-                    continue; // 纯参数：只参与插值
+        }
+        let template = super::template_macro::MacroTemplate::compile(&shared, &path)?;
+        let mut names = std::collections::BTreeSet::new();
+        let mut out = Vec::with_capacity(self.rows.len());
+        for (row_index, row) in self.rows.iter().enumerate() {
+            let context = format!("{path}.rows[{row_index}] 变体 `{}`", row.inst);
+            if row.inst.trim().is_empty() || !names.insert(&row.inst) {
+                return Err(format!("{context}：inst 不能为空或重复"));
+            }
+            let mut overrides = toml::Table::new();
+            for (key, value) in &row.fields {
+                if key == "asm" {
+                    return Err(format!(
+                        "{context}：行内不能覆盖 asm，请使用共享 asm 的参数或片段"
+                    ));
                 }
-                match (table.get_mut(k), v) {
-                    (Some(toml::Value::Table(dst)), toml::Value::Table(src)) => {
-                        deep_merge(dst, src)
-                    }
-                    _ => {
-                        table.insert(k.clone(), v.clone());
-                    }
+                if crate::schema::is_instruction_key(key) {
+                    overrides.insert(key.clone(), value.clone());
+                } else if !template.parameters.contains(key) {
+                    return Err(format!(
+                        "{context}：未知宏参数或指令属性 `{key}`，共享模板没有引用该参数"
+                    ));
                 }
             }
             let mut vars = row.fields.clone();
-            vars.insert("inst".to_string(), toml::Value::String(row.inst.clone()));
-            for (_, v) in table.iter_mut() {
-                *v = subst(v, &vars, &path)?;
-            }
-            // v21 W10：实例名不再经 TOML 的 `name` 键注入（`Instruction.name` 已是内部
-            // 载体 ⇒ 写它会被 `deny_unknown_fields` 拒），反序列化后直接赋值。
-            let mut inst: Instruction = toml::Value::Table(table)
-                .try_into()
-                .map_err(|e| format!("{path}: 行 '{name}' 的字段非法：{e}", name = row.inst))?;
+            vars.insert("inst".into(), toml::Value::String(row.inst.clone()));
+            let table = template.expand(&vars, &overrides, &context)?;
+            let mut inst: Instruction = toml::Value::Table(table).try_into().map_err(|e| {
+                format!(
+                    "{context}：展开后的指令字段非法（模板位置：{path}；{}）：{e}",
+                    template.describe_parameters()
+                )
+            })?;
             inst.name = row.inst.clone();
             inst.from_template = Some(label.clone().into());
             out.push(inst);
@@ -4002,6 +3806,9 @@ pub struct Lowering {
     pub op: String,
     /// 符号化指令模板：`"{out} = MOV_R_RM {0}, {1}"`。
     pub insts: Vec<String>,
+    /// 半开模板范围在分配前折为固定物理指令，编码时连续展开。
+    #[serde(default)]
+    pub fixed_sequence: Option<FixedSequenceDecl>,
     /// 结构化谓词（宽度条件化 lowering）。
     #[serde(default)]
     pub when: Option<toml::Value>,
@@ -4039,13 +3846,13 @@ pub struct Lowering {
 /// **v21 W6-a：选择层的一节**（`[[lower.<名字>]]`，表头 = 名字）——**一张表三样东西**，
 /// 由**名字**与 **`match` 的有无**路由 ✗（口径见执行清单 §8「W6-a」✗）：
 ///
-/// 1. **名字是终结 op**（`Ret`/`Jmp`/`Br`/`Switch`/`Unreachable`/`Invoke` ✗）⇒
-///    [`TermSeq`]（终结层序列 ✗，可用 `{true}`/`{false}`/`{target}` ✗）；
+/// 1. **名字是 Jmp／Br** ⇒ [`TermSeq`]，可用 `{true}`/`{false}`/`{target}`；
+///    Ret 专用模板已删除，其他终结名在校验期明确拒绝。
 /// 2. **有 `match`** ⇒ [`Pattern`]（树型多指令匹配 ✗，名字是作者起的模式名 ✗）；
 /// 3. **其余** ⇒ [`Lowering`]（op 规则 ✗，**名字就是 op 名** ✗）。
 ///
 /// 两种非终结形态共用的键 ✗：`insts` / `when` / `priority`；只对 op 规则有意义的键 ✗：
-/// `vary` / `temps` / `dispatch`；只对树模式有意义的键 ✗：`only_variants`（写在别的形态上
+/// `vary` / `temps` / `dispatch` / `fixed_sequence`；只对树模式有意义的键 ✗：`only_variants`（写在别的形态上
 /// ⇒ 解析期报错 ✗）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4055,6 +3862,9 @@ pub struct LowerDecl {
     pub r#match: Option<String>,
     /// 发射序列模板（三种形态共用；缺了 ⇒ 报错，因为没有东西可发）。
     pub insts: Vec<String>,
+    /// 只用于 op 规则的固定物理序列，不接受虚拟临时值或控制流终结。
+    #[serde(default)]
+    pub fixed_sequence: Option<FixedSequenceDecl>,
     /// 结构化谓词（终结序列不支持 ⇒ 报错）。
     #[serde(default)]
     pub when: Option<toml::Value>,
@@ -4073,10 +3883,33 @@ pub struct LowerDecl {
     /// **只对树模式**：只在给定参数取值下存在（v19 V5）。
     #[serde(default)]
     pub only_variants: Option<VariantGate>,
+}
+
+/// 后期编码片段的声明。范围按 insts 模板行计数，端序、字长与指针宽度不参与索引。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedSequenceDecl {
+    /// 非空半开模板范围：[起始行号, 结束行号]，行号从零开始。
+    pub range: [usize; 2],
+    /// 每项为 [分支模板行, 目标模板边界]，只允许本片段的受检边界。
+    /// 注释和空行不编码，生成时与 range 共用行号投影。
     #[serde(default)]
-    pub r#move: Option<Vec<String>>,
+    pub branches: Vec<[usize; 2]>,
+    /// 包含调用时必须声明其契约；无调用时省略。
     #[serde(default)]
-    pub movef: Option<Vec<String>>,
+    pub call: Option<SequenceCall>,
+}
+
+/// 普通辅助调用查实际 ABI，特殊保存协议直接声明物理寄存器；两者只能选一项。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceCall {
+    /// 目标 ABI 注册表中的实际被调方约定名，保存规则与外层函数独立。
+    #[serde(default)]
+    pub abi: Option<String>,
+    /// 特殊调用协议的完整物理破坏集合；显式空列表表示全部保存。
+    #[serde(default)]
+    pub clobbers: Option<Vec<String>>,
 }
 
 /// `[lower.<名字>]` 里"名字是终结 op"的判定集合（与终结层一致 ✗）。
@@ -4252,9 +4085,8 @@ impl IsaModel {
 }
 
 impl Lowering {
-    /// **`vary` 的 zip 语义**（v21 W5）：`[[lower.<op>]].vary` 与 `[family.<名>].vary`
-    /// **共用这唯一一处实现**——校验（非空、各列表等长）后按下标 zip 成行，
-    /// 返回"每行一列键 → 取值"。
+    /// `[[lower.<op>]].vary` 的 zip 语义：校验非空、各列表等长后按下标组合成行，
+    /// 返回每行的键值表；指令族不使用此机制。
     pub fn zip_vary(
         path: &str,
         vary: &BTreeMap<String, Vec<VaryValue>>,
@@ -4289,7 +4121,7 @@ impl Lowering {
     ///
     /// 每行：模板里 `{键}` 换成该行取值；键若是谓词属性（`PRED_ATTRS`）则
     /// 额外把 `eq = [键, 值]` 合入 `when`（与原 `when` 取 `and`）。
-    /// **zip 语义在 [`Lowering::zip_vary`]**（与 `family.vary` 共用，勿复制）。
+    /// zip 语义由 [`Lowering::zip_vary`] 统一实现。
     pub fn expand_vary(&self, pred_attrs: &[String]) -> Result<Vec<Lowering>, String> {
         let Some(vary) = &self.vary else {
             return Ok(vec![self.clone()]);
@@ -4344,6 +4176,7 @@ impl Lowering {
             out.push(Lowering {
                 op: self.op.clone(),
                 insts,
+                fixed_sequence: self.fixed_sequence.clone(),
                 when,
                 vary: None,
                 dispatch: self.dispatch.clone(),
@@ -4406,7 +4239,7 @@ pub enum ArgSlot {
 
 /// 帧布局模式（[machine.frame].layout）：决定 callee-saved 保存槽相对帧的位置。
 /// 其余帧数值（min_frame_bytes / callee_saved_bytes / stack_slot_shift）全部
-/// 由运行期从本模式 + fp_push_bytes + callee_saved 表**推导**（pipeline/
+/// 由运行期从本模式 + 固定保存区 + callee_saved 表**推导**（pipeline/
 /// frame_layout.rs::frame_layout_info），不再在 TOML 里手工写魔法数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LayoutMode {
@@ -4427,6 +4260,13 @@ pub enum LayoutMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AbiFrame {
+    /// 调用指令实际压栈量（字节）；寄存器保存返回地址的目标为 0。
+    /// 栈对齐来自 ABI 计划，本字段仅描述调用指令改变 SP 的机器事实。
+    #[serde(default)]
+    pub call_push_bytes: u32,
+    /// 后端自己的 DWARF 入口契约与物理视图映射；无架构名推断。
+    #[serde(default)]
+    pub unwind: Option<FrameUnwind>,
     /// 栈指针寄存器名（"RSP"）。
     pub sp: String,
     /// 帧指针寄存器名（"RBP"；None = 无帧指针）。
@@ -4435,47 +4275,91 @@ pub struct AbiFrame {
     /// 帧布局模式（见 [`LayoutMode`]；缺省 fp-outside）。
     #[serde(default)]
     pub layout: LayoutMode,
-    /// prologue 在帧指针上方 push 的字节数（帧指针保存槽；x86 = 8）。
+    /// 序言固定保存的物理寄存器视图，按从栈顶向下的顺序排列。
+    /// 槽大小/对齐由视图与搬运能力计算；不以地址宽度猜测 FP 或返回地址宽度。
     #[serde(default)]
-    pub fp_push_bytes: Option<u32>,
+    pub saved: Vec<String>,
     /// @frame_alloc 的立即数取负（riscv `addi sp, sp, -N`：ADDI 是加法指令、
     /// 帧分配需负偏移；x86 用 SUB 语义不需要）。缺省 false。
     #[serde(default)]
     pub alloc_neg: bool,
-    /// **栈探测**（v27 M6-78）：帧超过阈值时先逐页触摸再分配——Windows 上单条
-    /// `sub rsp, 帧大小` 会**跳过 guard page**，首次深访栈即 AV（实测同一二进制随机崩）。
-    /// 没有这个需求的谱不声明（其它平台不申报）。
+    /// 大帧访存的专用地址暂存寄存器；必须属于地址类并列入 machine.fixed，
+    /// 不得与 spill 值暂存、SP、FP 或链接寄存器重合。与 address_add 成对声明。
+    #[serde(default)]
+    pub address_scratch: Option<String>,
+    /// 地址类的纯三操作数加法；无符号立即数时由 address_sub 覆盖负偏移。
+    /// 生成器按各指令的字节范围分块；不假定地址为 64 位。
+    #[serde(default)]
+    pub address_add: Option<String>,
+    /// 加法只有无符号立即数时，负坐标使用显式减法指令；不伪造编码或截断位移。
+    #[serde(default)]
+    pub address_sub: Option<String>,
+    /// 帧超过阈值时先逐页探测再分配；内联序列或专用调用协议由机器声明。
+    /// 栈保护页属于目标执行环境，不能仅凭宿主操作系统决定是否探测。
     #[serde(default)]
     pub stack_probe: Option<StackProbe>,
 }
 
+/// 每个映射的列按对应寄存器组顺序排列；不是编码索引加固定偏移。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameUnwind {
+    pub return_register: u32,
+    pub return_bytes: u16,
+    pub cfa_offset: i64,
+    #[serde(default)]
+    pub return_offset: Option<i64>,
+    pub registers: BTreeMap<String, UnwindRegisterGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnwindRegisterGroup {
+    /// 具名寄存器 → DWARF 列；无展开状态的常量寄存器无需伪造列号。
+    pub columns: BTreeMap<String, u32>,
+    /// DWARF 列的完整宽度；物理组可以只保存其中低位部分。
+    pub register_bytes: u16,
+}
+
 /// `[machine.frame.stack_probe]`：序言里"分配前先探栈"的机器事实。
 ///
-/// 生成器只按这里给的**指令名 + 字段**拼三条指令，不写死任何平台细节：
-/// `sym_inst` 把探测函数地址装进 `sym_reg`（**绝对地址**，v27 M6-80 起不再用 rel32——
-/// JIT 代码页与可执行文件可能相距远超 ±2GB，见 `WORKAROUNDS.md` `WA-51`），
-/// `size_inst` 把帧大小放进 `size_reg`（win64 的 `__chkstk` 从 RAX 取分配量），
-/// `call_reg_inst` 经寄存器间接调用。
+/// 内联序列与辅助调用二选一，两者都保持探测前 SP。入口活值由物理拓扑及
+/// SP 搬运模板统一保存；完整下降深度包括正常帧的外置保存和前缀。
+/// 核心不按 ISA 名、宿主平台或指针位宽推断指令与调用协议。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StackProbe {
-    /// 探测函数符号（x86_64-windows = `"__chkstk"`）。
-    pub symbol: String,
-    /// 触发阈值（字节）。缺省 4096（一页）。
+    /// 无需探测的最大下降字节数；包括外置保存与前缀，不默认宿主页大小。
+    /// 也约束探测前临时保存、对齐填充与调用指令压栈的总量。
+    pub threshold: u32,
+    /// 调用前的纯寄存器物化序列。操作数为具名寄存器、立即数、{symbol}
+    /// 或含 {size} 的整数表达式；可分多条装载地址和大小。
+    pub setup: Vec<String>,
+    /// 无调用的完整探测程序，支持具名标签；只能读取内存，不能写 SP 或调用。
+    /// 所有读取的寄存器必须由 setup 初始化或为入口 SP，避免分支绕过初始化。
     #[serde(default)]
-    pub threshold: Option<u32>,
-    /// 把符号**绝对地址**装进寄存器的指令（x86 = `"MOVABS_GLOBAL"`，带 `abs64` 重定位）。
-    pub sym_inst: String,
-    /// `sym_inst` 里接收符号地址的寄存器名（x86 = `"R11"`，调用者保存、入口未被占用）。
-    pub sym_reg: String,
-    /// 把帧大小放进寄存器的指令（x86 = `"MOV_REG_IMM64"`）。
-    pub size_inst: String,
-    /// `size_inst` 里接收帧大小的寄存器名（x86 = `"RAX"`）。
-    pub size_reg: String,
-    /// 寄存器间接调用指令（x86 = `"CALL_RM"`）。
-    pub call_reg_inst: String,
-    /// `call_reg_inst` 里承载调用目标的寄存器名（x86 = `"R11"`）。
-    pub call_reg: String,
+    pub inline: Vec<String>,
+    /// 辅助函数调用协议；与 inline 互斥，不套用普通 C ABI。
+    #[serde(default)]
+    pub call: Option<StackProbeCall>,
+}
+
+/// `[machine.frame.stack_probe.call]`：后端自有辅助函数的调用协议。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackProbeCall {
+    /// 每个 {symbol} 操作数使用所在指令声明的命名绝对重定位。
+    pub symbol: String,
+    /// 调用指令模板，操作数必须完整；输入必须由 setup 初始化。
+    pub instruction: String,
+    /// helper 读取的寄存器（不包含 call 指令自身已经声明的输入）。
+    pub inputs: Vec<String>,
+    /// helper 破坏的寄存器；setup/call 的显式和隐式写入由指令元数据另行合并。
+    pub clobbers: Vec<String>,
+    /// 调用前 SP 的对齐契约：SP % stack_align == stack_residue。
+    /// 无对齐要求显式写 1/0；不能套用普通函数 ABI 的对齐。
+    pub stack_align: u32,
+    pub stack_residue: u32,
 }
 
 // ───────────────────────── [emit] ─────────────────────────
@@ -4510,6 +4394,9 @@ pub struct EmitSection {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MachineSpill {
+    /// 保存该视图时要求的最小地址对齐；省略表示支持字节对齐。
+    #[serde(default)]
+    pub align: Option<u32>,
     /// 该模板服务的寄存器类（组名或向量档名）。
     pub class: String,
     /// 加载指令模板（`{0}` = 目标寄存器，`{1}` = 帧偏移）。
@@ -4540,6 +4427,8 @@ pub struct MachineSpill {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpillTemplate {
+    #[serde(default)]
+    pub align: Option<u32>,
     /// 该模板服务的**寄存器类**（v21 W9 起由 `class` 声明；分派按它的族与宽度）。
     pub class: RegClass,
     /// 显式槽宽（字节）；`Some` 时覆盖 `class` 推出的类宽（见 [`MachineSpill::bytes`]）。
@@ -4615,66 +4504,24 @@ pub fn ir_inverse_cond(name: &str) -> Option<&'static str> {
     })
 }
 
-/// v21 W6 的安全闸：`[lower.*]` 目前接线并验证等价的是 `Jmp` / `Br` / `Ret`（整数返回 ✗）。
-///
-/// `Switch`/`Unreachable`/`Invoke` 还没接 ✗；`Ret` 的**浮点 / ≤16B 向量 / >16B sret / 多值**
-/// 四种返回形态仍在生成器里（分片进行中 ✗，见执行清单 §8）——写了 `ret_kind = "float"` 之类
-/// 目前**不会**被消费 ⇒ 这里也拒绝那些种类，避免"谱写了却静默不生效" ✗。
+/// 终结模板只处理分支；返回值交付由 ABI 计划与通用搬运能力负责。
+/// 未接线的终结种类和条件必须拒绝，不能接受不会消费的声明。
 pub fn check_term_lowering_supported(m: &IsaModel) -> Result<(), String> {
     let Some(lower) = m.lower_terms.as_ref() else {
         return Ok(());
     };
-    for (op, rules) in lower {
-        if !matches!(op.as_str(), "Jmp" | "Br" | "Ret") {
+    for op in lower.keys() {
+        if op == "Ret" {
+            return Err(
+                "[lower.Ret] 已删除：返回值按 ABI 计划使用通用寄存器搬运，返回指令由尾声发射"
+                    .into(),
+            );
+        }
+        if !matches!(op.as_str(), "Jmp" | "Br") {
             return Err(format!(
                 "[lower.{op}]: 该终结 lowering 尚未支持（v21 W6 进行中）——已接线的有 \
-                 `[lower.Jmp]`/`[lower.Br]`/`[lower.Ret]`（后者目前只有整数返回 ✗）"
+                  `[lower.Jmp]`/`[lower.Br]`"
             ));
-        }
-        if op == "Ret" {
-            for r in rules {
-                let Some(w) = &r.when else { continue };
-                // 银行：IR 侧封闭集三选一（`vec` = 按值向量返回，**必须**配 `by_ref = false` ✗，
-                // 否则会连 >16B 的 sret 形态一起匹配 ✗）。
-                if let Some(b) = &w.bank
-                    && !matches!(b.as_str(), "gpr" | "fpr" | "vec")
-                {
-                    return Err(format!(
-                        "[lower.Ret].when.bank = \"{b}\": 未知银行（可用 gpr/fpr/vec ✗）"
-                    ));
-                }
-                if w.bank.as_deref() == Some("vec") && w.by_ref.is_none() {
-                    return Err(
-                        "[lower.Ret].when.bank = \"vec\": 必须同时写 `by_ref`（`false` = 按值向量，\
-                         `true` = >16B 的 sret 形态；后者还没下放 ✗）"
-                            .to_string(),
-                    );
-                }
-                // 按引用返回（sret）用 `by_ref = true` 表达，**只对 `vec` 银行有意义**
-                // （`>16B` 向量的落点是隐藏指针 ✗）；写成别的银行的条件恒不成立 ⇒ 拒。
-                if w.by_ref == Some(true) && w.bank.as_deref() != Some("vec") {
-                    return Err(
-                        "[lower.Ret].when.by_ref = true: 只对 `bank = \"vec\"`（>16B 向量按引用返回）\
-                         有意义——别的银行的返回值不按引用 ✗"
-                            .to_string(),
-                    );
-                }
-                // 多值返回：逐分量搬运模板（`move` = 整数分量、`movef` = 浮点分量 ✗）
-                // **必须给至少一个**，否则规则命中了却没有搬运可发 ✗。
-                if w.multi == Some(true) && r.r#move.is_none() && r.movef.is_none() {
-                    return Err(
-                        "[lower.Ret].when.multi = true: 需要 `move`（整数分量）或 `movef`（浮点分量）\
-                         的逐分量搬运模板——多值返回没有单一 `insts` 序列 ✗"
-                            .to_string(),
-                    );
-                }
-                if w.multi == Some(true) && w.by_ref == Some(true) {
-                    return Err(
-                        "[lower.Ret]: `multi = true` 与 `by_ref = true` 不能同时写（按引用返回是单值形态 ✗）"
-                            .to_string(),
-                    );
-                }
-            }
         }
     }
     Ok(())

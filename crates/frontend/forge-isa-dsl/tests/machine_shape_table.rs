@@ -14,6 +14,7 @@
 use std::collections::BTreeSet;
 
 use forge_isa_dsl::{ExpandOptions, Parts, expand_file};
+mod common;
 
 /// `MachineInst` 里必须是通用实现（循环）而非 `match` 分派的方法。
 ///
@@ -37,12 +38,6 @@ const DERIVED_FROM_OPERANDS: [&str; 4] = [
     "fn def_constraints",
 ];
 
-const SPECS: [(&str, &str); 3] = [
-    ("x86", "isa/x86.toml"),
-    ("riscv64", "isa/riscv64.toml"),
-    ("arm64", "isa/arm64.toml"),
-];
-
 /// 只生成 TargetMachine 集成层（含 `impl MachineInst for Inst`）。
 fn tm_text(path: &str) -> String {
     let opts = ExpandOptions {
@@ -55,6 +50,9 @@ fn tm_text(path: &str) -> String {
             tm: true,
         },
         params: Default::default(),
+        host_abi: None,
+        default_abi_target: None,
+        runtime_symbols: None,
     };
     expand_file(path, &opts)
         .unwrap_or_else(|e| panic!("展开 {path} 失败：{e}"))
@@ -92,14 +90,17 @@ fn variants(body: &str) -> BTreeSet<String> {
 
 #[test]
 fn machine_inst_methods_are_table_driven() {
-    for (name, path) in SPECS {
-        let text = tm_text(path);
+    for (path, _) in common::shipped_specs() {
+        let name = path.display();
+        let text = tm_text(path.to_str().unwrap());
         for sig in TABLE_DRIVEN {
             let body = method_body(&text, sig);
-            let arms = body.matches("Inst ::").count();
-            assert_eq!(
-                arms, 0,
-                "{name}: `{sig}` 里出现 {arms} 条逐指令臂——S8a 之后这里必须是通用循环，\
+            let mut arms = variants(body);
+            // 固定序列封装多个指令，读写和效果由序列自身计算；它不是某条 ISA 指令的特例。
+            arms.remove("FixedSequence");
+            assert!(
+                arms.is_empty(),
+                "{name}: `{sig}` 里出现逐指令臂 {arms:?}——S8a 之后这里必须是通用循环，\
                  形状信息只放 `__SHAPES`（回退会重新长出近百 KB 生成代码）"
             );
         }
@@ -112,8 +113,9 @@ fn machine_inst_methods_are_table_driven() {
 /// `operand_model_guard`（三谱全部指令变体逐条对拍）守。
 #[test]
 fn derived_methods_are_not_emitted_any_more() {
-    for (name, path) in SPECS {
-        let text = tm_text(path);
+    for (path, _) in common::shipped_specs() {
+        let name = path.display();
+        let text = tm_text(path.to_str().unwrap());
         for sig in DERIVED_FROM_OPERANDS {
             assert!(
                 !text.contains(sig),
@@ -130,8 +132,9 @@ fn derived_methods_are_not_emitted_any_more() {
 
 #[test]
 fn shape_table_covers_every_variant() {
-    for (name, path) in SPECS {
-        let text = tm_text(path);
+    for (path, _) in common::shipped_specs() {
+        let name = path.display();
+        let text = tm_text(path.to_str().unwrap());
         assert!(
             text.contains("static __SHAPES"),
             "{name}: 生成物里没有 `__SHAPES` 形状表"
@@ -161,9 +164,25 @@ fn shape_table_covers_every_variant() {
         // 行字面量形如 `__Shape { uses : … }`；结构体定义（`struct __Shape { pub uses`）
         // 与访问器返回类型（`-> & 'static __Shape {`）都不会命中这个串。
         let rows = text.matches("__Shape { uses").count();
+        // Raw 与固定序列共用空形状行；各访问器仍必须覆盖这两个封装变体。
+        let shape = method_body(&text, "fn __shape");
+        let row = |variant: &str| {
+            shape
+                .split_once(&format!("Inst :: {variant}"))
+                .unwrap()
+                .1
+                .split_once("=>")
+                .unwrap()
+                .1
+                .split(',')
+                .next()
+                .unwrap()
+                .trim()
+        };
+        assert_eq!(row("Raw"), row("FixedSequence"));
         assert_eq!(
             rows,
-            shape_arms.len(),
+            shape_arms.len() - 1,
             "{name}: `__SHAPES` 行数 {rows} ≠ 变体数 {}",
             shape_arms.len()
         );

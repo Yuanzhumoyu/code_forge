@@ -1,5 +1,5 @@
 //! CodegenBackend 外壳：rustc 入口 → CGU 分区 → 逐 CGU 降级编译 →
-//! 每 CGU 独立对象文件写出 → 增量元数据（多 WorkProduct）。
+//! 每 CGU 独立对象文件写出 → 汇编合成与用户输出交付 → 增量元数据（多 WorkProduct）。
 //!
 //! # M3/M4/M5 演进（并行 CGU Stage A）→ M6（并行 CGU Stage B）
 //!
@@ -7,8 +7,7 @@
 //! 按符号名排序，函数降级任务（M4 起经 `rustc_data_structures::sync::par_map`
 //! 提交 rustc 查询池）私有 FuncRefTable 归并后主线程**单 ObjectWriter** 按
 //! 全局符号序 emission——产物与 `-C codegen-units` 无关（单 .o，链接器一次
-//! 拿一个对象）。内部数据符号 M5 起为内容稳定键
-//! （`__slice_{hash}`/`__vtable_{hash}`，跨串/并行逐字稳定）。
+//! 拿一个对象）。现行数据身份与发射由 global_data::DataGraph 管理。
 //!
 //! Stage B（M6，本版）：**每 CGU 独立对象文件 + 多 CompiledModule/WorkProduct**
 //! （rustc 原生多对象形态，CGU 级增量由此可得）。rustc 对 -Zcodegen-backend
@@ -18,17 +17,16 @@
 //! - 组内实例按符号名排序（确定性，沿用 A1 排序键）；
 //! - 组内函数任务沿用 M4 原语（par_map 到 rustc 池，否则串行 map——两条路径
 //!   共用同一任务体，产物一致）；任务私有表归并到组表；
-//! - 组内独立 ObjectWriter，主线程按 CGU 序依次写 `forge_codegen_output.{cgu}.o`
-//!   （多对象模式下无跨 CGU 的 add_function/add_data 交错——每组自含）；
-//! - **数据 owner 归并**：vtable/promoted 数据记录跨 CGU 按**符号名**（=内容
-//!   稳定键）去重，owner = 全局首见 CGU；仅 owner 对象 add_data/add_rodata，
+//! - 组内收集 ObjectInput，ObjectLayout 布局后生成 DWARF，finish 成功才写
+//!   `forge_codegen_output.{cgu}.o`；失败丢弃事务，不复用已失败的 writer；
+//! - **数据 owner 归并**：静态、promoted 和虚表在 DataGraph 中保留分配身份，
+//!   按确定性根/边遍历分配 crate 内唯一符号；只有 owner CGU 发射数据，
 //!   其余 CGU 的函数对同符号走 UNDEF 外部引用 → 链接器解析（COFF 标准，
-//!   无 LNK2005）。函数/Static 由 rustc 分区天然单归属；防御性按符号名
-//!   跨 CGU 去重（LocalCopy/内联副本可能同实例出现在多 CGU——COFF 全局
-//!   强符号只能定义一次，首 CGU 定义、其余引用）。
+//!   无 LNK2005）。函数保留 rustc 分区的内部副本和链接属性；局部同名符号
+//!   属于各自对象，弱共享定义由系统链接器合并，不扩张为公开强定义。
 //! - 跨 CGU 函数引用 = 任务内就地 resolve 成真实符号名（M4 机制）→ 对象间
 //!   UNDEF + 链接器解析。
-//! - alloc runtime（__rust_alloc 等手写 shim）随首 CGU 对象（确定性位置）。
+//! - alloc/TLS 运行时由最终链接单元的独立 allocator_module 持有，不进入普通 CGU/rlib。
 //! - **B-v2（debuginfo per-CGU CU）**：`-C debuginfo>=1` 不再强制单对象——
 //!   每个有函数的 CGU 对象并入**独立 DWARF CU**（.debug_info/.debug_line/
 //!   .debug_aranges/.debug_frame 等，CU 内 reloc 只引用本对象已定义函数符号，
@@ -41,10 +39,11 @@
 //! crate 通常单 CGU → 单对象路径；显式 codegen-units + 多模块/大 crate 才
 //! 产生多分区 → 多对象常态路径。
 
-use crate::alloc_runtime::build_alloc_runtime;
-use crate::compile::{auto_register_isa_for_target, isa_name_for_target};
+use crate::compile::backend_for_target;
 use crate::func_ref::FuncRefTable;
 use crate::prelude::*;
+use code_forge::backend::CompileOptions;
+use code_forge::forge_object::{ObjectFunction, ObjectInput, ObjectLayout};
 use rustc_middle::mono::{CodegenUnit, MonoItemPartitions};
 
 /// 这些选项的"关闭"拼写（`Debug` 形式）。用拼写而不是变体路径比较：这些枚举在
@@ -57,50 +56,6 @@ fn option_is_off(value: &impl std::fmt::Debug) -> bool {
         format!("{value:?}").as_str(),
         "Unspecified" | "No" | "Off" | "Disabled" | "None" | "Default"
     )
-}
-
-/// 挑出一个**本后端无法实现、且静默忽略会改变产物语义**的代码生成选项。
-///
-/// 返回 `Some(说明)` ⇒ 调用方按缺口 `CODEGEN_OPTS` 明确拒绝（fail-closed）。
-/// 返回 `None` ⇒ 选项要么没开，要么是"我们的实现天然满足"的那几个
-/// （`no-redzone`/`force-frame-pointers`/`split-debuginfo=packed`，见调用点注释）。
-/// `--emit=obj` 时把对象从 rustc 的 temp 路径**再复制到最终产物路径**（用户 `-o`）。
-///
-/// 为什么必须自己复制：`rustc_codegen_ssa` 的 `copy_if_one_unit` 只在"走 ssa 自带
-/// write 流程"的后端里执行；自定义 `CodegenBackend` 走的是 `codegen_crate` →
-/// `link_binary`，**这一跳不会替我们复制** ⇒ `--emit=obj -o foo.obj` 静默不生效
-/// （实测：只留下 temp 文件，用户要的文件根本不存在；LLVM 后端则正常）。
-///
-/// 目标路径取自 `output_filenames().path(Object)`：它优先返回用户的 `-o`
-/// （`single_output_file`），否则用目录 + 文件名词干 + `.o`；与 `from` 相同就跳过。
-fn copy_object_to_requested_output(tcx: TyCtxt<'_>, from: &std::path::Path) {
-    use rustc_session::config::OutputType;
-    if !tcx.sess.opts.output_types.contains_key(&OutputType::Object) {
-        return;
-    }
-    let want = tcx.output_filenames(()).path(OutputType::Object);
-    if want.is_stdout() {
-        return;
-    }
-    let target = want.as_path();
-    if target == from {
-        return;
-    }
-    if let Err(e) = std::fs::copy(from, target) {
-        tcx.dcx().err(format!(
-            "code-forge: 无法把对象写到 `-o {}`：{e}",
-            target.display()
-        ));
-        return;
-    }
-    // 只有"用户点名了一个具体输出文件"（`-o foo.obj`）时才收拾掉我们自己的那份：
-    // 那是他自己要的产物，目录里不该再多一个名字。`--out-dir` 形态（没点名文件）
-    // **保留** `forge_codegen_output*.o`——确定性与数据符号两类测试按这个前缀认产物。
-    //（`-C save-temps` 一律保留，便于对拍。）
-    let explicit_file = tcx.output_filenames(()).single_output_file.is_some();
-    if explicit_file && !tcx.sess.opts.cg.save_temps {
-        let _ = std::fs::remove_file(from);
-    }
 }
 
 /// 用户请求了**本后端不产出**的产物种类？返回它的 `--emit=` 拼写。
@@ -185,7 +140,7 @@ fn unsupported_codegen_option<'tcx>(tcx: TyCtxt<'tcx>) -> Option<String> {
             cg.control_flow_guard
         ));
     }
-    // 动态链接 / 重定位模型：我们的对象层只按"静态链接 + MSVC 默认重定位模型"发射。
+    // Rust 动态运行时链接与代码取址模式分别校验；PIC 不等于动态链接 std。
     if cg.prefer_dynamic {
         return Some(
             "`-C prefer-dynamic` 不支持：对象/链接层按**静态**链接 rustc 运行时发射。\
@@ -193,17 +148,23 @@ fn unsupported_codegen_option<'tcx>(tcx: TyCtxt<'tcx>) -> Option<String> {
                 .to_string(),
         );
     }
-    if let Some(model) = cg.relocation_model
-        && !option_is_off(&model)
-        && !matches!(format!("{model:?}").as_str(), "Pic")
-    {
+    if relocation_model(tcx.sess).is_err() {
         return Some(format!(
-            "`-C relocation-model={:?}` 不支持：对象层按 MSVC 默认（pic：绝对 `ADDR64` 重定位）\
-             发射。目前只接受默认值（`pic` 即本机默认）；其他重定位模型需要对象层的重写",
-            model
+            "`-C relocation-model={:?}` 不支持：当前编译契约支持 static／pic",
+            tcx.sess.relocation_model()
         ));
     }
     None
+}
+
+/// 使用 rustc 已解析的实际模式，包含目标默认值；不通过 Debug 字符串猜测。
+fn relocation_model(sess: &Session) -> Result<code_forge::backend::RelocationModel, ()> {
+    use rustc_target::spec::RelocModel;
+    match sess.relocation_model() {
+        RelocModel::Static => Ok(code_forge::backend::RelocationModel::Static),
+        RelocModel::Pic => Ok(code_forge::backend::RelocationModel::Pic),
+        _ => Err(()),
+    }
 }
 
 /// rustc 的 `-Zcodegen-backend` 入口实现。
@@ -215,63 +176,75 @@ impl CodegenBackend for CodegenLibBackend {
     }
 
     fn target_cpu(&self, _sess: &Session) -> String {
+        // 型号尚未解析；不能报告目标默认型号，假装已经展开其隐含特性。
         "generic".to_string()
     }
 
-    /// **基线目标特性**（v27 M6-82）：申报本后端**确实会发**的指令集，而不是空集。
-    ///
-    /// 为什么要申报：rustc 用这份集合做**调用点检查**。`extern "C" fn() -> u128` 在
-    /// win64 上按约定用 XMM0 返回，rustc 要求调用方具备 `sse` —— 空集会让这类签名在
-    /// 前端就被拒（`this function call requires the sse target feature`），而我们的
-    /// 后端本来就在发 SSE2（f32/f64 标量、XMM 传参/返回）。
-    ///
-    /// 只申报 **x86-64 基线**（该架构规范强制 SSE2）：不申报 AVX/AVX2/AVX-512——
-    /// 那些要看具体机器能力（`FORGE_ASSUME_AVX512` 只影响向量降级策略，不该让
-    /// `cfg(target_feature)` 说谎）。其它架构不申报任何特性（谱面自己决定）。
-    fn target_config(&self, sess: &Session) -> rustc_codegen_ssa::TargetConfig {
-        let mut internal_target_features = rustc_data_structures::unord::UnordSet::default();
-        if sess.target.arch == rustc_target::spec::Arch::X86_64 {
-            for f in ["sse", "sse2", "fxsr"] {
-                internal_target_features.insert(rustc_span::Symbol::intern(f));
+    /// 特性属于编译目标，与宿主 CPU、指针位宽和原子访问宽度相互独立。
+    /// rustc 统一解析 CLI 启用/禁用及隐含关系；函数属性在逐函数请求中合并。
+    fn target_config(&self, sess: &rustc_session::EarlySession) -> rustc_codegen_ssa::TargetConfig {
+        // 尚无 CPU 型号数据库，不能把 native 或具体型号悄悄解释为 generic。
+        if let Some(cpu) = &sess.opts.cg.target_cpu {
+            if cpu != "generic" {
+                sess.dcx().fatal(format!("code-forge: unsupported target CPU `{cpu}`; use -Ctarget-cpu=generic and explicit -Ctarget-feature"));
             }
         }
+        let mut base = crate::target_features::abi_baseline(&sess.target);
+        // 官方解析器展开目标说明中的隐含关系；显式禁用仍保留给 rustc 校验。
+        rustc_codegen_ssa::target_features::target_spec_to_backend_features(
+            sess,
+            |name, enable| {
+                if enable {
+                    base.insert(name);
+                } else {
+                    base.remove(name);
+                }
+            },
+        );
+        let internal_target_features =
+            rustc_codegen_ssa::target_features::internal_target_features::<1>(
+                sess,
+                |name| std::iter::once(name).collect(),
+                |name| base.contains(name),
+            );
         rustc_codegen_ssa::TargetConfig {
             internal_target_features,
-            has_reliable_f16: true,
-            has_reliable_f16_math: true,
-            has_reliable_f128: true,
-            has_reliable_f128_math: true,
+            // 未有完整降级和执行证据，不能让 core 的 cfg 选择不可靠的浮点路径。
+            has_reliable_f16: false,
+            has_reliable_f16_math: false,
+            has_reliable_f16b: false,
+            has_reliable_f128: false,
+            has_reliable_f128_math: false,
         }
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
-        // **IR 优化管线（v27 M5/M6）**：此前 rustc 后端**从未**启用过 `forge-opt`
-        // （`CompileSession` 的优化级别只在测试里被设置）⇒ 所有 MIR 局部都留在栈槽、
-        // `-C opt-level` 对产物几乎没有影响。现在按 `-C opt-level` 映射到 `forge-opt` 档位，
-        // 与 rustc 的语义对齐（0 = 不跑优化；1/2/3 = O1/O2/O3；s/z = O2）。
-        //
-        // `FORGE_OPT_LEVEL=0|1|2|3` 可**覆盖**（调试/对照用：`0` = 强制不优化）。
-        {
-            use code_forge::optimize::OptimizationLevel as L;
-            let level = match std::env::var("FORGE_OPT_LEVEL").ok().as_deref() {
-                Some("0") => None,
-                Some("1") => Some(L::O1),
-                Some("2") => Some(L::O2),
-                Some("3") => Some(L::O3),
-                // 未覆盖 ⇒ 跟随 rustc 的 `-C opt-level`。
-                // 变体名在不同 nightly 上会漂（`Default` 曾改过名），而它只有 6 个稳定拼写
-                // ⇒ 用 Debug 文本映射，未知拼写按 O2 兜底（优化但不激进）。
-                _ => match format!("{:?}", tcx.sess.opts.optimize).as_str() {
-                    "No" => None,
-                    "Less" => Some(L::O1),
-                    "Size" | "SizeMin" => Some(L::O2),
-                    "Aggressive" => Some(L::O3),
-                    _ => Some(L::O2),
-                },
-            };
-            code_forge::backend::pipeline_hooks::ensure_registered();
-            code_forge::backend::set_default_opt_level(level);
-        }
+        // 每次 codegen_crate 只解析一次。普通任务、按需补编和 shim 借用同一值；
+        // 显式非法覆盖在分发任务前报错，不能被当作“未设置”而继承 rustc 等级。
+        let crate::compile::Configuration {
+            options,
+            traces,
+            threads: forge_threads,
+            single_object: force_single,
+        } = match crate::compile::Configuration::from_env(tcx.sess.opts.optimize) {
+            Ok(configuration) => configuration,
+            Err(message) => {
+                tcx.dcx().err(message);
+                return Box::new(CompiledModules {
+                    modules: Vec::new(),
+                    allocator_module: None,
+                });
+            }
+        };
+        let options = options.with_target_features(
+            code_forge::backend::TargetFeatures::from_names(
+                tcx.sess
+                    .internal_target_features
+                    .iter()
+                    .map(|name| name.as_str().to_owned()),
+            )
+            .expect("rustc target feature names"),
+        );
         crate::trace::install_panic_hook();
 
         // v27 M4-② / `WA-04`：**用户显式**指定 `-Zshare-generics=yes` 时明确拒绝。
@@ -361,14 +334,72 @@ impl CodegenBackend for CodegenLibBackend {
             });
         }
 
-        // 1. 从环境变量加载外部 ISA 插件。**必须保持 Library 存活**：Registry 里存的是
-        // 插件导出的函数指针，loader 一旦 drop 就会卸载 .dll/.so ⇒ 后续调用悬空。
-        let _plugin_loader = Box::leak(Box::new(
-            code_forge::forge_plugin::PluginLoader::load_from_env(),
-        ));
+        // 注册表中的后端持有动态库所有权；加载器可以正常释放，不再泄漏它来
+        // 保持函数指针有效。模块编译结束后全局后端仍可被其他编译任务使用。
+        // 与 rustc 原生 codegen backend 相同，用户配置的插件属于受信任编译器扩展。
+        // 全局后端目录按进程发布一次；同一 rustc 进程的后续 crate 不应再次
+        // 注册同名插件。首次加载的错误同样固定并传播给所有编译任务。
+        static PLUGINS: std::sync::OnceLock<
+            Result<code_forge::forge_plugin::PluginLoader, String>,
+        > = std::sync::OnceLock::new();
+        match PLUGINS
+            .get_or_init(|| unsafe { code_forge::forge_plugin::PluginLoader::load_from_env() })
+        {
+            Ok(_) => {}
+            Err(error) => {
+                tcx.dcx().err(format!("ISA 插件加载失败：{error}"));
+                return Box::new(CompiledModules {
+                    modules: Vec::new(),
+                    allocator_module: None,
+                });
+            }
+        }
         let target_triple = format!("{}", tcx.sess.opts.target_triple);
-        auto_register_isa_for_target(&target_triple);
 
+        // 在入口与普通函数编译前验证一次目标，不让未知目标进入生成阶段。
+        let Some(compiler) = backend_for_target(&target_triple) else {
+            tcx.dcx().err(format!(
+                "{}",
+                IrError::capability(
+                    "TARGET",
+                    format!("目标 `{target_triple}` 尚未注册 ISA 后端")
+                )
+            ));
+            return Box::new(CompiledModules {
+                modules: Vec::new(),
+                allocator_module: None,
+            });
+        };
+        // 插件初始化和目标选择完成后捕获一次；全部任务及运行时桥共享此快照。
+        let compilation =
+            match crate::compile::Compilation::capture(compiler, &target_triple, traces) {
+                Ok(compilation) => compilation,
+                Err(error) => {
+                    tcx.dcx()
+                        .err(format!("code-forge: 编译请求创建失败：{error}"));
+                    return Box::new(CompiledModules {
+                        modules: Vec::new(),
+                        allocator_module: None,
+                    });
+                }
+            };
+        let config =
+            match crate::object_target::for_session(tcx.sess, compilation.isa(), compilation.abi())
+            {
+                Ok(config) => std::sync::Arc::new(config),
+                Err(error) => {
+                    tcx.dcx()
+                        .err(format!("code-forge: 目标对象格式不受支持：{error}"));
+                    return Box::new(CompiledModules {
+                        modules: Vec::new(),
+                        allocator_module: None,
+                    });
+                }
+            };
+        // 对象头在任何函数生成前确定，普通函数、入口和运行时继承同一目标。
+        let options = options
+            .with_object_target(Some(config.clone()))
+            .with_relocation_model(relocation_model(tcx.sess).expect("重定位模式已在入口校验"));
         let mut compiled_modules = Vec::new();
 
         // G5 / v27 M2：`panic=unwind` **明确拒绝**（当前后端只支持 panic=abort——没有
@@ -395,7 +426,6 @@ impl CodegenBackend for CodegenLibBackend {
                 bytecode: None,
                 assembly: None,
                 llvm_ir: None,
-                links_from_incr_cache: Vec::new(),
             });
             return Box::new(CompiledModules {
                 modules: compiled_modules,
@@ -415,7 +445,7 @@ impl CodegenBackend for CodegenLibBackend {
         // items 为 FxIndexMap（MonoItem → MonoItemData）；首 CGU 已由 rustc
         // 标为 primary。CGU 数量 ≤ `-C codegen-units`（merge 后）。
         let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
-        if crate::trace::trace_enabled("CGU") {
+        if crate::trace::trace_enabled("CGU", compilation.traces()) {
             eprintln!(
                 "[forge] rustc partition: codegen_units={} (codegen-units opt={:?})",
                 codegen_units.len(),
@@ -436,26 +466,48 @@ impl CodegenBackend for CodegenLibBackend {
         // 单对象（`-C codegen-units=1` 回归锚 = Stage A 语义）。
         let debuginfo_on = tcx.sess.opts.debuginfo != rustc_session::config::DebugInfo::None;
         let debuginfo_full = tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::Full;
-        let force_single = std::env::var("FORGE_SINGLE_OBJECT")
-            .map(|v| v.trim() == "1")
-            .unwrap_or(false);
         let multi_object = !force_single && codegen_units.len() > 1;
 
         // 实例分组计划：单对象 = 1 个（跨 CGU 摊平）计划；多对象 = 每 CGU 一个
-        //（组内过滤 allocator shim 等 + 按符号名排序 + 跨 CGU 同名去重）。
-        let mut plans = build_plans(tcx, codegen_units, multi_object);
-        // v27 M2：`global_asm!` 的汇编文本收集器（跨 CGU 汇总成**一份**对象——
-        // 与 cranelift 后端同构：文本拼一起、交系统汇编器、报 global_asm_object）。
+        //（组内过滤 allocator shim 并按符号名排序，各 CGU 保留自己的内部副本）。
+        let mut plans = build_plans(tcx, codegen_units, multi_object, compilation.traces());
+        let mut entry = match crate::entry::build(tcx, &compilation, &options) {
+            Ok(entry) => entry,
+            Err(error) => {
+                tcx.dcx().err(format!("code-forge: 入口生成失败：{error}"));
+                return Box::new(CompiledModules {
+                    modules: Vec::new(),
+                    allocator_module: None,
+                });
+            }
+        };
+        if let Some(entry) = &entry {
+            // 入口只有一个所有者。即使用户定义处于另一 CGU，也不能输出两个强符号。
+            if plans.iter().flat_map(|p| &p.items).any(|item| {
+                matches!(item, MonoItem::Fn(_) | MonoItem::Static(_))
+                    && mono_item_sort_key(tcx, *item, compilation.traces()) == entry.name
+            }) {
+                tcx.dcx().err(format!(
+                    "code-forge: 入口符号 '{}' 与用户定义冲突",
+                    entry.name
+                ));
+                return Box::new(CompiledModules {
+                    modules: Vec::new(),
+                    allocator_module: None,
+                });
+            }
+            // 外部 Rust main 可能没有本地定义，包装函数本身仍需要一个普通对象。
+            if plans.is_empty() {
+                plans.push(CguPlan {
+                    cgu_name: None,
+                    items: Vec::new(),
+                    symbols: HashMap::new(),
+                });
+            }
+        }
+        // 汇编文本跨 CGU 汇总成一份组成对象；交付阶段并入首个普通对象，
+        // 使仅输出对象的用户也能拿到所有汇编定义与重定位。
         let mut global_asm_text: Option<crate::global_asm::GlobalAsmText> = None;
-
-        // v27 TLS：先扫一遍计划，决定要不要生成动态 TLS 运行时（无 TLS ⇒ 不留死代码）。
-        // 必须在循环前算：运行时要落到**首个** CGU 对象里，而 TLS 静态可能出现在任何 CGU。
-        let tls_any = plans.iter().any(|p| {
-            p.items.iter().any(|item| match item {
-                MonoItem::Static(d) => tcx.is_thread_local_static(*d),
-                _ => false,
-            })
-        });
 
         if plans.is_empty() {
             compiled_modules.push(CompiledModule {
@@ -467,7 +519,6 @@ impl CodegenBackend for CodegenLibBackend {
                 bytecode: None,
                 assembly: None,
                 llvm_ir: None,
-                links_from_incr_cache: Vec::new(),
             });
             return Box::new(CompiledModules {
                 modules: compiled_modules,
@@ -475,32 +526,14 @@ impl CodegenBackend for CodegenLibBackend {
             });
         }
 
-        // 创建对象文件写入器（每 CGU/每对象独立实例——自包含可多实例）。
-        //
-        // **必须按 rustc 的 `--target` 建，不能 `TargetConfig::host()`**（v27 M6-98）：
-        // 后者让 `--target aarch64-unknown-none` 也写出 **host 的 COFF/x86-64** 对象
-        // （实测：段格式/机器类型全是 x86_64，A64 机器码套在 COFF 里，链接器直接拒）。
-        let config = match TargetConfig::from_triple(&target_triple) {
-            Ok(c) => c,
-            Err(e) => {
-                tcx.dcx().err(format!(
-                    "code-forge: 目标 `{target_triple}` 的对象格式不受支持：{e}"
-                ));
-                return Box::new(CompiledModules {
-                    modules: Vec::new(),
-                    allocator_module: None,
-                });
-            }
-        };
-
         // ── 函数降级任务（M4 机制沿用，M6 按 CGU 分组）──
         // rustc 对 -Zcodegen-backend 只调 codegen_crate 一次、无按 CGU 回调
         // → forge 无法复用 rustc_codegen_ssa 的 per-CGU 调度；函数粒度任务化：
         // 全部 CGU 的**每个函数**是一个独立任务（任务序 = CGU 名升序 × 组内
-        // 符号序——确定性），任务私有 FuncRefTable（@N/G{N} 编号只以重定位
-        // 符号留机器码、每函数编译完就地 resolve——不跨函数逃逸，任务私有
-        // 零加锁）+ 任务内登记的 vtable/promoted/line/var/enum 条目归并取回
-        //（按任务序 = 全局函数首见序，与旧串行路径一致）。
+        // 符号序——确定性），任务私有 FuncRefTable（FuncRef/GlobalId 以结构化
+        // 引用留在机器码产物、每函数编译完就地 resolve——不跨函数逃逸，任务私有
+        // 零加锁）。数据根按任务序交给 DataGraph 解析身份与依赖，调试条目单独归并；
+        // 最终数据符号不能包含查询池分配的 AllocId，也不能按字节相等合并地址身份。
         //
         // ⚠️ 宿主线程上下文（WA-38，M4 根治）：rustc 1.99/1.100 查询引擎
         // 统一为 WorkerLocal——tcx 查询只能在 rustc 自建池线程上执行
@@ -511,8 +544,8 @@ impl CodegenBackend for CodegenLibBackend {
         // -Z threads>=2（`sess.opts.jobs.frontend.is_some()`）时用同一原语
         // 把 per-CGU 编译作为**嵌套池作业**并行（该原语与 LLVM 无关）。
         // forge 的 codegen_crate 本身运行在 rustc 池作业线程上（可安全跑
-        // tcx 查询），par_map 的嵌套作业继承全套线程上下文 → 单函数任务
-        // 即为 par_map 的一个元素。par_* 在非并行模式自动退化为**当前线程
+        // tcx 查询），par_map 的嵌套作业继承全套线程上下文 → 每个有界 lane
+        // 顺序执行连续任务。par_* 在非并行模式自动退化为**当前线程
         // 按输入序串行**——行为与串行 map 恒等（产物一致）。
         let mut work: Vec<(usize, usize)> = Vec::new(); // (plan 下标, items 内下标)
         for (pi, plan) in plans.iter().enumerate() {
@@ -524,16 +557,16 @@ impl CodegenBackend for CodegenLibBackend {
         }
         // M4 并行门控：env 显式要求并行（FORGE_CODEGEN_THREADS>1）&& rustc
         // 前端并行池存在（-Z threads>=2 / --jobs-frontend）&& 函数数 >1。
-        let forge_threads = match std::env::var("FORGE_CODEGEN_THREADS") {
-            Ok(v) => v.trim().parse::<usize>().unwrap_or(0),
-            Err(_) => 0,
-        };
-        let rustc_pool = tcx.sess.opts.jobs.frontend.is_some();
+        let rustc_pool = tcx.sess.opts.jobs.frontend.is_parallel();
         let parallel = forge_threads > 1 && rustc_pool && work.len() > 1;
+        let lanes = forge_threads
+            .max(1)
+            .min(work.len().max(1))
+            .min(compilation.lane_capacity());
         if parallel {
             eprintln!(
                 "[forge] FORGE_CODEGEN_THREADS>1 + rustc 并行前端（-Z threads）：\
-                 {} 个函数降级任务（{} CGU）提交到 rustc 查询池（par_map，确定序保序）",
+                 {} 个函数降级任务（{} CGU，{lanes} lanes）提交到 rustc 查询池（par_map，确定序保序）",
                 work.len(),
                 plans.len()
             );
@@ -545,15 +578,67 @@ impl CodegenBackend for CodegenLibBackend {
             );
         }
         let mut tasks: Vec<TaskOutcome<'tcx>> = if parallel {
-            rustc_data_structures::sync::par_map(work.iter().copied(), |(pi, fi)| {
-                compile_fn_task_guarded(tcx, &plans, pi, fi)
-            })
+            // Forge 的资源及 trait object 已保证 Send + Sync；只在 rustc 查询池
+            // 边界转换为其 DynSync/DynSend，不能让通用后端依赖 rustc 私有标记。
+            let shared = rustc_data_structures::marker::IntoDynSyncSend(&compilation);
+            let chunks: Vec<Vec<TaskOutcome<'tcx>>> = rustc_data_structures::sync::par_map(
+                work.chunks(work.len().div_ceil(lanes)),
+                |chunk| {
+                    chunk
+                        .iter()
+                        .map(|&(pi, fi)| {
+                            compile_fn_task_guarded(tcx, &plans, pi, fi, &options, &shared)
+                        })
+                        .collect::<Vec<_>>()
+                },
+            );
+            chunks.into_iter().flatten().collect()
         } else {
             work.iter()
                 .copied()
-                .map(|(pi, fi)| compile_fn_task_guarded(tcx, &plans, pi, fi))
+                .map(|(pi, fi)| {
+                    compile_fn_task_guarded(tcx, &plans, pi, fi, &options, &compilation)
+                })
                 .collect()
         };
+
+        // 失败任务不是缺失定义，不能再按需编译；否则旧任务的调试记录会与重试记录
+        // 冲突，把真正的 lowering 错误掩盖成重复发布。先完整报告任务失败再终止事务。
+        for function in tasks.iter().flat_map(|task| &task.fns) {
+            if let Err(error) = &function.result {
+                tcx.dcx().err(format!(
+                    "code-forge: 编译 {} 失败: {error}",
+                    function.sym_name
+                ));
+            }
+        }
+        if tcx.dcx().has_errors().is_some() {
+            return Box::new(CompiledModules {
+                modules: Vec::new(),
+                allocator_module: None,
+            });
+        }
+
+        // 先构建静态根，再按确定性函数任务序解析匿名根。数据中的函数指针也进入
+        // 按需补编闭包，不能只考虑代码里的直接调用。此阶段尚未发布任何对象。
+        let mut data_graph = crate::global_data::DataGraph::new(tcx, compilation.traces());
+        for (pi, plan) in plans.iter().enumerate() {
+            for item in &plan.items {
+                if let MonoItem::Static(def_id) = item {
+                    if reject_link_section(tcx, *def_id) {
+                        continue;
+                    }
+                    if let Err(error) =
+                        data_graph.add_static(*def_id, pi, plan.symbols[item].clone())
+                    {
+                        tcx.dcx().err(format!("code-forge: {error}"));
+                    }
+                }
+            }
+        }
+        for task in &mut tasks {
+            resolve_task_data(tcx, &mut data_graph, task);
+        }
 
         // ── 按需补编：`AvailableExternally` 实例（-O1+ 的 MIR inliner 缺口）──
         // rustc 在 -O1+ 会把 `#[inline]` 实例内联进调用者、并把独立定义标成
@@ -573,7 +658,11 @@ impl CodegenBackend for CodegenLibBackend {
                 .map(|f| f.sym_name.clone())
                 .collect();
             let mut seen: std::collections::HashSet<String> = emitted.clone();
-            let mut queue: Vec<(String, Instance<'tcx>)> = Vec::new();
+            let mut queue: Vec<(String, Instance<'tcx>)> =
+                std::mem::take(&mut data_graph.functions);
+            if let Some(entry) = &entry {
+                queue.extend(entry.referenced.iter().cloned());
+            }
             for t in &tasks {
                 for f in &t.fns {
                     queue.extend(f.referenced.iter().cloned());
@@ -605,22 +694,25 @@ impl CodegenBackend for CodegenLibBackend {
                     break;
                 }
                 for (sym, inst) in newly {
-                    if crate::trace::trace_enabled("FN") {
+                    if crate::trace::trace_enabled("FN", compilation.traces()) {
                         eprintln!("[forge] on-demand instance {sym}");
                     }
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        compile_instance(tcx, &inst, EXTRA_PI)
-                    }))
-                    .unwrap_or_else(|_| TaskOutcome {
-                        plan: EXTRA_PI,
-                        fns: Vec::new(),
-                        table: FuncRefTable::default(),
-                    });
+                    let mut outcome =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            compile_instance(tcx, &inst, EXTRA_PI, &options, &compilation)
+                        }))
+                        .unwrap_or_else(|_| TaskOutcome {
+                            plan: EXTRA_PI,
+                            fns: Vec::new(),
+                            table: FuncRefTable::default(),
+                        });
                     // 补编失败（含 worker panic）⇒ 不把这个 item 放进 CGU0：
                     // 发射按 `plan.items` 与 outcomes 对位，空 outcome 会错位。
                     if outcome.fns.is_empty() {
                         continue;
                     }
+                    resolve_task_data(tcx, &mut data_graph, &mut outcome);
+                    queue.append(&mut data_graph.functions);
                     for f in &outcome.fns {
                         queue.extend(f.referenced.iter().cloned());
                         if f.result.is_ok() {
@@ -636,7 +728,7 @@ impl CodegenBackend for CodegenLibBackend {
             }
         }
         if !extra_items.is_empty() {
-            if crate::trace::trace_enabled("FN") {
+            if crate::trace::trace_enabled("FN", compilation.traces()) {
                 eprintln!(
                     "[forge] on-demand: {} extra instances appended to CGU0",
                     extra_items.len()
@@ -649,21 +741,20 @@ impl CodegenBackend for CodegenLibBackend {
                 t.plan = 0;
                 tasks.insert(split + k, t);
             }
-            plans[0].items.extend(extra_items);
+            for item in extra_items {
+                plans[0].symbols.insert(
+                    item,
+                    crate::symbols::on_demand(
+                        config.format() == code_forge::forge_object::target::BinaryFormat::Coff,
+                    ),
+                );
+                plans[0].items.push(item);
+            }
         }
-        // ── 归并：每 CGU 组表 + 数据 owner 判定 ──
-        // line/var/enum 并入模块级 func_ref_table（dwarf 用，任务序 = 全局
-        // 函数序）；vtable/promoted 记录并入**规范表**（按符号名 = 内容稳定键
-        // 去重；owner = 全局首见 CGU 下标）——每 CGU 对象只含被该 CGU 引用
-        //（owner）的数据定义，其余 CGU 对同符号走 UNDEF（链接器解析），
-        // 杜绝跨对象重复强符号 LNK2005。
-        let mut func_ref_table = FuncRefTable::default();
-        let mut vtables: Vec<crate::func_ref::VtableRecord> = Vec::new();
-        let mut vtable_owner: Vec<usize> = Vec::new();
-        let mut vtable_sym_idx: HashMap<String, usize> = HashMap::new();
-        let mut promoted: Vec<crate::func_ref::PromotedRecord> = Vec::new();
-        let mut promoted_owner: Vec<usize> = Vec::new();
-        let mut promoted_sym_idx: HashMap<String, usize> = HashMap::new();
+        // 调试记录只归并到所属对象，不能跨 CGU 用符号名合并泛型函数副本。
+        // 数据图已按任务确定所有者并替换占位名，帧位置也已在各任务内解析。
+        let mut debug_by_plan: Vec<crate::dwarf::instances::DebugTasks> =
+            (0..plans.len()).map(|_| Default::default()).collect();
         let mut outcomes_by_plan: Vec<Vec<FnOutcome<'tcx>>> = Vec::new();
         outcomes_by_plan.resize_with(plans.len(), Vec::new);
         {
@@ -676,52 +767,13 @@ impl CodegenBackend for CodegenLibBackend {
                         break;
                     }
                     let mut t = task_iter.next().expect("M6: task 队列错位");
-                    // 数据记录先按符号名入规范表（owner = pi）
-                    for (alloc_id, sym, bytes, relocs, align) in t.table.drain_vtables() {
-                        if let Some(&idx) = vtable_sym_idx.get(&sym) {
-                            let (_, old_sym, old_bytes, old_relocs, old_align) = &vtables[idx];
-                            debug_assert_eq!(old_sym, &sym, "same vtable sym must have same name");
-                            debug_assert_eq!(
-                                old_bytes, &bytes,
-                                "same vtable sym must have same bytes"
-                            );
-                            debug_assert_eq!(
-                                old_relocs, &relocs,
-                                "same vtable sym must have same relocs"
-                            );
-                            debug_assert_eq!(
-                                old_align, &align,
-                                "same vtable sym must have same align"
-                            );
-                            let _ = alloc_id;
-                        } else {
-                            vtable_sym_idx.insert(sym.clone(), vtables.len());
-                            vtables.push((alloc_id, sym, bytes, relocs, align));
-                            vtable_owner.push(pi);
-                        }
-                    }
-                    for rec in t.table.drain_promoted() {
-                        let (alloc_id, sym, bytes, align) = &rec;
-                        if let Some(&idx) = promoted_sym_idx.get(sym) {
-                            let (_, old_sym, old_bytes, old_align) = &promoted[idx];
-                            debug_assert_eq!(old_sym, sym, "same promoted sym must have same name");
-                            debug_assert_eq!(
-                                old_bytes, bytes,
-                                "same promoted sym must have same bytes"
-                            );
-                            debug_assert_eq!(
-                                old_align, align,
-                                "same promoted sym must have same align"
-                            );
-                            let _ = alloc_id;
-                        } else {
-                            promoted_sym_idx.insert(sym.clone(), promoted.len());
-                            promoted.push(rec);
-                            promoted_owner.push(pi);
-                        }
-                    }
-                    // line/var/enum 并入模块表（dwarf；任务序 = 全局函数序）
-                    func_ref_table.merge_task_table(&mut t.table);
+                    debug_by_plan[pi]
+                        .append(t.table.take_debug_tasks())
+                        .unwrap_or_else(|error| {
+                            tcx.dcx().fatal(format!(
+                                "code-forge: debug task publication in plan {pi}: {error}"
+                            ))
+                        });
                     total_fns += t.fns.len();
                     plan_outcomes.append(&mut t.fns);
                 }
@@ -743,48 +795,11 @@ impl CodegenBackend for CodegenLibBackend {
         }
         let _ = work; // work 已消费（仅计数用）
 
-        // owner 记录下标分组（发射每 CGU 对象时按全局序取 owner 记录）
-        let vtable_idx_by_plan: Vec<Vec<usize>> = {
-            let mut v: Vec<Vec<usize>> = (0..plans.len()).map(|_| Vec::new()).collect();
-            for (i, &o) in vtable_owner.iter().enumerate() {
-                v[o].push(i);
-            }
-            v
-        };
-        let promoted_idx_by_plan: Vec<Vec<usize>> = {
-            let mut v: Vec<Vec<usize>> = (0..plans.len()).map(|_| Vec::new()).collect();
-            for (i, &o) in promoted_owner.iter().enumerate() {
-                v[o].push(i);
-            }
-            v
-        };
-
-        // ── 每 CGU 一个 ObjectWriter，主线程按 CGU 序依次写 .o ──
-        // 模块级 FuncRef 表已归并完成；组内 Fn 结果按 (CGU, 符号序) 消费。
+        // 每 CGU 一个对象事务：先收集全部内容，布局后生成 DWARF，成功才写 .o。
+        // 组内 Fn 结果和调试记录按 (CGU, 符号序) 消费。
         // 跨 CGU 引用经符号名 UNDEF 由链接器解析（COFF 标准）；数据记录仅
         // owner CGU 定义。
-        // B1：per-function per-statement 行号表（(符号, [(机器码偏移, 行)])）
-        let mut fn_line_tables: Vec<(String, Vec<(u32, u32)>)> = Vec::new();
-        // B-v2（per-CGU CU）：CU high_pc = 各对象发射函数代码总字节（含 main
-        // 别名副本——见下方 add_function("main")）——**每 plan 独立**：dwarf
-        // CU DIE 范围用（gdb pc→CU 映射）。
-        let mut plan_code_spans: Vec<u64> = vec![0; plans.len()];
-        // 每对象成功发射的函数符号集（dwarf 行/变量条目按对象过滤用——
-        // per-CGU CU 只含本对象定义的符号，add_dwarf 的 reloc 目标因此
-        // 同文件可解析）。
-        let mut plan_fn_syms: Vec<std::collections::HashSet<String>> = (0..plans.len())
-            .map(|_| std::collections::HashSet::new())
-            .collect();
-        // 每函数代码字节（subprogram DW_AT_high_pc——gdb 需函数结束地址才能
-        // 建 function block，缺则变量 DIE 被丢（对照 gcc 实证））。
-        let mut fn_sizes: std::collections::HashMap<String, u64> = Default::default();
-        // M2：每函数 .debug_frame CFI（符号, 代码字节, 行集——emission 对
-        // x86 prologue 扫描产物；与 fn_sizes 同键控、同迭代序收集；无 CFI
-        //（非 x86/形态不符）不进表 → dwarf.rs 只对这些符号产 FDE）。
-        let mut fn_cfi: Vec<(String, u64, FunctionCfi)> = Vec::new();
-
-        // B-v2：debuginfo 上下文的（producer, 源文件路径）——与 CGU 无关，
-        // 每 CU 复用同一串（每 CGU 一个 DWARF CU、共享同一源文件）。
+        // CU 名使用 crate 根文件；函数、语句和变量各自保留真实来源，稍后建立 CU 文件表。
         let dwarf_ctx = if debuginfo_on {
             let producer = format!(
                 "code-forge {} (rustc {})",
@@ -817,102 +832,56 @@ impl CodegenBackend for CodegenLibBackend {
             None
         };
 
-        // v27 M4-T1：没有该目标的 ISA 后端 ⇒ **明确拒绝**（此前会静默回落 x86_64）。
-        let Some(isa_name) = isa_name_for_target(&target_triple) else {
-            tcx.dcx().err(format!(
-                "{}",
-                IrError::capability(
-                    "TARGET",
-                    format!(
-                        "本后端没有目标 `{target_triple}` 的 ISA 后端（已支持：x86_64 / aarch64）"
-                    )
-                )
-            ));
-            return Box::new(CompiledModules {
-                modules: Vec::new(),
-                allocator_module: None,
-            });
-        };
         // 目标约定的**链接层重定位表**（数据来自 conventions/*.toml）：对象层只
         // 按 `(格式, ISA 语义名)` 查表落链接器类型，没有 arch 分支（v27 M6-98）。
-        let link_table = match code_forge::backend::pipeline::conv_registry::link_table(
-            isa_name,
-            config.link_format(),
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                tcx.dcx().err(format!("code-forge: {e}"));
-                return Box::new(CompiledModules {
-                    modules: Vec::new(),
-                    allocator_module: None,
-                });
-            }
-        };
+        let link_table = compilation.object_link();
         for (pi, plan) in plans.iter().enumerate() {
-            if crate::trace::trace_enabled("CGU") {
+            if crate::trace::trace_enabled("CGU", compilation.traces()) {
                 eprintln!(
                     "[forge] plan#{pi} cgu={} items={}",
                     plan.cgu_name.as_deref().unwrap_or("<single>"),
                     plan.items.len()
                 );
             }
-            let mut writer = match ObjectWriter::new(&config) {
-                Ok(w) => w.with_link_table(link_table.clone()),
-                Err(e) => {
-                    tcx.dcx().err(format!(
-                        "code-forge: 目标 `{target_triple}` 的对象文件无法创建：{e}"
-                    ));
-                    continue;
-                }
-            };
+            let mut functions = Vec::new();
             let mut plan_fns = std::mem::take(&mut outcomes_by_plan[pi]).into_iter();
+            let debug = &debug_by_plan[pi];
+            // 机器行和代码尺寸与对象一起存活。同名副本可有不同帧、代码长度和来源，
+            // 这些值不能从全局符号表取首个匹配项或让后一个对象覆盖。
+            let mut fn_line_tables: HashMap<String, Vec<(u32, SourceLocation)>> = HashMap::new();
+            let mut fn_sizes: HashMap<String, u64> = HashMap::new();
 
-            // 组内实例按符号序 emission：Fn 消费预编译结果（任务归并序 =
-            // 组内符号序）、Static 现场求值——与旧串行路径逐条同序。
+            // 组内实例按符号序收集，任务归并不改变定义顺序；此时尚未修改对象。
             for item in plan.items.iter() {
                 match item {
-                    MonoItem::Fn(instance) => {
+                    MonoItem::Fn(_) => {
                         let outcome = plan_fns.next().expect("M6: Fn emission 顺序错位");
                         match outcome.result {
                             Ok(compiled_func) => {
-                                if crate::trace::trace_enabled("GLOBAL") {
+                                if crate::trace::trace_enabled("GLOBAL", compilation.traces()) {
                                     eprintln!(
                                         "[forge] plan#{pi} add_function sym={}",
                                         outcome.sym_name
                                     );
                                 }
-                                let _ = writer.add_function(&outcome.sym_name, &compiled_func);
-                                plan_code_spans[pi] += compiled_func.code.len() as u64;
-                                plan_fn_syms[pi].insert(outcome.sym_name.clone());
                                 fn_sizes.insert(
                                     outcome.sym_name.clone(),
                                     compiled_func.code.len() as u64,
                                 );
-                                // M2：CFI（x86 prologue scan 产物）——与 fn_sizes
-                                // 同键控收集，dwarf 生成 .debug_frame FDE
-                                if let Some(cfi) = &compiled_func.cfi {
-                                    fn_cfi.push((
-                                        outcome.sym_name.clone(),
-                                        compiled_func.code.len() as u64,
-                                        cfi.clone(),
-                                    ));
-                                }
                                 // B1：收集该函数的 per-statement 行号表（主库 emission
                                 // 输出 (机器码偏移, 行)）——debuginfo 开启时 dwarf.rs
                                 // 生成 .debug_line 的每语句条目。
                                 if !compiled_func.line_entries.is_empty() {
-                                    fn_line_tables.push((
+                                    fn_line_tables.insert(
                                         outcome.sym_name.clone(),
                                         compiled_func.line_entries.clone(),
-                                    ));
+                                    );
                                 }
-                                // main 函数需要 C 名称别名（链接器入口点）。
-                                // 用 def_path_str 而非 item_name——闭包/内部 shim 的
-                                // DefId 无 item_name（对 closure DefId 调用会 ICE）
-                                if tcx.def_path_str(instance.def_id()).ends_with("::main") {
-                                    let _ = writer.add_function("main", &compiled_func);
-                                    plan_code_spans[pi] += compiled_func.code.len() as u64;
-                                }
+                                functions.push((
+                                    outcome.sym_name,
+                                    compiled_func,
+                                    plan.symbols[item].clone(),
+                                ));
                             }
                             Err(e) => {
                                 tcx.dcx().err(format!(
@@ -922,220 +891,145 @@ impl CodegenBackend for CodegenLibBackend {
                             }
                         }
                     }
-                    MonoItem::Static(def_id) => {
-                        // v27 M2：**线程局部静态明确拒绝**。此前它会走下面的普通 static
-                        // 路径 → 发射成 `.data`/`.rodata` ⇒ **线程私有语义静默丢失**（所有
-                        // 线程共享一份），与「宁可明确拒绝，不要静默错值」冲突。
-                        // 真实现需要：`.tls$` 段 + TLS 回调/`__tls_index`（Windows）或
-                        // `%fs:` 相对寻址 + 访问模型的降级（见 backend-gaps.md 的 TLS 行）。
-                        if reject_link_section(tcx, *def_id) {
-                            continue;
-                        }
-                        if tcx.is_thread_local_static(*def_id) {
-                            // v27 TLS（动态模型）：线程局部静态**不**发普通 .data 符号——
-                            // 发两个隐藏符号：初值模板 `__forge_tls_init_<sym>` 与索引槽
-                            // `__forge_tls_slot_<sym>`；地址物化走动态 TLS 运行时
-                            // （见 `tls_runtime.rs` 与 `lower::const_data_addr`）。
-                            match crate::global_data::build_static_data(tcx, *def_id) {
-                                Ok(sd) => {
-                                    let init_sym = crate::tls_runtime::tls_init_sym(&sd.sym);
-                                    let slot_sym = crate::tls_runtime::tls_slot_sym(&sd.sym);
-                                    let _ = writer.add_data(&init_sym, &sd.data, sd.align);
-                                    let _ = writer.add_data(&slot_sym, &[0u8; 8], 8);
-                                }
-                                Err(msg) => {
-                                    let _ = tcx.dcx().err(format!("code-forge: {msg}"));
-                                }
-                            }
-                            continue;
-                        }
-                        // 静态数据：求值初始值 → .data/.rodata 段符号（global_data.rs）。
-                        // `const {allocN}` 引用通过符号名解析，缺失会导致 static 读取错误。
-                        match crate::global_data::build_static_data(tcx, *def_id) {
-                            Ok(sd) => {
-                                if sd.mutable {
-                                    let _ = writer.add_data(&sd.sym, &sd.data, sd.align);
-                                } else {
-                                    let _ = writer.add_rodata(&sd.sym, &sd.data, sd.align);
-                                }
-                            }
-                            Err(msg) => {
-                                tcx.dcx().err(format!("code-forge: {msg}"));
-                            }
-                        }
-                    }
+                    MonoItem::Static(_) => {} // 数据图已在按需补编前完整收集。
                     MonoItem::GlobalAsm(item_id) => {
                         // v27 M2：不再是 `[WA-03] 不支持`——把模板展开进收集器，
-                        // 循环外统一汇编成**独立对象**交给 rustc 链接（见 global_asm.rs）。
-                        let collector = global_asm_text
-                            .get_or_insert_with(|| crate::global_asm::GlobalAsmText::new(isa_name));
-                        if let Err(e) = collector.push_item(tcx, *item_id) {
+                        // 循环外统一汇编，再由 object_output 合入普通对象（见 global_asm.rs）。
+                        let collector = global_asm_text.get_or_insert_with(|| {
+                            crate::global_asm::GlobalAsmText::new(&tcx.sess.target.arch)
+                        });
+                        if let Err(e) = collector.push_item(tcx, *item_id, compilation.traces()) {
                             tcx.dcx().err(format!("code-forge: {e}"));
                         }
                     }
                 }
             }
             debug_assert!(plan_fns.next().is_none(), "M6: 残留未消费的 fn 结果");
-
-            // v27 TLS：动态 TLS 运行时（只在真有线程局部静态时生成）。
-            if pi == 0 && tls_any {
-                match crate::tls_runtime::build_tls_runtime(&mut func_ref_table, isa_name) {
-                    Ok(runtime_fns) => {
-                        for (sym, mut compiled) in runtime_fns {
-                            func_ref_table.resolve_relocs(&mut compiled);
-                            let _ = writer.add_function(&sym, &compiled);
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tcx
-                            .dcx()
-                            .err(format!("code-forge: TLS 运行时生成失败：{e}"));
-                    }
+            if pi == 0 {
+                if let Some(entry) = entry.take() {
+                    functions.push((entry.name, entry.body, Default::default()));
                 }
             }
 
-            // 注入 alloc 运行时（__rust_alloc/dealloc/realloc/alloc_zeroed，基于
-            // VirtualAlloc/VirtualFree），使 **no_std + extern crate alloc** 可用。
-            // Stage A 语义 = 单对象尾注；Stage B 多对象 = 首 CGU 对象（确定性
-            // 归属——无跨对象重复定义）。
-            //
-            // v27 M3 / `WA-02`：**链接 std 的 crate 不能注入**——std 的 rlib 自带
-            // `__rust_alloc` 一族，再注入我们的手写 shim 就是重复定义（LNK2005）。
-            // 这就是 `WA-02` 的正解：不是"过滤掉 rustc 侧的实例"，而是**按需注入**
-            // （no_std 时注入，链 std 时让 std 自己提供）。判定用 `tcx.crates(())`
-            // ——与 `crate_name` 同源的现成惯用法（见本文件 `in_alloc` 处）。
-            let links_std = tcx
-                .crates(())
-                .iter()
-                .any(|&c| tcx.crate_name(c).as_str() == "std");
-            // **目标门控**（v27 M6-98）：这个 shim 的实现是 Windows 的
-            // `VirtualAlloc/VirtualFree`（x64 约定），对 aarch64/其它目标既编不出
-            // （降级层 = 对应 ISA 的规则集）也没有意义 ⇒ 按**运行时自己声明的
-            // 可用面**（manifest 的 `alloc_shim` + Windows）注入，
-            // 而不是把 `arch == X86_64` 写进 codegen 后端（那等于给指令集开后门）。
-            let target_arch = format!("{:?}", tcx.sess.target.arch).to_lowercase();
-            let alloc_runtime_ok = tcx.sess.target.is_like_windows
-                && code_forge::backend::arch::has_alloc_shim(&target_arch);
-            if pi == 0 && !links_std && alloc_runtime_ok {
-                match build_alloc_runtime(tcx, &mut func_ref_table, isa_name) {
-                    Ok(runtime_fns) => {
-                        for (sym, mut compiled) in runtime_fns {
-                            func_ref_table.resolve_relocs(&mut compiled);
-                            let _ = writer.add_function(&sym, &compiled);
-                        }
-                    }
-                    Err(e) => {
-                        tcx.dcx().err(format!("code-forge: alloc runtime: {e}"));
-                    }
-                }
+            // 编译失败不能拿缺失函数的输入继续布局。其他计划仍可收集诊断。
+            if tcx.dcx().has_errors().is_some() {
+                continue;
             }
-
-            // 本 CGU owner 的数据段：
-            // vtable 指针表落 .data（[WA-01] MSVC 链接器对 .rodata 段的 ADDR64
-            // 重定位不应用（实测链接后全 0），vtable 指针表必须放 .data 段
-            //（add_data_with_relocs）才能正确解析方法地址）。
-            for &vi in &vtable_idx_by_plan[pi] {
-                let (_, sym, bytes, relocs, align) = &vtables[vi];
-                let reloc_refs: Vec<(usize, RelocKind, &str, i64)> = relocs
+            let input = ObjectInput {
+                comdats: &[],
+                endianness: crate::types::ir_data_layout(tcx).endianness,
+                functions: functions
                     .iter()
-                    .map(|(o, k, s, a)| (*o, *k, s.as_str(), *a))
-                    .collect();
-                let _ = writer.add_data_with_relocs(sym, bytes, &reloc_refs, *align);
-            }
-            // promoted/slice 常量（`&"str"`、`&[1,2,3]` 字面量）：纯数据无重定位，
-            // 落 .rodata（无 [WA-01] ADDR64 限制）。
-            for &ri in &promoted_idx_by_plan[pi] {
-                let (_, sym, bytes, align) = &promoted[ri];
-                let _ = writer.add_rodata(sym, bytes, *align);
-            }
+                    .map(|(name, body, symbol)| ObjectFunction {
+                        name,
+                        body: Some(body),
+                        symbol,
+                    })
+                    .collect(),
+                // 可变性决定段权限，含指针不意味着可写；分配只由其 owner 定义。
+                data: data_graph
+                    .records
+                    .iter()
+                    .filter(|r| r.owner == pi)
+                    .map(|r| r.object_data())
+                    .collect(),
+            };
+            let layout = match ObjectLayout::new(&config, &input, link_table) {
+                Ok(layout) => layout,
+                Err(e) => {
+                    tcx.dcx().err(format!("code-forge: 对象布局失败：{e}"));
+                    continue;
+                }
+            };
+            let mut debug_sections = Vec::new();
 
             // C1/C2 DebugInfo（B-v2 per-CGU CU）：`-C debuginfo` 非 None 时
             // **每个有函数的对象**生成独立 DWARF CU（.debug_line/.debug_line_str/
-            // .debug_info/.debug_aranges/.debug_abbrev/.debug_frame）并入该对象
+            // .debug_info/.debug_aranges/.debug_abbrev）并入该对象；CFI由对象事务直接消费帧产物
             // ——CU 内引用的符号 = 本对象已定义的函数（add_function 已登记），
             // 满足 add_dwarf 的同文件定义约束；纯数据对象不产 dwarf。
-            // 单对象模式 = 单个完整 CU（与 Stage A 逐字节等价——per-plan
-            // 子集 = 全集，顺序/字节不变）。
-            if debuginfo_on && !func_ref_table.line_entries().is_empty() {
-                let sym_set = &plan_fn_syms[pi];
-                // B1：entries（每函数声明行）+ fn_line_tables（per-statement）→
-                // fns: (符号, 声明行, [(指令偏移, 行)])——dwarf gen_debug_line
-                // 生成函数级 + 每语句行号条目（COFF addend 隐式：占位写偏移）。
-                // 按本对象函数集过滤（保留全局登记序 = 组内符号序）。
-                let entries: Vec<(String, u32)> = func_ref_table
+            if debuginfo_on && !debug.line_entries().is_empty() {
+                // 函数声明与机器指令完整来源合并；DWARF 生成器统一分配本 CU 的文件号。
+                // 仅剔除本对象发射失败的函数，跨对象同名定义从未进入此所有者。
+                let entries: Vec<(String, SourceLocation)> = debug
                     .line_entries()
                     .iter()
-                    .filter(|(s, _)| sym_set.contains(s))
+                    .filter(|(s, _)| fn_sizes.contains_key(s))
                     .cloned()
                     .collect();
                 if !entries.is_empty() {
-                    let fns: Vec<(String, u32, Vec<(u32, u32)>)> = entries
+                    let fns: Vec<(String, SourceLocation, Vec<(u32, SourceLocation)>)> = entries
                         .iter()
                         .map(|(s, l)| {
-                            let stmts = fn_line_tables
-                                .iter()
-                                .find(|(fs, _)| fs == s)
-                                .map(|(_, v)| v.clone())
-                                .unwrap_or_default();
-                            (s.clone(), *l, stmts)
+                            let stmts = fn_line_tables.get(s).cloned().unwrap_or_default();
+                            (s.clone(), l.clone(), stmts)
                         })
                         .collect();
-                    let vars: Vec<crate::dwarf::FnVarEntries> = func_ref_table
-                        .var_entries()
+                    let functions: Vec<_> = debug
+                        .functions()
                         .iter()
-                        .filter(|fv| sym_set.contains(&fv.sym))
-                        .cloned()
-                        .collect();
-                    let fn_cfi_plan: Vec<(String, u64, FunctionCfi)> = fn_cfi
-                        .iter()
-                        .filter(|(s, _, _)| sym_set.contains(s))
+                        .filter(|function| fn_sizes.contains_key(function.symbol()))
                         .cloned()
                         .collect();
                     let (producer, src_file) =
                         dwarf_ctx.as_ref().expect("debuginfo_on ⇒ dwarf_ctx 存在");
-                    let sections = crate::dwarf::build_dwarf_sections(
-                        &fns,
-                        &vars,
-                        producer,
-                        src_file,
-                        plan_code_spans[pi],
-                        &fn_sizes,
-                        func_ref_table.enum_types(),
-                        debuginfo_full,
-                        &fn_cfi_plan,
-                    );
-                    // 段内 reloc（地址占位 → 函数符号）随段数据传给 add_dwarf——
-                    // object crate 对 COFF 调试段发射 ADDR64 reloc，链接器解析
-                    // 为函数真实地址（low_pc/行号 set_address 可用）。
-                    let dwarf_sections: Vec<(&str, Vec<u8>, Vec<(usize, String)>)> = sections
+                    let spaces = crate::dwarf::DwarfAddressSpaces {
+                        default: tcx.data_layout.default_address_space.0,
+                        classes: std::collections::HashMap::new(),
+                    };
+                    // 与对象事务借用同一批最终函数；变量位置仅投影帧基址列，不再复制帧事件。
+                    let frame_registers = input
+                        .functions
                         .iter()
-                        .map(|(n, b, r)| (n.as_str(), b.clone(), r.clone()))
+                        .filter_map(|function| {
+                            let register = function.body?.cfi.as_ref()?.entry.frame_register?;
+                            Some((function.name, register))
+                        })
                         .collect();
-                    if let Err(e) = writer.add_dwarf(&dwarf_sections) {
-                        tcx.dcx()
-                            .warn(format!("code-forge: dwarf emission failed: {e}"));
-                    }
+                    let sections =
+                        crate::dwarf::build_dwarf_sections(crate::dwarf::DebugUnitInput {
+                            target: crate::dwarf::DwarfTarget::new(
+                                tcx.sess.target.pointer_width.into(),
+                                crate::types::ir_data_layout(tcx).endianness,
+                            )
+                            .unwrap_or_else(|e| tcx.dcx().fatal(e)),
+                            lines: &fns,
+                            functions: &functions,
+                            frame_registers: &frame_registers,
+                            spaces: &spaces,
+                            producer,
+                            source: src_file,
+                            code_span: layout
+                                .text_span_from(&fns[0].0)
+                                .unwrap_or_else(|e| tcx.dcx().fatal(e.to_string())),
+                            function_sizes: &fn_sizes,
+                            full: debuginfo_full,
+                        })
+                        .unwrap_or_else(|e| tcx.dcx().fatal(e));
+                    // 地址与段偏移各自携带宽度，object 选择绝对地址/段偏移重定位。
+                    debug_sections = sections;
                 }
             }
 
             // 写入对象文件到磁盘（单对象 = forge_codegen_output.o——Stage A 的同名锚，
             // 多对象 = forge_codegen_output.{cgu 名}.o）。**这个名字保持不变**：
             // 确定性与数据符号两类测试都按 `forge_codegen_output*` 前缀认产物。
-            // 用户要的 `--emit=obj -o <path>` 由随后的 `copy_object_to_requested_output`
-            // 补一份（自定义后端不走 `rustc_codegen_ssa` 的 `copy_if_one_unit`）。
+            // 此处只写组成对象；用户输出在所有 CGU/汇编完成并验证后统一交付。
             let module_name = match &plan.cgu_name {
                 Some(cgu) => format!("forge_codegen_output.{cgu}"),
                 None => "forge_codegen_output".to_string(),
             };
             let obj_path = outdir.join(format!("{module_name}.o"));
-            match writer.write_to_file(&obj_path) {
+            // finish 消费事务；晚期重定位或调试失败时丢弃全部状态，绝不写半成品。
+            let bytes = match layout.finish(&debug_sections) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tcx.dcx().err(format!("code-forge: 对象构建失败：{e}"));
+                    continue;
+                }
+            };
+            match std::fs::write(&obj_path, bytes) {
                 Ok(()) => {
-                    // 只有**单对象**才复制到用户路径：多 CGU 时 rustc 自己的口径是
-                    // "警告 + 保留编号文件"（`IgnoringOutput`），逐个 CGU 覆盖同一目标
-                    // 会静默丢掉其它 CGU 的代码。
-                    if plan.cgu_name.is_none() {
-                        copy_object_to_requested_output(tcx, &obj_path);
-                    }
                     compiled_modules.push(CompiledModule {
                         name: plan.cgu_name.clone().unwrap_or_else(|| module_name.clone()),
                         kind: ModuleKind::Regular,
@@ -1145,7 +1039,6 @@ impl CodegenBackend for CodegenLibBackend {
                         bytecode: None,
                         assembly: None,
                         llvm_ir: None,
-                        links_from_incr_cache: Vec::new(),
                     });
                 }
                 Err(e) => {
@@ -1155,19 +1048,19 @@ impl CodegenBackend for CodegenLibBackend {
             }
         }
 
-        // v27 M2：把收集到的 global_asm 文本汇编成对象，并以
-        // `CompiledModule::global_asm_object` 报给 rustc（rustc 的 link.rs 会把它
-        // 加进链接命令）。失败**不静默**：`dcx().err` 并点名缺口 ID。
+        // global_asm_object 在这里暂存组成对象路径；object_output 合成成功后清空，
+        // 防止 rustc 将同一份汇编再链接一次。此时尚未发布用户请求的对象。
+        // 汇编或合成失败都阻止交付，不能把缺失符号的普通对象当作成功产物。
         if let Some(collector) = &global_asm_text
             && !collector.is_empty()
         {
-            match collector.assemble(&outdir) {
+            match collector.assemble(&outdir, &target_triple) {
                 Ok(obj) => {
                     if let Some(first) = compiled_modules.first_mut() {
                         first.global_asm_object = Some(obj);
-                        crate::trace::trace_enabled("GLOBAL").then(|| {
+                        crate::trace::trace_enabled("GLOBAL", compilation.traces()).then(|| {
                             eprintln!(
-                                "[forge] global_asm: {} 项已汇编为独立对象并报给 rustc",
+                                "[forge] global_asm: {} 项已汇编，等待对象交付阶段合成",
                                 collector.count()
                             )
                         });
@@ -1184,9 +1077,26 @@ impl CodegenBackend for CodegenLibBackend {
             }
         }
 
+        let allocator_module = if tcx.dcx().has_errors().is_none() {
+            match crate::link_runtime::build(tcx, &config, &compilation, &options, &outdir) {
+                Ok(module) => module,
+                Err(e) => {
+                    tcx.dcx()
+                        .err(format!("code-forge: 链接运行时构建失败：{e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if tcx.dcx().has_errors().is_none()
+            && let Err(e) = crate::object_output::deliver(tcx, &config, &mut compiled_modules)
+        {
+            tcx.dcx().err(format!("code-forge: 对象交付失败：{e}"));
+        }
         Box::new(CompiledModules {
             modules: compiled_modules,
-            allocator_module: None,
+            allocator_module,
         })
     }
 
@@ -1239,11 +1149,13 @@ struct CguPlan<'tcx> {
     /// 保留实例（过滤 allocator shim 等）且按符号名排序（A1 确定性）——
     /// Fn/Static/GlobalAsm（GlobalAsm 恒排最后，发射时 dcx 报错终止）。
     items: Vec<MonoItem<'tcx>>,
+    /// 每个定义继承其 CGU 的链接属性，内部副本不能因同名而变成公开强定义。
+    symbols: HashMap<MonoItem<'tcx>, code_forge::ir::ir::symbol::SymbolInfo>,
 }
 
 /// 是否保留某 MonoItem：Fn 需跳过 alloc crate 的 allocator shim 实例
 ///（__rust_alloc/dealloc/realloc/alloc_zeroed——extern "C" 声明，C 符号名，
-/// 若编译会与手写 shim（build_alloc_runtime 注入的 forge-ir 版）重复定义冲突，
+/// 它们是由最终运行时或用户 GlobalAlloc 提供的外部入口，
 /// 且其 rustc 版内部依赖 Layout/Alignment 复杂 lowering）。Static/GlobalAsm 全保留。
 fn keep_item<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>) -> bool {
     match item {
@@ -1264,7 +1176,7 @@ fn keep_item<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>) -> bool {
             let name = if let Some(n) = tcx.opt_item_name(def_id) {
                 n.as_str().to_string()
             } else {
-                tcx.def_path_str(def_id)
+                crate::trace::def_path(tcx, def_id)
             };
             !alloc_shims.contains(&name.as_str())
         }
@@ -1277,11 +1189,8 @@ fn keep_item<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>) -> bool {
 /// - `multi_object = false`（单对象：debuginfo 开 / FORGE_SINGLE_OBJECT=1 /
 ///   单 CGU）：跨 CGU 摊平 + 全局符号序排序（= Stage A `collect_instances`
 ///   语义——cgu=1 与 debuginfo 用例产物/行为与旧路径等价），单计划（None 名）。
-/// - `multi_object = true`：每 CGU 一个计划（组内过滤 + 符号序排序）；同名
-///   实例（LocalCopy/内联副本会按引用 CGU 重复附着）跨 CGU **首见去重**——
-///   COFF 全局强符号只能定义一次：首 CGU 定义、其余 CGU 对该符号走 UNDEF
-///   由链接器解析（与 rustc LLVM 的 per-CGU internal 副本语义不同但等价——
-///   forge 全对象为全局符号，见模块注释）。
+/// - `multi_object = true`：每 CGU 一个计划，保留分区的内部副本与弱定义属性。
+///   局部同名符号属于各自对象；跨 CGU 的共享符号由链接器解析及合并。
 /// - 计划序 = CGU 名字符串升序（rustc 已排序；跨会话稳定）。
 ///
 /// E1 说明（WA-04 LNK2019）：裸 rustc 场景下，forge 编译的用户实例（如
@@ -1295,7 +1204,9 @@ fn build_plans<'tcx>(
     tcx: TyCtxt<'tcx>,
     codegen_units: &'tcx [CodegenUnit<'tcx>],
     multi_object: bool,
+    traces: &crate::trace::TraceSnapshot,
 ) -> Vec<CguPlan<'tcx>> {
+    let coff = tcx.sess.target.binary_format.to_object() == crate::rustc_object::BinaryFormat::Coff;
     if !multi_object {
         // 单对象（Stage A 语义）：跨 CGU 摊平 + 全局符号序 + 同名去重
         let mut items: Vec<MonoItem<'tcx>> = codegen_units
@@ -1303,19 +1214,34 @@ fn build_plans<'tcx>(
             .flat_map(|cgu| cgu.items().keys().copied())
             .filter(|item| keep_item(tcx, *item))
             .collect();
-        items.sort_by_key(|a| mono_item_sort_key(tcx, *a));
-        let items = dedup_by_symbol(tcx, items);
+        items.sort_by_key(|a| mono_item_sort_key(tcx, *a, traces));
+        let items = dedup_by_symbol(tcx, items, traces);
         if items.is_empty() {
             return Vec::new();
         }
         return vec![CguPlan {
             cgu_name: None,
+            symbols: items
+                .iter()
+                .map(|item| {
+                    // 合并 CGU 时优先保留共享定义属性；仅有内部副本时保持模块局部。
+                    let data = codegen_units
+                        .iter()
+                        .filter_map(|cgu| cgu.items().get(item))
+                        .find(|data| data.linkage != rustc_attr_ir::Linkage::Internal)
+                        .or_else(|| codegen_units.iter().find_map(|cgu| cgu.items().get(item)))
+                        .expect("planned item must have rustc linkage");
+                    (
+                        *item,
+                        crate::symbols::definition(data.linkage, data.visibility, coff),
+                    )
+                })
+                .collect(),
             items,
         }];
     }
 
     let mut plans: Vec<CguPlan<'tcx>> = Vec::new();
-    let mut seen: HashMap<String, ()> = HashMap::new(); // 跨 CGU 已定义符号名
     for cgu in codegen_units {
         let mut items: Vec<MonoItem<'tcx>> = cgu
             .items()
@@ -1323,25 +1249,23 @@ fn build_plans<'tcx>(
             .copied()
             .filter(|item| keep_item(tcx, *item))
             .collect();
-        items.sort_by_key(|a| mono_item_sort_key(tcx, *a));
-        // 跨 CGU 同名去重（首见保留；GlobalAsm 不去重——sort 键为常量非符号）
-        let mut kept: Vec<MonoItem<'tcx>> = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                MonoItem::Fn(_) | MonoItem::Static(_) => {
-                    let key = mono_item_sort_key(tcx, item);
-                    if seen.insert(key, ()).is_some() {
-                        continue;
-                    }
-                    kept.push(item);
-                }
-                MonoItem::GlobalAsm(_) => kept.push(item),
-            }
-        }
-        if !kept.is_empty() {
+        items.sort_by_key(|a| mono_item_sort_key(tcx, *a, traces));
+        // rustc 的内部副本由各 CGU 独立拥有；局部符号同名合法，弱共享定义由链接器合并。
+        // 跨 CGU 去重会让其他对象对内部副本的引用变成无法解析的外部引用。
+        if !items.is_empty() {
             plans.push(CguPlan {
                 cgu_name: Some(cgu.name().to_string()),
-                items: kept,
+                symbols: items
+                    .iter()
+                    .map(|item| {
+                        let data = &cgu.items()[item];
+                        (
+                            *item,
+                            crate::symbols::definition(data.linkage, data.visibility, coff),
+                        )
+                    })
+                    .collect(),
+                items,
             });
         }
     }
@@ -1351,13 +1275,17 @@ fn build_plans<'tcx>(
 /// 单对象模式的同名实例去重（首见保留）：排序后相邻同名（=同实例，
 /// LocalCopy 在多个 CGU 重复附着）只留一个——与 Stage A「第二次
 /// add_function 静默跳过」产物一致，但省一次重复降级。
-fn dedup_by_symbol<'tcx>(tcx: TyCtxt<'tcx>, items: Vec<MonoItem<'tcx>>) -> Vec<MonoItem<'tcx>> {
+fn dedup_by_symbol<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    items: Vec<MonoItem<'tcx>>,
+    traces: &crate::trace::TraceSnapshot,
+) -> Vec<MonoItem<'tcx>> {
     let mut out: Vec<MonoItem<'tcx>> = Vec::with_capacity(items.len());
     let mut seen: HashMap<String, ()> = HashMap::new();
     for item in items {
         match item {
             MonoItem::Fn(_) | MonoItem::Static(_) => {
-                let key = mono_item_sort_key(tcx, item);
+                let key = mono_item_sort_key(tcx, item, traces);
                 if seen.insert(key, ()).is_some() {
                     continue;
                 }
@@ -1370,22 +1298,13 @@ fn dedup_by_symbol<'tcx>(tcx: TyCtxt<'tcx>, items: Vec<MonoItem<'tcx>>) -> Vec<M
 }
 
 /// MonoItem 的确定性排序键：mangled 符号名（GlobalAsm 恒排最后）。
-fn mono_item_sort_key<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>) -> String {
+fn mono_item_sort_key<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    item: MonoItem<'tcx>,
+    traces: &crate::trace::TraceSnapshot,
+) -> String {
     match item {
-        MonoItem::Fn(instance) => {
-            let def_id = instance.def_id();
-            let instantiating_crate = if def_id.is_local() {
-                rustc_hir::def_id::LOCAL_CRATE
-            } else {
-                def_id.krate
-            };
-            rustc_symbol_mangling::symbol_name_for_instance_in_crate(
-                tcx,
-                instance,
-                instantiating_crate,
-            )
-            .to_string()
-        }
+        MonoItem::Fn(instance) => crate::lower::symbol_name_for_instance(tcx, &instance, traces),
         MonoItem::Static(def_id) => {
             let instantiating_crate = if def_id.is_local() {
                 rustc_hir::def_id::LOCAL_CRATE
@@ -1411,7 +1330,7 @@ fn mono_item_sort_key<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>) -> String {
 struct FnOutcome<'tcx> {
     /// mangled 符号名（错误报告/发射用）。
     sym_name: String,
-    /// 编译 + 就地 resolve 完成的结果（@N/G{N} 已全部替换为真实符号名）。
+    /// 编译 + 就地 resolve 完成的结果（模块内身份已全部替换为真实符号名）。
     result: Result<CompiledFunction, String>,
     /// 本函数**直接引用**的被调实例（符号名 + Instance）：`-O1+` 时 rustc 的
     /// `#[inline]` 实例可能被 MIR inliner 内联掉、不进 CGU 分区；forge 没有
@@ -1427,6 +1346,43 @@ struct TaskOutcome<'tcx> {
     table: FuncRefTable,
 }
 
+/// 任务编号仅用于该任务，按根登记顺序替换成数据图的 crate 内唯一符号。
+fn resolve_task_data<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    graph: &mut crate::global_data::DataGraph<'tcx>,
+    task: &mut TaskOutcome<'tcx>,
+) {
+    // 静态身份与匿名分配分别归并；TLS 的外部声明必须在公共对象事务前显式登记，
+    // 不能由重定位名字或访问模型反推符号种类。
+    for &def_id in task.table.static_refs() {
+        if let Err(error) = graph.reference_static(def_id, task.plan) {
+            tcx.dcx()
+                .err(format!("code-forge: static reference: {error}"));
+        }
+    }
+    let mut debug_symbols = HashMap::new();
+    for (alloc, placeholder) in task.table.data_roots() {
+        match graph.resolve(*alloc, task.plan) {
+            Ok(name) => {
+                debug_symbols.insert(placeholder.clone(), name.clone());
+                for outcome in &mut task.fns {
+                    if let Ok(function) = &mut outcome.result {
+                        for reloc in &mut function.relocations {
+                            if reloc.symbol.name() == Some(placeholder.as_str()) {
+                                reloc.symbol = code_forge::SymbolRef::named(name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tcx.dcx().err(format!("code-forge: data graph: {error}"));
+            }
+        }
+    }
+    task.table.resolve_debug_data(&debug_symbols);
+}
+
 /// 单函数任务的带 panic 兜底入口（并行/串行两条路径共用同一任务体——
 /// par_map 每个元素、串行 map 每个函数各调一次）。panic（ICE 类）→ 该
 /// 函数记为 Err（不中止其它函数），主线程统一 dcx 报告后编译失败。
@@ -1435,9 +1391,11 @@ fn compile_fn_task_guarded<'tcx>(
     plans: &[CguPlan<'tcx>],
     pi: usize,
     fi: usize,
+    options: &CompileOptions,
+    compilation: &crate::compile::Compilation,
 ) -> TaskOutcome<'tcx> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_fn_task(tcx, plans, pi, fi)
+        compile_fn_task(tcx, plans, pi, fi, options, compilation)
     }))
     .unwrap_or_else(|payload| {
         // worker panic：该函数记为错误，主线程统一 dcx 报告后编译失败——
@@ -1462,7 +1420,7 @@ fn compile_fn_task_guarded<'tcx>(
 }
 
 /// 编译 `plans[pi].items[fi]` 这个函数实例（组内 items 为 A1 符号序表）。
-/// 任务内私有 FuncRefTable：@N/G{N} 编号由本表分配、每函数编译完就地
+/// 任务内私有 FuncRefTable：FuncRef/GlobalId 由本表分配、每函数编译完就地
 /// resolve 成真实符号名（本表只读查询），编号不跨函数逃逸 → 无需任何
 /// 跨任务共享/加锁。tcx 查询（instance_mir/layout_of/arena 分配）由 rustc
 /// 查询引擎执行——本函数可能运行在 rustc 查询池作业线程上（M4 par_map
@@ -1494,6 +1452,8 @@ fn compile_fn_task<'tcx>(
     plans: &[CguPlan<'tcx>],
     pi: usize,
     fi: usize,
+    options: &CompileOptions,
+    compilation: &crate::compile::Compilation,
 ) -> TaskOutcome<'tcx> {
     let MonoItem::Fn(instance) = &plans[pi].items[fi] else {
         return TaskOutcome {
@@ -1502,7 +1462,7 @@ fn compile_fn_task<'tcx>(
             table: FuncRefTable::default(),
         };
     };
-    compile_instance(tcx, instance, pi)
+    compile_instance(tcx, instance, pi, options, compilation)
 }
 
 /// 编译单个 `Instance`（CGU 分区里的普通函数任务，或 `-O1+` 缺失实例的
@@ -1511,31 +1471,22 @@ fn compile_instance<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: &Instance<'tcx>,
     pi: usize,
+    options: &CompileOptions,
+    compilation: &crate::compile::Compilation,
 ) -> TaskOutcome<'tcx> {
     let mut table = FuncRefTable::default();
     let mut fns = Vec::with_capacity(1);
     let mut referenced: Vec<(String, Instance<'tcx>)> = Vec::new();
-    // 目标校验已在 `codegen_crate` 入口做过（缺口 ID `TARGET` 只在那里出现一次）⇒
-    // 这里是**不变量**：走到这里说明目标已被接受。推导失败即内部错误，不静默回落。
-    let isa_name = crate::compile::isa_name_for_target(&format!("{}", tcx.sess.opts.target_triple))
-        .expect("codegen_crate 已校验目标：这里不应出现未支持的目标");
     {
         let def_id = instance.def_id();
-        if crate::trace::trace_enabled("FN") {
-            eprintln!("[forge] emit plan#{pi} {}", tcx.def_path_str(def_id),);
+        if crate::trace::trace_enabled("FN", compilation.traces()) {
+            eprintln!(
+                "[forge] emit plan#{pi} {}",
+                crate::trace::def_path(tcx, def_id),
+            );
         }
-        // 获取符号名 — 使用定义 crate 的 CrateNum 以确保
-        // 外部实例（如跨 crate 单态化的泛型）的哈希与 rlib 一致
-        let instantiating_crate = if def_id.is_local() {
-            rustc_hir::def_id::LOCAL_CRATE
-        } else {
-            def_id.krate
-        };
-        let sym_name = rustc_symbol_mangling::symbol_name_for_instance_in_crate(
-            tcx,
-            *instance,
-            instantiating_crate,
-        );
+        // 与调用处共用 rustc 的实例化归属查询；跨 crate 泛型副本不能冒充定义 crate 的符号。
+        let sym_name = crate::lower::symbol_name_for_instance(tcx, instance, compilation.traces());
 
         // MonoItem::Fn 实例（含跨 crate 单态化泛型、drop glue 等 shim）
         // 都有 MIR body 可用，统一降级；失败即报错，绝不产出桩函数。
@@ -1558,13 +1509,14 @@ fn compile_instance<'tcx>(
                 body,
                 &mut table,
                 &mut referenced,
-                isa_name,
+                compilation,
+                options,
             )
             .map_err(|e| e.to_string())?;
             // 直接调用的重定位符号是 "@{FuncRef 序号}"，替换为真实符号名
             // GlobalAddr 重定位 "G{N}" → 真实数据符号名（两条 resolve 只读
             // 查询本任务表——就地完成，编号不跨函数逃逸）
-            if crate::trace::trace_enabled("GLOBAL") {
+            if crate::trace::trace_enabled("GLOBAL", compilation.traces()) {
                 for r in &compiled.relocations {
                     eprintln!(
                         "[forge] reloc pre={} @{} addend={}",
@@ -1572,18 +1524,18 @@ fn compile_instance<'tcx>(
                     );
                 }
             }
-            table.resolve_relocs(&mut compiled);
-            table.resolve_global_relocs(&mut compiled);
-            if crate::trace::trace_enabled("GLOBAL") {
+            table.resolve_relocs(&mut compiled)?;
+            table.resolve_global_relocs(&mut compiled)?;
+            if crate::trace::trace_enabled("GLOBAL", compilation.traces()) {
                 for r in &compiled.relocations {
-                    if r.symbol.contains("CNT") {
+                    if r.symbol.name().is_some_and(|name| name.contains("CNT")) {
                         eprintln!("[forge] reloc post={} @{}", r.symbol, r.offset);
                     }
                 }
             }
             Ok(compiled)
         })();
-        if crate::trace::trace_enabled("FN")
+        if crate::trace::trace_enabled("FN", compilation.traces())
             && let Ok(code) = &result
         {
             let head: Vec<String> = code

@@ -45,7 +45,12 @@ where
             .collect();
         handles
             .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
+            // 失败的线程可能已经处理了多份语料；不能把它的全部结果当空列表丢弃，
+            // 否则其余线程的成功会掩盖缺测。与串行分支一样，向调用方传播 panic。
+            .flat_map(|h| {
+                h.join()
+                    .unwrap_or_else(|error| std::panic::resume_unwind(error))
+            })
             .collect()
     });
     got.sort_by_key(|(i, _)| *i);
@@ -71,5 +76,17 @@ mod tests {
         let empty: Vec<u8> = Vec::new();
         assert!(map_parallel(&empty, |x| *x).is_empty());
         assert_eq!(map_parallel(&[7u8], |x| *x + 1), vec![8]);
+    }
+
+    #[test]
+    fn worker_panic_cannot_return_a_partial_report() {
+        let items: Vec<usize> = (0..97).collect();
+        let result = std::panic::catch_unwind(|| {
+            map_parallel(&items, |item| {
+                assert_ne!(*item, 48, "语料处理失败");
+                *item
+            })
+        });
+        assert!(result.is_err(), "不得将失败线程的语料静默移出报告");
     }
 }

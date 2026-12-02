@@ -14,8 +14,8 @@
 /// 或 `IsaModel` 的派生方法）。
 ///
 /// **已知覆盖边界**：本守卫只匹配**类字面量**；裸数字宽度（如栈槽步长 `8`、
-/// 帧开销 `16`）不在匹配范围内——那些由 `[meta].slot_bytes` /
-/// `fp_overhead_bytes` 派生并由各自测试守护（见
+/// 帧开销 `16`）不在匹配范围内——槽单位来自 `[machine.stack].slot`，
+/// 保存区域由物理视图与模板布局并由执行测试守护（见
 /// `docs/reference/isa-dsl.md` 的「宽度元数据」节）。
 const FORBIDDEN: &[&str] = &[
     "RegClass::GPR(8)",
@@ -64,46 +64,28 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "`\"kreg\"` 缩写的文档化缺省",
     ),
     (
-        "model.rs",
-        "Ok(Some(RegClass::FPR(64)).filter(|rc| self.reg.contains_key(rc)))",
-        "浮点值池缺省 = FPR(8)（历史 FPR64 的 f64 值语义，**不得**按最宽 FPR 组推导——\
-         x86 最宽是 ZMM、fpr64 是 MMX）",
-    ),
-    (
         "machine.rs",
         "let fpr_main = model.main_fpr_class()?.unwrap_or(RegClass::FPR(64));",
         "无 FPR 组的 ISA（arm64/demo）缺省浮点类 = FPR(8)（历史 `unwrap_or(8)` 语义：\
          它只作 `alloc_xreg` 的浮点目标类，需有浮点指令才可达）",
     ),
-    (
-        "machine.rs",
-        "let value_fpr = model.value_fpr_class()?.unwrap_or(RegClass::FPR(64));",
-        "同上：宿主浮点值池缺省（无 FPR 组时保持历史语义）",
-    ),
-    (
-        "integration.rs",
-        "let value_fpr_eff = model.value_fpr_class()?.unwrap_or(RegClass::FPR(64));",
-        "类表登记时用**同一个**有效浮点值池类（与 machine.rs 的 __VALUE_FPR_CLASS \
-         同规则）——riscv（只有 fpr32 组、值类为 FPR(8)）必须把 FPR(8) 也登记为可分配类",
-    ),
 ];
 
 fn scan_dir(dir: &std::path::Path, out: &mut Vec<(String, usize, String)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             scan_dir(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             // 单测文件整体豁免（测试数据里的类字面量不是缺陷）。
-            if p.file_name().is_some_and(|n| n == "tests.rs") {
+            if p.file_name().is_some_and(|n| {
+                let name = n.to_string_lossy();
+                name == "tests.rs" || name.ends_with("_tests.rs")
+            }) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
+            let text = forge_test_model::filesystem::read_text(&p);
             // `#[cfg(test)]` 之后不扫描（文件尾部的单测模块）。
             let body = text.split("#[cfg(test)]").next().unwrap_or(&text);
             for (i, line) in body.lines().enumerate() {
@@ -143,7 +125,7 @@ fn no_hardcoded_register_classes_in_codegen() {
     assert!(
         violations.is_empty(),
         "生成期代码出现写死的寄存器类（请改为元数据派生：IsaModel::main_gpr_class/\
-         addr_class/value_*_class/slot_bytes/fp_overhead_bytes，或用生成的 \
+         addr_class/value_*_class/slot_bytes，或用生成的 \
          __DEFAULT_GPR_CLASS / __ADDR_CLASS / __SLOT_BYTES 常量）：\n{}",
         violations.join("\n")
     );

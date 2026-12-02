@@ -61,3 +61,116 @@ fn reg_name_is_assembler_compatible() {
         "16 位类里必须能查到 AX"
     );
 }
+
+#[test]
+fn asm_constraints_keep_target_views_and_aliases() {
+    use forge_codegen::machine::inline_asm::AsmRegisterFile;
+    let tm = TargetMachine::new();
+    let file = AsmRegisterFile::from_target(tm.reg_info().as_ref());
+    let specs = file.resolve("i,@reg_byte;i,@xmm_reg;o,ax").unwrap();
+    assert_eq!(specs[2].register.unwrap().class, forge_ir::RegClass::GPR64);
+    let byte = file.spelling(&specs[0], None).unwrap();
+    assert!(
+        tm.reg_info()
+            .reg_by_name(byte, forge_ir::RegClass::GPR(8))
+            .is_some()
+    );
+    let vector = file.spelling(&specs[1], Some('x')).unwrap();
+    assert!(
+        tm.reg_info()
+            .reg_by_name(vector, forge_ir::RegClass::FPR(128))
+            .is_some()
+    );
+    assert!(file.resolve("i,RAX;o,AL").is_err());
+    assert!(file.resolve("i,@reg_abcd;o,RAX;o,RCX;o,RDX").is_err());
+    // 与真实stdarch保存RBX的前置条件一致；选池只作用于源语言约束。
+    let rbx = forge_ir::PReg::new(PhysReg::to_index(Reg::RBX), PhysReg::class(Reg::RBX));
+    for class in ["reg", "reg_byte", "reg_abcd"] {
+        let specs = file.resolve(&format!("o,@{class};io,ax;io,cx;o,dx"));
+        if let Ok(specs) = specs {
+            assert!(!file.topology.conflicts(specs[0].register.unwrap(), rbx));
+        } else {
+            assert_eq!(class, "reg_abcd");
+        }
+    }
+    let tm = forge_codegen::arch::arm64::TargetMachine::new();
+    let file = AsmRegisterFile::from_target(tm.reg_info().as_ref());
+    let specs = file.resolve("i,@reg").unwrap();
+    let name = file.spelling(&specs[0], Some('w')).unwrap();
+    assert!(
+        tm.reg_info()
+            .reg_by_name(name, forge_ir::RegClass::GPR32)
+            .is_some()
+    );
+    let specs = file.resolve("i,@vreg;i,@vreg_low16").unwrap();
+    for spec in &specs {
+        assert_eq!(spec.class.as_ref().unwrap().max_bits, 128);
+        assert_eq!(spec.register.unwrap().class, forge_ir::RegClass::VEC(128));
+        assert!(file.spelling(spec, Some('v')).unwrap().starts_with('V'));
+        assert!(file.spelling(spec, Some('q')).unwrap().starts_with('Q'));
+    }
+    assert_eq!(file.resolve("i,V0").unwrap()[0].max_bits, 128);
+}
+
+#[test]
+fn sse2_asm_bytes_match_independent_llvm() {
+    use std::{path::Path, process::Command};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join(format!("target/asm-llvm-oracle/{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cases = [
+        "pcmpeqb XMM0, XMM1",
+        "pcmpeqb XMM8, XMM15",
+        "pand XMM1, XMM0",
+        "pand XMM15, XMM8",
+        "pmovmskb EAX, XMM1",
+        "pmovmskb R9D, XMM15",
+        "cpuid",
+        "xgetbv",
+        "xchg RSI, RBX",
+        "xchg R12D, R9D",
+        "xchg R9W, R12W",
+    ];
+    let source = dir.join("oracle.s");
+    let object = dir.join("oracle.o");
+    let binary = dir.join("oracle.bin");
+    std::fs::write(
+        &source,
+        format!(".intel_syntax noprefix\n.text\n{}\n", cases.join("\n")),
+    )
+    .unwrap();
+    // 路径只来自显式环境配置或PATH；LLVM可以在任意宿主为x86生成独立对象。
+    let clang = std::env::var_os("FORGE_CLANG").unwrap_or_else(|| "clang".into());
+    let objcopy = std::env::var_os("FORGE_OBJCOPY").unwrap_or_else(|| "llvm-objcopy".into());
+    let output = Command::new(clang)
+        .args(["--target=x86_64-unknown-linux-gnu", "-c"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new(objcopy)
+        .args(["-O", "binary", "-j", ".text"])
+        .arg(&object)
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual: Vec<_> = cases
+        .iter()
+        .flat_map(|text| {
+            forge_codegen::x86::encode(&forge_codegen::x86::assemble(text).unwrap()).unwrap()
+        })
+        .collect();
+    assert_eq!(actual, std::fs::read(binary).unwrap());
+}

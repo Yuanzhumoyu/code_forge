@@ -392,9 +392,7 @@ fn rich_type_store_roundtrips() {
     assert_eq!(a.float_alignments, b.float_alignments);
     assert_eq!(a.vector_alignments, b.vector_alignments);
     assert_eq!(a.aggregate_align, b.aggregate_align);
-    assert_eq!(a.max_alignment, b.max_alignment);
     assert_eq!(a.native_integer_widths, b.native_integer_widths);
-    assert_eq!(a.native_vector_widths, b.native_vector_widths);
     assert_eq!(a.stack_align, b.stack_align);
 }
 
@@ -732,13 +730,16 @@ fn version_mismatch_is_rejected() {
     let mut bytes = Module::new().to_binary();
     // 版本 varint 紧跟在 8 字节魔数之后；v1 编码为单字节 0x01。
     assert_eq!(bytes[8], IR_FORMAT_VERSION as u8, "版本字节位置");
-    bytes[8] = IR_FORMAT_VERSION as u8 + 1;
-    let e = decode_err(&bytes);
-    assert!(msg_of(&e).contains("格式版本"), "{e:?}");
-    assert!(
-        check_binary_compat(&bytes).is_err(),
-        "版本不符时兼容检查也必须失败"
-    );
+    // 旧语义也必须拒绝；v10 的隐式汇编标签不能按显式 CFG 出口解释。
+    for version in [IR_FORMAT_VERSION as u8 - 1, IR_FORMAT_VERSION as u8 + 1] {
+        bytes[8] = version;
+        let e = decode_err(&bytes);
+        assert!(msg_of(&e).contains("格式版本"), "{e:?}");
+        assert!(
+            check_binary_compat(&bytes).is_err(),
+            "版本不符时兼容检查也必须失败"
+        );
+    }
 }
 
 #[test]

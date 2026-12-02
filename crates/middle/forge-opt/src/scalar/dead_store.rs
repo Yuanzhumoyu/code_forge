@@ -1,22 +1,13 @@
 //! 死 store 消除（DSE）——别名驱动的冗余内存写消除。
 //!
-//! 块内顺序扫描：维护「位置 → 最近 store」映射；同一位置的连续两个
-//! store 之间没有任何读取该位置的 load/调用/原子 → 前一个 store 的
-//! 结果从未被读取（被后者覆盖），可安全删除。
-//!
-//! 依赖 P1-5 的最小别名分析（`MemoryLocation`/`AliasResult`）：
-//! - 不同栈槽 / 不同全局 / 栈 vs 全局互不重叠（NoAlias）→ 不互相影响；
-//! - 同基址（MayAlias）store 之间、store 与 load 之间保守互杀；
-//! - Unknown 位置（实参/load 结果指针）可能写任意位置 → store 清空全表，
-//!   且 Unknown store 本身不记录（两未知地址可能不同）。
-//!
-//! 保守边界：volatile store/load 不参与（可观察语义）；call/原子清空全表
-//! （call 可写任意位置、原子是读改写）；Fence 仅排序不写数据，不清表。
+//! 块内顺序扫描，只有后写完整覆盖前写字节范围且没有中间读取时才删除。
+//! 所有内存效果由 forge-ir 统一分析；volatile、原子、Fence、调用均是屏障。
+//! 不合并多次局部覆盖来证明一次宽写已死，也不跨基本块追踪候选。
+//! 地址或长度未知时保留实际写入；候选失效只放弃优化机会，不删除对应指令。
 
 use crate::{OptimizationPass, PassResult};
 use forge_ir::IrError;
 use forge_ir::*;
-use std::collections::HashMap;
 
 /// 死 store 消除 pass。
 #[derive(Default)]
@@ -51,50 +42,54 @@ pub fn eliminate_dead_stores(func: &mut Function) -> Result<PassResult, IrError>
 
     let block_count = func.dfg.block_count();
     for bi in 0..block_count {
-        // 位置 → 最近 store 指令
-        let mut last_store: HashMap<MemoryLocation, Inst> = HashMap::new();
+        // 候选是尚未被观察的写入，而非“每个对象最后一次写”。同一对象可以有
+        // 多个互不相交候选；一个宽写入也可以同时覆盖多个较窄候选。
+        let mut last_store: Vec<(MemoryRegion, Inst)> = Vec::new();
         let inst_ids = func.dfg.block(Block::new(bi as u32)).inst_order.clone();
 
         for inst_id in inst_ids {
             let inst = &func.dfg.inst_data(inst_id);
-            match inst.opcode {
-                Opcode::Store | Opcode::Fstore => {
-                    // volatile store 不可删（可观察语义），也不记录
-                    if inst.mem_flags.is_volatile() {
-                        continue;
+            let effects = MemoryEffects::of(inst);
+            if effects.ordered {
+                // 即使屏障访问其他对象，也可能发布/观察此前写入，不能跨越删除。
+                last_store.clear();
+                continue;
+            }
+            if !effects.reads && !effects.writes {
+                continue;
+            }
+            let Some(access) = alias.access(func, inst) else {
+                last_store.clear();
+                continue;
+            };
+            if effects.reads {
+                last_store
+                    .retain(|(region, _)| region.alias(access.region) == AliasResult::NoAlias);
+            }
+            if effects.writes {
+                last_store.retain(|&(region, prev)| {
+                    // 覆盖方向必须是“当前写包含此前写”；同址的窄写也不能杀死宽写。
+                    // 字节范围证明不依赖两次写入的类型或值是否相同。
+                    if access.region.fully_covers(region) {
+                        to_kill.push(prev);
+                        false
+                    } else {
+                        // 重叠但未完整覆盖时，保守遗忘候选，不删除指令。
+                        region.alias(access.region) == AliasResult::NoAlias
                     }
-                    let Some(loc) = alias.location_of_access(func, inst) else {
-                        continue;
-                    };
-                    if loc == MemoryLocation::Unknown {
-                        // 未知地址可能写任意位置 → 清空全表；自身不记录
-                        last_store.clear();
-                        continue;
-                    }
-                    // 同位置（MayAlias）已有 store → 前者从未被读，删除
-                    if let Some(prev) = last_store.get(&loc) {
-                        to_kill.push(*prev);
-                        result.instructions_removed += 1;
-                        result.changed = true;
-                    }
-                    last_store.insert(loc, inst_id);
+                });
+                if access.region.address.object != MemoryObject::Unknown
+                    && access.region.address.offset.is_some()
+                    && access.region.size.is_some_and(|size| size > 0)
+                {
+                    last_store.push((access.region, inst_id));
                 }
-                Opcode::Load | Opcode::Fload => {
-                    // 读取：MayAlias 的待删 store 不可删（其值被本 load 使用）
-                    let Some(loc) = alias.location_of_access(func, inst) else {
-                        continue;
-                    };
-                    last_store.retain(|&l, _| alias.alias(l, loc) == AliasResult::NoAlias);
-                }
-                // call 可写任意位置、原子读改写 → 清空全表
-                Opcode::Call | Opcode::CallIndirect | Opcode::AtomicRmw | Opcode::Cmpxchg => {
-                    last_store.clear();
-                }
-                _ => {}
             }
         }
     }
 
+    result.instructions_removed = to_kill.len();
+    result.changed = !to_kill.is_empty();
     for inst in to_kill {
         func.kill_inst(inst);
     }

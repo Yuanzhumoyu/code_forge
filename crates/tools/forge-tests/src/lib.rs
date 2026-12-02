@@ -46,7 +46,7 @@ macro_rules! backend_tests {
                 let compiled = compiler
                     .compile(&func)
                     .expect("full pipeline compile should succeed");
-                assert!(!compiled.code.is_empty());
+                assert!(!compiled.function.code.is_empty());
             }
 
             #[test]
@@ -63,7 +63,7 @@ macro_rules! backend_tests {
 /// ISA 测试模块 — 按 ISA/指令类型 feature 门控（覆盖矩阵、编码断言、执行测试）。
 pub mod isa;
 
-/// 架构无关 JIT 集成测试矩阵（IR 级用例 + 能力集门控，防重复编写）。
+/// 架构无关 JIT 集成测试矩阵（实际编译与执行，逐项保存支持和缺测证据）。
 pub mod jit_matrix;
 
 pub mod coverage;
@@ -350,7 +350,7 @@ pub fn run_x86_64_pipeline_tests() {
         .compile(&func)
         .expect("full pipeline compile should succeed");
     assert!(
-        !compiled.code.is_empty(),
+        !compiled.function.code.is_empty(),
         "generated code should not be empty"
     );
 }
@@ -361,22 +361,15 @@ pub fn run_x86_64_pipeline_tests() {
 
 #[cfg(feature = "nightly")]
 pub mod nightly {
-    pub fn test_auto_register_isa_for_target() {
-        forge_rustc::auto_register_isa_for_target("x86_64-unknown-linux-gnu");
-        forge_rustc::auto_register_isa_for_target("amd64");
+    pub fn test_backend_for_target() {
         use code_forge::backend::Registry;
+        let native = forge_rustc::backend_for_target("x86_64-unknown-linux-gnu").unwrap();
+        let alias = forge_rustc::backend_for_target("amd64").unwrap();
         assert!(Registry::global().contains("x86_64"));
-        // v27 M4-T1 起 `isa_name_for_target` **不再静默回落**：返回 `Option<&str>`，
-        // 认不出的目标给 `None`（而不是悄悄编出 x86 机器码）。
-        assert_eq!(forge_rustc::isa_name_for_target("amd64"), Some("x86_64"));
-        assert_eq!(
-            forge_rustc::isa_name_for_target("x86_64-unknown-linux-gnu"),
-            Some("x86_64")
-        );
-        assert_eq!(
-            forge_rustc::isa_name_for_target("riscv64-unknown-elf"),
-            None
-        );
+        assert!(std::sync::Arc::ptr_eq(&native, &alias));
+        assert_eq!(native.isa(), "x86_64");
+        // 没有注册后端的前缀不会因 manifest 的另一份表而得到虚构能力。
+        assert!(forge_rustc::backend_for_target("unregistered-vendor-none").is_none());
     }
 
     pub fn test_codegen_backend_exists() {
@@ -421,7 +414,7 @@ mod tests {
 
         #[test]
         fn auto_register_isa() {
-            nightly::test_auto_register_isa_for_target();
+            nightly::test_backend_for_target();
         }
 
         #[test]

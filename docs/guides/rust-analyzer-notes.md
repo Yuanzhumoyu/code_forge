@@ -67,7 +67,7 @@ Error SyntaxError ... Syntax Error in Expansion: expected R_PAREN
 **修法与实测（v18 S10d，2026-09-23）**：生成物不再作为宏展开结果交给 RA——它落到
 `$OUT_DIR/forge_gen_<模块名>_<参数哈希>.rs`，展开只剩一句
 `include!(concat!(env!("OUT_DIR"), "/…"))`；文件由**宿主的 build script 预生成**
-（`forge_isa_dsl::pregenerate_host()`，见 `docs/reference/isa-dsl.md`「宿主接入」）。
+（`forge_isa_dsl::pregenerate_host(&["src/isa.rs"])`，见 `docs/reference/isa-dsl.md`「宿主接入」）。
 
 | 文件 | 修前对数 | 修后对数 |
 | --- | ---: | ---: |

@@ -13,8 +13,8 @@
 //! 2. **三操作数搬移的第三槽自动填成源**（riscv `fsgnj.s rd, rs, rs` 就是寄存器搬移）；
 //! 3. **缺搬运 ⇒ 生成物里 fail-closed**（类间位搬移方向尤其危险：拿同类搬移顶上会把
 //!    FPR 的号当 GPR 号用 = 静默错值）；
-//! 4. **歧义与坏形状在生成期报错**（同形状同宽度两条候选、`data_width` 写在非纯搬运指令上），
-//!    并**列全候选**——不设"钉选"注解（那就是第二套机制）。
+//! 4. 同宽纯搬运保留全部编码候选，实际操作数与请求决定可用项；
+//!    `data_width` 写在非纯搬运指令上仍在生成期报错。
 //!
 //! 端到端那一半（真编出 `fmv.d.x`/`fmv.x.d`）在
 //! `crates/backend/forge-codegen/tests/bank_mov.rs`（合成约定"浮点进 int 池"）。
@@ -23,8 +23,25 @@ use std::path::Path;
 
 use forge_isa_dsl::{expand_str, read_isa_file};
 
+#[test]
+fn equal_width_specializations_preserve_alternative_encodings() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../backend/forge-codegen/tests/isa/move_features16.toml");
+    let source = forge_isa_dsl::loader::LoadedSpec::load(&path).unwrap().text;
+    // 基线与扩展条件可以共享形状、宽度，后端生成不能提前固定某一条。
+    expand_str(&source, "moves", &path).unwrap();
+    let duplicate = format!(
+        "{source}\n[inst.DUPLICATE]\ndata_width = 16\nform = 'RR'\nopcode = 0x63\n\
+         requires = ['move.state', 'move.fast']\n\
+         asm = 'duplicate {{out:a16:out}}, {{input:a16}}'\n"
+    );
+    // 同宽同扩展的纯搬运可以是不同编码；不以类别摘要拒绝其声明。
+    let generated = expand_str(&duplicate, "moves", &path).unwrap().to_string();
+    assert!(generated.contains("ExtMove") && generated.contains("Duplicate"));
+}
+
 fn flat_file(path: &str, mod_name: &str) -> (String, String) {
-    let (src, _) = read_isa_file(path).unwrap_or_else(|e| panic!("读 {path} 失败：{e}"));
+    let src = spec_source(path);
     let t: String = expand_str(&src, mod_name, Path::new(path))
         .unwrap_or_else(|e| panic!("展开 {path} 失败：{e}"))
         .to_string()
@@ -32,6 +49,13 @@ fn flat_file(path: &str, mod_name: &str) -> (String, String) {
         .filter(|c| !c.is_whitespace())
         .collect();
     (src, t)
+}
+
+fn spec_source(path: &str) -> String {
+    let (_, resolved) = read_isa_file(path).unwrap_or_else(|e| panic!("读 {path} 失败：{e}"));
+    forge_isa_dsl::loader::LoadedSpec::load(&resolved)
+        .expect("加载完整谱")
+        .text
 }
 
 fn flat_mut(src: &str, mod_name: &str, path: &str) -> Result<String, String> {
@@ -42,23 +66,14 @@ fn flat_mut(src: &str, mod_name: &str, path: &str) -> Result<String, String> {
         .collect())
 }
 
-/// 取 `t` 中下标 `at` 前后各若干字节（对齐到字符边界，仅用于失败时的诊断打印）。
-fn win(t: &str, at: usize, before: usize, after: usize) -> &str {
-    let mut lo = at.saturating_sub(before);
-    while lo < t.len() && !t.is_char_boundary(lo) {
-        lo += 1;
-    }
-    let mut hi = (at + after).min(t.len());
-    while hi > lo && !t.is_char_boundary(hi) {
-        hi -= 1;
-    }
-    &t[lo..hi]
-}
-
-/// "最窄覆盖"分派臂的文本形状：`if (<位宽表达式>) as u32 <= <N>u32 { <构造> }`。
-/// `quote` 把 `N: u16` 渲染成 `<N>u32`（生成器里已按 u32 插值），去空白后即 `<=<N>u32`。
-fn le_arm(bits: u32) -> String {
-    format!("<={bits}u32")
+/// 只检查集中构造器，避免把编码器中的指令变体误算成可用搬运能力。
+fn register_constructor(t: &str) -> &str {
+    t.split_once("fnmake_reg_move(")
+        .expect("搬运构造器")
+        .1
+        .split_once("fnoperands(")
+        .expect("构造器之后的操作数接口")
+        .0
 }
 
 /// 删掉 `anchor` **之后**最近的一整行 `data_width = …`（谱文件是 CRLF，按行尾切）。
@@ -136,24 +151,6 @@ fn x86_move_widths_follow_the_spec() {
         while let Some(i) = t[at..].find(op) {
             let abs = at + i; // ← `i` 是相对 `at` 的偏移（上面用 `t[at..]` 找的）
             let k = abs + op.len();
-            // v21 W6 乙：`__ret_bits == N` 是**谱面规则的条件**（`[lower.Ret].when.width` ✗），
-            // 那个 N 就是谱里写的数据 ✗ —— 不是"写死的搬运宽度"，跳过。
-            // 条件可能被拼成一串（`if__ret_is_fpr&&__ret_bits==32u32`），窗口要够宽；
-            // 注意**保序**取尾（`.rev()` 之后必须再 `.rev()` 回来，否则匹配的是倒串 ✗）。
-            let back: String = t[..abs]
-                .chars()
-                .rev()
-                .take(48)
-                .collect::<Vec<char>>()
-                .into_iter()
-                .rev()
-                .collect();
-            //  · `__ret_bits`：单值返回的形态条件；
-            //  · `__retN_bits`：**多值返回逐分量**的形态条件（v21 W6 乙 ✗）。
-            if back.contains("__ret_bits") || back.contains("__retN_bits") {
-                at = k;
-                continue;
-            }
             let digits: String = t[k..].chars().take_while(|c| c.is_ascii_digit()).collect();
             if !digits.is_empty() && t[k + digits.len()..].starts_with("u32") {
                 let end = k + digits.len() + 3;
@@ -172,30 +169,35 @@ fn x86_move_widths_follow_the_spec() {
             at = k;
         }
     }
-    // 宽向量栈拷贝（by-ref/sret）也走同一张表，而且是**精确**宽度。
+    // 通用内存搬运仍按声明的精确宽度生成；间接 ABI 不再另建内存搬运分支。
     for w in [512u32, 1024] {
         assert!(
             t.contains(&format!("=={w}u32")),
             "谱里声明的 {w} 位档没进生成物（内存族按精确宽度分派）"
         );
     }
-    // 每档指向**它自己**那条指令（64 位档 = MOVSS、128 位档 = MOVSD）。
+    // 集中构造器包含拓扑与编码检查，按候选边界取完整分支，不依赖固定文本窗口。
+    let constructor = register_constructor(&t);
+    let candidates: Vec<_> = constructor.split("ifwidth<=").skip(1).collect();
+    assert!(!candidates.is_empty());
+    for candidate in &candidates {
+        let (bits, _) = candidate.split_once("u16").expect("搬运容量");
+        assert!(declared.contains(&bits.parse::<u32>().unwrap()), "{bits}");
+    }
     for (bits, vn) in [(64u32, "Movss"), (128u32, "Movsd")] {
-        let arm = le_arm(bits);
-        let hit = t
-            .match_indices(&arm)
-            .any(|(at, _)| win(&t, at, 0, 300).contains(vn));
+        let hit = candidates.iter().any(|arm| {
+            arm.starts_with(&format!("{bits}u16")) && arm.contains(&format!("Inst::{vn}{{"))
+        });
         assert!(hit, "应有 {bits} 位的分派臂指向 `{vn}`");
     }
-    // 类间位搬移与宽向量拷贝也走同一张表：x86 的 MOVQ / VMOVUPS。
+    // 类间位搬移和普通向量访存的指令定义仍完整保留。
     for vn in ["MovqXmmR64", "MovqR64Xmm", "VmovupsZmmMem"] {
         assert!(t.contains(vn), "搬运族指令 `{vn}` 应参与生成");
     }
-    // 两处生成点（降低侧 + 收参侧）都按表发指令，不是只改一处。
+    // ABI 路径调用集中构造器，不能各自复制一个默认物理槽。
     assert!(
-        t.matches("Movsd").count() >= 2,
-        "128 位档应在降低侧与收参侧都被引用（实测 {}）",
-        t.matches("Movsd").count()
+        t.matches("::make_reg_move(").count() >= 2,
+        "降低侧与收参侧应共用能力接口"
     );
 }
 
@@ -206,16 +208,21 @@ fn x86_move_widths_follow_the_spec() {
 #[test]
 fn riscv_three_operand_move_fills_the_third_slot() {
     let (_src, t) = flat_file("isa/riscv64.toml", "riscv64");
-    // 发射侧把第三槽填成**同一个源**（编码器/反汇编里是 `*src2`，不是这个形状）。
+    let constructor = register_constructor(&t);
+    // 两个源字段各自挑选合法别名，但必须来自同一个物理资源。
+    let candidate = constructor
+        .split("ifwidth<=")
+        .find(|arm| arm.contains("Inst::FsgnjD{"))
+        .expect("双精度搬运候选");
     assert!(
-        t.contains("Inst::FsgnjD{dst:__dst,src:__ph(0,__DEFAULT_FPR_CLASS),src2:__ph(0,__DEFAULT_FPR_CLASS),}"),
-        "三操作数搬移的第三槽应自动填成源（发射侧）"
+        candidate.contains("for__move_field_1in__machine_views(source,")
+            && candidate.contains("for__move_field_2in__machine_views(source,")
+            && candidate.contains("src:__move_field_1,src2:__move_field_2"),
+        "两个输入字段应绑定同一个源的合法视图"
     );
     // 第三槽（Reg 字段序号 2）也要映射进指令包，否则 regalloc 不知道它读的是同一个 vreg。
     assert!(
-        t.contains("map_reg_field(__a,__idx,2u8,false)")
-            || t.contains("map_reg_field(val,__fidx,2u8,false)")
-            || t.contains("map_reg_field(__r,__idx,2u8,true)"),
+        t.contains("foropin&operands{") && t.contains("map_reg_field(value,index,op.field,is_def)"),
         "第三个寄存器的映射不能漏（否则第三槽读不到源）"
     );
 }
@@ -226,7 +233,7 @@ fn riscv_three_operand_move_fills_the_third_slot() {
 /// 搬移顶上会把 FPR 的号当 GPR 号用（`Reg::from_index(10, GPR)` = `x10`）——静默错值。
 #[test]
 fn stripping_the_data_width_makes_the_cross_bank_path_fail_closed() {
-    let (src, _) = read_isa_file("isa/riscv64.toml").expect("读 riscv 谱");
+    let src = spec_source("isa/riscv64.toml");
     // 只删**类间搬移**那两条的 `data_width`（FSGNJ 的寄存器搬移留着，
     // 否则连"浮点进浮点"也没了，测不到跨类那一支）。
     let mut mutated = src.clone();
@@ -246,30 +253,32 @@ fn stripping_the_data_width_makes_the_cross_bank_path_fail_closed() {
     );
     let t = flat_mut(&mutated, "riscv64", "isa/riscv64.toml")
         .expect("删掉 data_width 后仍应能展开（只是 fail-closed）");
-    // 生成物里的中文字面量按原文渲染（未转义），但**行继续符会原样留在文本里**
-    //（`跨类的\` + 换行 + `位搬移指令`）——所以断言取**同一行内**的片段。
+    let constructor = register_constructor(&t);
     assert!(
-        t.contains("ABI落点的寄存器类与值的类不同（整数约定收浮点），需要跨类的"),
-        "缺搬运时生成物里必须有类间位搬移的 fail-closed 分支（不退化、不猜）"
+        constructor.contains("noencodableregistermove:"),
+        "缺搬运时必须返回明确错误"
     );
+    assert!(constructor.contains("Inst::FsgnjD{"));
+    for variant in ["FmvXW", "FmvXD", "FmvWX", "FmvDX"] {
+        assert!(
+            !constructor.contains(&format!("Inst::{variant}{{")),
+            "删掉声明后，{variant} 不能继续作为搬运候选"
+        );
+    }
     // 指令变体本身还在（只删了 `data_width`，没删指令），但它们不再被发射引用。
     assert!(
         t.contains("FmvXD") && t.contains("FmvDX"),
         "指令变体应仍存在（谱里没删指令）"
     );
-    // （不能靠"生成物里没有 `Inst::FmvXD`"来判——编码器/反汇编器照样构造它；
-    //   判据是上面那条 fail-closed 分支。）
+    // 指令编码能力与语义搬运能力分别检查，避免仅靠错误文本得到假阳性。
 }
 
-/// ④ **同一形状 + 同一宽度两条候选** ⇒ 生成期报错并**列全候选**。
-///
-/// x86 的 `MOVD_FREG_IREG`（32）与 `MOVQ_XMM_R64`（64）同形状（`fpr ← gpr`），把前者也
-/// 写成 64 位就撞车。这里要求报错点名两条指令——歧义是作者该消歧的事，不引入"钉选"注解。
+/// ④ 同宽候选不能按文件类别合并；实际编码视图和接受域由选择入口验证。
 #[test]
-fn two_candidates_of_the_same_width_are_rejected_with_the_list() {
+fn two_candidates_of_the_same_width_remain_available() {
     let (src, _) = read_isa_file("isa/x86.toml").expect("读 x86 谱");
     // 只改 MOVD_FREG_IREG 那一处（按指令名定位，避免误伤别的 32 位档）：
-    // 把它的 `data_width = 32` 换成 64，与 MOVQ_XMM_R64 撞车。
+    // 只检查声明保留，不宣称篡改后的语义宽度符合真实 x86 指令。
     let mutated = strip_data_width_after(&src, "[inst.MOVD_FREG_IREG]");
     let mutated = mutated.replacen(
         "[inst.MOVD_FREG_IREG]",
@@ -280,12 +289,10 @@ fn two_candidates_of_the_same_width_are_rejected_with_the_list() {
         mutated.contains("[inst.MOVD_FREG_IREG]\ndata_width = 64"),
         "变异没生效"
     );
-    let err = flat_mut(&mutated, "x86", "isa/x86.toml").expect_err("同形状同宽度两条候选必须报错");
-    assert!(err.contains("候选"), "错误应说明候选：{err}");
-    assert!(
-        err.contains("MOVD_FREG_IREG") && err.contains("MOVQ_XMM_R64"),
-        "错误应列全候选指令名：{err}"
-    );
+    let generated = flat_mut(&mutated, "x86", "isa/x86.toml").unwrap();
+    let constructor = register_constructor(&generated);
+    assert!(constructor.contains("Inst::MovdFregIreg{"));
+    assert!(constructor.contains("Inst::MovqXmmR64{"));
 }
 
 /// ⑤ `data_width` 写在**非纯搬运**指令上 ⇒ 报错（不能静默不生效）。

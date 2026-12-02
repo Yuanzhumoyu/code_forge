@@ -37,13 +37,13 @@ bits = 16
 signed = false
 
 [form.OP8]
-fields = ["u8[31:24]:opcode"]
+fields = ["opcode[31:24]"]
 
 [form.RR]
-fields = ["u8[31:24]:opcode", "u4[23:20]:a", "u4[19:16]:b"]
+fields = ["opcode[31:24]", "a[23:20]", "b[19:16]"]
 
 [form.RI]
-fields = ["u8[31:24]:opcode", "u4[23:20]:a", "u4[19:16]:b", "u16[15:0]:imm"]
+fields = ["opcode[31:24]", "a[23:20]", "b[19:16]", "imm[15:0]"]
 
 [inst.RET]
 form = "OP8"
@@ -77,12 +77,10 @@ asm = "add {a:g:out}, {b:g}"
 [machine]
 gpr = "gpr32"
 value_gpr = "gpr32"
-reg_move = "MOV"
 
 [machine.stack]
 slot = 32
 align = 32
-fp_save = 32
 
 [machine.frame]
 sp = "r7"

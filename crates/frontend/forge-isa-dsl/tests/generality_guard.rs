@@ -33,6 +33,9 @@
 #[allow(clippy::type_complexity)]
 const ALLOWED: &[(&str, &str, &str)] = &[];
 
+mod common;
+use common::shipped_specs;
+
 /// **写死的「IR 条件 → 机器码」配对**才是缺陷（v21 W6+ 起的口径）。
 ///
 /// 生成物的条件码字段类型**就是** IR 的条件枚举（`IntCC`/`FloatCC`/`FlagCC`——
@@ -57,11 +60,6 @@ const IR_TYPE_IDENTS: &[&str] = &[
     "VOID", "BOOL", "I8", "I16", "I32", "I64", "I128", "F16", "F32", "F64", "F128", "PTR", "V64",
     "V128", "V256",
 ];
-
-/// 仓库根：`crates/frontend/forge-isa-dsl` 上溯三级。
-fn repo_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
-}
 
 /// 从 `names = [ ... ]` 形式的数组里抽出所有字符串字面量（支持跨行）。
 fn quoted_in_arrays(src: &str) -> Vec<String> {
@@ -167,25 +165,12 @@ fn template_instance_names(src: &str) -> Vec<String> {
 
 /// 收集全部 ISA 常量（指令名 + 寄存器名/前缀）。
 fn isa_constants() -> (Vec<String>, Vec<String>, usize) {
-    let dir = repo_root().join("isa");
-    let mut files = 0usize;
+    let specs = shipped_specs();
+    let files = specs.len();
     let mut insts = Vec::new();
     let mut regs = Vec::new();
-    let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| {
-        panic!(
-            "读不到 ISA 谱目录 {}：{e}——守卫必须能看到发行 ISA（本测试假定在仓库内运行）",
-            dir.display()
-        )
-    });
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.extension().is_none_or(|x| x != "toml") {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&p) else {
-            continue;
-        };
-        files += 1;
+    for (_, spec) in specs {
+        let text = spec.text;
         insts.extend(instruction_names(&text));
         insts.extend(template_instance_names(&text));
         regs.extend(quoted_in_arrays(&text));
@@ -203,12 +188,10 @@ fn isa_constants() -> (Vec<String>, Vec<String>, usize) {
 
 /// 递归收集 `src/**` 下需要扫描的 (文件后缀, 行号, trim 后内容)。
 fn scan_sources(dir: &std::path::Path, out: &mut Vec<(String, usize, String)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
+    let entries = forge_test_model::filesystem::read_dir(dir);
+    for e in entries {
         let p = e.path();
-        if p.is_dir() {
+        if forge_test_model::filesystem::is_directory(&e) {
             scan_sources(&p, out);
             continue;
         }
@@ -223,9 +206,7 @@ fn scan_sources(dir: &std::path::Path, out: &mut Vec<(String, usize, String)>) {
         }) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&p) else {
-            continue;
-        };
+        let text = forge_test_model::filesystem::read_text(&p);
         // `#[cfg(test)]` 之后不扫描（文件尾部的单测模块）。
         let body = text.split("#[cfg(test)]").next().unwrap_or(&text);
         let fname = p.file_name().unwrap().to_string_lossy().to_string();
@@ -321,7 +302,7 @@ fn guard_extractor_sees_the_shipped_isas() {
 /// 这批标识符曾在生成器里用"**字段个数**"猜终结指令（分支/跳转/返回）的形态：它们自
 /// v21 W6 起**全部没有消费者**，已在 W6 清理片里删除（见执行清单 §8 的复核记录）。
 /// 它们回来就意味着编译器又在按形状猜 ISA——而形态只能由**谱数据**决定：
-/// `[[lower.Br]]`/`[[lower.Jmp]]`/`[[lower.Ret]]` 的终结序列 + 指令自身的槽结构。
+/// 分支终结序列、ABI 搬运能力与指令自身的槽结构。
 ///
 /// 注释行不扫描（`scan_sources` 跳过 `//` 开头的行），所以本条注释里点名它们是安全的。
 const FORBIDDEN_SHAPE_PROBES: &[&str] = &[
@@ -361,22 +342,19 @@ fn no_isa_shape_guessing_probes_in_generator() {
     );
 }
 
-/// **v21 W6：三份发行谱都自己声明终结序列**——编译器不再猜分支/跳转形态。
+/// 每份发行谱都声明终结序列，允许通过 include 共享声明；编译器不猜分支/跳转形态。
 ///
 /// 这是 W11「新增 ISA 不必改编译器」的直接证据面：终结序列是**谱数据**（`[[lower.Br]]`/
-/// `[[lower.Jmp]]`），三谱各写各的（x86 `test`+`jcc`+`jmp`、riscv `beq …, x0` + `jal x0, …`、
+/// `[[lower.Jmp]]`），由各谱决定（x86 `test`+`jcc`+`jmp`、riscv `beq …, x0` + `jal x0, …`、
 /// arm64 `cbz` + `b`）。
 #[test]
 fn shipped_isas_declare_their_terminator_sequences() {
-    let root = repo_root();
-    for isa in ["x86.toml", "riscv64.toml", "arm64.toml"] {
-        let path = root.join("isa").join(isa);
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("读 {} 失败：{e}", path.display()));
+    for (path, spec) in shipped_specs() {
         for key in ["[[lower.Br]]", "[[lower.Jmp]]"] {
             assert!(
-                text.contains(key),
-                "isa/{isa} 缺 `{key}`：终结序列必须由**谱**声明（v21 W6），编译器不猜形态"
+                spec.text.contains(key),
+                "{} 缺 `{key}`：终结序列必须由**谱**声明（v21 W6），编译器不猜形态",
+                path.display()
             );
         }
     }

@@ -242,7 +242,7 @@ fn row_of(m: &IsaModel, info: &crate::dsl::codegen::InstInfo<'_>) -> InstRow {
         len_bytes: m.inst_width_bytes(inst).ok(),
         form: inst.form.clone(),
         opcode: inst.opcode,
-        ops: op_bind_lines(inst, &info.form),
+        ops: op_bind_lines(info),
         asm: inst.asm.render().to_string(),
         reference: inst.reference.clone(),
         reloc: inst.reloc.clone(),
@@ -256,13 +256,12 @@ fn row_of(m: &IsaModel, info: &crate::dsl::codegen::InstInfo<'_>) -> InstRow {
 /// 字段名直接取**编译器的绑定结果**（`EncKeys.operand_fields`，按 `ops` 序，由
 /// `field_decl::bind_operands` 算出）；**来源**按口径 A 的判定**反推**（与正推等价，
 /// 见 `bind_operands` 的文档）：
-/// `inst.bind` 里有它 ⇒ **显式 `@`**（asm 里的 `{@字段:槽}`）；
+/// `inst.bind` 里有它 ⇒ **显式 `@`**（asm 里的 `{名字:槽@字段}`）；
 /// 否则字段名 == 操作数名 ⇒ **同名**（正推时同名分支必然先命中，所以这条反推可靠）；
 /// 否则 ⇒ **位置回退**。
-fn op_bind_lines(
-    inst: &crate::dsl::model::Instruction,
-    keys: &crate::dsl::model::EncKeys,
-) -> Vec<String> {
+fn op_bind_lines(info: &crate::dsl::codegen::InstInfo<'_>) -> Vec<String> {
+    let inst = &info.inst;
+    let keys = &info.form;
     let ops = inst.ops.clone().unwrap_or_default();
     // 逐指令的绑定结果（口径 A）落在 `inst.enc.operand_fields`；报告的合并体
     // （`info.form`）里可能没有 ⇒ 两处都取。
@@ -272,12 +271,20 @@ fn op_bind_lines(
         .clone()
         .or_else(|| keys.operand_fields.clone())
         .unwrap_or_default();
+    let mut encoded_index = 0;
     ops.iter()
         .enumerate()
         .map(|(i, op)| {
+            if info
+                .operands
+                .get(i)
+                .is_some_and(|(_, _, slot, _)| slot.is_marker())
+            {
+                return format!("{op} → 链接标记（无编码字段）");
+            }
             let name = op.split(':').next().unwrap_or(op).trim();
             // 变长 ISA（`prefix_scan`）的绑定是**字段 → 操作数**（`bind[rm] = "mem"`，
-            // 迁移前写 `bind`、迁移后写 `{@rm:mem}`）⇒ 反查操作数对应的字段。
+            // 迁移前写 `bind`、迁移后写 `{mem:mem@rm}`）⇒ 反查操作数对应的字段。
             let from_bind = inst.bind.as_ref().and_then(|b| {
                 b.iter()
                     .find(|(_, v)| v.trim_matches(['[', ']']).trim() == name)
@@ -285,7 +292,8 @@ fn op_bind_lines(
             });
             let explicit =
                 from_bind.is_some() || inst.bind.as_ref().is_some_and(|b| b.contains_key(name));
-            let field = fields.get(i).cloned().or(from_bind);
+            let field = fields.get(encoded_index).cloned().or(from_bind);
+            encoded_index += 1;
             let Some(field) = field else {
                 return op.clone();
             };
@@ -662,16 +670,17 @@ class = "gpr4"
 roles = "inout"
 [form.RR]
 fields = [
-  "u4[15:12]:opcode",
-  "u4[11:8]:rd",
-  "u4[7:4]:rs1",
+  "opcode[15:12]",
+  "rd[11:8]",
+  "rs1[7:4]",
 ]
 [inst.MOV]
 form = "RR"
 opcode = 1
 asm = "mov {dst:r:out}, {src:r}"
 [family.ALU]
-body = { form = "RR", asm = "alu {dst:r:out}, {src:r}" }
+form = "RR"
+asm = "alu {dst:r:out}, {src:r}"
 rows = [
   { inst = "ADD", opcode = 2 },
   { inst = "SUB", opcode = 3 },

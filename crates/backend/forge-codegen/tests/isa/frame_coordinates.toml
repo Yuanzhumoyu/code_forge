@@ -1,0 +1,24 @@
+include = ["frame_addr16.toml"]
+# 两个不同对齐的同宽模板，必须先合并布局，再按实际坐标择优。
+[[override]]
+key = "meta.endian"
+value = "big"
+[inst.LDSP]
+form = "RRI"
+opcode = 5
+effect = ["Read"]
+asm = "ldsp {dst:r:out}, {src:r}, {imm:disp}"
+[inst.STSP]
+form = "RRI"
+opcode = 6
+effect = ["Write"]
+asm = "stsp {src:r}, {base:r}, {imm:disp}"
+[machine.spill.gpr]
+align = 2
+[machine.spill.stack]
+class = "gpr16"
+align = 4
+base = "A7"
+offset_base = "sp"
+load = "LDSP {0}, A7, {1}"
+store = "STSP {0}, A7, {1}"

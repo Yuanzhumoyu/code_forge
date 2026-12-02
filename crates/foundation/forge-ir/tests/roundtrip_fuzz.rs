@@ -811,7 +811,7 @@ fn assert_globals_eq(m1: &Module, m2: &Module, text: &str) {
             g1.name
         );
         assert_eq!(
-            g1.init_expr_text, g2.init_expr_text,
+            g1.init_expression, g2.init_expression,
             "global {} 常量表达式文本:\n{text}",
             g1.name
         );

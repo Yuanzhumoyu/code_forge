@@ -1,0 +1,9 @@
+include = ["frame_coordinates.toml"]
+[[override]]
+key = "inst.ADDI.asm"
+value = "addi {dst:r:out}, {src:add_source}, {imm:imm}"
+# 地址加法只接受 scratch 回读，不能从 FP/SP 建立地址，因此只剩直接访问。
+[operand.add_source]
+kind = "reg"
+class = "gpr16"
+registers = { A3 = 3 }

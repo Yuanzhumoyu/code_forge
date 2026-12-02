@@ -23,6 +23,8 @@ pub enum EncodeError {
 pub trait TargetEncoder: Send + Sync + 'static {
     type Inst: super::inst::MachineInst;
 
+    /// 编译发射必须先调用 sink.check_instruction；直接字节写入及自建帧路径也须
+    /// 遵守同一请求能力。纯编码接口不表示宿主可执行性。
     fn encode(
         &self,
         inst: &Self::Inst,
@@ -35,7 +37,20 @@ pub trait TargetEncoder: Send + Sync + 'static {
         inst: &Self::Inst,
         reg_map: &AllocResult,
     ) -> Result<Vec<u8>, EncodeError> {
-        let mut sink = crate::CodeSink::new();
+        // 此入口只做交叉编码，不声明宿主可执行。给临时 sink 传入指令自己的
+        // 全部要求，避免纯编码工具意外只接受基线；正式编译仍使用请求集合。
+        use super::inst::MachineInst;
+        let mut pending = vec![inst];
+        let mut required = Vec::new();
+        while let Some(child) = pending.pop() {
+            required.extend_from_slice(child.required_features());
+            if let Some(sequence) = child.encoded_sequence() {
+                pending.extend(sequence);
+            }
+        }
+        let features = crate::TargetFeatures::from_names(required).map_err(EncodeError::Other)?;
+        let mut sink =
+            crate::CodeSink::with_target_features(forge_ir::Endianness::Little, features);
         self.encode(inst, reg_map, &mut sink)?;
         Ok(sink.bytes().to_vec())
     }

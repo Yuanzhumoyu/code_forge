@@ -56,29 +56,29 @@ bits = 2
 
 [form.R3]
 fields = [
-  "u2[7:6]:opcode",
-  "u2[5:4]:rd",
-  "u2[3:2]:rs1",
-  "u2[1:0]:rs2",
+  "opcode[7:6]",
+  "rd[5:4]",
+  "rs1[3:2]",
+  "rs2[1:0]",
 ]
 
 [form.R2]
 fields = [
-  "u2[7:6]:opcode",
-  "u2[5:4]:rd",
-  "u2[3:2]:rs1",
+  "opcode[7:6]",
+  "rd[5:4]",
+  "rs1[3:2]",
 ]
 
 [form.B]
 fields = [
-  "u2[7:6]:opcode",
-  "u2[3:2]:rs1",
-  "u2[1:0]:lab",
+  "opcode[7:6]",
+  "rs1[3:2]",
+  "lab[1:0]",
 ]
 
 [form.W]
 fields = [
-  "u8[7:0]:opcode",
+  "opcode[7:0]",
 ]
 
 # ─────────────────────────── 指令 ───────────────────────────
@@ -111,5 +111,6 @@ asm = "brz {src:r2}, {target:lab}"
 # ── 显式别名（多态引用名 → 指令名列表）──
 
 [machine]
+int_widths = [8]
 addr = "gpr8"
 value_gpr = "gpr8"
