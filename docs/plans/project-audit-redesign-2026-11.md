@@ -506,6 +506,9 @@ v36、快照 v21、计划 `FGPLAN10`（见 `CHANGELOG.md` 2026-11-28），下列
   kernel 6.4.16＋gate-tools QEMU 的真实 riscv32 Linux 客体执行 `option.rs`：`A04
   layout=4,4,8,4,8,4,4,4`（ptr=4、`Option<*const/mut u8>`=8>ptr、`Option<NonNull>`=4）、
   `states=0,17,34`、`A04 PASS`。补齐 A04"32 位指针 Option 布局未验"缺口（此前仅 64 位 16/8）。
+  同 harness 在 aarch64_be（大端 64 位，kernel 6.4.16）复验：ELF 64 位大端、`layout=
+  8,8,16,8,16,8,8,8`（ptr=8、`Option<*const/mut u8>`=16>8、`Option<NonNull>`=8）、
+  `states=0,17,34`、`A04 PASS`。至此 A04 布局在 64 位小端／大端与 32 位三档均有实测。
 
 以上为本会话的 CI 复跑与本地矩阵证据；整体 A01–A14／M1–M5 仍 open，E0464 与 macOS 项未关闭。
 
