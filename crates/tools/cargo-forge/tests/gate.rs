@@ -28,6 +28,11 @@ fn run_with_env(plan: Value, extra: &[&str], environment: &[(&str, Option<&str>)
     let manifest = dir.join("gates.json");
     std::fs::write(&manifest, plan.to_string()).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-forge"));
+    // 清掉覆盖率/包装器注入的环境，使夹具的 `cargo test` 在 llvm-cov 下仍按真实
+    // 语义构建；否则 -Cinstrument-coverage 传染到夹具，构建退出 101 破坏断言。
+    for name in ["RUSTFLAGS", "RUSTDOCFLAGS", "RUSTC_WRAPPER", "LLVM_PROFILE_FILE"] {
+        command.env_remove(name);
+    }
     // 只改变这个子进程，三种配置与并行的其他测试互不污染。
     for &(name, value) in environment {
         match value {
