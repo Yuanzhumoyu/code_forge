@@ -9,9 +9,10 @@ runs:
     - name: Install and verify the pinned compiler
       shell: bash
       run: python verification/toolchain.py install --report target/toolchain-identity.json
-    # 部分 nightly 的 rustc-dev 在 sysroot 同时提供多个 `object` 元数据，bare
-    # `extern crate object` 会歧义（E0464）。同一 nightly 的多份同版本；保留最新解包
-    # 的一份、删掉其余，使 rustc-private 消费者可确定性解析。无重复时为 no-op。
+    # 部分 nightly 的 rustc-dev 在 sysroot 同时提供完整 rmeta 与 metadata stub 两份
+    # `object`，bare `extern crate object` 会歧义（E0464），或只命中 stub（"only
+    # metadata stub found"）。保留完整（文件最大）的 rmeta、删掉 stub，使 rustc-private
+    # 消费者可确定性解析；无重复时为 no-op。
     - name: Deduplicate duplicate sysroot object metadata
       shell: bash
       run: |
@@ -29,13 +30,13 @@ runs:
                     for line in run(*rustc, "-vV").splitlines()
                     if line.startswith("host: "))
         metadata = sorted((sysroot / "lib" / "rustlib" / host / "lib").glob("libobject-*.rmeta"),
-                          key=lambda path: path.stat().st_mtime)
+                          key=lambda path: path.stat().st_size)
         if len(metadata) > 1:
             keep = metadata[-1]
             for extra in metadata[:-1]:
-                print(f"removing duplicate object metadata: {extra}")
+                print(f"removing duplicate object metadata: {extra} ({extra.stat().st_size} bytes)")
                 extra.unlink()
-            print(f"kept single object metadata: {keep}")
+            print(f"kept full object metadata: {keep} ({keep.stat().st_size} bytes)")
         else:
             print(f"object metadata count: {len(metadata)}")
         PY
