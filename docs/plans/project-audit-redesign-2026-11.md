@@ -478,6 +478,29 @@ Git 空白检查通过。上述检查仅验证本次文档交付，不代替编�
 v36、快照 v21、计划 `FGPLAN10`（见 `CHANGELOG.md` 2026-11-28），下列 C35／v17
 及更早记录只适用于其冻结状态，不代表最新源码已通过对应验收。
 
+**2026-12-03：审计提交的 CI 硬化（A14 验证体系与工具链一致性）。** 对 `541907d6` 起的
+提交逐 job 取 CI 原文定位红点，区分"代码/功能"与"CI 环境/版本"：
+
+- **运行器/工具链（A14）**：`ubuntu-latest` 已迁 25.10(resolute)，其 `qemu-system-misc`
+  不再含 riscv32/64 → test-linux 固定 `ubuntu-24.04` LTS；`/usr/bin` 只发带版本号的
+  `ld64.lld-18` → 设 `FORGE_LLVM_BIN` 指 LLVM bin，并改用以 apt.llvm.org 装的 **LLVM 20**
+  作独立 oracle（apt 默认 18 与项目参考 LLVM 版本不符）。macOS `Test` 的 `/private/var`
+  路径断言为测试自身 bug（`/var`→`/private/var` 符号链接），用 `d.resolve()` 修正并在 macOS
+  实跑 ok。Coverage 下 `cargo llvm-cov` 的 `-Cinstrument-coverage` 经 gate 测试传染到夹具
+  构建（退出 101 破坏守卫断言），gate 测试现清 `RUSTFLAGS` 等环境，本地以
+  `RUSTFLAGS=-Cinstrument-coverage` 复跑守卫 1/1 通过。
+- **A08 相邻（riscv64 隐藏 sret）**：`llvm_sret_guest_riscv64` 的 `llvm_to_forge` 在 CI
+  （clang 18 + QEMU 10.2.1）失败，本机（clang 20.1.8 + QEMU 11.0.3）4/4 通过——为 LLVM
+  版本差，非当前代码 bug；CI 改用 LLVM 20 oracle 后待整批复验。
+- **工具链固有（E0464）**：Linux `rustc-dev` 在 sysroot 同时提供 `object` 的 metadata-only
+  （rustc 编译用）与完整 rlib 两份（同为 0.39.1、不同构建），`extern crate object` 歧义；
+  删任一份都破坏另一方，源码迁移需手工架构名映射，与 `from_header` 的"字节序列化免映射"
+  设计相悖。属 Linux 打包固有，非源码可安全修复，保留待工具链侧解决。
+- **macOS 插件生命周期**：`library_lifetime` 的"失败结果释放后不能残留插件拥有者"在 macOS
+  红、本机 Windows 3/3 通过，为 macOS 专属，待原生 macOS 复验。
+
+以上为本会话的 CI 复跑证据；整体 A01–A14／M1–M5 仍 open，E0464 与 macOS 项未关闭。
+
 **2026-12-02：A13 根因定位为原生线程池波动并修正上界。** 在生产源码重建的测试程序上
 复现 `x86_64/scalar/O2` 的 14>13：按起始镜像归类，被测二进制自身线程恰为 6→10（+4
 = 容量），多出的 1 个是原生 `ntdll.dll` 线程（RVA `0x24990`，串行 3 个、并行 4 个，
