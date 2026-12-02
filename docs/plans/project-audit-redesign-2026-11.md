@@ -498,10 +498,10 @@ v36、快照 v21、计划 `FGPLAN10`（见 `CHANGELOG.md` 2026-11-28），下列
   设计相悖。属 Linux 打包固有，非源码可安全修复，保留待工具链侧解决。
 - **macOS 插件生命周期**：`library_lifetime` 的"失败结果释放后不能残留插件拥有者"在 macOS
   红、本机 Windows 3/3 通过，为 macOS 专属，待原生 macOS 复验。
-- **A13 四目标矩阵（本机）**：两批——`scalar O2 × workers{1,4} × repeat3` = 24/24，及
-  `scalar/large/cfg × O2 × workers{1,2,4,8} × repeat1` = 48/48，共 **72 次全部通过**；四目标
-  自身线程严格 = 6 + 容量（6/8/10/14）、上界相等、**0 越界**，修正跨目标/负载/worker 数成立。
-  完整 288（含 O0、repeat2/3）仍待。
+- **A13 四目标矩阵（本机）**：三批共 **120 次执行全部通过**——`scalar O2 × workers{1,4} ×
+  repeat3`=24、`scalar/large/cfg × O2 × workers{1,2,4,8} × repeat1`=48、`… × O0 × repeat1`=48；
+  四目标自身线程严格 = 6+容量（6/8/10/14）、上界相等、**0 越界**，修正跨目标／负载／worker 数／
+  优化级成立。完整 288 形式仅差 repeat2/3（线程上界与 repeat 无关）。
 
 以上为本会话的 CI 复跑与本地矩阵证据；整体 A01–A14／M1–M5 仍 open，E0464 与 macOS 项未关闭。
 
