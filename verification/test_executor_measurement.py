@@ -111,7 +111,7 @@ class MeasurementTests(unittest.TestCase):
                   self.assertRaisesRegex(RuntimeError, "exit=37")):
                 runner.main()
             report = json.loads((d / "result.json").read_bytes())
-            self.assertEqual(report["failedTrial"], dict(index=0, directory=str(d / "000-scalar-off-1-0"),
+            self.assertEqual(report["failedTrial"], dict(index=0, directory=str(d.resolve() / "000-scalar-off-1-0"),
                                                         repeat=0, target="narrow", workload="scalar",
                                                         optimization="off", workers=1))
             self.assertEqual(report["trials"], [])

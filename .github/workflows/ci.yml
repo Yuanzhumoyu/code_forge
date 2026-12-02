@@ -72,7 +72,9 @@ jobs:
 # Tests on Linux (exclude forge-rustc)
   test-linux:
     name: Test (Linux)
-    runs-on: ubuntu-latest
+    # 固定 LTS：`ubuntu-latest` 已迁到 25.10(resolute)，其 qemu-system-misc 不再提供
+    # qemu-system-riscv32/64，导致 riscv 谓语矩阵找不到 QEMU。24.04 打包稳定。
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/toolchain
@@ -817,6 +819,17 @@ jobs:
       # windows_link）。实测（run 38142845046 的 job 日志）**lib 编得过**、错的只有
       # test 目标 ⇒ 收窄到 `--lib` 保留本 job 的目的（forge-rustc 后端集成的 nightly 面
       # 都在 lib 里），端到端覆盖由 `forge-rustc (e2e, Windows)` 与 workspace 两个 job 负责。
+      - name: Install QEMU for the arm64 JIT matrix
+        shell: pwsh
+        run: |
+          # nightly-tests 里有 arm64 jit_matrix，需要 qemu-system-aarch64。
+          $qemuDirectory = Join-Path $env:RUNNER_TEMP 'forge-qemu'
+          choco install qemu --yes --no-progress --install-arguments="/D=$qemuDirectory"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath (Join-Path $qemuDirectory 'qemu-system-aarch64.exe') -PathType Leaf)) {
+            throw 'QEMU 安装目录缺少 qemu-system-aarch64.exe'
+          }
+          $qemuDirectory >> $env:GITHUB_PATH
       - run: cargo run -p cargo-forge -- gate --step nightly-tests
 
   # 供应链：cargo-deny 的 advisories + licenses（仓库有 Cargo.lock；许可白名单见
