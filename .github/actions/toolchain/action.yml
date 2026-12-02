@@ -29,14 +29,22 @@ runs:
         host = next(line.split(": ", 1)[1]
                     for line in run(*rustc, "-vV").splitlines()
                     if line.startswith("host: "))
-        metadata = sorted((sysroot / "lib" / "rustlib" / host / "lib").glob("libobject-*.rmeta"),
-                          key=lambda path: path.stat().st_size)
+        lib = sysroot / "lib" / "rustlib" / host / "lib"
+        metadata = sorted(lib.glob("libobject-*.rmeta"))
         if len(metadata) > 1:
-            keep = metadata[-1]
-            for extra in metadata[:-1]:
-                print(f"removing duplicate object metadata: {extra} ({extra.stat().st_size} bytes)")
-                extra.unlink()
-            print(f"kept full object metadata: {keep} ({keep.stat().st_size} bytes)")
+            def companion(path):
+                stem = path.name[:-len(".rmeta")]
+                return any((lib / (stem + suffix)).exists()
+                           for suffix in (".rlib", ".so", ".dylib"))
+            # 有配套 rlib/so 的是真 crate，无配套的是 metadata stub；都无配套时回退到较小份。
+            with_code = [path for path in metadata if companion(path)]
+            keep = with_code[0] if len(with_code) == 1 else metadata[0]
+            for extra in metadata:
+                if extra != keep:
+                    tag = "companion" if companion(extra) else "stub"
+                    print(f"removing duplicate object metadata: {extra} ({extra.stat().st_size} bytes, {tag})")
+                    extra.unlink()
+            print(f"kept object metadata: {keep} ({keep.stat().st_size} bytes)")
         else:
             print(f"object metadata count: {len(metadata)}")
         PY
