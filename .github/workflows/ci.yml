@@ -88,7 +88,13 @@ jobs:
       - name: Install QEMU (riscv32 + riscv64 + aarch64)
         run: sudo apt-get update && sudo apt-get install -y qemu-system-misc qemu-system-arm
       - name: Install LLVM oracle tools
-        run: sudo apt-get install -y clang llvm lld
+        run: |
+          sudo apt-get install -y clang llvm lld
+          # /usr/bin 只提供带版本号的 ld64.lld-18；LLVM 的 bin 目录有无版本号入口
+          # （ld64.lld/lld-link/wasm-ld），find_llvm 才能命中 Mach-O 链接器。
+          llvmDir="$(dirname "$(readlink -f "$(command -v clang)")")"
+          echo "FORGE_LLVM_BIN=$llvmDir" >> "$GITHUB_ENV"
+          test -x "$llvmDir/ld64.lld"
       - name: Check forge-ir on a target without 64-bit atomics
         run: cargo run -p cargo-forge -- gate --step ir-rv32-check
       - name: Test all RISC-V floating comparison predicates
