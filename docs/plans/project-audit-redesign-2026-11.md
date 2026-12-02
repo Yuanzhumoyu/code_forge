@@ -502,6 +502,10 @@ v36、快照 v21、计划 `FGPLAN10`（见 `CHANGELOG.md` 2026-11-28），下列
   repeat3`=24、`scalar/large/cfg × O2 × workers{1,2,4,8} × repeat1`=48、`… × O0 × repeat1`=48；
   四目标自身线程严格 = 6+容量（6/8/10/14）、上界相等、**0 越界**，修正跨目标／负载／worker 数／
   优化级成立。完整 288 形式仅差 repeat2/3（线程上界与 repeat 无关）。
+- **A04（riscv32 32 位指针 Option，本机独立重跑）**：固定 rustc＋clang20＋ld.lld＋riscv32gc
+  kernel 6.4.16＋gate-tools QEMU 的真实 riscv32 Linux 客体执行 `option.rs`：`A04
+  layout=4,4,8,4,8,4,4,4`（ptr=4、`Option<*const/mut u8>`=8>ptr、`Option<NonNull>`=4）、
+  `states=0,17,34`、`A04 PASS`。补齐 A04"32 位指针 Option 布局未验"缺口（此前仅 64 位 16/8）。
 
 以上为本会话的 CI 复跑与本地矩阵证据；整体 A01–A14／M1–M5 仍 open，E0464 与 macOS 项未关闭。
 
