@@ -445,25 +445,54 @@ def summarize(trials):
         latencies = [value for item in items for value in item["measurement"]["moduleLatenciesMs"]]
         seconds = sum(item["measurement"]["elapsedSeconds"] for item in items)
         functions = sum(item["measurement"]["functions"] for item in items)
+        # 峰值来自哪一次重复必须一并保留；峰值时刻的线程身份只在该次采样的 process.json 中存在。
+        peak_trial = max(items, key=lambda item: item["process"]["sampledPeakThreads"])
         result.append(dict(zip(("target", "workload", "optimization", "workers"), key),
                            repeats=len(items), latencySamples=len(latencies), functionsPerSecond=functions / seconds,
                            capacity=items[0]["measurement"]["capacity"],
                            moduleP50Ms=percentile(latencies, 0.5), moduleP95Ms=percentile(latencies, 0.95),
                            moduleP99Ms=percentile(latencies, 0.99), moduleMaxMs=max(latencies),
                            peakResidentBytes=max(item["process"]["peakResidentBytes"] for item in items),
-                           sampledPeakThreads=max(item["process"]["sampledPeakThreads"] for item in items),
+                           sampledPeakThreads=peak_trial["process"]["sampledPeakThreads"],
+                           peakThreads=peak_trial["process"].get("firstPeakThreads"),
                            peakActive=max(item["measurement"]["peakActive"] for item in items)))
     return result
 
 
-def check_thread_growth(summary):
+def own_thread_count(identities, binary):
+    """统计起始于被测二进制自身的线程数；身份不可用时返回 None，调用方回退到总线程数。
+
+    原生线程（如 Windows 线程池 TppWorkerThread、加载器或运行库线程）的起始地址不在
+    被测镜像内，由操作系统按负载懒启动、数量不由测试控制，不能计入增长核算。
+    """
+    if not identities or not binary:
+        return None
+    target = os.path.normcase(os.path.normpath(binary))
+    own = 0
+    for item in identities:
+        start = item.get("start")
+        image = start.get("image") if isinstance(start, dict) else None
+        if not image:
+            # 身份不可确认：保守计入自身线程，不能借未知信息放宽门禁。
+            own += 1
+        elif os.path.normcase(os.path.normpath(image)) == target:
+            own += 1
+    return own
+
+
+def check_thread_growth(summary, binary=None):
     """同负载的串行测量不创建 Rayon 池，作为 OS、运行库及提交线程的实测基线。
 
     工作池容量大于一时才创建固定池，所以增量上界为完整 capacity，而不是
     capacity - 1。不把装载器、运行库或安全软件线程硬编码成 libtest 的两个线程。
+
+    有线程身份时只约束被测二进制自身启动的线程（提交线程与工作池），把操作系统
+    按负载懒启动的原生线程排除在增长核算外；缺少身份时回退到整进程线程数。
     """
     baselines = {tuple(item[key] for key in ("target", "workload", "optimization")): item["sampledPeakThreads"]
                  for item in summary if item["workers"] == 1}
+    own_baselines = {tuple(item[key] for key in ("target", "workload", "optimization")): own_thread_count(item.get("peakThreads"), binary)
+                     for item in summary if item["workers"] == 1}
     for item in summary:
         key = tuple(item[name] for name in ("target", "workload", "optimization"))
         baseline = baselines[key]
@@ -471,8 +500,18 @@ def check_thread_growth(summary):
         added = item["capacity"] if item["capacity"] > 1 else 0
         item["serialBaselineThreads"] = baseline
         item["sampledThreadUpperBound"] = baseline + added
-        if item["sampledPeakThreads"] > baseline + added:
-            raise ValueError(f"实测线程增长超出串行基线与固定池容量：{key}/{item['workers']}")
+        own_baseline, own_peak = own_baselines[key], own_thread_count(item.get("peakThreads"), binary)
+        if own_baseline is not None and own_peak is not None:
+            item["serialOwnThreads"] = own_baseline
+            item["ownThreads"] = own_peak
+            item["ownUpperBound"] = own_baseline + added
+            exceeded = own_peak > own_baseline + added
+        else:
+            exceeded = item["sampledPeakThreads"] > baseline + added
+        if exceeded:
+            detail = item.get("peakThreads")
+            suffix = f"；峰值时刻线程：{json.dumps(detail, ensure_ascii=False)}" if detail else ""
+            raise ValueError(f"实测线程增长超出串行基线与固定池容量：{key}/{item['workers']}{suffix}")
 
 
 def test_executable(messages, crate):
@@ -581,7 +620,7 @@ def main():
             (directory / "progress.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             print(f"PASS {trial.name}: {metric['functions'] / metric['elapsedSeconds']:.1f} functions/s", flush=True)
         report["summary"] = summarize(report["trials"])
-        check_thread_growth(report["summary"])
+        check_thread_growth(report["summary"], report.get("binary"))
         report["matchingModuleCodeGroups"] = check_module_code(report["trials"])
         if digest(binary) != report["binarySHA256"]:
             raise ValueError("测量期间测试程序已改变")

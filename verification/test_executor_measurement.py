@@ -336,6 +336,50 @@ class MeasurementTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_thread_growth([baseline, parallel | dict(sampledPeakThreads=18)])
 
+    def test_thread_violation_reports_peak_identity(self):
+        # 峰值来自哪一次重复、当时有哪些线程，必须随摘要保留，并在越界时写进错误。
+        from executor_measurement import summarize
+        def metric(workers, capacity):
+            return dict(version=2, moduleCodeSha256="a" * 64, target="x86", workload="scalar", optimization="off",
+                        workers=workers, capacity=capacity, parallel=True, modules=4, functionsPerModule=256,
+                        functions=1024, codeBytes=4096, elapsedSeconds=1.0, moduleLatenciesMs=[100, 200, 300, 400],
+                        peakActive=capacity, activeAtEnd=0, admitted=1280, deterministic=True)
+        identity = [dict(tid=9, name=""), dict(tid=7, name="forge-compile-0")]
+        serial = dict(repeat=0, measurement=metric(1, 1), process=dict(peakResidentBytes=1, sampledPeakThreads=9))
+        parallel = dict(repeat=1, measurement=metric(4, 4),
+                        process=dict(peakResidentBytes=1, sampledPeakThreads=14, firstPeakThreads=identity))
+        summary = summarize([serial, parallel])
+        self.assertIsNone(next(item for item in summary if item["workers"] == 1)["peakThreads"])
+        self.assertEqual(next(item for item in summary if item["workers"] == 4)["peakThreads"], identity)
+        with self.assertRaises(ValueError) as caught:
+            check_thread_growth(summary)
+        self.assertIn("forge-compile-0", str(caught.exception))
+
+    def test_native_os_threads_do_not_break_the_own_thread_bound(self):
+        # 原生 OS 线程（如 Windows 线程池）按负载起落、不受测试控制；只约束自身线程。
+        from executor_measurement import check_thread_growth
+        binary = "C:\\run\\compile_executor.exe"
+        def thread(tid, image, name=""):
+            return dict(tid=tid, name=name, start=dict(image=image, rva=1, imageBytes=2))
+        def own(tid):
+            return thread(tid, binary)
+        def native(tid):
+            return thread(tid, "C:\\WINDOWS\\SYSTEM32\\ntdll.dll")
+        # 基线 6 自身 + 3 原生 = 9；并行 10 自身(+4 池) + 4 原生(OS 多起 1) = 14。
+        serial_ids = [own(i) for i in range(6)] + [native(100 + i) for i in range(3)]
+        parallel_ids = [own(i) for i in range(10)] + [native(100 + i) for i in range(4)]
+        baseline = dict(target="x86", workload="scalar", optimization="off", workers=1, capacity=1,
+                        sampledPeakThreads=9, peakThreads=serial_ids)
+        parallel = dict(target="x86", workload="scalar", optimization="off", workers=4, capacity=4,
+                        sampledPeakThreads=14, peakThreads=parallel_ids)
+        check_thread_growth([baseline, parallel], binary)  # 原生多 1 个不误报
+        self.assertEqual(parallel["ownThreads"], 10)
+        self.assertEqual(parallel["ownUpperBound"], 10)
+        # 真正多出一个自身线程仍必须失败。
+        leaked = parallel | dict(sampledPeakThreads=15, peakThreads=parallel_ids + [own(999)])
+        with self.assertRaises(ValueError):
+            check_thread_growth([baseline, leaked], binary)
+
 
 if __name__ == "__main__":
     unittest.main()
