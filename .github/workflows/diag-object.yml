@@ -1,0 +1,46 @@
+name: diag-object
+on: workflow_dispatch
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned toolchain
+        shell: bash
+        run: python verification/toolchain.py install
+      - name: Dump sysroot object metadata
+        shell: bash
+        run: |
+          python - <<'PY'
+          import subprocess
+          from pathlib import Path
+
+          def run(*args):
+              return subprocess.run(list(args), capture_output=True, text=True).stdout
+
+          channel = run("python", "verification/toolchain.py", "channel").strip()
+          rustc = ("rustup", "run", channel, "rustc")
+          sysroot = Path(run(*rustc, "--print", "sysroot").strip())
+          host = next(line.split(": ", 1)[1]
+                      for line in run(*rustc, "-vV").splitlines()
+                      if line.startswith("host: "))
+          lib = sysroot / "lib" / "rustlib" / host / "lib"
+          print("=== libobject-* files ===")
+          for path in sorted(lib.glob("libobject-*")):
+              stem = path.name.rsplit(".", 1)[0]
+              companions = [s for s in (".rlib", ".so", ".dylib") if (lib / (stem + s)).exists()]
+              print(path.name, "size", path.stat().st_size, "companions", companions)
+          print("=== file(1) ===")
+          for path in sorted(lib.glob("libobject-*.rmeta")):
+              print(run("file", "-b", str(path)).strip(), path.name)
+          print("=== rustc-private object version (strings) ===")
+          for path in sorted(lib.glob("libobject-*.rmeta")):
+              text = run("strings", "-n", "6", str(path))
+              versions = sorted({line.strip() for line in text.splitlines() if line.strip()[:4] == "objc" or "object-" in line or "0.3" in line})
+              print(path.name, "version-hints", versions[:5])
+          print("=== cargo tree -i object ===")
+          print(run("cargo", "tree", "-p", "forge-rustc", "-e", "normal,build", "-i", "object"))
+          PY
