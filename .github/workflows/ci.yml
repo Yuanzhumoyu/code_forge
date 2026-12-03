@@ -214,16 +214,35 @@ jobs:
           $llvmDirectory = Split-Path -Parent (Get-Command clang -CommandType Application -ErrorAction Stop).Source
           $llvmDirectory >> $env:GITHUB_PATH
           "FORGE_LLVM_BIN=$llvmDirectory" >> $env:GITHUB_ENV
-          # QEMU 安装器不发布 PATH，显式使用 runner 临时目录；NSIS 的 /D 参数放在末尾。
+          # QEMU 走 msys2 固定包（sha256 钉死），不用 chocolatey：choco 的 Qemu 包
+          # 安装脚本下载地址已 404（2026-12-03 连续两轮 job 在该步失败）。
           $qemuDirectory = Join-Path $env:RUNNER_TEMP 'forge-qemu'
-          choco install qemu --yes --no-progress --install-arguments="/D=$qemuDirectory"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path $qemuDirectory | Out-Null
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          foreach ($package in @(
+            @{ url = 'https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-qemu-11.0.3-1-any.pkg.tar.zst'
+               sha = '2a15b684247f115b60b6100dcdc1dd303824e6afda7362a6477a73884247079b' },
+            @{ url = 'https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-qemu-common-11.0.3-1-any.pkg.tar.zst'
+               sha = 'd3c0c6f9c713ee400a1b1a1485b5a5ec356dbc26bd1bbf556a48203ee029d902' }
+          )) {
+            $archive = Join-Path $qemuDirectory (Split-Path -Leaf $package.url)
+            Invoke-WebRequest -Uri $package.url -OutFile $archive
+            $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLower()
+            if ($actual -ne $package.sha) { throw "QEMU 包摘要不符：$($package.url)" }
+            & $sevenZip x -y $archive "-o$qemuDirectory" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "解压失败：$($package.url)" }
+            $tar = $archive.Substring(0, $archive.Length - 4)
+            & $sevenZip x -y $tar "-o$qemuDirectory" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "解包失败：$($package.url)" }
+            Remove-Item $archive, $tar
+          }
+          $qemuBin = Join-Path $qemuDirectory 'mingw64\bin'
           foreach ($name in @('qemu-system-aarch64.exe', 'qemu-system-riscv32.exe', 'qemu-system-riscv64.exe')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $qemuDirectory $name) -PathType Leaf)) {
-              throw "QEMU 安装目录缺少 $name"
+            if (-not (Test-Path -LiteralPath (Join-Path $qemuBin $name) -PathType Leaf)) {
+              throw "QEMU 目录缺少 $name"
             }
           }
-          $qemuDirectory >> $env:GITHUB_PATH
+          $qemuBin >> $env:GITHUB_PATH
       - uses: ./.github/actions/aarch64-gnu
       - name: Test declaration-aware InReg classification and execution
         run: cargo run -p cargo-forge -- gate --step abi-inreg-model --step abi-inreg-pipeline --step abi-inreg-boundaries
@@ -840,13 +859,33 @@ jobs:
         shell: pwsh
         run: |
           # nightly-tests 里有 arm64 jit_matrix，需要 qemu-system-aarch64。
+          # 与 test-windows 相同：msys2 固定包（sha256 钉死），不用已 404 的
+          # chocolatey Qemu 包。
           $qemuDirectory = Join-Path $env:RUNNER_TEMP 'forge-qemu'
-          choco install qemu --yes --no-progress --install-arguments="/D=$qemuDirectory"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path -LiteralPath (Join-Path $qemuDirectory 'qemu-system-aarch64.exe') -PathType Leaf)) {
-            throw 'QEMU 安装目录缺少 qemu-system-aarch64.exe'
+          New-Item -ItemType Directory -Force -Path $qemuDirectory | Out-Null
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          foreach ($package in @(
+            @{ url = 'https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-qemu-11.0.3-1-any.pkg.tar.zst'
+               sha = '2a15b684247f115b60b6100dcdc1dd303824e6afda7362a6477a73884247079b' },
+            @{ url = 'https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-qemu-common-11.0.3-1-any.pkg.tar.zst'
+               sha = 'd3c0c6f9c713ee400a1b1a1485b5a5ec356dbc26bd1bbf556a48203ee029d902' }
+          )) {
+            $archive = Join-Path $qemuDirectory (Split-Path -Leaf $package.url)
+            Invoke-WebRequest -Uri $package.url -OutFile $archive
+            $actual = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLower()
+            if ($actual -ne $package.sha) { throw "QEMU 包摘要不符：$($package.url)" }
+            & $sevenZip x -y $archive "-o$qemuDirectory" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "解压失败：$($package.url)" }
+            $tar = $archive.Substring(0, $archive.Length - 4)
+            & $sevenZip x -y $tar "-o$qemuDirectory" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "解包失败：$($package.url)" }
+            Remove-Item $archive, $tar
           }
-          $qemuDirectory >> $env:GITHUB_PATH
+          $qemuBin = Join-Path $qemuDirectory 'mingw64\bin'
+          if (-not (Test-Path -LiteralPath (Join-Path $qemuBin 'qemu-system-aarch64.exe') -PathType Leaf)) {
+            throw 'QEMU 目录缺少 qemu-system-aarch64.exe'
+          }
+          $qemuBin >> $env:GITHUB_PATH
       - run: cargo run -p cargo-forge -- gate --step nightly-tests
         env:
           FORGE_GUEST_TIMEOUT_SECS: "60"
