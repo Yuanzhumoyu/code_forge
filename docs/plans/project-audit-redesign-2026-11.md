@@ -1586,6 +1586,32 @@ macOS executor-resource-matrix 步骤崩溃，错误为 `proc_pidinfo` 调用失
 **进度**：GNU/Linux x86_64 O0 生态已 2/2 验收（Forge + LLVM）。缺失 O2 优化级及其他目标（aarch64、riscv64）。
 防止重复检查，该数据已锁定不再重跑 O0。后续需补充 O2 验收及跨目标验证。
 
+### 2026-12-03：GNU/Linux O2 生态部分验收
+
+后续检查发现 `target/evidence/narrow-jit-host-20261126/` 中存有 O2 优化级数据：
+
+- **aarch64-unknown-linux-gnu O2**（冻结库存 `gnu-ecosystem-pairs-1795898263429942600`）：
+  - Forge O2 编译 → 执行：exit 0，无超时（3072s 编译，8s 执行）
+  - LLVM O2 编译 → 执行：exit 0，无超时（0.5s 编译，3s 执行）
+  - 完整对象：16 依赖库，输出逐字节符合
+  - 验收状态：**accepted: true**
+
+- **x86_64-unknown-linux-gnu O2**：前序库存中仅有单独的 O2 目录，无完整 Forge+LLVM 配对
+  （例 `gnu-ecosystem-pairs-1795902041388854700` 仅含 x86_64-o2）。最新完整对为
+  `gnu-ecosystem-pairs-1795898263429942600`，但 x86_64-o2 缺失。故 x86_64 O2 生态验收尚未完成。
+
+**GNU/Linux 生态验收统计**（截至 2026-12-03）：
+
+- x86_64-unknown-linux-gnu：**O0 2/2**（Forge+LLVM）；O2 待完成
+- aarch64-unknown-linux-gnu：**O2 2/2**（Forge+LLVM）；O0 未验收
+- riscv64：未验收
+
+**后续行动**：
+
+1. 完成 x86_64-o2 生态验收（需新一轮编译对）
+2. 补齐 aarch64-o0 或决定跳过（O2 已验收）
+3. 添加 riscv64 验收（若纳入 M5 完整性目标）
+
 ## 开发存储
 
 全面清理已完成，原89GiB级占用已降低；当前大小以
