@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed (2026-12-03) — forge-rustc 目标事实不再依赖 sysroot 的 object
+
+- `forge-rustc` 的目标格式/架构映射改用工作区 `object 0.41`（与 `forge-object-model` 同一实例），不再 `extern crate object` 取 sysroot 副本。Linux/macOS 的 rust-std 与 rustc-dev 各带一份同名 `object`，`#![feature(rustc_private)]` 下解析为 E0464，导致 Clippy、rustc-check、插件协议等远端作业失败；Windows 的 rust-std 不带，故此前只在 CI 暴露。标准对象头仍是唯一跨版本边界，未知格式/架构继续 fail-closed。
+
 ### Fixed (2026-11-28) — Win64 的 16 字节向量参数
 
 - 普通 Win64 C 调用改用当前位置的指针传递 16 字节对齐的向量副本，返回仍用 XMM0。Win64 规则升至 `forge-win64-5`；其他约定及线格式不变。

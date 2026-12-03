@@ -8,11 +8,8 @@ pub(crate) fn for_session(
     isa: &str,
     abi: &forge_abi::AbiRegistry,
 ) -> Result<TargetConfig, IrError> {
-    let (arch, sub) = sess
-        .target
-        .object_architecture(&sess.internal_target_features)
-        .ok_or_else(|| IrError::Unsupported("rustc target has no object architecture".into()))?;
-    let format = sess.target.binary_format.to_object();
+    let format = object_format(sess.target.binary_format)?;
+    let (arch, sub) = object_architecture(&sess.target)?;
     let endian = match sess.target.endian {
         rustc_abi::Endian::Little => crate::rustc_object::Endianness::Little,
         rustc_abi::Endian::Big => crate::rustc_object::Endianness::Big,
@@ -51,6 +48,66 @@ pub(crate) fn for_session(
     from_header(format, arch, sub, endian, flags, build_version)
 }
 
+/// rustc 的二进制格式枚举到工作区 object 的显式映射；未知格式 fail-closed。
+///
+/// 不直接调用 `BinaryFormat::to_object()`：该方法的返回类型来自 rustc_target
+/// 编译时的 object 实例，在 sysroot 含两份 object（rust-std 与 rustc-dev）时
+/// 无法从外部命名，`extern crate object` 亦因同名歧义报 E0464。
+fn object_format(
+    format: rustc_target::spec::BinaryFormat,
+) -> Result<crate::rustc_object::BinaryFormat, IrError> {
+    use rustc_target::spec::BinaryFormat as RustcFormat;
+    Ok(match format {
+        RustcFormat::Elf => crate::rustc_object::BinaryFormat::Elf,
+        RustcFormat::Coff => crate::rustc_object::BinaryFormat::Coff,
+        RustcFormat::MachO => crate::rustc_object::BinaryFormat::MachO,
+        RustcFormat::Xcoff => crate::rustc_object::BinaryFormat::Xcoff,
+        RustcFormat::Wasm => crate::rustc_object::BinaryFormat::Wasm,
+    })
+}
+
+/// rustc 目标架构（字符串 + 指针宽度）到 object 架构的显式映射。
+///
+/// 这份表只表达 rustc 已解析的目标事实如何进入对象格式，不回读 triple、
+/// 不按 ISA 名称补默认 ABI；未列出的架构明确拒绝。子架构（arm64e 等）
+/// 当前不声明：Forge 发布目标不包含这类目标，调用方不得假设其存在。
+fn object_architecture(
+    target: &rustc_target::spec::Target,
+) -> Result<
+    (
+        crate::rustc_object::Architecture,
+        Option<crate::rustc_object::SubArchitecture>,
+    ),
+    IrError,
+> {
+    use crate::rustc_object::Architecture as Arch;
+    // `rustc_target::spec::Arch` 是枚举，`Debug` 小写名与 triple 前缀一致
+    // （仓内 link_runtime 亦用同一投影）；宽度取 target 的 u16 指针位宽。
+    let name = format!("{:?}", target.arch).to_lowercase();
+    let arch = match (name.as_str(), target.pointer_width) {
+        ("x86_64", 64) => Arch::X86_64,
+        ("x86_64", 32) => Arch::X86_64_X32,
+        ("aarch64" | "aarch64_be", 64) => Arch::Aarch64,
+        ("aarch64", 32) => Arch::Aarch64_Ilp32,
+        ("arm" | "armeb", _) => Arch::Arm,
+        ("i386" | "i486" | "i586" | "i686" | "x86", _) => Arch::I386,
+        ("riscv32", _) => Arch::Riscv32,
+        ("riscv64", _) => Arch::Riscv64,
+        ("powerpc", _) => Arch::PowerPc,
+        ("powerpc64" | "powerpc64le", _) => Arch::PowerPc64,
+        ("s390x", _) => Arch::S390x,
+        ("loongarch64", _) => Arch::LoongArch64,
+        ("wasm32", _) => Arch::Wasm32,
+        ("wasm64", _) => Arch::Wasm64,
+        _ => {
+            return Err(IrError::Unsupported(format!(
+                "object architecture for rustc target `{name}` is not declared"
+            )));
+        }
+    };
+    Ok((arch, None))
+}
+
 fn declared_flags<'a>(
     binding: &forge_abi::AbiBinding,
     format: crate::rustc_object::BinaryFormat,
@@ -87,17 +144,23 @@ fn declared_flags<'a>(
         u16::try_from(bits)
             .map_err(|_| IrError::Unsupported("object flags exceed format field width".into()))
     };
+    // 工作区 object 0.41 的标志字段是各格式模块的 newtype，显式构造；
+    // 位宽检查不变，越界仍是诊断而不是截断。
     Ok(match format {
         BinaryFormat::Elf => FileFlags::Elf {
-            os_abi: 0,
+            os_abi: crate::rustc_object::elf::OsAbi(0),
             abi_version: 0,
-            e_flags: bits,
+            e_flags: crate::rustc_object::elf::FileFlags(bits),
         },
         BinaryFormat::Coff => FileFlags::Coff {
-            characteristics: narrow()?,
+            characteristics: crate::rustc_object::pe::FileFlags(narrow()?),
         },
-        BinaryFormat::MachO => FileFlags::MachO { flags: bits },
-        BinaryFormat::Xcoff => FileFlags::Xcoff { f_flags: narrow()? },
+        BinaryFormat::MachO => FileFlags::MachO {
+            flags: crate::rustc_object::macho::FileFlags(bits),
+        },
+        BinaryFormat::Xcoff => FileFlags::Xcoff {
+            f_flags: crate::rustc_object::xcoff::FileFlags(narrow()?),
+        },
         _ => unreachable!("format was validated before resolving flags"),
     })
 }
@@ -110,8 +173,9 @@ fn from_header(
     flags: crate::rustc_object::FileFlags,
     build_version: Option<crate::rustc_object::write::MachOBuildVersion>,
 ) -> Result<TargetConfig, IrError> {
-    // rustc_private 使用 sysroot 的 object，版本/类型身份不属于 Forge API。
-    // 以标准对象头传输事实，避免 transmute、枚举数字或手工架构名字映射。
+    // 对象编码用工作区 object 0.41（与 forge-object-model 同一实例），
+    // 再由模型的 from_object 解析标准头部建立 TargetConfig；两端的枚举
+    // 在 object_target.rs 顶部显式映射，不 transmute、不按数字猜类型。
     // 此处不传递代码，也不将对象容器宽度冒充 IR 指针宽度。
     if !matches!(
         format,

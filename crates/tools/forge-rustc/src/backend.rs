@@ -1206,7 +1206,12 @@ fn build_plans<'tcx>(
     multi_object: bool,
     traces: &crate::trace::TraceSnapshot,
 ) -> Vec<CguPlan<'tcx>> {
-    let coff = tcx.sess.target.binary_format.to_object() == crate::rustc_object::BinaryFormat::Coff;
+    // 直接匹配 rustc 的格式枚举：`to_object()` 的返回类型来自 rustc_target
+    // 的 object 实例，sysroot 两份同名 object 下不可命名（见 object_target.rs）。
+    let coff = matches!(
+        tcx.sess.target.binary_format,
+        rustc_target::spec::BinaryFormat::Coff
+    );
     if !multi_object {
         // 单对象（Stage A 语义）：跨 CGU 摊平 + 全局符号序 + 同名去重
         let mut items: Vec<MonoItem<'tcx>> = codegen_units

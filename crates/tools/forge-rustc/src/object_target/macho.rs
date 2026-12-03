@@ -29,10 +29,9 @@ pub(super) fn build_version(
     };
     let mut build = crate::rustc_object::write::MachOBuildVersion::default();
     build.platform = platform;
-    build.minos = (u32::from(version.major) << 16)
-        | (u32::from(version.minor) << 8)
-        | u32::from(version.patch);
+    // 工作区 object 0.41 用 newtype 版本值；编码仍是 16.8.8 位域。
+    build.minos = macho::Version::new(version.major, version.minor, version.patch);
     // 机器码生成未使用 SDK；最终系统链接器设置产物 SDK 版本，不能捏造本机版本。
-    build.sdk = 0;
+    build.sdk = macho::Version::new(0, 0, 0);
     Ok(build)
 }

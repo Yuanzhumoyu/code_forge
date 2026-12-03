@@ -20,7 +20,10 @@
     clippy::needless_lifetimes
 )]
 
-extern crate object as rustc_object;
+// 对象 API 来自工作区 object 0.41（与 forge-object-model 同一依赖实例），
+// 不再 `extern crate object` 取 sysroot 副本：Linux/macOS 的 rust-std 与
+// rustc-dev 各带一份同名 object，rustc_private 下解析为 E0464 歧义。
+pub(crate) use object_file as rustc_object;
 extern crate rustc_abi;
 // v27 M2：global_asm! 的模板/选项类型在 rustc_ast（`InlineAsmTemplatePiece` 等）。
 extern crate rustc_ast;

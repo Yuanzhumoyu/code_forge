@@ -14,8 +14,11 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 code-forge = { path = "../../..", features = ["object-file", "plugins"] }
 forge-abi = { path = "../../foundation/forge-abi" }
+# 目标事实的对象编码走工作区统一 object 0.41（与 forge-object-model 同一实例）：
+# sysroot 的 rust-std 与 rustc-dev 各带一份同名 object，`extern crate object`
+# 在 #![feature(rustc_private)] 下会报 E0464，因此不再使用 rustc 私有副本。
+object_file = { package = "object", version = "0.41.0" }
 
 [dev-dependencies]
 forge-test-model = { path = "../../foundation/forge-test-model" }
-object_file = { package = "object", version = "0.41.0" }
 toml = "1.2"

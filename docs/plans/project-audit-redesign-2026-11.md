@@ -1558,6 +1558,42 @@ x86字节／受限整数／XMM及AArch64 reg/vreg/vreg_low16均由ISA声明；�
 
 新 CI 构建正在进行中（提交 `3c053759`）。后续需观测三个红点是否转绿。
 
+### 2026-12-03：E0464（sysroot 双份 `object`）根因与修复
+
+**现象**：推送后 CI（run `47085926467`）多个 job 红：Clippy、forge-rustc (check)、
+Test (Linux) 的插件协议步骤、Test (macOS) 的插件卸载步骤、Coverage、以及 Native stdlib
+生态工作流（`47085926468`）的 Linux/macOS「构建原生后端」——凡要编译 `forge-rustc` 的
+步骤全部失败，Windows 对应 job 正常。Clippy 工件（run rmeta 摘要）给出原文：
+
+```text
+error[E0464]: multiple candidates for `rmeta` dependency `object` found
+--> crates/tools/forge-rustc/src/lib.rs  extern crate object as rustc_object;
+candidate #1: .../lib/rustlib/x86_64-unknown-linux-gnu/lib/libobject-d3c5cb7c4e13f829.rmeta
+candidate #2: .../lib/rustlib/x86_64-unknown-linux-gnu/lib/libobject-f94bb5541aab7253.rmeta
+```
+
+**根因（已逐组件核对上游 dist）**：Linux/macOS 的 **rust-std 组件自带
+`libobject-*.{rmeta,rlib}`**（std 的 backtrace 依赖），**rustc-dev 组件又带一份**
+`libobject-*.rmeta`；`#![feature(rustc_private)]` 下 `extern crate object` 解析到两份
+同名 crate → E0464。Windows 的 rust-std 不带 object，故本地与 Windows runner 单份。
+旧钉版 `nightly-2026-09-05` 同样双份——这是长期问题，不是 11-13 钉版引入。
+
+**修复（已实现，本地验证）**：`forge-rustc` 不再引用 sysroot 的 `object`：
+
+- `Cargo.toml`：`object_file = { package = "object", version = "0.41.0" }` 提升为正常依赖
+  （与 `forge-object-model` 同一依赖实例）；`lib.rs` 用 `pub(crate) use object_file as rustc_object`。
+- `object_target.rs`：新增 `object_format`（rustc `BinaryFormat` 五变体穷尽匹配）与
+  `object_architecture`（`rustc_target::spec::Arch` 的 Debug 小写名 + u16 指针位宽 →
+  object 架构；未列出即 `Unsupported`，fail-closed）。不再调用 `to_object()` /
+  `object_architecture()`（它们的返回类型属于 rustc_target 的私有 object 实例，双份下不可命名）。
+- `declared_flags`/`macho.rs` 适配 object 0.41 的 newtype 字段（`elf::FileFlags(bits)`、
+  `macho::Version::new(...)` 等）；`backend.rs` 的 COFF 判断改为直接匹配 rustc 枚举。
+- 标准对象头仍是唯一跨版本边界（`TargetConfig::from_object` 解析），不 transmute。
+
+**本地验证**：`cargo check -p forge-rustc` 零警告；`object_target` 单测 4/4（含
+“rustc 平台版本跨 object 版本”与 sysroot 边界地址模型）；`cargo fmt -p forge-rustc --check` 通过。
+远端验证须推送后由 CI 执行（未推送前不得记为已验收）。
+
 ### 2026-12-03：A13 线程身份复测（四发行目标 80 次，未复现 14）
 
 用当前源码构建的测试程序（`cargo test --frozen -p forge-codegen --all-features --test
