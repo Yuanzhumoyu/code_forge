@@ -54,7 +54,12 @@ def check_identity(verbose, expected):
     fields = compiler_fields(verbose)
     for key, value in expected.items():
         if fields.get(key) != value:
-            raise ValueError(f"rustc {key}: expected={value!r}, actual={fields.get(key)!r}")
+            # 把原始 `-vV` 文本一并带出：CI 上曾出现解析为空（actual=None），
+            # 只有原始输出才能区分"选错了 rustc"与"shim 输出被改写"。
+            raise ValueError(
+                f"rustc {key}: expected={value!r}, actual={fields.get(key)!r}; "
+                f"raw={verbose!r}"
+            )
     if not fields.get("host"):
         raise ValueError("rustc -vV 缺少实际宿主身份")
     return fields["host"]
