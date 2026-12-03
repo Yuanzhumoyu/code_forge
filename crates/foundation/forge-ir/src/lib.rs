@@ -76,7 +76,6 @@ pub use util::string_pool::InternedStr;
 pub use util::string_pool::StringPool;
 
 // 类型系统与操作码
-pub use ir::alloca::*;
 pub use ir::atomic::*;
 pub use ir::call::*;
 pub use ir::data_layout::*;
@@ -87,6 +86,7 @@ pub use ir::tls::*;
 pub use ir::type_layout::TypeLayout;
 pub use ir::types::*;
 pub use ir::vector_shuffle::*;
+pub use ir::{alloca::*, inline_asm_gap};
 
 // IR 数据结构
 pub use ir::builder::*;

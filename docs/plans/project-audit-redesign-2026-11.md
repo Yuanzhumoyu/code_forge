@@ -1594,6 +1594,32 @@ candidate #2: .../lib/rustlib/x86_64-unknown-linux-gnu/lib/libobject-f94bb5541aa
 “rustc 平台版本跨 object 版本”与 sysroot 边界地址模型）；`cargo fmt -p forge-rustc --check` 通过。
 远端验证须推送后由 CI 执行（未推送前不得记为已验收）。
 
+### 2026-12-04：E0464 修复后暴露的守卫回归（quick 门禁 89/89 转绿）
+
+E0464 修好后本地 `cargo forge gate --subset quick` 首次跑到守卫区，暴露 **12-02 重构提交
+（`541907d6`）未过全量门禁留下的存量漂移**（属于 F4 的 delta，不是本次改动引入）：
+
+- **error_taxonomy**：内联汇编 12 处裸 `IrError::Unsupported` 按分类学改正——目标目录缺
+  类/修饰/视图、寄存器池耗尽、不支持的值形状共 11 处改 `[cap:INLINE_ASM]`；未声明的值
+  操作数寄存器名 1 处改 `Semantic`。
+- **capability_gaps**：非类别型缺口要求源码里**恰好一个失败点**。新增 `forge_ir::inline_asm_gap`
+  （`crates/foundation/forge-ir/src/ir/mod.rs`，唯一 `capability("INLINE_ASM", …)` 站点），
+  运行时的 5 处、后端的 5 处与 `forge-rustc` 原有 1 处全部改走该构造器。
+- **lowering_read_path**：编译期类型快照 19 次（预算 16）。校验器 `check_block_params`/
+  `check_path_termination` 改用校验入口的既有快照；`needs_scalar_legalize` 首查改用入口块
+  参数（IR 不变量：入口参数镜像签名），早退不取锁。回到 16。
+- **read_path_budget**：`agg_call/args.rs`、`agg_param.rs` 的栈落点端序改由入口快照传入
+  （`outgoing_addr`/`incoming_operand` 增加 `big: bool`），`agg_call/mod.rs` 合并为一次快照
+  （并修复由此引入的 sret 形参丢失回归：`prepend_param` 之后的签名从快照显式补回隐藏指针）。
+- **entity_tables**：`aggregate_flow` 的参数表与 `vector_scalarize` 的 lane 表由
+  `HashMap<Block/Value, _>` 改 `SecondaryMap`。
+- **rustc_doc_counts**：README `expect_trap` 9 → 10（f631270e 新增两个 u128/i128 溢出用例时漏改）。
+- **lint_shipped**：arm64 `vary` 建议 58 → 60、未指定位 315 → 328（12-02 谱重设计后重排），
+  快照与说明同步。
+
+结果：quick 子集 **89/89 通过（必需步骤全部通过）**，含此前 6 项红点的全部守卫与既有步骤。
+远端 CI 仍须推送后执行。
+
 ### 2026-12-03：A13 线程身份复测（四发行目标 80 次，未复现 14）
 
 用当前源码构建的测试程序（`cargo test --frozen -p forge-codegen --all-features --test

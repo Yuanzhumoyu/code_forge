@@ -1202,10 +1202,9 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                             .chars()
                             .take(64)
                             .collect();
-                        return Err(ForgeError::from(IrError::capability(
-                            "INLINE_ASM",
-                            format!("内联 asm! 尚未支持（首个片段：{excerpt:?}）"),
-                        )));
+                        return Err(ForgeError::from(code_forge::ir::inline_asm_gap(format!(
+                            "内联 asm! 尚未支持（首个片段：{excerpt:?}）"
+                        ))));
                     }
                 }
                 other => {

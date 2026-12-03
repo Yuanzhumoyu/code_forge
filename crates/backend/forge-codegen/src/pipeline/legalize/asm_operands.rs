@@ -82,8 +82,8 @@ fn shape(f: &Function, v: Value, operand: &AsmOperand) -> Result<(TypeId, TypeId
     drop(store);
     let carrier = if class.is_int() {
         if !(integer || float || pointer) {
-            return Err(IrError::Unsupported(
-                "asm integer registers require scalar values".into(),
+            return Err(forge_ir::inline_asm_gap(
+                "asm integer registers require scalar values",
             ));
         }
         f.types.int_ty(u32::from(class.bits()))
@@ -95,13 +95,13 @@ fn shape(f: &Function, v: Value, operand: &AsmOperand) -> Result<(TypeId, TypeId
             32 => TypeId::F32,
             64 => TypeId::F64,
             _ => {
-                return Err(IrError::Unsupported(
-                    "asm scalar bits require a supported noninteger register carrier".into(),
+                return Err(forge_ir::inline_asm_gap(
+                    "asm scalar bits require a supported noninteger register carrier",
                 ));
             }
         }
     } else {
-        return Err(IrError::Unsupported("unsupported asm value shape".into()));
+        return Err(forge_ir::inline_asm_gap("unsupported asm value shape"));
     };
     Ok((ty, carrier))
 }

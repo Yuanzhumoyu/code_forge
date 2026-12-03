@@ -14,6 +14,8 @@ pub(crate) fn expand_large_agg_params(
     }
     let store = func.types.borrow();
     let old_sig = store.get_signature(func.signature).clone();
+    // 端序沿用本次快照，供栈落点计算复用（那里不再单独取锁）。
+    let big = store.data_layout.endianness == Endianness::Big;
     let shapes: Vec<_> = old_sig
         .params
         .iter()
@@ -79,7 +81,7 @@ pub(crate) fn expand_large_agg_params(
                     parts.push(value);
                 }
                 super::carriers::store(func, entry, addr, &loc.parts, &parts)?;
-                let source = incoming_operand(func, entry, edges, &loc.place)?;
+                let source = incoming_operand(func, entry, edges, &loc.place, big)?;
                 let target = super::object_memory::offset(func, entry, addr, *split as usize);
                 super::object_memory::copy(func, entry, source, target, *size as usize, None, None);
                 if byval {
@@ -95,7 +97,7 @@ pub(crate) fn expand_large_agg_params(
                 }
             }
             Placement::StackByVal { .. } | Placement::Stack { .. } => {
-                let addr = incoming_operand(func, entry, edges, &loc.place)?;
+                let addr = incoming_operand(func, entry, edges, &loc.place, big)?;
                 if byval {
                     // 显式 byval 指针指向传入对象；它不是一个需要从对象中装载的指针字段。
                     func.replace_all_uses(old, addr);
@@ -112,7 +114,7 @@ pub(crate) fn expand_large_agg_params(
             Placement::Indirect { pointer, .. } => {
                 let ptr = if let forge_abi::PointerLoc::Stack { .. } = pointer {
                     // 指针占用目标地址宽度，与被指向对象和 ABI 槽步长无关。
-                    let addr = incoming_operand(func, entry, edges, &loc.place)?;
+                    let addr = incoming_operand(func, entry, edges, &loc.place, big)?;
                     load_value(func, entry, addr, TypeId::PTR, Opcode::Load)
                 } else {
                     let ptr = func
@@ -195,8 +197,9 @@ pub(super) fn incoming_operand(
     entry: Block,
     edges: &super::plan::AbiEdges,
     place: &Placement,
+    big: bool,
 ) -> Result<Value, IrError> {
-    let big = func.types.borrow().data_layout.endianness == Endianness::Big;
+    // 端序由调用方引用本次编译快照后传入，本函数不再单独取类型锁。
     let operand = edges
         .entry_plan
         .as_ref()

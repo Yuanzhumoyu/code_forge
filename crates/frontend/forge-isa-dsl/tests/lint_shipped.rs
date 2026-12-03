@@ -265,6 +265,8 @@ fn unassigned_bits_inventory() {
 /// 不合并成 `vary`：这些规则靠 `when` 消重比 `vary` 的 zip 更直观（同 riscv 的取舍）。
 /// arm64 12 → 19（2026-10-25，v27 M6-100）：`Ishl`/`Ushr`/`Sshr`/`Sdiv`/`Udiv`/`Srem`/
 /// `Urem` 各多一条 64/其余 成对（同一取舍）。
+/// arm64 → 60（2026-12-02，541907d6 重设计）：寄存器视图/存储目录与 asm 修饰声明重排后，
+/// 两条同形状族进入建议清单；仍不合并（建议档不进门槛）。
 #[test]
 fn vary_candidate_inventory() {
     for (path, spec) in common::shipped_specs() {

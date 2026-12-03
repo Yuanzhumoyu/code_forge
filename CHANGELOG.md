@@ -11,6 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed (2026-12-04) — 门禁守卫回归（E0464 修复后暴露的存量漂移）
+
+- 错误分类学：内联汇编的 12 处裸 `IrError::Unsupported` 改分类——目标目录缺类/修饰/视图、寄存器池耗尽与不支持的值形状记为 `[cap:INLINE_ASM]` 能力缺口，未声明的值操作数寄存器名记为 `Semantic`（使用错误）。
+- 类型读路径：`agg_call`/`agg_param` 的栈落点端序改由入口快照传入（`outgoing_addr`/`incoming_operand` 不再单独取锁）；校验器与标量合法化判定复用入口快照或入口块参数，编译期类型快照回到预算 16 次（此前 19）。
+- 实体表：聚合合流参数与向量按 lane 拆分状态由 `HashMap<Block/Value, _>` 改为 `SecondaryMap`。
+- 文档计数：`forge-rustc` README 的 `expect_trap` 9 → 10（与 `tests/e2e.rs` 实测一致）；arm64 `vary` 建议快照 58 → 60（12-02 谱重设计的同形状族重排）。
+
 ### Fixed (2026-12-03) — forge-rustc 目标事实不再依赖 sysroot 的 object
 
 - `forge-rustc` 的目标格式/架构映射改用工作区 `object 0.41`（与 `forge-object-model` 同一实例），不再 `extern crate object` 取 sysroot 副本。Linux/macOS 的 rust-std 与 rustc-dev 各带一份同名 `object`，`#![feature(rustc_private)]` 下解析为 E0464，导致 Clippy、rustc-check、插件协议等远端作业失败；Windows 的 rust-std 不带，故此前只在 CI 暴露。标准对象头仍是唯一跨版本边界，未知格式/架构继续 fail-closed。

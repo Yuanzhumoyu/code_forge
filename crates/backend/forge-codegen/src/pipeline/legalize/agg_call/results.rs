@@ -13,6 +13,8 @@ pub(crate) fn expand_large_agg_call_results(
         return Ok(());
     }
     let store = func.types.borrow();
+    // 端序沿用同一份快照，传给栈落点计算；那里不再单独取类型锁。
+    let big = store.data_layout.endianness == Endianness::Big;
     let jobs: Vec<_> = edges
         .call_results
         .iter()
@@ -99,6 +101,7 @@ pub(crate) fn expand_large_agg_call_results(
                         block,
                         &location.as_placement(),
                         *size as usize,
+                        big,
                     )?;
                     func.make_inst(
                         Opcode::Store,

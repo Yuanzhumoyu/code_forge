@@ -35,11 +35,22 @@ pub(crate) fn expand_sret_return(
     if !matches!(edges.ret, Some(forge_abi::RetLoc::Indirect { .. })) {
         return Ok(None);
     }
-    let result_ty = func
-        .return_types()
-        .first()
-        .copied()
-        .ok_or_else(|| IrError::Internal("sret 计划缺少原始返回类型".into()))?;
+    // 签名经本函数唯一的一次类型快照读取；便捷入口每次都会单独取锁。
+    // 快照在进入任何签名改写之前释放（否则写侧会整表克隆）。
+    let (result_ty, old_sig, big) = {
+        let store = func.types.borrow();
+        let signature = store.get_signature(func.signature);
+        let result_ty = signature
+            .returns
+            .first()
+            .copied()
+            .ok_or_else(|| IrError::Internal("sret 计划缺少原始返回类型".into()))?;
+        (
+            result_ty,
+            signature.clone(),
+            store.data_layout.endianness == Endianness::Big,
+        )
+    };
     // IR 中排在第 0 个参数只是索引约定；物理位置由 sret 属性交给 ABI 引擎决定。
     // 引擎用 Reg(StructReturn) 传递缓冲地址，因此 AArch64 x8 不再占用用户参数 x0。
     let location = edges
@@ -59,8 +70,13 @@ pub(crate) fn expand_sret_return(
         forge_abi::PointerLoc::Stack { .. } => {
             let entry = func.entry();
             let tail = func.dfg.block(entry).inst_order.len();
-            let address =
-                super::agg_param::incoming_operand(func, entry, edges, &location.as_placement())?;
+            let address = super::agg_param::incoming_operand(
+                func,
+                entry,
+                edges,
+                &location.as_placement(),
+                big,
+            )?;
             let value =
                 super::agg_param::load_value(func, entry, address, TypeId::PTR, Opcode::Load);
             let order = &mut func.dfg.block_mut(entry).inst_order;
@@ -71,9 +87,14 @@ pub(crate) fn expand_sret_return(
     };
     // 清空的是语言层结果；物理 ABI 若要求回送缓冲地址，原始计划中的
     // hidden.sret_echo 保留义务，返回 lowering 读取保存的 sret 值完成回送。
-    let old_sig = func.types.borrow().get_signature(func.signature).clone();
+    // 签名快照取自 prepend 之前，因此 Reg 落点要显式补回隐藏指针参数
+    //（`prepend_param` 已在 IR 层插入同一形参，避免二次取锁重读签名）。
+    let mut params = old_sig.params.clone();
+    if matches!(location, forge_abi::PointerLoc::Reg(_)) {
+        params.insert(0, (TypeId::PTR, ImmStr::from("<sret>")));
+    }
     let new_sig = FunctionSignature {
-        params: old_sig.params.clone(),
+        params,
         returns: Vec::new(),
         calling_convention: old_sig.calling_convention,
         variadic: old_sig.variadic,

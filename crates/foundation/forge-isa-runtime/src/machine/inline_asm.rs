@@ -95,8 +95,8 @@ impl AsmRegisterFile {
                         .find(|c| c.name == name)
                         .cloned()
                         .ok_or_else(|| {
-                            IrError::Unsupported(format!(
-                                "target has no asm register class {name:?}"
+                            forge_ir::inline_asm_gap(format!(
+                                "target catalog has no asm register class {name:?}"
                             ))
                         })
                 })
@@ -122,7 +122,9 @@ impl AsmRegisterFile {
             };
             // clobber_abi 可包含目标没有分配能力的文件；它们不承载任何活值。
             if register.is_none() && class.is_none() && role != Role::Clobber {
-                return Err(IrError::Unsupported(format!(
+                // 值操作数点名的寄存器不在目标目录里：这是目标数据/使用错误，
+                // 不是能力缺口（缺口走同一函数上游的目录缺失分支）。
+                return Err(IrError::Semantic(format!(
                     "unknown asm register {choice:?}"
                 )));
             }
@@ -169,7 +171,7 @@ impl AsmRegisterFile {
                             .any(|&other| self.topology.conflicts(r, other))
                     })
                     .ok_or_else(|| {
-                        IrError::Unsupported(format!(
+                        forge_ir::inline_asm_gap(format!(
                             "asm register class {:?} has no free register",
                             class.name
                         ))
@@ -210,7 +212,7 @@ impl AsmRegisterFile {
                 .find(|(key, _)| *key == m)
                 .map(|(_, c)| *c)
                 .ok_or_else(|| {
-                    IrError::Unsupported(format!(
+                    forge_ir::inline_asm_gap(format!(
                         "asm class {:?} has no modifier {m:?}",
                         class.name
                     ))
@@ -224,13 +226,15 @@ impl AsmRegisterFile {
             }
         };
         let view = self.topology.view_as(reg, class).ok_or_else(|| {
-            IrError::Unsupported(format!("asm register {reg:?} has no {class:?} view"))
+            forge_ir::inline_asm_gap(format!("asm register {reg:?} has no {class:?} view"))
         })?;
         self.views
             .iter()
             .find(|v| v.physical == view)
             .map(|v| v.name)
-            .ok_or_else(|| IrError::Unsupported(format!("asm register {view:?} has no spelling")))
+            .ok_or_else(|| {
+                forge_ir::inline_asm_gap(format!("asm register {view:?} has no spelling"))
+            })
     }
 }
 

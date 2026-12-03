@@ -627,8 +627,8 @@ impl Verifier {
                     });
                 }
             }
-            self.check_block_params(func);
-            self.check_path_termination(func);
+            self.check_block_params(func, types);
+            self.check_path_termination(func, types);
         }
 
         // fail-closed：无类型上下文时 8 类类型相关检查无法执行 → 明确报错
@@ -1727,9 +1727,13 @@ impl Verifier {
         }
     }
 
-    fn check_block_params(&mut self, func: &Function) {
+    fn check_block_params(&mut self, func: &Function, types: Option<&TypeStore>) {
         let dfg = &func.dfg;
-        let signature_rets = func.return_types();
+        // 签名从校验入口的唯一快照读取；`None` 只在缺类型上下文时出现（另有诊断）。
+        let signature_rets: Vec<TypeId> = match types {
+            Some(store) => store.get_signature(func.signature).returns.clone(),
+            None => func.return_types(),
+        };
         // 复用 Function 的惰性 predecessors 缓存（避免每块全函数扫描的 O(B²)）
         let preds = func.predecessors();
 
@@ -2242,9 +2246,13 @@ impl Verifier {
     }
 
     /// Check that non-void functions have Return on every path.
-    fn check_path_termination(&mut self, func: &Function) {
-        // Skip void functions
-        if func.return_types().is_empty() {
+    fn check_path_termination(&mut self, func: &Function, types: Option<&TypeStore>) {
+        // Skip void functions（签名来自校验入口的快照；None 时回退便捷口）。
+        let void = match types {
+            Some(store) => store.get_signature(func.signature).returns.is_empty(),
+            None => func.return_types().is_empty(),
+        };
+        if void {
             return;
         }
 

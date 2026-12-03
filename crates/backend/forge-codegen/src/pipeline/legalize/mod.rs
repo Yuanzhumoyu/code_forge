@@ -148,7 +148,8 @@ pub(crate) fn wide_shape_unsupported(detail: &str) -> IrError {
 pub(crate) fn needs_scalar_legalize<M: TargetMachine>(machine: &M, func: &Function) -> bool {
     // 是否落栈由完整签名和目标 ABI 决定；不能从参数个数或宿主寄存器宽度预判。
     // 所有非空入口先规划，栈值随后转成显式、有类型的 Load/Fload。
-    if !func.param_types().is_empty() {
+    // 入口块参数镜像签名（校验器保证），首查不取类型锁，早退路径零开销。
+    if !func.dfg.block(func.entry()).params.is_empty() {
         return true;
     }
     if machine.int_widths().is_empty() {
@@ -157,11 +158,13 @@ pub(crate) fn needs_scalar_legalize<M: TargetMachine>(machine: &M, func: &Functi
     if float_materialize::needed(func, u32::from(machine.reg_info().value_gpr_class().bits())) {
         return true;
     }
+    // 签名与向量判定共用本函数唯一的类型快照。
     let store = func.types.borrow();
+    let signature = store.get_signature(func.signature);
     if vector_scalarize::needed(machine, func) {
         return true;
     }
-    if func.return_types().iter().any(|ty| store.is_vector(*ty)) {
+    if signature.returns.iter().any(|ty| store.is_vector(*ty)) {
         return true;
     }
     // 宽值块参数也须拆肢，isel 不承载跨多个寄存器的单个 SSA 值。

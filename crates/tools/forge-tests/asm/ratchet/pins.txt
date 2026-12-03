@@ -38,7 +38,9 @@ lint.refs.riscv32.toml = 12
 lint.refs.riscv64.toml = 19
 lint.refs.x86.toml = 7
 # 新增 TLS_DESC_CALL 与 BLR 共用固定零段[0,5)、[10,16)，独立 LLVM 编码已核对。
-lint.unassigned_bits.arm64.toml = 315
+# 2026-12-02：arm64.toml 重设计（字段/视图声明重排）后 315 → 328；
+# 新增未指定位均为「按缺省 0 发射」的保留位提示，不是漏声明的必用字段。
+lint.unassigned_bits.arm64.toml = 328
 lint.unassigned_bits.riscv32.toml = 14
 lint.unassigned_bits.riscv64.toml = 13
 lint.unassigned_bits.x86.toml = 0
@@ -48,7 +50,9 @@ lint.unassigned_bits.x86.toml = 0
 # AArch64 四种数值转换不再有独立 lowering，减少四组同形候选。
 # 取整迁移减少 AArch64 两组、x86 四组同形候选；指令编码集合不变。
 # 完整组合谱重算同形建议；保留独立调用／TLS语义，不将建议当作执行能力。
-lint.vary_candidates.arm64.toml = 58
+# 2026-12-02：arm64.toml 重设计（寄存器视图/存储目录/asm 修饰声明）后 58 → 60；
+# 新增两条为同形状族重排后的建议，未合并成 vary（建议档不进门槛，仅提示）。
+lint.vary_candidates.arm64.toml = 60
 lint.vary_candidates.riscv32.toml = 22
 # RV64 三种算术取消 W 分派、两种浮点转整数移入管线，共减少五组候选。
 # 四组新浮点规则各有 f32/f64 形态；两份其他谱移除 min/max 候选，AArch64 新增 sqrt。

@@ -27,7 +27,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
     }
     /// 若该指令是 `InlineAsm` 或 `AsmBr` ⇒ 展开并返回 `true`；
     /// 不是则返回 `false`。**不静默**：缺文本立即数 / 无汇编器 / 文本解析失败
-    /// 都是明确的 `Unsupported`。
+    /// 都是明确的能力缺口（`[cap:INLINE_ASM]`）或使用错误（`Semantic`）。
     pub(crate) fn expand_inline_asm(
         &mut self,
         inst: &Instruction,
@@ -230,8 +230,8 @@ impl<I: MachineInst + 'static> CompileState<I> {
                         .topology
                         .view_as(PReg::new(num, cls), vreg.class())
                         .ok_or_else(|| {
-                            IrError::Unsupported(
-                                "asm carrier has no view for the value register class".into(),
+                            forge_ir::inline_asm_gap(
+                                "asm carrier has no view for the value register class",
                             )
                         })?;
                     I::make_reg_move(
@@ -283,8 +283,8 @@ impl<I: MachineInst + 'static> CompileState<I> {
                         .topology
                         .view_as(PReg::new(num, cls), vreg.class())
                         .ok_or_else(|| {
-                            IrError::Unsupported(
-                                "asm carrier has no view for the value register class".into(),
+                            forge_ir::inline_asm_gap(
+                                "asm carrier has no view for the value register class",
                             )
                         })?;
                     I::make_reg_move(
@@ -365,7 +365,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
             .topology
             .view_as(PReg::new(num, cls), vreg.class())
             .ok_or_else(|| {
-                IrError::Unsupported("asm capture carrier has no matching value view".into())
+                forge_ir::inline_asm_gap("asm capture carrier has no matching value view")
             })?;
         let mov = I::make_reg_move(
             crate::machine::inst::MoveOperand::Virtual(vreg.class()),

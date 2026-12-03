@@ -4,6 +4,12 @@
 //! 扁平重导出（`forge_ir::Function` / `TypeId` / `Opcode` …）；模块路径为
 //! `forge_ir::ir::{types, dfg, function, opcode, constant, …}`。
 
+/// `INLINE_ASM` 缺口的**唯一构造点**：目标汇编目录、载体视图、修饰符与
+/// 值形状的多处 fail-closed 共用同一身份（台账守卫要求非类别型缺口恰好一处）。
+pub fn inline_asm_gap(detail: impl std::fmt::Display) -> crate::IrError {
+    crate::IrError::capability("INLINE_ASM", detail)
+}
+
 pub mod alloca;
 pub mod asm_branch;
 pub mod atomic;

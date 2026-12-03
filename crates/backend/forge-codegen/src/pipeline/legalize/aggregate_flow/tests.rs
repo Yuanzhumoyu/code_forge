@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 mod evaluate;
 
 fn fixture(pointer_bits: u32, endian: Endianness, size: u64, switch: bool) -> Function {

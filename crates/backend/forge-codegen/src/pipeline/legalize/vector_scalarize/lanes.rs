@@ -93,7 +93,7 @@ pub(super) fn rewrite(
 ) -> Result<Vec<Value>, IrError> {
     let result_ty = d.results.first().and_then(|v| e.f.dfg.value_type(*v));
     let ty = result_ty.unwrap_or_else(|| e.f.dfg.value_type(d.operands[0]).unwrap());
-    let values = |v: Value| parts.get(&v).cloned().unwrap_or_else(|| vec![v]);
+    let values = |v: Value| parts.get(v).cloned().unwrap_or_else(|| vec![v]);
     let require_same = |f: &Function, expected: TypeId, args: &[Value]| -> Result<(), IrError> {
         if args.iter().any(|v| f.dfg.value_type(*v) != Some(expected)) {
             Err(IrError::Semantic("向量操作类型不匹配".into()))

@@ -5,6 +5,7 @@
 use super::emit::Emit;
 use super::{ChangeSet, IrSize};
 use crate::{IrError, TargetMachine};
+use forge_ir::entity::map::SecondaryMap;
 use forge_ir::ir::mem_flags::MemFlags;
 use forge_ir::*;
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ mod memory;
 #[cfg(test)]
 mod tests;
 
-type Parts = HashMap<Value, Vec<Value>>;
+type Parts = SecondaryMap<Value, Vec<Value>>;
 
 fn unsupported(detail: impl Into<String>) -> IrError {
     IrError::capability("VECTOR_SCALARIZE", detail.into())
@@ -171,7 +172,7 @@ pub(super) fn expand<M: TargetMachine>(
             let d = f.dfg.inst_data(at).clone();
             if d.operands
                 .iter()
-                .any(|&v| vector(f, v) && !parts.contains_key(&v))
+                .any(|&v| vector(f, v) && !parts.contains_key(v))
             {
                 next.push(at);
                 continue;
@@ -181,7 +182,7 @@ pub(super) fn expand<M: TargetMachine>(
                     .operands
                     .iter()
                     .map(|&v| {
-                        if let Some(values) = parts.get(&v) {
+                        if let Some(values) = parts.get(v) {
                             let ty = f.dfg.value_type(v).unwrap();
                             memory::gather(&mut Emit::before(f, at), ty, values)
                         } else {
@@ -226,7 +227,7 @@ pub(super) fn expand<M: TargetMachine>(
         f.try_map_edge_args(block, |_, _, args| -> Result<_, IrError> {
             Ok(args
                 .iter()
-                .flat_map(|v| parts.get(v).cloned().unwrap_or_else(|| vec![*v]))
+                .flat_map(|v| parts.get(*v).cloned().unwrap_or_else(|| vec![*v]))
                 .collect())
         })?;
         if f.dfg.term_kind(block) == Some(TermKind::Return) {
@@ -234,7 +235,7 @@ pub(super) fn expand<M: TargetMachine>(
                 .operands
                 .iter()
                 .map(|&v| {
-                    if let Some(values) = parts.get(&v) {
+                    if let Some(values) = parts.get(v) {
                         let ty = f.dfg.value_type(v).unwrap();
                         if vector_types[&ty] {
                             return Err(unsupported("返回向量尚未按 ABI 物化"));
@@ -252,7 +253,7 @@ pub(super) fn expand<M: TargetMachine>(
             .inst_data(now)
             .operands
             .iter()
-            .any(|v| parts.contains_key(v))
+            .any(|v| parts.contains_key(*v))
         {
             return Err(unsupported("该终结符仍有未物化的向量使用"));
         }

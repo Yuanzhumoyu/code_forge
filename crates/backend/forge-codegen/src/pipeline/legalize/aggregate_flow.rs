@@ -3,8 +3,8 @@
 //! 目标块再恢复各自的对象槽。Select 在定义点捕获选中对象，后续只读该快照。
 use super::{materialize, object_memory};
 use crate::pipeline::agg_expand::{Place, Places};
+use forge_ir::entity::map::SecondaryMap;
 use forge_ir::*;
-use std::collections::HashMap;
 
 #[cfg(test)]
 mod tests;
@@ -12,7 +12,7 @@ mod tests;
 #[derive(Default)]
 pub(super) struct Flow {
     /// 每个目标块的原参数类型，真实边仍按原参数位置逐一解码。
-    parameters: HashMap<Block, Vec<TypeId>>,
+    parameters: SecondaryMap<Block, Vec<TypeId>>,
     selects: Vec<Inst>,
     retired: Vec<Value>,
     word: Option<TypeId>,
@@ -167,12 +167,12 @@ impl Flow {
                 .dfg
                 .block_successors(block)
                 .iter()
-                .any(|b| self.parameters.contains_key(b))
+                .any(|b| self.parameters.contains_key(*b))
             {
                 continue;
             }
             f.try_map_edge_args(block, |f, target, args| {
-                let Some(params) = self.parameters.get(&target) else {
+                let Some(params) = self.parameters.get(target) else {
                     return Ok(args.to_vec());
                 };
                 if params.len() != args.len() {

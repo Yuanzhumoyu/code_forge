@@ -30,6 +30,8 @@ pub(crate) fn expand_agg_call_args(
             .and_then(|a| a.byval);
         let ty = byval.unwrap_or(value_ty);
         let store = types.borrow();
+        // 端序取自本次快照，逐调用点复用；下游不再各自取锁（本文件预算 1）。
+        let big = store.data_layout.endianness == Endianness::Big;
         let block = func.dfg.inst_data(id).block;
         let tail = func.dfg.block(block).inst_order.len();
         let size = store.size_bytes(ty) as usize;
@@ -58,7 +60,7 @@ pub(crate) fn expand_agg_call_args(
             // 不能用指针宽度、GPR 宽度或 ABI 栈槽步长代替对象宽度；例如
             // 32 位地址目标仍可传 f64，f32 也不能覆盖相邻的四字节参数。
             drop(store);
-            let dst = outgoing_addr(func, edges, id, block, &edge.loc.place, size)?;
+            let dst = outgoing_addr(func, edges, id, block, &edge.loc.place, size, big)?;
             func.make_inst(
                 store_op,
                 block,
@@ -118,7 +120,8 @@ pub(crate) fn expand_agg_call_args(
                 // 栈尾只复制对象的后半段；寄存器载体仍消费原计划中的前缀片段。
                 let tail =
                     super::super::object_memory::offset(func, block, source, *split as usize);
-                let dst = outgoing_addr(func, edges, id, block, &edge.loc.place, *size as usize)?;
+                let dst =
+                    outgoing_addr(func, edges, id, block, &edge.loc.place, *size as usize, big)?;
                 super::super::object_memory::copy(
                     func,
                     block,
@@ -157,6 +160,7 @@ pub(crate) fn expand_agg_call_args(
                         block,
                         &pointer.as_placement(),
                         *size as usize,
+                        big,
                     )?;
                     func.make_inst(
                         Opcode::Store,
@@ -175,7 +179,7 @@ pub(crate) fn expand_agg_call_args(
                 }
             }
             Placement::StackByVal { .. } | Placement::Stack { .. } => {
-                let dst = outgoing_addr(func, edges, id, block, &edge.loc.place, size)?;
+                let dst = outgoing_addr(func, edges, id, block, &edge.loc.place, size, big)?;
                 super::super::object_memory::copy(func, block, source, dst, size, None, None);
                 // 对象已放在物理栈落点；投影同步移除逻辑实参，但保留整个传出区。
                 vec![]
@@ -215,13 +219,14 @@ pub(super) fn outgoing_addr(
     block: Block,
     place: &Placement,
     size: usize,
+    big: bool,
 ) -> Result<Value, IrError> {
     let plan = edges
         .call_plans
         .get(id)
         .ok_or_else(|| IrError::Internal("栈实参缺少完整调用计划".into()))?;
     // 计划用被调方帧坐标，OutgoingArgAddr 用调用点 SP；保留计划的对齐空隙。
-    let big = func.types.borrow().data_layout.endianness == Endianness::Big;
+    // 端序由调用方引用本次编译快照后传入，本函数不再单独取类型锁。
     let operand = plan
         .stack_operand(place, big)
         .ok_or_else(|| IrError::Internal("栈实参载荷不在完整预留区内".into()))?;
