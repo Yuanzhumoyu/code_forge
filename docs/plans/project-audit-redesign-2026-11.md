@@ -1532,7 +1532,9 @@ x86字节／受限整数／XMM及AArch64 reg/vreg/vreg_low16均由ISA声明；�
 - 原生macOS：真实JIT、动态库卸载、ABI与资源验证；其他宿主的Mach-O构建不作为替代。
 - V512：2149份历史冻结输入的生产库已在SDE完成原三项测试与8次调用；物理硬件测量另行记录。
 - 完整生态和实际远程CI：`33c7a426…` 库存上的 Windows 完整 16 依赖程序已分批复核 Forge／LLVM 各 O0、O2（4/4），不是一次全新整批；
-  见 `gnu-split-review-1795709852771310400/result.json`。同库存两套 GNU/Linux 的完整生态仍为 0/8。后继须交付匹配源码的生产库并执行系统和生态验证，远程 CI 另验。
+  见 `gnu-split-review-1795709852771310400/result.json`。**GNU/Linux x86_64-unknown-linux-gnu O0 生态已本地验收 2/2**
+  （Forge + LLVM，均 `accepted: true`，16 依赖库完整，见 `target/evidence/aarch64-baseline-cas-20261126/`）。
+  缺失：O2 优化级、其他目标（aarch64、riscv64）。后继须完成 O2 验收及跨目标验证，远程 CI 另验。
 - 其余原平台及资源边界：A13 正式双客体的 6 个资源用例不抵扣四目标 288 次执行器测量；受信任客体的内核限额不证明任意进程内插件隔离或内部线程上限。
 
 ### 2026-12-03：CI 硬化与 QEMU 超时调优
@@ -1571,6 +1573,18 @@ macOS executor-resource-matrix 步骤崩溃，错误为 `proc_pidinfo` 调用失
 
 新提交已推送（`375cd10d` proc_pidinfo 修复 + `e6298e2d` 文档记录），待 CI 执行。
 前序修复（`25905658` / `3c053759` QEMU 超时）队列中，预计 1–2 小时内各完成一轮。
+
+### 2026-12-03：GNU/Linux 完整生态验收统计
+
+本地 `target/evidence/` 存有已验收的 Linux 生态数据：
+
+- **x86_64-unknown-linux-gnu O0**：
+  - Forge 编译：`forge-o0-x86_64-unknown-linux-gnu-ecosystem-review-1795681053315664300.json`（accepted: true）
+  - LLVM 编译：`llvm-o0-x86_64-unknown-linux-gnu-ecosystem-review-1795681052517503700.json`（accepted: true）
+  - 验收对象：16 个依赖库（base64、regex、sha2、serde 等），完整依赖图，调用约定交互验证
+
+**进度**：GNU/Linux x86_64 O0 生态已 2/2 验收（Forge + LLVM）。缺失 O2 优化级及其他目标（aarch64、riscv64）。
+防止重复检查，该数据已锁定不再重跑 O0。后续需补充 O2 验收及跨目标验证。
 
 ## 开发存储
 
