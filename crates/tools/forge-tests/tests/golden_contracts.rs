@@ -35,7 +35,8 @@ fn golden_guest_riscv_float_return_uses_fa0() {
             return Outcome::Unavailable { reason };
         }
         let machine = backend::riscv64::TargetMachine::new();
-        let code = golden_cases::code_for(machine.clone(), "f64_add");
+        let conv = ir::CallConvId::Builtin(ir::ConvName::Lp64d);
+        let code = golden_cases::code_for(machine.clone(), "f64_add", conv);
         let caller = llvm_caller::assemble(
             "riscv-float-return",
             "riscv64-unknown-none-elf",
@@ -83,7 +84,9 @@ fn golden_x86_preserves_both_halves_of_xmm15() {
             return Outcome::Unavailable { reason };
         }
         let machine = backend::x86::TargetMachine::new();
-        let code = golden_cases::code_for(machine.clone(), "f64_add");
+        // 独立调用者按 Linux SysV 汇编 ⇒ 金标也用 SysV 生成被测体。
+        let conv = ir::CallConvId::Builtin(ir::ConvName::SysV64);
+        let code = golden_cases::code_for(machine.clone(), "f64_add", conv);
         let caller = llvm_caller::assemble(
             "x86-xmm",
             "x86_64-unknown-linux-gnu",
@@ -143,7 +146,9 @@ fn golden_x86_call_reserves_all_four_home_slots() {
             return Outcome::Unavailable { reason };
         }
         let machine = backend::x86::TargetMachine::new();
-        let module = golden_cases::build_call_module();
+        // 本用例核对 Win64 的四个 home 槽 ⇒ 必须用 win64 约定生成。
+        let conv = ir::CallConvId::Builtin(ir::ConvName::Win64);
+        let module = golden_cases::build_call_module(conv);
         let compiled = CompileSession::for_module(machine.clone(), &module)
             .unwrap()
             .compile_module(&module)

@@ -45,16 +45,19 @@ fn scenarios(case: &str) -> Vec<(Vec<u64>, u64)> {
 }
 
 fn execute<M: TargetMachine + Clone>(name: &str, machine: M, executor: &dyn Executor) {
+    // 行为用例在宿主原生执行器上跑（x86 只有 Windows），约定跟随宿主 C
+    //（x86→win64）；金标字节同样的构造器按 ISA 钉约定，二者互不影响。
+    let conv = ir::CallConvId::Builtin(ir::ConvName::C);
     let mut results = Vec::new();
     for case in CASES {
-        let expected_code = code_for(machine.clone(), case);
+        let expected_code = code_for(machine.clone(), case, conv.clone());
         for (index, (args, expected)) in scenarios(case).into_iter().enumerate() {
             results.push(CaseResult::observe(format!("{case}/{index}"), || {
                 let (module, entry, callee) = if *case == "direct_call" {
-                    (build_call_module(), "caller", "caller")
+                    (build_call_module(conv.clone()), "caller", "caller")
                 } else {
                     let mut module = Module::new();
-                    let callee = module.add_function(build_single(case));
+                    let callee = module.add_function(build_single(case, conv.clone()));
                     let mut builder = FunctionBuilder::new(
                         "behavior_entry",
                         TypeContext::new(),
