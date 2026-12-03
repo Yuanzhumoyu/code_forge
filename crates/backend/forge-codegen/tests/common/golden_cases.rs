@@ -2,8 +2,8 @@
 #![allow(dead_code)]
 use super::backend::{CompileSession, machine::target::TargetMachine};
 use super::ir::{
-    FuncRef, Function, FunctionBuilder, FunctionSignature, InstFlags, IntCC, Module, TypeContext,
-    TypeId,
+    CallConvId, FuncRef, Function, FunctionBuilder, FunctionSignature, InstFlags, IntCC, Module,
+    TypeContext, TypeId,
 };
 
 /// 金标用例（顺序即夹具文件里的顺序）。
@@ -17,10 +17,11 @@ pub const CASES: &[&str] = &[
 ];
 
 /// 单函数用例（不含跨函数调用）。
-pub fn build_single(case: &str) -> Function {
+/// 约定显式钉死：宿主无关的字节基线不能随“这台机器上的 C 是哪份”漂移。
+pub fn build_single(case: &str, conv: CallConvId) -> Function {
     match case {
         "ret_i64" => {
-            let sig = FunctionSignature::new(&[], &[TypeId::I64]);
+            let sig = FunctionSignature::new(&[], &[TypeId::I64]).with_calling_convention(conv);
             let mut b = FunctionBuilder::new(case, TypeContext::new(), sig);
             b.create_block_here();
             let v = b.const_int(7i64, TypeId::I64);
@@ -29,7 +30,8 @@ pub fn build_single(case: &str) -> Function {
         }
         "add_i64" => {
             let sig =
-                FunctionSignature::new(&[(TypeId::I64, "a"), (TypeId::I64, "b")], &[TypeId::I64]);
+                FunctionSignature::new(&[(TypeId::I64, "a"), (TypeId::I64, "b")], &[TypeId::I64])
+                    .with_calling_convention(conv);
             let mut b = FunctionBuilder::new(case, TypeContext::new(), sig);
             let (entry, p) = b.create_block_with_params(&[(TypeId::I64, "a"), (TypeId::I64, "b")]);
             b.switch_to_block(entry);
@@ -39,7 +41,8 @@ pub fn build_single(case: &str) -> Function {
         }
         "branch" => {
             let sig =
-                FunctionSignature::new(&[(TypeId::I64, "a"), (TypeId::I64, "b")], &[TypeId::I64]);
+                FunctionSignature::new(&[(TypeId::I64, "a"), (TypeId::I64, "b")], &[TypeId::I64])
+                    .with_calling_convention(conv);
             let mut b = FunctionBuilder::new(case, TypeContext::new(), sig);
             let (entry, p) = b.create_block_with_params(&[(TypeId::I64, "a"), (TypeId::I64, "b")]);
             b.switch_to_block(entry);
@@ -56,7 +59,7 @@ pub fn build_single(case: &str) -> Function {
         "many_args" => {
             let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
             let params: Vec<(TypeId, &str)> = names.iter().map(|n| (TypeId::I64, *n)).collect();
-            let sig = FunctionSignature::new(&params, &[TypeId::I64]);
+            let sig = FunctionSignature::new(&params, &[TypeId::I64]).with_calling_convention(conv);
             let mut b = FunctionBuilder::new(case, TypeContext::new(), sig);
             let (entry, p) = b.create_block_with_params(&params);
             b.switch_to_block(entry);
@@ -69,7 +72,8 @@ pub fn build_single(case: &str) -> Function {
         }
         "f64_add" => {
             let sig =
-                FunctionSignature::new(&[(TypeId::F64, "a"), (TypeId::F64, "b")], &[TypeId::F64]);
+                FunctionSignature::new(&[(TypeId::F64, "a"), (TypeId::F64, "b")], &[TypeId::F64])
+                    .with_calling_convention(conv);
             let mut b = FunctionBuilder::new(case, TypeContext::new(), sig);
             let (entry, p) = b.create_block_with_params(&[(TypeId::F64, "a"), (TypeId::F64, "b")]);
             b.switch_to_block(entry);
@@ -82,10 +86,11 @@ pub fn build_single(case: &str) -> Function {
 }
 
 /// `callee(i64) -> i64` + `caller() -> i64`：覆盖直接调用的 lowering 与重定位占位字节。
-pub fn build_call_module() -> Module {
+pub fn build_call_module(conv: CallConvId) -> Module {
     let mut m = Module::new();
 
-    let sig_c = FunctionSignature::new(&[(TypeId::I64, "x")], &[TypeId::I64]);
+    let sig_c = FunctionSignature::new(&[(TypeId::I64, "x")], &[TypeId::I64])
+        .with_calling_convention(conv.clone());
     let mut bc = FunctionBuilder::new("callee", TypeContext::new(), sig_c);
     let (blk, p) = bc.create_block_with_params(&[(TypeId::I64, "x")]);
     bc.switch_to_block(blk);
@@ -94,7 +99,7 @@ pub fn build_call_module() -> Module {
     bc.ret(&[sum]);
     m.add_function(bc.finish().expect("build callee"));
 
-    let sig_m = FunctionSignature::new(&[], &[TypeId::I64]);
+    let sig_m = FunctionSignature::new(&[], &[TypeId::I64]).with_calling_convention(conv);
     let mut bm = FunctionBuilder::new("caller", TypeContext::new(), sig_m);
     bm.create_block_here();
     let five = bm.const_int(5i64, TypeId::I64);
@@ -105,9 +110,9 @@ pub fn build_call_module() -> Module {
 }
 
 /// 编译一个用例，返回该用例要进金标的机器码。
-pub fn code_for<M: TargetMachine + Clone>(tm: M, case: &str) -> Vec<u8> {
+pub fn code_for<M: TargetMachine + Clone>(tm: M, case: &str, conv: CallConvId) -> Vec<u8> {
     if case == "direct_call" {
-        let m = build_call_module();
+        let m = build_call_module(conv.clone());
         let compiled = CompileSession::for_module(tm, &m)
             .unwrap()
             .compile_module(&m)
@@ -118,7 +123,7 @@ pub fn code_for<M: TargetMachine + Clone>(tm: M, case: &str) -> Vec<u8> {
             .code
             .clone();
     }
-    let func = build_single(case);
+    let func = build_single(case, conv);
     CompileSession::new(tm)
         .compile(&func)
         .expect("编译金标用例")
