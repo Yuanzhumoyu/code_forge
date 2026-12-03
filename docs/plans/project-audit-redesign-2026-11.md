@@ -1629,6 +1629,14 @@ E0464 修好后本地 `cargo forge gate --subset quick` 首次跑到守卫区，
 结果：quick 子集 **89/89 通过（必需步骤全部通过）**，含此前 6 项红点的全部守卫与既有步骤。
 远端 CI 仍须推送后执行。
 
+**同一轮远端暴露的另一处存量差异**：`golden-codegen` 的 riscv64 `direct_call` 金标仍是
+单条 `JAL`（`eff0ffff`），而 `isa/riscv-common.toml` 自 `541907d6` 起按 A12 统一重定位
+发射 `AUIPC_GLOBAL+JALR` 占位对（`reloc_patcher_generated.rs` 的注释同样以该对为期待）。
+金标按 `FORGE_UPDATE_GOLDEN=1` 重建并逐行核对——只有 `direct_call` 一行变化
+（`eff0ffff` → `97000000e7800000` 对），其余用例字节不变；随后 `golden-codegen` 与整组
+`Gate execution contract`（21 项）本地通过。理由：直调用 ±2 GiB PC-relative 重定位由
+AUIPC 对承载，单条 JAL（±1 MiB）不能满足。
+
 ### 2026-12-03：A13 线程身份复测（四发行目标 80 次，未复现 14）
 
 用当前源码构建的测试程序（`cargo test --frozen -p forge-codegen --all-features --test
