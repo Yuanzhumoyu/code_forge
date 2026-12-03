@@ -52,9 +52,32 @@ pub(super) fn execute(step: &Step, root: &Path, logs: &Path, no_docs: bool) -> R
                 if code != Some(0) {
                     result.reason = format!("子进程失败，退出码 {code:?}");
                 } else if step.kind == Kind::Test {
+                    // 原生执行矩阵只有在 manifest 为当前宿主申报了宿主 ABI 时才可能
+                    // 产生（同一份 when 条件也生成 TargetMachine::host_abi）。未申报
+                    // 的平台不把“必须 Executed”当作义务；Checked 矩阵仍全量必需。
+                    let natives_relaxed = if step.matrices.is_empty() {
+                        false
+                    } else {
+                        match super::hostabi::declared(root) {
+                            Ok(declared) => !declared,
+                            Err(error) => {
+                                result.reason = format!("宿主 ABI 申报探测失败：{error:#}");
+                                result.tests = events.counts;
+                                result.omissions = events.omissions;
+                                result.matrices = events.matrices;
+                                return result;
+                            }
+                        }
+                    };
                     match events
                         .finish(step.min_tests)
-                        .and_then(|()| events.require_matrices(&step.matrices))
+                        .and_then(|()| {
+                            if natives_relaxed {
+                                Ok(())
+                            } else {
+                                events.require_matrices(&step.matrices)
+                            }
+                        })
                         .and_then(|()| events.require_compiled_matrices(&step.compiled_matrices))
                         .and_then(|()| events.require_checked_matrices(&step.checked_matrices))
                     {
@@ -65,7 +88,13 @@ pub(super) fn execute(step: &Step, root: &Path, logs: &Path, no_docs: bool) -> R
                         }
                         Ok(()) => {
                             result.status = Status::Passed;
-                            result.reason = "测试执行记录与汇总一致".into();
+                            result.reason = if natives_relaxed {
+                                "测试执行记录与汇总一致；本平台未申报宿主 ABI，\
+                                 原生矩阵按不可得处理（Checked 矩阵仍全量必需）"
+                                    .into()
+                            } else {
+                                "测试执行记录与汇总一致".into()
+                            };
                         }
                     }
                 } else {

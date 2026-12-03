@@ -1637,6 +1637,24 @@ E0464 修好后本地 `cargo forge gate --subset quick` 首次跑到守卫区，
 `Gate execution contract`（21 项）本地通过。理由：直调用 ±2 GiB PC-relative 重定位由
 AUIPC 对承载，单条 JAL（±1 MiB）不能满足。
 
+### 2026-12-04：金标宿主无关化与 macOS 原生矩阵口径
+
+- **金标钉约定**（`17808f3e`）：金标夹具原先用缺省 `C`，x86 按宿主解析成
+  win64（Windows）或 sysv64（Linux），字节基线随机器漂移。现按 ISA 显式指定
+  `SysV64`／`Aapcs64`／`LP64D`；重生成后 x86 六行变为 SysV 形态，arm64／riscv64
+  字节不变；`golden_behavior`／`golden_contracts` 的调用点按各自语义跟进
+  （行为跟随宿主 C，Win64 home 槽固定 Win64，LLVM 对照用 SysV64／LP64D）。
+- **macOS 原生矩阵口径（用户拍板 A）**：`isa/manifest.toml` 的 arm64 `host_abi`
+  只申报 Linux；macOS 上任何目标机都不报告宿主 ABI，原生执行矩阵无从产生，
+  而门禁此前无条件要求 `matrices`（Executed）。现在 `cargo-forge gate` 用
+  `rustc --print cfg` 对 manifest 的 `host_abi[].when` 求值（`cmd/gate/hostabi.rs`，
+  自带迷你 cfg 表达式解析与单测）；本平台未申报宿主 ABI 时，原生矩阵要求降级为
+  不可得，**Checked 矩阵仍全量必需**，报告注明该口径。“原生 macOS 未验”
+  仍是开放项，不因口径降级而关闭。
+- **插件跨提交用例预热依赖**：`cross_build.rs` 的离线构建前增加
+  `cargo fetch --locked`（失败不回退），修复 CI 新 runner 缓存缺
+  `bit-set 0.9.1` 导致的插件协议失败。
+
 ### 2026-12-03：A13 线程身份复测（四发行目标 80 次，未复现 14）
 
 用当前源码构建的测试程序（`cargo test --frozen -p forge-codegen --all-features --test

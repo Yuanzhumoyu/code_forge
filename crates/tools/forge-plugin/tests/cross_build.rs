@@ -70,6 +70,13 @@ fn fixture() -> PathBuf {
     plugin.hash(&mut key);
     let cache = parent.join("cache").join(format!("{:016x}", key.finish()));
     let manifest = root().join("crates/tools/forge-plugin/tests/fixtures/demo_plugin/Cargo.toml");
+    // 离线构建只认本地缓存；CI 的新 runner 缓存可能缺夹具锁定的依赖（如
+    // bit-set 0.9.1，主工作区没有该版本）。先按夹具自身的锁文件预热一次，
+    // 失败不回退——真正的离线构建会给出同样的缺依赖诊断。
+    let _ = Command::new("cargo")
+        .args(["fetch", "--locked", "--manifest-path"])
+        .arg(&manifest)
+        .status();
     let mut command = Command::new("cargo");
     command
         .args([
