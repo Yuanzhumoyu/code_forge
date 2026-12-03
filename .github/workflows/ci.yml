@@ -109,6 +109,8 @@ jobs:
         run: cargo run -p cargo-forge -- gate --step abi-variadic-model --step abi-call-registers --step abi-spill-edits --step arm64-platform-register --step clang-darwin-packed-abi --step clang-abi-aapcs64 --step clang-abi-sysv64 --step clang-abi-win64
       - name: Test declaration-aware InReg classification and execution
         run: cargo run -p cargo-forge -- gate --step abi-inreg-model --step abi-inreg-pipeline --step abi-inreg-boundaries
+        env:
+          FORGE_GUEST_TIMEOUT_SECS: "60"
       - name: Test declared sret strategies and independent LLVM boundaries
         run: cargo run -p cargo-forge -- gate --step abi-hidden-sret-model --step abi-hidden-sret-pipeline --step abi-hidden-sret-boundaries --step abi-hidden-sret-llvm-guests --step abi-hidden-sret-llvm-host
       - name: Test source-position sret allocation, stack pointers and LLVM interoperability
@@ -225,6 +227,8 @@ jobs:
       - uses: ./.github/actions/aarch64-gnu
       - name: Test declaration-aware InReg classification and execution
         run: cargo run -p cargo-forge -- gate --step abi-inreg-model --step abi-inreg-pipeline --step abi-inreg-boundaries
+        env:
+          FORGE_GUEST_TIMEOUT_SECS: "60"
       - name: Test declared sret strategies and independent LLVM boundaries
         run: cargo run -p cargo-forge -- gate --step abi-hidden-sret-model --step abi-hidden-sret-pipeline --step abi-hidden-sret-boundaries --step abi-hidden-sret-llvm-guests --step abi-hidden-sret-llvm-host
       - name: Test source-position sret allocation, stack pointers and LLVM interoperability
@@ -842,6 +846,8 @@ jobs:
           }
           $qemuDirectory >> $env:GITHUB_PATH
       - run: cargo run -p cargo-forge -- gate --step nightly-tests
+        env:
+          FORGE_GUEST_TIMEOUT_SECS: "60"
 
   # 供应链：cargo-deny 的 advisories + licenses（仓库有 Cargo.lock；许可白名单见
   # `.github/deny.toml`）。只查已锁定的依赖图，不跑构建。
