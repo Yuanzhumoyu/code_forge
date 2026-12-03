@@ -228,7 +228,9 @@ jobs:
       - name: Test declaration-aware InReg classification and execution
         run: cargo run -p cargo-forge -- gate --step abi-inreg-model --step abi-inreg-pipeline --step abi-inreg-boundaries
         env:
-          FORGE_GUEST_TIMEOUT_SECS: "60"
+          # Windows runner 的 QEMU TCG 明显更慢：同一组用例在本机 17 s 全过，
+          # 12-03 的 CI run 上 60 s 仍超时。180 s 留足 ~10 倍余量。
+          FORGE_GUEST_TIMEOUT_SECS: "180"
       - name: Test declared sret strategies and independent LLVM boundaries
         run: cargo run -p cargo-forge -- gate --step abi-hidden-sret-model --step abi-hidden-sret-pipeline --step abi-hidden-sret-boundaries --step abi-hidden-sret-llvm-guests --step abi-hidden-sret-llvm-host
       - name: Test source-position sret allocation, stack pointers and LLVM interoperability
