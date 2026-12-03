@@ -1594,6 +1594,15 @@ candidate #2: .../lib/rustlib/x86_64-unknown-linux-gnu/lib/libobject-f94bb5541aa
 “rustc 平台版本跨 object 版本”与 sysroot 边界地址模型）；`cargo fmt -p forge-rustc --check` 通过。
 远端验证须推送后由 CI 执行（未推送前不得记为已验收）。
 
+### 2026-12-04：A13 正式资源矩阵远端三平台通过
+
+推送树 `96cfebdc` 的 CI run `47085926467` 中，三个 `Executor resources`
+作业（Windows／Linux／macOS）全部成功：`Execute every shipped target and workload` 与
+`Preserve source identity, build, trials and process samples` 两步均 success。这是
+A13 正式四目标资源矩阵首次在**实际远程 CI** 跑完并通过（此前只有本地探针与失败记录）。
+与本地 80 次身份复测（`a13-thread-identity-probe-3`，未复现 14）方向一致。
+M2 的“A13 四目标全矩阵复跑”因此具备远端证据；里程碑关闭与否仍按整批验收口径另行确认。
+
 ### 2026-12-04：E0464 修复后暴露的守卫回归（quick 门禁 89/89 转绿）
 
 E0464 修好后本地 `cargo forge gate --subset quick` 首次跑到守卫区，暴露 **12-02 重构提交
