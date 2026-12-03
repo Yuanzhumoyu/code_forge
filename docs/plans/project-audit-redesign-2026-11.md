@@ -1535,6 +1535,26 @@ x86字节／受限整数／XMM及AArch64 reg/vreg/vreg_low16均由ISA声明；�
   见 `gnu-split-review-1795709852771310400/result.json`。同库存两套 GNU/Linux 的完整生态仍为 0/8。后继须交付匹配源码的生产库并执行系统和生态验证，远程 CI 另验。
 - 其余原平台及资源边界：A13 正式双客体的 6 个资源用例不抵扣四目标 288 次执行器测量；受信任客体的内核限额不证明任意进程内插件隔离或内部线程上限。
 
+### 2026-12-03：CI 硬化与 QEMU 超时调优
+
+前次推送后 CI 红点排查与修复（`25905658..3c053759`）：
+
+- **Format 失败**：gate.rs 长行未格式化 → 本地 `cargo fmt -p cargo-forge` 修复，已合入。
+- **Test (Linux) 红点**：jit-link-session 要求 `min_tests:8`，但 Linux 只编出 7 个测试
+  （第 8 个是 `#[cfg(windows)]` 专属的 Windows 导入地址解析验证）。
+  修复：`verification/gates.json` 中 jit-link-session `min_tests:8 → 7`。
+  守卫模型已正确约束为 7（`crates/tools/cargo-forge/src/cmd/gate/model/tests.rs:217`）。
+- **Test (Windows) 与 forge-tests-nightly QEMU 超时**：AArch64/RISCV64 客体执行超时 15s。
+  - 改 `crates/tools/forge-tests/src/exec/guest_result.rs`：`TIMEOUT const → timeout()` 函数，
+    读 `FORGE_GUEST_TIMEOUT_SECS` 环变量，默认 15s，CI 设为 60s。
+  - 更新三个 qemu 模块和测试代码的所有调用点（`qemu.rs`、`qemu_aarch64.rs`、`qemu_riscv32.rs`、`guest_result_tests.rs`）。
+  - CI 工作流三个步骤加 `env.FORGE_GUEST_TIMEOUT_SECS: "60"`：
+    - Linux test-linux 的 abi-inreg-boundaries
+    - Windows test 的 abi-inreg-boundaries
+    - forge-tests-nightly 的 nightly-tests
+
+新 CI 构建正在进行中（提交 `3c053759`）。后续需观测三个红点是否转绿。
+
 ## 开发存储
 
 全面清理已完成，原89GiB级占用已降低；当前大小以
