@@ -391,7 +391,7 @@ M1–M5 分项实施中"一致。下表只汇总阻塞项，细节见[当前逐�
 | M2 | 未关闭 | A13 已定位为原生线程池波动并改为自身线程上界（待四目标全矩阵复跑）；A08 大端 `Pair` 定为 rustc/LLVM 上游偏差（Clang/Forge=16 合规、rustc/LLVM=4），保留 Clang 12/12 |
 | M3 | 未关闭（最接近） | 仅 RISC-V 长条件 JAL 范围及后续库存／生产 DLL 未重绑 |
 | M4 | 未关闭 | 原生 macOS 真实加载／卸载；插件内部线程硬隔离；其他构建组合 |
-| M5 | 未关闭 | 非法动态对象 GDB 18.1 严格消费仍断言失败；原生 macOS；完整 GNU/Linux 生态 0/8；实际远程 CI 未跑；SDE 不等于物理 AVX-512 |
+| M5 | 未关闭 | 非法动态对象 GDB 18.1 严格消费仍断言失败；原生 macOS；GNU/Linux 生态历史库存 8/8 但当前源码未重绑复跑、riscv64 未覆盖；实际远程 CI 未跑；SDE 不等于物理 AVX-512 |
 
 M2 的目标与 ABI 契约是 M3 的前置条件；M4 使用 M2/M3 定义的选项、产物和重定位协议。
 M5 的回归用例随各阶段加入，最后集中收口工具链和支持承诺。
@@ -1532,9 +1532,10 @@ x86字节／受限整数／XMM及AArch64 reg/vreg/vreg_low16均由ISA声明；�
 - 原生macOS：真实JIT、动态库卸载、ABI与资源验证；其他宿主的Mach-O构建不作为替代。
 - V512：2149份历史冻结输入的生产库已在SDE完成原三项测试与8次调用；物理硬件测量另行记录。
 - 完整生态和实际远程CI：`33c7a426…` 库存上的 Windows 完整 16 依赖程序已分批复核 Forge／LLVM 各 O0、O2（4/4），不是一次全新整批；
-  见 `gnu-split-review-1795709852771310400/result.json`。**GNU/Linux x86_64-unknown-linux-gnu O0 生态已本地验收 2/2**
-  （Forge + LLVM，均 `accepted: true`，16 依赖库完整，见 `target/evidence/aarch64-baseline-cas-20261126/`）。
-  缺失：O2 优化级、其他目标（aarch64、riscv64）。后继须完成 O2 验收及跨目标验证，远程 CI 另验。
+  见 `gnu-split-review-1795709852771310400/result.json`。**GNU/Linux 四组合 8/8** 已在库存 `0bb8241e…`
+  上验收（终态 `gnu-ecosystem-pairs-1795902041388854700/result.json`；详见本文 2026-12-03 复核节），
+  但那是 2026-11-29 的历史库存；当前树与它相差 29 个文件（含 ABI／后端源码），须重新冻结并重绑生产 DLL 后复跑。
+  `riscv64` 生态未覆盖，远程 CI 另验。
 - 其余原平台及资源边界：A13 正式双客体的 6 个资源用例不抵扣四目标 288 次执行器测量；受信任客体的内核限额不证明任意进程内插件隔离或内部线程上限。
 
 ### 2026-12-03：CI 硬化与 QEMU 超时调优
@@ -1557,6 +1558,23 @@ x86字节／受限整数／XMM及AArch64 reg/vreg/vreg_low16均由ISA声明；�
 
 新 CI 构建正在进行中（提交 `3c053759`）。后续需观测三个红点是否转绿。
 
+### 2026-12-03：A13 线程身份复测（四发行目标 80 次，未复现 14）
+
+用当前源码构建的测试程序（`cargo test --frozen -p forge-codegen --all-features --test
+compile_executor --no-run`，二进制 SHA `eeb5b13c…`）在 Windows 宿主复测线程增长，
+scalar·O2、workers {1,4}、每档 10 次重复、全部四个发行目标（x86_64／arm64／riscv64／riscv32），
+共 **80/80 次通过，`allPassed: true`，无源码漂移**。证据目录 `target/a13-thread-identity-probe-3/`。
+
+- 线程构成（四个目标完全一致）：workers=1 峰值 **9 = 6 个自身线程 + 3 个 ntdll 线程池线程**；
+  workers=4 峰值 **13 = 10 个自身线程 + 3 个 ntdll**。自身线程增量恰为 4 个池 worker，
+  恰好落在自身上界（6+4=10）上，未超限。
+- **未复现旧的 `14 > 13`**：80 次采样没有任何一次总峰值 14。旧记录（11-27 的
+  `run-kbnh518_/019-scalar-O2-4-1`）无 `firstPeakThreads` 身份数据，是加入逐线程身份采样前的产物。
+- `verification/test_executor_measurement.py` 合同测试 **20/20** 通过。
+- 性质：这是附带证据，**不是**正式 288 次资源矩阵；正式矩阵今日无法启动——本机可用提交内存
+  4,974 MiB、物理 3,423 MiB，低于 6,656 MiB 启动门槛。M2 的"A13 四目标全矩阵复跑"仍开放。
+- 防重复：该目录为新证据，勿与旧 `run-*` 目录混算；线程身份采样已工作，下次正式矩阵直接沿用。
+
 **后续进展**（提交 `375cd10d`）：
 
 macOS executor-resource-matrix 步骤崩溃，错误为 `proc_pidinfo` 调用失败（`ProcessLookupError: proc_pidinfo 未返回完整任务信息`）。
@@ -1574,43 +1592,27 @@ macOS executor-resource-matrix 步骤崩溃，错误为 `proc_pidinfo` 调用失
 新提交已推送（`375cd10d` proc_pidinfo 修复 + `e6298e2d` 文档记录），待 CI 执行。
 前序修复（`25905658` / `3c053759` QEMU 超时）队列中，预计 1–2 小时内各完成一轮。
 
-### 2026-12-03：GNU/Linux 完整生态验收统计
+### 2026-12-03：GNU/Linux 完整生态验收复核（避免重复检查）
 
-本地 `target/evidence/` 存有已验收的 Linux 生态数据：
+逐份核对 `target/evidence/` 后确认，GNU/Linux 四组合（aarch64／x86_64 × O0／O2）**已存在一次完整的
+8/8 验收**（每组合 Forge + LLVM 各一次客体执行）：
 
-- **x86_64-unknown-linux-gnu O0**：
-  - Forge 编译：`forge-o0-x86_64-unknown-linux-gnu-ecosystem-review-1795681053315664300.json`（accepted: true）
-  - LLVM 编译：`llvm-o0-x86_64-unknown-linux-gnu-ecosystem-review-1795681052517503700.json`（accepted: true）
-  - 验收对象：16 个依赖库（base64、regex、sha2、serde 等），完整依赖图，调用约定交互验证
+- 终态：`target/evidence/narrow-jit-host-20261126/gnu-ecosystem-pairs-1795902041388854700/result.json`，
+  `accepted: true`，四个 label（`aarch64-unknown-linux-gnu-o0`／`x86_64-unknown-linux-gnu-o0`／
+  `aarch64-unknown-linux-gnu-o2`／`x86_64-unknown-linux-gnu-o2`）全部
+  `accepted: true` 且 `status: terminal`；复用同库存已验收档，最后只新跑 x86_64 O2。
+- 绑定：冻结库存 `0bb8241e…`（`macho-delivery-freeze-1795892011519456600/source.json`），
+  生产 DLL 来自 `gnu-production-1795893386430838000/result.json`。
+- 16 个依赖库（base64、regex、sha2、serde 等）完整依赖图，Forge 与 LLVM 输出逐字节一致。
+- 性质：**历史库存的通过记录**。当前树相对该冻结已发生 29 个文件差异，其中包括影响代码生成的
+  `crates/foundation/forge-abi/src/{rules,stack}.rs` 与 `crates/tools/forge-rustc/src/{backend,lib,object_target}.rs`
+  （A01–A14 重构提交 `541907d6` 及 clippy 修正 `1d668a1e`，2026-12-02）；**不得把该成绩直接记为当前源码的验收**。
 
-**进度**：GNU/Linux x86_64 O0 生态已 2/2 验收（Forge + LLVM）。缺失 O2 优化级及其他目标（aarch64、riscv64）。
-防止重复检查，该数据已锁定不再重跑 O0。后续需补充 O2 验收及跨目标验证。
+**当前源码的缺口**（不得跨库存补记）：需重新生成冻结清单、重建生产 DLL，再复跑生态对；
+`riscv64` 生态从未覆盖；远程 CI 另验。此前 "x86_64 O2 待完成／aarch64 O0 未验收" 的说法已过时，
+以本节为准。
 
-### 2026-12-03：GNU/Linux O2 生态部分验收
-
-后续检查发现 `target/evidence/narrow-jit-host-20261126/` 中存有 O2 优化级数据：
-
-- **aarch64-unknown-linux-gnu O2**（冻结库存 `gnu-ecosystem-pairs-1795898263429942600`）：
-  - Forge O2 编译 → 执行：exit 0，无超时（3072s 编译，8s 执行）
-  - LLVM O2 编译 → 执行：exit 0，无超时（0.5s 编译，3s 执行）
-  - 完整对象：16 依赖库，输出逐字节符合
-  - 验收状态：**accepted: true**
-
-- **x86_64-unknown-linux-gnu O2**：前序库存中仅有单独的 O2 目录，无完整 Forge+LLVM 配对
-  （例 `gnu-ecosystem-pairs-1795902041388854700` 仅含 x86_64-o2）。最新完整对为
-  `gnu-ecosystem-pairs-1795898263429942600`，但 x86_64-o2 缺失。故 x86_64 O2 生态验收尚未完成。
-
-**GNU/Linux 生态验收统计**（截至 2026-12-03）：
-
-- x86_64-unknown-linux-gnu：**O0 2/2**（Forge+LLVM）；O2 待完成
-- aarch64-unknown-linux-gnu：**O2 2/2**（Forge+LLVM）；O0 未验收
-- riscv64：未验收
-
-**后续行动**：
-
-1. 完成 x86_64-o2 生态验收（需新一轮编译对）
-2. 补齐 aarch64-o0 或决定跳过（O2 已验收）
-3. 添加 riscv64 验收（若纳入 M5 完整性目标）
+**防重复**：上述终态证据已逐文件核验（四份 `result.json` 的 steps 与 executables），不再重查或重跑旧库存。
 
 ## 开发存储
 
