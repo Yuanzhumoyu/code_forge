@@ -1,13 +1,16 @@
 //! 单函数真实执行必须保留实例能力、源签名及资源；汇编参照另走裸代码入口。
 use code_forge::backend::{
     CompileOptions, CompileSession, CompiledArtifact, RelocationCapability, RuntimeCapability,
-    RuntimeResolver, TargetMachine, arm64, riscv64, x86,
+    RuntimeResolver, TargetMachine, arm64, riscv64,
 };
+// 原生 x86 执行只在 Windows x86_64 宿主可用；其它宿主先不导入（避免未使用告警）。
+#[cfg(all(windows, target_arch = "x86_64"))]
+use code_forge::backend::x86;
 use code_forge::prelude::*;
 use code_forge::{RelocKind, Relocation, SymbolRef};
-use forge_tests::exec::executor::{
-    Executor, NativeExecutor, QemuAarch64Executor, QemuRiscv64Executor,
-};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use forge_tests::exec::executor::NativeExecutor;
+use forge_tests::exec::executor::{Executor, QemuAarch64Executor, QemuRiscv64Executor};
 use forge_tests::exec::image::ImageInput;
 use std::sync::{
     Arc,
