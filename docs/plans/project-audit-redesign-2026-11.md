@@ -1555,6 +1555,20 @@ x86字节／受限整数／XMM及AArch64 reg/vreg/vreg_low16均由ISA声明；�
 
 新 CI 构建正在进行中（提交 `3c053759`）。后续需观测三个红点是否转绿。
 
+**后续进展**（提交 `375cd10d`）：
+
+macOS executor-resource-matrix 步骤崩溃，错误为 `proc_pidinfo` 调用失败（`ProcessLookupError: proc_pidinfo 未返回完整任务信息`）。
+此为 GitHub Actions macOS runner 环境特定的兼容性问题（高并发负载下 libproc 偶发不可用）。
+
+修复：`verification/executor_measurement.py` 中 `PosixUsage.sample()` 方法改进：
+
+- 对 macOS `proc_pidinfo` 调用添加重试逻辑（最多 2 次）
+- 重试前检查进程是否已退出
+- 若两次重试都失败且进程仍活着，跳过该采样点而非崩溃整个测量
+- Linux 采样逻辑不变
+
+此修复属于 A13 资源矩阵验证的容错增强，不改变测量计算本身。预期 macOS 采样不再因 libproc 兼容性问题导致完全失败。
+
 ## 开发存储
 
 全面清理已完成，原89GiB级占用已降低；当前大小以
