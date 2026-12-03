@@ -27,6 +27,6 @@ pub fn exec_elf(elf: &[u8]) -> Result<u64, String> {
                 .args(["-display", "none", "-monitor", "none", "-serial", "stdio"]);
             command
         },
-        super::guest_result::TIMEOUT,
+        super::guest_result::timeout(),
     )
 }

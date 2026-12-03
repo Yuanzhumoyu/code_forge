@@ -465,7 +465,7 @@ fn run_qemu(qemu: &PathBuf, elf: &[u8]) -> Result<u64, String> {
             }
             command
         },
-        super::guest_result::TIMEOUT,
+        super::guest_result::timeout(),
     )
     .map_err(|e| format!("qemu-aarch64: {e}"))
 }

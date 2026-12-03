@@ -95,7 +95,7 @@ impl Drop for Fixture {
 fn process_status_protocol_limits_and_timeout_are_independent() {
     let fixture = Fixture::build();
     assert_eq!(
-        fixture.run("success", TIMEOUT).unwrap(),
+        fixture.run("success", timeout()).unwrap(),
         0xff00_0a0d_8765_4321
     );
     for mode in [
@@ -108,7 +108,7 @@ fn process_status_protocol_limits_and_timeout_are_independent() {
         "hardware-error",
         "failure",
     ] {
-        let error = fixture.run(mode, TIMEOUT).unwrap_err();
+        let error = fixture.run(mode, timeout()).unwrap_err();
         assert!(
             error.contains(&format!("guest-result-probe: {mode}")),
             "{error}"
@@ -120,10 +120,10 @@ fn process_status_protocol_limits_and_timeout_are_independent() {
             assert!(error.contains("客体异常：0x7"), "{error}");
         }
     }
-    let error = fixture.run("stderr", TIMEOUT).unwrap_err();
+    let error = fixture.run("stderr", timeout()).unwrap_err();
     assert!(error.contains("超过"), "{error}");
     for mode in ["stdout-live", "stderr-live"] {
-        let error = fixture.run(mode, TIMEOUT).unwrap_err();
+        let error = fixture.run(mode, timeout()).unwrap_err();
         assert!(error.contains("超过"), "{error}");
     }
 
@@ -148,7 +148,7 @@ fn spawn_failure_cleans_the_exclusive_run_directory() {
             directory = kernel.parent().unwrap().to_path_buf();
             Command::new(directory.join("missing-executor"))
         },
-        TIMEOUT,
+        timeout(),
     )
     .unwrap_err();
     assert!(error.contains("启动执行器"), "{error}");

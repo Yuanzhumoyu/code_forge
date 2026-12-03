@@ -389,7 +389,7 @@ fn run_qemu(elf: &[u8], label: &str) -> Result<u64, String> {
                 .args(["-display", "none", "-monitor", "none", "-serial", "stdio"]);
             command
         },
-        super::guest_result::TIMEOUT,
+        super::guest_result::timeout(),
     )
     .map_err(|e| format!("qemu-riscv64 ({label}): {e}"))
 }

@@ -21,7 +21,14 @@ pub(super) const HEADER: [u8; 8] = *b"FGRS\x01\x08\0\0";
 pub(super) const ERROR_HEADER: [u8; 8] = *b"FGER\x01\x08\0\0";
 const RECORD_BYTES: usize = HEADER.len() + 8;
 const STDERR_LIMIT: u64 = 64 * 1024;
-pub(super) const TIMEOUT: Duration = Duration::from_secs(15);
+/// 默认超时 15 秒；可用 `FORGE_GUEST_TIMEOUT_SECS` 环境变量覆盖（CI/QEMU 较慢时设成 60）。
+pub(super) fn timeout() -> Duration {
+    std::env::var("FORGE_GUEST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(15))
+}
 
 fn decode(bytes: &[u8]) -> Result<u64, String> {
     if bytes.len() == RECORD_BYTES && bytes[..ERROR_HEADER.len()] == ERROR_HEADER {
