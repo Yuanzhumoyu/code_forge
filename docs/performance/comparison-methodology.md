@@ -99,6 +99,25 @@
 **借用/共享**静态表（`Arc` 或引用）而不是逐函数克隆，或直接优化 `blocks`/`frame`
 的逐函数物化。此项记为 no-go，避免重复尝试。
 
+### S2 落地：`FrameLayoutInfo` 按调用计划缓存
+
+`frame_layout_info` 只依赖机器 + `AbiPlan`（不含函数体），但此前每个函数都重跑
+`register_topology`/`fixed_save_layout`。改为在 `CompileContext` 按 `AbiPlan` 缓存、
+`MachineCompiler` 跨函数共享；命中时只克隆少量槽表。
+
+A/B（同机、release、`comparison/(codegen|setup)`）：
+
+| 用例 | 改前 | 改后 | 比值 |
+| --- | ---: | ---: | ---: |
+| `comparison/codegen/complex` | 1055.0 µs | 916.5 µs | 1.15× |
+| `comparison/codegen/loop` | 1055.0 µs | 951.1 µs | 1.11× |
+| `comparison/codegen/many_ops` | 1059.9 µs | 990.8 µs | 1.07× |
+| `comparison/codegen/simple_add` | 887.9 µs | 857.6 µs | 1.04× |
+| `comparison/setup/session` | 79.4 µs | 74.1 µs | 1.07× |
+
+Criterion 对 loop 报告 “Performance has improved”。收益小于理论上的 314 µs：
+`frame_us` 之外还有逐函数的保存/帧尺寸工作；剩余 `blocks`/`regalloc` 仍是主项。
+
 ## 7. 复现
 
 ```bash

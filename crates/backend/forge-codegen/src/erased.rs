@@ -67,6 +67,15 @@ pub trait ErasedCompiler: Send + Sync {
 pub struct MachineCompiler<M: TargetMachine> {
     name: String,
     machine: Arc<M>,
+    /// 跨函数共享的帧布局缓存（机器 + 调用计划）。
+    frame_layout_cache: Arc<
+        std::sync::Mutex<
+            Vec<(
+                forge_abi::AbiPlan,
+                crate::pipeline::frame_layout::FrameLayoutInfo,
+            )>,
+        >,
+    >,
 }
 
 impl<M: TargetMachine> MachineCompiler<M> {
@@ -74,6 +83,7 @@ impl<M: TargetMachine> MachineCompiler<M> {
         Self {
             name: machine.isa_info().name().into(),
             machine,
+            frame_layout_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -106,7 +116,8 @@ impl<M: TargetMachine> ErasedCompiler for MachineCompiler<M> {
             CompileInput::Module { module, .. } => {
                 context.with_module_sigs(module.signature_table()?)
             }
-        };
+        }
+        .with_frame_layout_cache(Arc::clone(&self.frame_layout_cache));
         CompileSession::from_context(Arc::new(context))
             .compile(function)
             .map_err(crate::CompileError::into_ir)

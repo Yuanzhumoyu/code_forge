@@ -138,7 +138,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
 
         // 固定保存与 ABI 保存槽统一布局；局部平移只包含实际位于 FP 下方的区域。
         // 所有阶段消费同一份槽表，不另用地址宽度预留 FP 间隙。
-        let fl = crate::pipeline::frame_layout::frame_layout_info(machine, ctx.conv.layout())?;
+        let fl = request.frame_layout(ctx.conv.layout())?;
         ctx.callee_saved_bytes = fl.callee_saved_bytes;
         ctx.stack_slot_shift = fl.stack_slot_shift;
         ctx.min_frame = fl.min_frame;

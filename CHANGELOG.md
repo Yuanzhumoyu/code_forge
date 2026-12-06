@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 门禁新增 `perf-schema` 与 `perf-contract`（只校验格式与解析器，不跑基准）；方法说明见 `docs/performance/comparison-methodology.md`。
 - 首个 run-v1 基线 `perf/baselines/windows-x86_64/2026-12-07-3ad16744.json` 与生成报告 `docs/performance/COMPARISONS.md`：`setup/session` 79.4 µs、`codegen/simple_add` 887.9 µs、`opt_o2/simple_add` 7.9 µs；事件分项显示小函数 `blocks`/`frame` 已超过 regalloc（S2 立项证据）。
 
+### Changed (2026-12-07) — 帧布局按调用计划缓存
+
+- `CompileContext` 按 `AbiPlan` 缓存 `FrameLayoutInfo`（只依赖机器 + plan，不含函数体），`MachineCompiler` 跨函数共享；命中时只克隆少量槽表，不再逐函数重跑 `register_topology`/`fixed_save_layout`。
+- release A/B（同机 Criterion）：`codegen/complex` 1055→916 µs（-13%）、`loop` 1055→951（-10%）、`many_ops` 1060→991（-7%）、`simple_add` 888→858（-3%）、`setup/session` 79→74 µs。
+
 ### Fixed (2026-12-07) — 基准夹具的非法 IR 与会话成本混入
 
 - `benches/compile_bench.rs` 的 `complex`/`sum_to_n`/`big_loop` 构造合流块或循环头时未声明块参数却传实参；release smoke 在 ISel 报 `block argument count differs from destination parameters`。改用 `create_block_with_params`，代码生成基准重新可运行。

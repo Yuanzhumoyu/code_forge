@@ -53,7 +53,7 @@ def render(document):
         f"- 提交：`{run.get('git_sha') or 'unknown'}`；dirty：{run['dirty']}",
         tools_line,
         "",
-        "## 用例",
+        "### 用例",
         "",
         "| family | case | opt | compile (µs) | runtime (ns) | artifact bytes | .text bytes | instrs | branches | spills | edits | peak live |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -77,7 +77,7 @@ def render(document):
                 peak=cell(metrics.get("peak_live")),
             )
         )
-    lines.extend(["", "## 对比", ""])
+    lines.extend(["", "### 对比", ""])
     if document["comparisons"]:
         lines.extend(
             [
@@ -100,7 +100,7 @@ def render(document):
             )
     else:
         lines.append("（本次运行没有生成配对比值。）")
-    lines.extend(["", "## 不可用工具/家族", ""])
+    lines.extend(["", "### 不可用工具/家族", ""])
     if document["unavailable"]:
         lines.extend(["| 工具/家族 | 原因 |", "| --- | --- |"])
         for item in document["unavailable"]:

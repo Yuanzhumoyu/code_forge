@@ -24,6 +24,16 @@ pub struct CompileContext<M: TargetMachine> {
     abi: Arc<forge_abi::AbiRegistry>,
     default_abi_target: Option<forge_ir::TargetTriple>,
     object_link: std::sync::OnceLock<Result<Arc<forge_abi_model::LinkRelocTable>, String>>,
+    /// `FrameLayoutInfo` 只依赖机器与调用计划（不含函数体）。按计划缓存，跨派生
+    /// 请求/`MachineCompiler` 跨函数共享；命中时只克隆少量槽表。
+    frame_layout_cache: Arc<
+        std::sync::Mutex<
+            Vec<(
+                forge_abi::AbiPlan,
+                crate::pipeline::frame_layout::FrameLayoutInfo,
+            )>,
+        >,
+    >,
     options: CompileOptions,
     input: InputContext,
     resources: CompileResources,
@@ -48,6 +58,7 @@ impl<M: TargetMachine> Clone for CompileContext<M> {
             abi: Arc::clone(&self.abi),
             default_abi_target: self.default_abi_target.clone(),
             object_link: self.object_link.clone(),
+            frame_layout_cache: Arc::clone(&self.frame_layout_cache),
             options: self.options.clone(),
             input: self.input.clone(),
             resources: self.resources.clone(),
@@ -101,6 +112,7 @@ impl<M: TargetMachine> CompileContext<M> {
             machine,
             abi,
             object_link: Default::default(),
+            frame_layout_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
             options,
             input: InputContext::Function(None),
             resources,
@@ -259,6 +271,52 @@ impl<M: TargetMachine> CompileContext<M> {
     /// 该请求持有的机器。
     pub fn machine(&self) -> &M {
         &self.machine
+    }
+
+    /// 按调用计划缓存 `FrameLayoutInfo`（只依赖机器 + plan，不含函数体）。
+    pub(crate) fn frame_layout(
+        &self,
+        plan: Option<&forge_abi::AbiPlan>,
+    ) -> Result<crate::pipeline::frame_layout::FrameLayoutInfo, forge_ir::IrError> {
+        let Some(plan) = plan else {
+            // 无 plan 的 fail-closed 与错误消息仍由 frame_layout_info 一处给出。
+            return crate::pipeline::frame_layout::frame_layout_info(self.machine(), None);
+        };
+        {
+            let cache = self
+                .frame_layout_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, info)) = cache.iter().find(|(key, _)| key == plan) {
+                return Ok(info.clone());
+            }
+        }
+        let info = crate::pipeline::frame_layout::frame_layout_info(self.machine(), Some(plan))?;
+        let mut cache = self
+            .frame_layout_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, existing)) = cache.iter().find(|(key, _)| key == plan) {
+            return Ok(existing.clone());
+        }
+        cache.push((plan.clone(), info.clone()));
+        Ok(info)
+    }
+
+    /// 跨函数共享帧布局缓存（`MachineCompiler` 使用）。
+    pub(crate) fn with_frame_layout_cache(
+        mut self,
+        cache: Arc<
+            std::sync::Mutex<
+                Vec<(
+                    forge_abi::AbiPlan,
+                    crate::pipeline::frame_layout::FrameLayoutInfo,
+                )>,
+            >,
+        >,
+    ) -> Self {
+        self.frame_layout_cache = cache;
+        self
     }
 
     pub(crate) fn runtime_symbols(
