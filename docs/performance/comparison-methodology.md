@@ -78,6 +78,27 @@
 ⇒ 小函数的**合法化/块规划**与**帧布局**已经超过 regalloc，是下一个应当 profile 的
 对象；会话建立（ABI 注册表快照克隆）单独占 79 µs。以上为 S2 的立项证据，不是结论。
 
+### S2 尝试记录：分配器机器静态配置缓存（no-go，已回滚）
+
+**假说**：`run_regalloc` 每函数重建类表/拓扑/spill/scratch（生成器每次调用都重跑），
+用 `RegAllocMachineStatic` 在 `CompileContext` 缓存并由 `MachineCompiler` 跨函数共享，
+应降低小函数的 `regalloc` 阶段。
+
+**A/B**（同机、release、Criterion `--measurement-time 1`、`comparison/(codegen|setup)`）：
+
+| 用例 | 改前 | 改后 | 比值 |
+| --- | ---: | ---: | ---: |
+| `comparison/codegen/simple_add` | 887.9 µs | 1262.7 µs | 0.70× |
+| `comparison/codegen/complex` | 1055.0 µs | 1569.3 µs | 0.67× |
+| `comparison/codegen/loop` | 1055.0 µs | 1714.7 µs | 0.62× |
+| `comparison/codegen/many_ops` | 1059.9 µs | 1712.2 µs | 0.62× |
+| `comparison/setup/session` | 79.4 µs | 80.2 µs | 0.99× |
+
+**结论**：缓存省下了重建，但每函数 `topology`/`classes` 的 `HashMap`/`Vec` 深克隆
+比原路径更贵；净效果是 30–38% 回退。已回滚，不进入代码。下一候选必须让分配器
+**借用/共享**静态表（`Arc` 或引用）而不是逐函数克隆，或直接优化 `blocks`/`frame`
+的逐函数物化。此项记为 no-go，避免重复尝试。
+
 ## 7. 复现
 
 ```bash
