@@ -12,6 +12,7 @@ import sys
 import time
 import tomllib
 
+import artifact_metrics
 from stdlib_artifacts import cargo_delivery, locked_target_rlibs
 from toolchain import capture, read_configuration, verify
 
@@ -102,6 +103,39 @@ def check_program_output(expected, stdout, stderr):
             for name, data in observed.items()}
 
 
+def summarize_events(path):
+    """聚合 Forge codegen 事件（COMPILE-DONE / ALLOC-SUMMARY / EMIT-SUMMARY）。
+
+    事件是机读出口；这里只求和/取峰值，不解析人读文本。缺失文件返回 None。
+    """
+    path = Path(path)
+    if not path.is_file():
+        return None
+    compile_events, alloc_events, emit_events = [], [], []
+    for line in path.read_text(encoding='utf-8').splitlines():
+        if not line.startswith('{'):
+            continue
+        event = json.loads(line)
+        name = event.get('event')
+        if name == 'COMPILE-DONE':
+            compile_events.append(event)
+        elif name == 'ALLOC-SUMMARY':
+            alloc_events.append(event)
+        elif name == 'EMIT-SUMMARY':
+            emit_events.append(event)
+    stages = ['blocks_us', 'vreg_us', 'lower_us', 'peep_us', 'regalloc_us', 'frame_us', 'emit_us']
+    return {
+        'functions': len(compile_events),
+        'total_us': sum(event.get('total_us', 0) for event in compile_events),
+        'stage_us': {key: sum(event.get(key, 0) for event in compile_events) for key in stages},
+        'code_bytes': sum(event.get('code_bytes', 0) for event in compile_events),
+        'spills': sum(event.get('spills', 0) for event in alloc_events),
+        'edits': sum(event.get('edits', 0) for event in alloc_events),
+        'peak_live': max((event.get('peak_live', 0) for event in alloc_events), default=0),
+        'relocs': sum(event.get('relocs', 0) for event in emit_events),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', type=Path, default=ROOT / 'examples/forge-rustc-std-hello/Cargo.toml')
@@ -117,6 +151,8 @@ def main():
     parser.add_argument('--build-timeout', type=int, default=7200,
                         help='每份完整生态构建的超时秒数，默认7200')
     parser.add_argument('--output', type=Path, default=ROOT / 'target/stdlib-programs')
+    parser.add_argument('--metrics', action='store_true',
+                        help='额外记录产物大小/.text/指令数/分支数与 Forge codegen 事件')
     parser.add_argument('--runner', nargs=argparse.REMAINDER,
                         help='跨目标执行命令，必须含{executable}；置于所有其他参数后')
     arguments = parser.parse_args()
@@ -153,7 +189,8 @@ def main():
 
     def run(name, command, timeout):
         write(name + '-command.json', dict(command=command, environment={key: env[key] for key in
-              ['CARGO_HOME', 'CARGO_NET_OFFLINE', 'CARGO_BUILD_JOBS', 'FORGE_CODEGEN_THREADS', 'CARGO_PROFILE_DEV_OPT_LEVEL', 'TEMP', 'TMP']}))
+              ['CARGO_HOME', 'CARGO_NET_OFFLINE', 'CARGO_BUILD_JOBS', 'FORGE_CODEGEN_THREADS',
+               'CARGO_PROFILE_DEV_OPT_LEVEL', 'FORGE_CODEGEN_EVENTS', 'TEMP', 'TMP'] if key in env}))
         print('START ' + name, flush=True)
         started = time.monotonic()
         try:
@@ -241,6 +278,12 @@ def main():
             outputs = []
             for implementation in ['forge', 'llvm']:
                 # Cargo自行合并仓库triple/cfg数组；这里只追加本轮验证参数，避免重复配置项。
+                label = implementation + '-o' + level
+                event_path = output / (label + '-events.jsonl')
+                if implementation == 'forge':
+                    env['FORGE_CODEGEN_EVENTS'] = str(event_path)
+                else:
+                    env.pop('FORGE_CODEGEN_EVENTS', None)
                 flags = [*compilation_flags, '-Cpanic=abort', '-Coverflow-checks=' + arguments.overflow_checks]
                 if arguments.frontend_threads > 1:
                     flags.append('-Zthreads=' + str(arguments.frontend_threads))
@@ -253,8 +296,8 @@ def main():
                            'build.build-dir=' + json.dumps(str(build_dir)),
                            '--config', 'target.' + target + '.rustflags=' + json.dumps(flags),
                            '--message-format=json-render-diagnostics']
-                label = implementation + '-o' + level
                 stdout = run(label + '-build', command, arguments.build_timeout)
+                build_seconds = rows[-1]['seconds']
                 artifact, units = cargo_delivery(stdout, manifest, target, level, (target_dir, build_dir),
                                                  required_rlibs=required_rlibs)
                 original = Path(artifact['executable'])
@@ -268,9 +311,18 @@ def main():
                 stderr = (output / (label + '-execute-stderr.log')).read_bytes()
                 streams = check_program_output(contract, stdout, stderr)
                 outputs.append((stdout, stderr))
-                executable_pairs.append(dict(implementation=implementation, level=level, path=str(executable),
+                metrics = {'buildSeconds': build_seconds}
+                if arguments.metrics:
+                    try:
+                        metrics.update(artifact_metrics.measure(executable))
+                    except (OSError, RuntimeError, ValueError) as error:
+                        metrics['error'] = f'产物度量失败：{error}'
+                    metrics['events'] = (summarize_events(event_path)
+                                         if implementation == 'forge' else None)
+                executable_pairs.append(dict(implementation=implementation, level=level,
+                                             case=manifest.parent.name, path=str(executable),
                                              sha256=digest(executable), cargoArtifact=artifact, targetUnits=units,
-                                             streams=streams))
+                                             streams=streams, metrics=metrics))
             # 次序、重复行和退出码均属契约；不能用无序集合比较抹掉差异。
             if outputs[0] != outputs[1]:
                 raise ValueError(f'O{level}的Forge/LLVM完整输出不同')

@@ -59,6 +59,20 @@
       "command": ["python", "-B", "verification/required_unittests.py", "test_stdlib", "test_program_contract", "test_stdlib_artifacts", "test_stdlib_direct_delivery"]
     },
     {
+      "id": "perf-schema",
+      "description": "性能对比基线 JSON 按 run-v1 契约校验（没有基线时显式通过）",
+      "groups": ["all", "quick", "linux", "windows", "macos", "audit"],
+      "kind": "command",
+      "command": ["python", "-B", "perf/run.py", "validate"]
+    },
+    {
+      "id": "perf-contract",
+      "description": "性能对比校验器、产物指标解析器与工具身份探测的自测",
+      "groups": ["all", "quick", "linux", "windows", "macos", "audit"],
+      "kind": "command",
+      "command": ["python", "-B", "verification/required_unittests.py", "test_perf_validate", "test_artifact_metrics"]
+    },
+    {
       "id": "storage-contract",
       "description": "缓存清理及证据归档恢复、拒绝链接越界、统计硬链接",
       "groups": [

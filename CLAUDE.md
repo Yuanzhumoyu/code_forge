@@ -30,7 +30,9 @@ docs/
 │   ├── OPTIMIZATION.md        # 优化清单
 │   ├── bench_baseline.md      # 基线 + 历轮实测
 │   ├── generated_compile_profile.md # 生成物编译画像（v19 V7：分段体积/编译时间归属 + 表化结论）
-│   └── codegen_stage_profile.md # codegen stage 占比
+│   ├── codegen_stage_profile.md # codegen stage 占比
+│   ├── comparison-methodology.md # 编译器对比方法（run-v1 数据契约/噪声/棘轮）
+│   └── COMPARISONS.md         # 从 perf run-v1 JSON 生成的对比报告
 ├── guides/                # 工具与方法
 │   ├── isa-dsl-tutorial.md    # ISA-DSL 30 分钟接入教程（新 ISA 从这里开始）
 │   ├── coverage.md            # cargo-llvm-cov 覆盖率工作流（含下限棘轮）
@@ -64,6 +66,7 @@ docs/
 - `README.md` 项目主页 · `CLAUDE.md` 本文件 · `CHANGELOG.md` 更新日志
 - `crates/*/README.md` 与 `crates/tools/forge-rustc/WORKAROUNDS.md`（机读绕法清单
   `[WA-NN]`）——源码级文档，随 crate 走。
+- `perf/README.md` — 性能/编译器对比基座（run-v1、基线、工具身份；只走环境变量与 PATH）。
 
 常见误解提示：
 

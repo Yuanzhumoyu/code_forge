@@ -11,6 +11,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added (2026-12-07) — 性能与编译器对比基座（S0）
+
+- 新增 `perf/`：`run.py`（identity/validate/smoke/stdlib/full/render）、run-v1 JSON schema 与无依赖校验器、工具身份探测（只走环境变量/PATH，不写死本机目录）、追加式基线目录。
+- `verification/stdlib.py --metrics`：保留双后端 stdout/stderr 逐字节比较，新增构建秒数、可执行/`.text` 字节、指令数/分支数与 Forge `COMPILE-DONE`/`ALLOC-SUMMARY`/`EMIT-SUMMARY` 聚合。
+- 新增 `verification/artifact_metrics.py`（`llvm-readobj`/`llvm-objdump`，缺工具回退 GNU binutils）。
+- 门禁新增 `perf-schema` 与 `perf-contract`（只校验格式与解析器，不跑基准）；方法说明见 `docs/performance/comparison-methodology.md`。
+- 首个 run-v1 基线 `perf/baselines/windows-x86_64/2026-12-07-3ad16744.json` 与生成报告 `docs/performance/COMPARISONS.md`：`setup/session` 79.4 µs、`codegen/simple_add` 887.9 µs、`opt_o2/simple_add` 7.9 µs；事件分项显示小函数 `blocks`/`frame` 已超过 regalloc（S2 立项证据）。
+
+### Fixed (2026-12-07) — 基准夹具的非法 IR 与会话成本混入
+
+- `benches/compile_bench.rs` 的 `complex`/`sum_to_n`/`big_loop` 构造合流块或循环头时未声明块参数却传实参；release smoke 在 ISel 报 `block argument count differs from destination parameters`。改用 `create_block_with_params`，代码生成基准重新可运行。
+- `codegen`/`code_size`/`comparison` 组复用同一个 `CompileSession`：`CompileSession::new` 会克隆宿主 ABI 注册表快照（约 1 ms/次），此前把会话建立混进了 codegen 时间；新增 `comparison/setup/session` 单独报告该成本。
+
 ### Changed (2026-12-06) — ISA-DSL v22 语法审查落地
 
 - `forge-isa fmt` 缺省改为**规范形态格式化**（只归一空白、保留注释与键序；`--check` 只核对、退出 1，`--merge` 保留旧的 include 合并语义）；多行内联表（非法 TOML 1.0）报位置拒绝。

@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://code-forge.local/perf/run-v1.schema.json",
+  "title": "code-forge performance comparison run",
+  "description": "一次 Forge/LLVM/Cranelift/GCC/汇编器对比运行的机读结果。基线与报告只从这个格式生成。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run", "toolchain", "method", "cases", "comparisons", "unavailable"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "utc", "git_sha", "dirty", "host", "os", "arch", "cpu"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "utc": { "type": "string", "minLength": 1 },
+        "git_sha": { "type": ["string", "null"] },
+        "dirty": { "type": "boolean" },
+        "host": { "type": "string", "minLength": 1 },
+        "os": { "type": "string", "minLength": 1 },
+        "arch": { "type": "string", "minLength": 1 },
+        "cpu": { "type": "string" },
+        "memory_bytes": { "type": ["integer", "null"], "minimum": 1 },
+        "cargo_lock_sha256": { "type": ["string", "null"] },
+        "rustc_identity_sha256": { "type": ["string", "null"] }
+      }
+    },
+    "toolchain": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["rustc", "python"],
+      "properties": {
+        "rustc": { "type": "string", "minLength": 1 },
+        "rustc_llvm": { "type": ["string", "null"] },
+        "clang": { "type": ["string", "null"] },
+        "gcc": { "type": ["string", "null"] },
+        "gnu_as": { "type": ["string", "null"] },
+        "cranelift": { "type": ["string", "null"] },
+        "python": { "type": "string", "minLength": 1 }
+      }
+    },
+    "method": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["warmup", "samples", "statistic", "comparison_statistic"],
+      "properties": {
+        "warmup": { "type": "integer", "minimum": 0 },
+        "samples": { "type": "integer", "minimum": 1 },
+        "statistic": { "type": "string", "minLength": 1 },
+        "comparison_statistic": { "type": "string", "minLength": 1 },
+        "noise_floor_pct": { "type": ["number", "null"], "minimum": 0 },
+        "interleaved": { "type": "boolean" },
+        "notes": { "type": "string" }
+      }
+    },
+    "cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["family", "case", "opt", "status", "metrics"],
+        "properties": {
+          "family": { "enum": ["forge", "llvm", "cranelift", "gcc", "asm"] },
+          "case": { "type": "string", "minLength": 1 },
+          "opt": { "type": "string", "minLength": 1 },
+          "status": { "enum": ["ok", "unavailable", "error"] },
+          "reason": { "type": "string" },
+          "metrics": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "compile_us": { "$ref": "#/$defs/distribution" },
+              "runtime_ns_per_iter": { "$ref": "#/$defs/distribution" },
+              "artifact_bytes": { "type": ["integer", "null"], "minimum": 0 },
+              "text_bytes": { "type": ["integer", "null"], "minimum": 0 },
+              "instructions": { "type": ["integer", "null"], "minimum": 0 },
+              "branches": { "type": ["integer", "null"], "minimum": 0 },
+              "spills": { "type": ["integer", "null"], "minimum": 0 },
+              "edits": { "type": ["integer", "null"], "minimum": 0 },
+              "peak_live": { "type": ["integer", "null"], "minimum": 0 }
+            }
+          },
+          "artifact": { "type": ["string", "null"] },
+          "stdout_sha256": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "comparisons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["a", "b", "metric", "ratio", "n"],
+        "properties": {
+          "a": { "type": "string", "minLength": 1 },
+          "b": { "type": "string", "minLength": 1 },
+          "metric": { "type": "string", "minLength": 1 },
+          "ratio": { "type": "number", "minimum": 0 },
+          "ci95": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "n": { "type": "integer", "minimum": 0 },
+          "verdict": { "type": "string" }
+        }
+      }
+    },
+    "unavailable": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tool", "reason"],
+        "properties": {
+          "tool": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "distribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["median", "n"],
+      "properties": {
+        "median": { "type": "number" },
+        "p10": { "type": ["number", "null"] },
+        "p90": { "type": ["number", "null"] },
+        "n": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

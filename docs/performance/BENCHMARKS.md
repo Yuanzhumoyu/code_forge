@@ -444,6 +444,10 @@ From `cargo test -p forge-tests --features "isa-x86_64,isa-aarch64,isa-riscv64" 
 
 ## LLVM vs. code-forge Comparison Template
 
+> **2026-12-07**：对外对比改由 `perf/` 生成机读 run-v1 JSON 与
+> [`COMPARISONS.md`](COMPARISONS.md)；本文保留模板与 Forge-only 历史中位数。
+> 方法与噪声口径见 [`comparison-methodology.md`](comparison-methodology.md)。
+
 Use the table below to record performance comparisons. All tests are run on
 the same machine, same input functions, at equivalent optimization levels.
 

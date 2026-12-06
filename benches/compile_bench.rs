@@ -32,7 +32,7 @@
 //! scaled-up input.
 
 use code_forge::backend::x86::{TargetMachine, ensure_registered};
-use code_forge::backend::{CompileSession, CompiledFunction};
+use code_forge::backend::{CompileOptions, CompileSession, CompiledFunction, DiagnosticOptions};
 use code_forge::ir::*;
 use code_forge::optimize::*;
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -97,7 +97,9 @@ fn build_complex_function() -> Function {
     let (entry, params) = b.create_block_with_params(&[(TypeId::I32, "a"), (TypeId::F64, "b_val")]);
     let then_block = b.create_block();
     let else_block = b.create_block();
-    let merge_block = b.create_block();
+    // 合流块的参数必须与两条前驱的 jump 实参数量/类型一致；旧的"简化 phi"用常量
+    // 替代块参数，IR 不合法（ISel 报 block argument count 不符）。
+    let (merge_block, merge_params) = b.create_block_with_params(&[(TypeId::F64, "merged")]);
 
     b.switch_to_block(entry);
     let a = params[0];
@@ -120,8 +122,7 @@ fn build_complex_function() -> Function {
     b.jump(merge_block, &[fy]);
 
     b.switch_to_block(merge_block);
-    let result_param = b.const_float(0u64, TypeId::F64); // Simplified phi
-    b.ret(&[result_param]);
+    b.ret(&[merge_params[0]]);
     b.finish().unwrap()
 }
 
@@ -129,9 +130,10 @@ fn build_multi_block_function() -> Function {
     let sig = FunctionSignature::new(&[(TypeId::I32, "n")], &[TypeId::I32]);
     let mut b = FunctionBuilder::new("sum_to_n", TypeContext::new(), sig);
     let (entry, params) = b.create_block_with_params(&[(TypeId::I32, "n")]);
-    let header = b.create_block();
+    let (header, header_params) =
+        b.create_block_with_params(&[(TypeId::I32, "i"), (TypeId::I32, "sum")]);
     let body = b.create_block();
-    let exit = b.create_block();
+    let (exit, exit_params) = b.create_block_with_params(&[(TypeId::I32, "result")]);
 
     b.switch_to_block(entry);
     let n = params[0];
@@ -140,10 +142,10 @@ fn build_multi_block_function() -> Function {
     b.jump(header, &[zero, zero]);
 
     b.switch_to_block(header);
-    let i = b.const_int(0, TypeId::I32);
-    let sum = b.const_int(0, TypeId::I32);
+    let i = header_params[0];
+    let sum = header_params[1];
     let cond = b.icmp(IntCC::Slt, i, n);
-    b.branch(cond, body, &[], exit, &[]);
+    b.branch(cond, body, &[], exit, &[sum]);
 
     b.switch_to_block(body);
     let next_sum = b.iadd(sum, i);
@@ -151,7 +153,7 @@ fn build_multi_block_function() -> Function {
     b.jump(header, &[next_i, next_sum]);
 
     b.switch_to_block(exit);
-    b.ret(&[sum]);
+    b.ret(&[exit_params[0]]);
     b.finish().unwrap()
 }
 
@@ -243,9 +245,10 @@ fn build_big_loop() -> Function {
     let sig = FunctionSignature::new(&[(TypeId::I32, "n")], &[TypeId::I32]);
     let mut b = FunctionBuilder::new("big_loop", TypeContext::new(), sig);
     let (entry, params) = b.create_block_with_params(&[(TypeId::I32, "n")]);
-    let header = b.create_block();
+    let (header, header_params) =
+        b.create_block_with_params(&[(TypeId::I32, "i"), (TypeId::I32, "sum")]);
     let body = b.create_block();
-    let exit = b.create_block();
+    let (exit, exit_params) = b.create_block_with_params(&[(TypeId::I32, "result")]);
 
     b.switch_to_block(entry);
     let n = params[0];
@@ -254,10 +257,10 @@ fn build_big_loop() -> Function {
     b.jump(header, &[zero, zero]);
 
     b.switch_to_block(header);
-    let i = b.const_int(0, TypeId::I32);
-    let sum = b.const_int(0, TypeId::I32);
+    let i = header_params[0];
+    let sum = header_params[1];
     let cond = b.icmp(IntCC::Slt, i, n);
-    b.branch(cond, body, &[], exit, &[]);
+    b.branch(cond, body, &[], exit, &[sum]);
 
     b.switch_to_block(body);
     let mut acc = b.iadd(sum, i);
@@ -270,7 +273,7 @@ fn build_big_loop() -> Function {
     b.jump(header, &[next_i, acc]);
 
     b.switch_to_block(exit);
-    b.ret(&[sum]);
+    b.ret(&[exit_params[0]]);
     b.finish().unwrap()
 }
 
@@ -877,10 +880,25 @@ fn bench_pipeline_breakdown(c: &mut Criterion) {
 // ============================================================
 
 fn compile_fn(func: &Function) -> CompiledFunction {
-    CompileSession::new(TargetMachine::new())
-        .compile(func)
-        .unwrap()
-        .function
+    // 复用会话：`CompileSession::new` 会克隆宿主 ABI 注册表（隔离快照），
+    // 对 3 条指令的函数也占 ~1 ms，把 codegen 基准彻底淹没。codegen/size 组
+    // 测的是"编译这条函数"，会话建立成本单独用 `comparison/setup/session` 测。
+    thread_local! {
+        static SESSION: CompileSession<TargetMachine> = {
+            // 诊断出口与 rustc 入口同源：设置 FORGE_CODEGEN_EVENTS 时把阶段事件写进
+            // 该文件，供 perf 脚本按 stage 分解（默认关闭，不改变基准结果）。
+            let mut options = CompileOptions::new();
+            if let Ok(path) = std::env::var("FORGE_CODEGEN_EVENTS") {
+                if !path.is_empty() {
+                    options = options.with_diagnostics(
+                        DiagnosticOptions::new().with_event_path(Some(path.into())),
+                    );
+                }
+            }
+            CompileSession::new(TargetMachine::new()).with_options(options)
+        };
+    }
+    SESSION.with(|session| session.compile(func).unwrap().function)
 }
 
 fn bench_codegen(c: &mut Criterion, name: &str, func: &Function) {
@@ -1286,6 +1304,10 @@ fn bench_code_size_metrics(c: &mut Criterion) {
 fn bench_comparison(c: &mut Criterion) {
     ensure_registered();
     let mut group = c.benchmark_group("comparison");
+    // 会话建立 = 克隆宿主 ABI 注册表 + 捕获实例资源；与 codegen 分开报告。
+    group.bench_function("setup/session", |b| {
+        b.iter(|| black_box(CompileSession::new(TargetMachine::new())));
+    });
 
     let cases: Vec<(&str, Function)> = vec![
         ("simple_add", build_simple_add()),

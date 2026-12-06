@@ -60,6 +60,8 @@
 | `performance/bench_baseline.md` | criterion 基准基线 + 历轮优化实测（含少量记录节） |
 | `performance/codegen_stage_profile.md` | codegen stage 占比表（被 BENCHMARKS/bench_baseline 引用） |
 | `performance/generated_compile_profile.md` | 生成物编译画像（**2026-09-24**：分段体积 + 编译时间归属 + v19 V7「表化」的度量结论与重启触发条件） |
+| `performance/comparison-methodology.md` | **编译器对比方法（v1，2026-12-07）**：Forge vs rustc/LLVM、Cranelift、GCC/GNU as 的口径、噪声/统计、run-v1 数据契约、门禁与棘轮政策；配 `perf/` 脚本与 `performance/COMPARISONS.md` |
+| [`performance/COMPARISONS.md`](performance/COMPARISONS.md) | **从 run-v1 JSON 生成的对比报告**（当前含本机 Forge Criterion 基线与 setup/session；rustc/LLVM、Cranelift、GCC 待接线的 family 显式列为 unavailable） |
 
 ## guides/ — 工具与方法
 
@@ -109,3 +111,4 @@
 - `CLAUDE.md` — Agent/协作者约定（含本文档地图）
 - `CHANGELOG.md` — 更新日志（Keep a Changelog）
 - `crates/*/README.md`、`crates/tools/forge-rustc/WORKAROUNDS.md` — 随 crate 的源码级文档
+- `perf/README.md` — 性能与编译器对比基座（run-v1 数据、基线目录、Cranelift harness、环境变量）

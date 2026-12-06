@@ -1,0 +1,92 @@
+# 编译器对比方法（v1，2026-12-07）
+
+> 状态：[active]。配套数据格式 `perf/schema/run-v1.schema.json`、脚本 `perf/`、
+> 生成报告 `docs/performance/COMPARISONS.md`。本文说明口径与噪声边界；数字以报告为准。
+
+## 1. 比什么
+
+| 家族 | 同输入 | 编译时间 | 体积/静态质量 | 运行时间 |
+| --- | --- | --- | --- | --- |
+| Forge vs rustc/LLVM | `examples/forge-rustc-std-hello` | `stdlib.py` 双后端构建秒数 | 可执行/`.text` 字节、指令数、分支数、spills/edits/peak_live | 同一可执行的内核计时 |
+| Forge vs Cranelift | `perf/harness` 的同一组内核 | 进程内 `compile_us` | 编译出的代码字节、指令数 | JIT 调用 + checksum |
+| Forge vs GCC | `perf/kernels/*.c` 的等价内核 | 进程 wall time | `.text`、指令数 | 原生可执行 |
+| Forge asm vs GNU as/LLVM MC | 已 fetch 的 `.s` 语料 | — | 逐指令字节 | — |
+
+**不比**：QEMU TCG 下的运行时间（不能代表真机）；不同机器/不同工具版本的绝对时间；
+`target-cpu` 未生效前提下的 CPU 特化质量。
+
+## 2. 数据格式
+
+每次运行写一个 `run-v1` JSON（`perf/schema/run-v1.schema.json`）：
+
+- `run`：提交、dirty、机器、OS/架构/CPU/内存；
+- `toolchain`：rustc（含其 LLVM 版本）、clang、gcc、GNU as、Cranelift、Python；
+- `method`：warmup、samples、统计量、是否交错；
+- `cases`：`family`（forge/llvm/cranelift/gcc/asm）、`case`、`opt`、`status`
+  （`ok`/`unavailable`/`error`）、`metrics`（compile/runtime 分布、字节、指令、spills…）；
+- `comparisons`：配对比值、95% CI、样本数；
+- `unavailable`：工具/家族 + 原因。
+
+缺失必须是 `unavailable` + 原因，不能写 0 或静默省略。基线只存中位数/比值，
+原始样本与产物留在 `target/perf/**`（不入库）。
+
+## 3. 噪声与统计
+
+- 本机笔记本跨组噪声可达 2–4×；**只比较同机、同一轮、配对交错的相对比值**。
+- Forge 内部：Criterion `--save-baseline`/`--baseline`，取 median 与 CI；
+  声明收益需 `p<0.05` 且变化 ≥5%（regalloc 等阶段计时用 ≥10%）。
+- 外部工具：warmup 5、31 样本、A/B 随机顺序，报告配对中位数比值与 95% bootstrap CI。
+- 跨机/跨版本绝对时间不比较；工具版本与基线不符时标 `version_mismatch` 并排除棘轮。
+
+## 4. 公平性边界
+
+- rustc 自带 LLVM 23.1.5 与系统 clang 20.1.8 是两套基准：Forge vs rustc/LLVM 用前者；
+  C/汇编对拍用后者，两者分别标注。
+- GCC（w64devkit）目标是 mingw，与 Windows MSVC 的 Forge/rustc 比 `.text` 与运行时间，
+  不比整文件大小/链接时间；Linux CI 用 `x86_64-linux-gnu` 对齐。
+- Cranelift 是后端级比较（不经过 rustc 前端）；不与 GCC 进程级时间混表。
+- Forge 的 `ALLOC-SUMMARY`/`COMPILE-DONE`/`EMIT-SUMMARY` 来自编译事件出口，
+  不是源码猜测；事件字段见 `docs/reference/backend-pipeline.md` §7。
+
+## 5. 门禁与棘轮
+
+- PR：`bench-check` 仍只编译基准；`perf-contract`/`perf-schema` 只校验脚本与基线格式。
+- nightly：跑 `perf-smoke`/`perf-full`，产物存 CI artifact。
+- 棘轮（连续三次稳定 nightly 后启用）：
+  - 确定性指标：`.text`/指令数 +0.5% 即红；spills/edits +1% 或 +1 绝对即红；
+  - 时间：同机中位数相对前三次回退 >8% 且复现才红；
+  - 跨机/跨版本不比较；`unavailable` 行不参与阈值。
+
+## 6. 首次基线观察（2026-12-07，本机）
+
+基线 JSON：`perf/baselines/windows-x86_64/2026-12-07-3ad16744.json`（Criterion
+`--measurement-time 1`，n=100；生成报告 [`COMPARISONS.md`](COMPARISONS.md)）。
+这些数字是**当前代码**的完整 `CompileSession::compile`（含 Artifact 校验/重定位/
+运行时能力），不能与 2026-08 文档里更窄口径的 `codegen_simple_add ~15 µs` 直接比较。
+
+| 用例 | 中位 |
+| --- | ---: |
+| `comparison/setup/session`（只建会话） | 79.4 µs |
+| `comparison/codegen/simple_add` | 887.9 µs |
+| `comparison/codegen/complex` / `loop` / `many_ops` | 1055 / 1055 / 1060 µs |
+| `comparison/opt_o2/simple_add` | 7.9 µs |
+| `comparison/opt_o2/complex` / `loop` / `many_ops` | 26.4 / 28.9 / 31.1 µs |
+
+`FORGE_CODEGEN_EVENTS` 单跑 `comparison/codegen/simple_add`（2455 次编译，计时含
+事件写盘开销）：`COMPILE-DONE` 中位 `total_us=1924`，分项 `blocks_us=925`、
+`regalloc_us=555`、`frame_us=314`、`lower_us=16`、`emit_us=95`，`code_bytes=301`。
+⇒ 小函数的**合法化/块规划**与**帧布局**已经超过 regalloc，是下一个应当 profile 的
+对象；会话建立（ABI 注册表快照克隆）单独占 79 µs。以上为 S2 的立项证据，不是结论。
+
+## 7. 复现
+
+```bash
+python -B perf/run.py identity
+python -B perf/run.py smoke
+python -B perf/run.py stdlib --levels 0 2
+python -B perf/run.py validate
+python -B perf/render.py --input <run.json> --out docs/performance/COMPARISONS.md
+```
+
+环境变量（`FORGE_LLVM_BIN`、`FORGE_GCC`、`QEMU_AARCH64`/`QEMU_RISCV64` 等）见
+[`perf/README.md`](../../perf/README.md)。脚本只从环境变量与 `PATH` 取工具。

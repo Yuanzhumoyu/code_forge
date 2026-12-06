@@ -1,7 +1,19 @@
 """用独立配置核对Cargo目标与cfg参数的合并边界。"""
+import json
+import tempfile
+from pathlib import Path
 import unittest
 
-from stdlib import build_environment, flags_for
+from stdlib import build_environment, flags_for, summarize_events
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def temporary_directory():
+    """临时目录固定在仓库 target/tmp，避免 C 盘满时落到工作区根目录。"""
+    root = ROOT / 'target' / 'tmp'
+    root.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=root)
 
 
 class BuildEnvironmentTests(unittest.TestCase):
@@ -37,6 +49,32 @@ class CargoFlagsTests(unittest.TestCase):
         self.assertEqual(flags_for(configuration, 'vendor-target', {'unix'}),
                          ['-C', 'opt-level=2', '-C', 'debuginfo=2'])
         self.assertEqual(flags_for(configuration, 'unknown-target', set()), ['-C', 'panic=abort'])
+
+
+class EventSummaryTests(unittest.TestCase):
+    def test_events_are_summed_and_peak_is_not_summed(self):
+        events = [
+            {'event': 'COMPILE-DONE', 'total_us': 10, 'regalloc_us': 6, 'code_bytes': 100},
+            {'event': 'COMPILE-DONE', 'total_us': 20, 'regalloc_us': 9, 'code_bytes': 200},
+            {'event': 'ALLOC-SUMMARY', 'spills': 2, 'edits': 5, 'peak_live': 7},
+            {'event': 'ALLOC-SUMMARY', 'spills': 3, 'edits': 4, 'peak_live': 11},
+            {'event': 'EMIT-SUMMARY', 'code_bytes': 100, 'relocs': 2},
+            {'event': 'EMIT-SUMMARY', 'code_bytes': 200, 'relocs': 1},
+        ]
+        with temporary_directory() as temporary:
+            path = Path(temporary) / 'events.jsonl'
+            path.write_text(''.join(json.dumps(event) + '\n' for event in events), encoding='utf-8')
+            summary = summarize_events(path)
+        self.assertEqual(summary['functions'], 2)
+        self.assertEqual(summary['total_us'], 30)
+        self.assertEqual(summary['stage_us']['regalloc_us'], 15)
+        self.assertEqual(summary['code_bytes'], 300)
+        self.assertEqual((summary['spills'], summary['edits'], summary['peak_live']), (5, 9, 11))
+        self.assertEqual(summary['relocs'], 3)
+
+    def test_missing_file_is_explicit_none(self):
+        with temporary_directory() as temporary:
+            self.assertIsNone(summarize_events(Path(temporary) / 'missing.jsonl'))
 
 
 if __name__ == '__main__':
