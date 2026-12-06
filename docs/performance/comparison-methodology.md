@@ -175,6 +175,26 @@ A/B（相对 Arc 基线）：
 剩余 `blocks` 主项转向 `legalize::schedule::run`（115 µs 量级）与 `CompileState::new`
 里函数签名相关的 plan/类型快照；下一刀应对无宽值/无地址改写的函数做批处理早退。
 
+### S2 下一步证据：legalize 子批（`simple_add`，9999 次）
+
+临时计时（`FORGE_TRACE_TIMING`）把 `legalize::schedule::run` 拆成：
+
+| 子批 | 中位 |
+| --- | ---: |
+| `ctx`（`LegalizeCtx::new`） | 0.1 µs |
+| `scalar` 批 | 0.7 µs |
+| **`aggregates_except_va` 批** | **112.6 µs** |
+| `gep` | 0.2 µs |
+| `wide` | 0.7 µs |
+| `finalize` | 0.1 µs |
+| `stack_objects` | 0.1 µs |
+| `abi_projection` | 2.4 µs |
+
+`simple_add` 没有任何聚合，但 `with_aggregates_except_va` 的 `PlanPass` 仍对整个
+签名做 ABI 分类与边界计划。下一刀的候选是：当 `agg_expand::mentions_aggregate`
+为假、且签名/指令没有向量/超原生宽整数/栈参数/调用边界时跳过该批；**不能**只看
+聚合——标量栈参数与调用边界同样由这一批登记（注释见 `needs_scalar_legalize`）。
+
 ## 7. 复现
 
 ```bash
