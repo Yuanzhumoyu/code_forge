@@ -32,9 +32,19 @@ pub struct DiagLine {
 impl DiagLine {
     /// 无位置的整条消息（生成期错误、文件读不到等）。
     pub fn plain(msg: &str) -> Self {
+        Self::plain_code("DSL-OTHER", msg)
+    }
+
+    /// 无位置、但**有明确归属**的整条消息。
+    ///
+    /// 加载期的错误（`include` 展开、`[[override]]` 对不上）没有 TOML 行列可指，却
+    /// 不是"无节可归"——它们的归属是组合层，码是 `DSL-INCLUDE`。此前一律走
+    /// [`Self::plain`]（`DSL-OTHER`），与文档"出现 `DSL-OTHER` 即说明消息缺前缀、应报
+    /// bug"的判据互相矛盾。
+    pub fn plain_code(code: &str, msg: &str) -> Self {
         Self {
             file: None,
-            code: "DSL-OTHER".into(),
+            code: code.into(),
             line: 1,
             col: 1,
             msg: msg.to_string(),
@@ -495,10 +505,16 @@ pub fn validate_file_opts(path: &Path, opts: &RunOpts) -> (Vec<DiagLine>, Option
     let spec = match crate::loader::LoadedSpec::load(path) {
         Ok(s) => s,
         Err(e) => {
+            // 加载期错误归**组合层**（`DSL-INCLUDE`），并带上根文件路径——它们不是
+            // "无节可归"的 `DSL-OTHER`（见 `DiagLine::plain_code`）。
             return (
                 e.lines()
                     .filter(|l| !l.trim().is_empty())
-                    .map(DiagLine::plain)
+                    .map(|l| {
+                        let mut d = DiagLine::plain_code("DSL-INCLUDE", l);
+                        d.file = Some(path.display().to_string());
+                        d
+                    })
                     .collect(),
                 None,
             );
@@ -647,8 +663,15 @@ pub fn diff_loaded(
 }
 
 /// 读文件 + 展开为 [`crate::loader::LoadedSpec`]（CLI 用；读不到/include 错按诊断返回）。
+///
+/// 加载期错误统一归 `DSL-INCLUDE`（组合层）并把根文件记进 `file`——它们不是"无节可归"，
+/// 不该落 `DSL-OTHER`；`[[override]]` 拼错目标键时消息里还带"最接近"建议。
 pub fn load_spec(path: &Path) -> Result<crate::loader::LoadedSpec, Vec<DiagLine>> {
-    crate::loader::LoadedSpec::load(path).map_err(|e| vec![DiagLine::plain(&e)])
+    crate::loader::LoadedSpec::load(path).map_err(|e| {
+        let mut d = DiagLine::plain_code("DSL-INCLUDE", &e);
+        d.file = Some(path.display().to_string());
+        vec![d]
+    })
 }
 
 #[cfg(test)]
@@ -781,5 +804,24 @@ rows = [
     fn diff_propagates_diagnostics() {
         let bad = SPEC.replace(r#"form = "RR""#, r#"form = "NOPE""#);
         assert!(diff(SPEC, &bad).is_err(), "坏谱必须报诊断而不是静默 diff");
+    }
+
+    /// 加载期错误是**组合层**的错误：码是 `DSL-INCLUDE`（不是"无节可归"的 `DSL-OTHER`），
+    /// 并带上根文件路径。
+    #[test]
+    fn load_spec_classifies_composition_errors_as_dsl_include() {
+        let missing =
+            std::env::temp_dir().join(format!("forge_isa_missing_{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        let diags = load_spec(&missing).expect_err("文件不存在");
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, "DSL-INCLUDE", "{diags:?}");
+        assert!(
+            diags[0]
+                .file
+                .as_deref()
+                .is_some_and(|f| f.contains("forge_isa_missing_")),
+            "应记下根文件：{diags:?}"
+        );
     }
 }

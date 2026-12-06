@@ -316,14 +316,37 @@ fn validate_and_insts_accept_multi_file_spec() {
     );
 }
 
-/// `fmt`：把多文件谱折叠成单文件——写出的文本**不含** `include`/`[[override]]`，
-/// 仍能独立校验，且与 stdout 一致；再 fmt 一次结果不变（幂等）。
+/// `[[override]]` 拼错目标键：加载期错误归 `DSL-INCLUDE`（组合层，不是"无节可归"的
+/// `DSL-OTHER`），并给出"最接近"的真实点分路径。
+#[test]
+fn validate_reports_misspelled_override_as_dsl_include_with_suggestion() {
+    let (dir, root) = temp_multi_file(
+        "override_typo",
+        "[meta]\nname = \"x\"\nendian = \"little\"\n",
+        "include = [\"frag.toml\"]\n[[override]]\nkey = \"meta.endiann\"\nvalue = \"big\"\n",
+    );
+    let out = run(&["validate", root.to_str().unwrap()]);
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code, 1, "text={text}");
+    assert!(text.contains("DSL-INCLUDE"), "加载期错误应归组合层：{text}");
+    assert!(!text.contains("DSL-OTHER"), "不该再落无节可归：{text}");
+    assert!(
+        text.contains("最接近：'meta.endian'"),
+        "应建议真实键：{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `fmt --merge`：把多文件谱折叠成单文件——写出的文本**不含** `include`/`[[override]]`，
+/// 仍能独立校验，且与 stdout 一致；再合并一次结果不变（幂等）。
+///
+/// v28 P1-4 起合并是显式的 `--merge`；不带它的 `fmt` 是规范形态整理（`tests/fmt_canonical.rs`）。
 #[test]
 fn fmt_folds_multi_file_into_single_spec() {
     let root = fixture("include_root.toml");
     let out_file =
         std::env::temp_dir().join(format!("forge_isa_cli_fmt_{}.toml", std::process::id()));
-    let w = run(&["fmt", &root, "--out", out_file.to_str().unwrap()]);
+    let w = run(&["fmt", "--merge", &root, "--out", out_file.to_str().unwrap()]);
     assert_eq!(w.code, 0, "stderr={}", w.stderr);
     assert!(w.stdout.contains("来源 2 个文件"), "{}", w.stdout);
 
@@ -344,7 +367,7 @@ fn fmt_folds_multi_file_into_single_spec() {
     );
 
     // stdout（不带 --out）= 同一份文本。
-    let s = run(&["fmt", &root]);
+    let s = run(&["fmt", "--merge", &root]);
     assert_eq!(s.code, 0, "stderr={}", s.stderr);
     assert_eq!(
         s.stdout.trim_end(),
@@ -356,10 +379,10 @@ fn fmt_folds_multi_file_into_single_spec() {
     let v = run(&["validate", out_file.to_str().unwrap()]);
     assert_eq!(v.code, 0, "stdout={}", v.stdout);
 
-    // 幂等：对折叠结果再 fmt，逐字不变。
-    let again = run(&["fmt", out_file.to_str().unwrap()]);
+    // 幂等：对折叠结果再合并，逐字不变。
+    let again = run(&["fmt", "--merge", out_file.to_str().unwrap()]);
     assert_eq!(again.code, 0, "stderr={}", again.stderr);
-    assert_eq!(again.stdout.trim_end(), folded.trim_end(), "fmt 应幂等");
+    assert_eq!(again.stdout.trim_end(), folded.trim_end(), "合并应幂等");
     let _ = std::fs::remove_file(&out_file);
 }
 
@@ -578,11 +601,14 @@ fn abi_list_shows_builtin_data() {
     assert!(out.stdout.contains("shadow=32"), "{}", out.stdout);
     assert!(out.stdout.contains("位置=ByPosition"), "{}", out.stdout);
     assert!(out.stdout.contains("保存池="), "{}", out.stdout);
+    // 隐藏 sret 是**源参数形态**（第 0 个整数参数 = RCX），不是专用固定槽：
+    // 规则给 `input = { kind = "source_parameter", pool = "int" }`，回显在 ret_int[0]。
     assert!(
-        out.stdout.contains("inreg=false fixed int[0] → ret_int[0]"),
+        out.stdout.contains("sret=inreg=false source-parameter int"),
         "{}",
         out.stdout
     );
+    assert!(out.stdout.contains("→ ret_int[0]"), "{}", out.stdout);
 
     let json = run(&["abi", "list", "--json"]);
     assert_eq!(json.code, 0);
@@ -593,10 +619,12 @@ fn abi_list_shows_builtin_data() {
         .iter()
         .find(|rule| rule["name"] == "win64")
         .unwrap();
-    assert_eq!(win64["sret"][0]["input"]["kind"], "fixed");
+    assert_eq!(win64["sret"][0]["input"]["kind"], "source_parameter");
     assert_eq!(win64["sret"][0]["input"]["pool"], "int");
-    assert_eq!(win64["sret"][0]["input"]["slot"], 0);
+    assert_eq!(win64["sret"][0]["input"]["start_align"], "none");
+    assert_eq!(win64["sret"][0]["input"]["on_exhaustion"], "preserve");
     assert_eq!(win64["sret"][0]["echo"]["pool"], "ret_int");
+    assert_eq!(win64["sret"][0]["echo"]["slot"], 0);
     assert_eq!(win64["sret"][0]["inreg"], false);
     assert_eq!(win64["va_list"], "win64_home");
     assert!(

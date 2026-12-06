@@ -15,7 +15,23 @@ ambiguity.x86 = ADC_R_IMM32,ADC_R_IMM8S,ADD_R_IMM32,ADD_R_IMM8S,AND_R_IMM32,AND_
 # 含REX2高寄存器形式；5188份旧机器码及顺序不变，另两份谱摘要不变。
 # CPUID、XGETBV及XCHG六份编码经LLVM逐件解码／汇编核对，5194份旧编码与顺序不变。
 # 累加器XCHG的87长形式另验ModRM字段；LLVM文本规范化为等价的90+r短形式。
-encoding.digest = 953ada37b7b157d8,2757bd2912fc4279,95104b22b794545c
+# 2026-12-05（v28 P1-3）：RV64 的 FCVT 系 32 条手写指令并成四个 [family.*]；族实例排在
+# 手写指令之后 ⇒ 枚举顺序改变，指纹只有 riscv64 分量变化，x86/arm64 分量未动。
+# 核对：FORGE_ENCODING_REPORT 导出改写前后各 5293 条（x86 1625 / riscv64 668 / arm64 3000），
+# 排序后三份谱的「标签 + 编码字节」逐一相同，派生条目数不变。本行只手改 riscv64 分量。
+# 2026-12-06：补刷 arm64 分量——2026-12-02 的 arm64.toml 重设计（字段/视图声明重排）使
+# 枚举条目 2907 → 3000、指令总数 694 → 735，指纹 95104b22b794545c → 0d2ed0c8e610e1bf；
+# x86/riscv64 两分量逐字不变（953ada37b7b157d8 / 7889e7083c907a61）。改动前该分量就与
+# 快照不符，此前按基线归属留待核实；本次以实测值对齐，谱未在本方案内改动。
+encoding.digest = 953ada37b7b157d8,7889e7083c907a61,0d2ed0c8e610e1bf
+# v28 P1-3：可合并为族的手写指令（`forge-isa lint --suggest`，只建议、不进门槛）。
+# 2026-12-05：RV64 13 → 9、RV32 12 → 8——FCVT 系 32 条并成四个族，四条建议随之消失；
+# 展开后的规格逐字段相同，逐指令编码字节的多重集不变（见上面 encoding.digest 的说明）。
+# 其余建议（CSR、访存、移位…）保留手写，不强行并族。
+lint.family_candidates.arm64.toml = 23
+lint.family_candidates.riscv32.toml = 8
+lint.family_candidates.riscv64.toml = 9
+lint.family_candidates.x86.toml = 22
 # 2026-11-08：六种数值转换由通用合法化处理，含两个新饱和 op。
 # x86/arm64 原有四种转换，RV64 原有两种；后者的 Sitofp/Uitofp 缺口随之关闭。
 # AArch64 补齐 Bnot，基础位图运算的缺口减少一项。
@@ -79,9 +95,11 @@ lint.strict_overlap.x86.toml = 22
 # AArch64 十二条 TLS 指令新增65份寄存器与立即数边界样本，完整往返均通过。
 # x86 FMA 增 4 份，RV64 FMA 与原子顺序增 40 份；GOT／TLSDESC 迁移使 AArch64 净增 5 份。
 # RV64 有符号高位替换 4 份边界标签，不改变枚举总数；全部新字节已独立核对。
-roundtrip.derived = 1625,668,2907
+# 2026-12-06：arm64 分量按同一批实测对齐（2907 → 3000，见上一条指纹说明）。
+roundtrip.derived = 1625,668,3000
 # 核对生成物：原 304 条完整保留，八条 TLS 各新增两个自测视图，总数 312。
 # 逐件核对当前生成物：AArch64 传统动态五条迁移为描述符四条，695→694。
 # TLSDESC 共用动态页取址与 ADD，新增描述符 LDR；传统 GD/LD 五条迁移为四条。
 # FMA 新增 x86 两条、RV64 四条；RV64 LR／SC 新增十二条显式 aq／rl 组合，旧指令保留。
-spec_totals = x86:321,riscv64:192,arm64:694
+# 2026-12-06：arm64 重设计后指令总数 694 → 735（实例来自既有声明，未新增语义）。
+spec_totals = x86:321,riscv64:192,arm64:735

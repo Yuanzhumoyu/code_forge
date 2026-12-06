@@ -85,14 +85,18 @@ impl LoadedSpec {
             }
         }
 
-        // 覆盖键必须真实存在过。
+        // 覆盖键必须真实存在过。拼错时给出"最接近"的真实点分路径（与跨节引用名建议
+        // 同一判据）——否则作者只能对着几千行谱自己找。
+        let targets = override_targets(&root_lines, &blocks);
         for (i, o) in overrides.iter().enumerate() {
             if !matched[i] {
+                let hint = crate::dsl::diag::hint(&o.dotted(), targets.iter().map(String::as_str));
                 return Err(format!(
-                    "[[override]] key = \"{}\" 在任何文件里都没有对应的 `{} = …` 行——\
+                    "[[override]] key = \"{}\" 在任何文件里都没有对应的 `{} = …` 行{}——\
                      拼错了？还是要覆盖 include 里的表结构？",
                     o.dotted(),
-                    o.leaf
+                    o.leaf,
+                    hint
                 ));
             }
         }
@@ -312,6 +316,48 @@ fn scan_blocks(
     }
     blocks.push(cur);
     Ok(blocks)
+}
+
+/// 合并文本里**真实存在**的点分键路径（`[[override]]` 拼错时的"最接近"候选）。
+///
+/// 只看 `key = …` 行；注释与空行跳过。块内的键拼成 `节.键`（`[inst.ADD]` 的
+/// `opcode` ⇒ `inst.ADD.opcode`），与 `Override::dotted` 的写法一致。
+fn override_targets(root_lines: &[SrcLine], blocks: &[Block]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |prefix: &str, text: &str| {
+        let t = text.trim();
+        if t.is_empty() || t.starts_with('#') {
+            return;
+        }
+        let Some((key, _)) = t.split_once('=') else {
+            return;
+        };
+        let key = key.trim();
+        // 只认裸键：多行数组/内联表的续行（`{ inst = "T1", … }`）里也有 `=`，按行切会
+        // 造出 `family.T.{ inst` 这种噪声候选，把真正该建议的路径挤掉。
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return;
+        }
+        out.push(if prefix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{prefix}.{key}")
+        });
+    };
+    for l in root_lines {
+        push("", &l.text);
+    }
+    for b in blocks {
+        let Some(header) = &b.header else { continue };
+        for l in &b.lines {
+            push(header, &l.text);
+        }
+    }
+    out
 }
 
 /// 一个源文件（已读入）。
@@ -587,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_override_key_is_an_error() {
+    fn unknown_override_key_is_an_error_with_a_suggestion() {
         let d = tmp_dir();
         let root = write(
             &d,
@@ -596,6 +642,24 @@ mod tests {
         );
         let err = LoadedSpec::load(&root).unwrap_err();
         assert!(err.contains("meta.nope"), "{err}");
+        assert!(err.contains("最接近：'meta.name'"), "应建议真实键：{err}");
+    }
+
+    /// 节名拼错（`inst.ADDD`）时，候选是「节头 + 块内键」的完整点分路径。
+    #[test]
+    fn override_section_typo_suggests_the_real_dotted_path() {
+        let d = tmp_dir();
+        let root = write(
+            &d,
+            "bad_section.toml",
+            "[inst.ADD]\nopcode = 1\n[[override]]\nkey = \"inst.ADDD.opcode\"\nvalue = 2\n",
+        );
+        let err = LoadedSpec::load(&root).unwrap_err();
+        assert!(err.contains("inst.ADDD.opcode"), "{err}");
+        assert!(
+            err.contains("最接近：'inst.ADD.opcode'"),
+            "应建议真实点分路径：{err}"
+        );
     }
 
     #[test]

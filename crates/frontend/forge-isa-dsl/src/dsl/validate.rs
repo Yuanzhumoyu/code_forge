@@ -7,7 +7,7 @@
 use super::codegen::lowering::{
     lowering_width_hint, pattern_width_hint, rewrite_pattern_templates, template_features,
 };
-use super::diag::{DeclIndex, Diags};
+use super::diag::{DeclIndex, Diags, hint};
 use super::model::*;
 use super::shared::parse_u64;
 use crate::assembler::{Tok, tokenize};
@@ -645,6 +645,26 @@ fn validate_meta(m: &IsaModel) -> Result<(), String> {
     if m.meta.directive_prefix.is_empty() {
         return Err("[meta].directive_prefix must not be empty".into());
     }
+    // `[meta].dsl`（v28 P1-6）：形如 `"v22"`。声明得比本工具链新 ⇒ 拒绝——谱可能用了这里
+    // 还不认识的语法（未知键会逐个报错，但先把原因在这里说清）。声明得旧是合法的：
+    // 只要写法仍是现行语法就照常工作，遇到未知键时诊断会带上版本对照。
+    if let Some(declared) = &m.meta.dsl {
+        match crate::schema::parse_dsl_version(declared) {
+            None => {
+                return Err(format!(
+                    "[meta].dsl = {declared:?}：应形如 \"v22\"（`v` + 版本号）"
+                ));
+            }
+            Some(n) if n > crate::schema::DSL_VERSION => {
+                return Err(format!(
+                    "[meta].dsl = \"v{n}\" 比本工具链的 v{} 新：谱可能用了这里还不认识的语法——\
+                     升级工具链，或把谱改回现行语法",
+                    crate::schema::DSL_VERSION
+                ));
+            }
+            Some(_) => {}
+        }
+    }
     // `[meta].variants`（v19 V5）：参数名非空、取值域非空——空域等于"任何取值都非法"，
     // 写出来只会让所有投影调用报"不在声明域内"，必须在声明处就说清。
     if let Some(vars) = &m.meta.variants {
@@ -1067,8 +1087,9 @@ fn validate_reg_names(m: &IsaModel) -> Result<(), String> {
         for n in names {
             if !declared.contains(n.as_str()) {
                 return Err(format!(
-                    "{key}: 物理寄存器名 \"{n}\" 不在任何已声明 [reg.*] 组内\
-                     （生成期 fail-closed；历史实现静默丢弃 ⇒ 该寄存器不被排除/不被保存）"
+                    "{key}: 物理寄存器名 \"{n}\" 不在任何已声明 [reg.*] 组内{}\
+                     （生成期 fail-closed；历史实现静默丢弃 ⇒ 该寄存器不被排除/不被保存）",
+                    hint(n, declared.iter().map(String::as_str))
                 ));
             }
         }
@@ -1583,8 +1604,9 @@ fn validate_relocs(m: &IsaModel) -> Result<(), String> {
         if let Some(op) = &r.operand {
             let Some(slot) = m.operand_slots.iter().find(|s| s.name == *op) else {
                 return Err(format!(
-                    "[asm.reloc.{}]: `operand` 指向的槽 '{op}' 未在 [operand.<名字>] 声明",
-                    r.name
+                    "[asm.reloc.{}]: `operand` 指向的槽 '{op}' 未在 [operand.<名字>] 声明{}",
+                    r.name,
+                    hint(op, m.operand_slots.iter().map(|s| s.name.as_str()))
                 ));
             };
             if slot.kind != OperandKind::Imm {
@@ -1622,8 +1644,17 @@ fn validate_relocs(m: &IsaModel) -> Result<(), String> {
                 .is_some_and(|d| d.iter().any(|f| &f.name == via));
             if !known {
                 return Err(format!(
-                    "[asm.reloc.{}]: `via` 指向的修饰 '{}' 未在 [asm.immfn.<名>] 声明",
-                    r.name, via
+                    "[asm.reloc.{}]: `via` 指向的修饰 '{}' 未在 [asm.immfn.<名>] 声明{}",
+                    r.name,
+                    via,
+                    hint(
+                        via,
+                        m.conventions
+                            .imm_fn
+                            .iter()
+                            .flatten()
+                            .map(|f| f.name.as_str())
+                    )
                 ));
             }
         }
@@ -1832,7 +1863,8 @@ fn validate_operand_slots(m: &IsaModel) -> Result<(), String> {
                             ));
                         }
                         return Err(format!(
-                            "{path}: 命名立即数表 '{tname}' 未在 [enum.<表名>] 里声明"
+                            "{path}: 命名立即数表 '{tname}' 未在 [enum.<表名>] 里声明{}",
+                            hint(tname, m.enums.keys().map(String::as_str))
                         ));
                     };
                     if entries.is_empty() {
@@ -1871,7 +1903,8 @@ fn validate_operand_slots(m: &IsaModel) -> Result<(), String> {
                 let Some(entries) = m.conventions.bitsets.as_ref().and_then(|bs| bs.get(tname))
                 else {
                     return Err(format!(
-                        "{path}: 位集合表 '{tname}' 未在 [enum.<表名>] 里声明"
+                        "{path}: 位集合表 '{tname}' 未在 [enum.<表名>] 里声明{}",
+                        hint(tname, m.enums.keys().map(String::as_str))
                     ));
                 };
                 if entries.is_empty() {
@@ -2387,8 +2420,9 @@ fn check_instruction(m: &IsaModel, inst: &Instruction) -> Result<(), String> {
         && !form_exists(m, f)
     {
         return Err(format!(
-            "[inst.{}]: form '{f}' is not declared in [form.<名字>]",
-            inst.name
+            "[inst.{}]: form '{f}' is not declared in [form.<名字>]{}",
+            inst.name,
+            hint(f, m.forms.iter().map(|x| x.name.as_str()))
         ));
     }
     // `reloc` 的取值域由 `validate_relocs` 校验（名字须在 [asm.reloc.<名>] 表里）
@@ -2406,8 +2440,11 @@ fn check_instruction(m: &IsaModel, inst: &Instruction) -> Result<(), String> {
     for op in &uses {
         if !slot_exists(m, &op.slot) {
             return Err(format!(
-                "[inst.{}]: operand slot '{}' is not declared in [operand.<名字>] (asm '{}')",
-                inst.name, op.slot, asm
+                "[inst.{}]: operand slot '{}' is not declared in [operand.<名字>]{} (asm '{}')",
+                inst.name,
+                op.slot,
+                hint(&op.slot, m.operand_slots.iter().map(|s| s.name.as_str())),
+                asm
             ));
         }
         if let Some(slot) = m.operand_slots.iter().find(|s| s.name == op.slot)
@@ -2712,7 +2749,8 @@ fn validate_inst_lines(
         let head = rhs.split_whitespace().next().unwrap_or("");
         if !head.starts_with('@') && !refs.contains(head) {
             return Err(format!(
-                "{path}: insts 引用了未声明的指令/别名 '{head}'（行: {trimmed}）"
+                "{path}: insts 引用了未声明的指令/别名 '{head}'{}（行: {trimmed}）",
+                hint(head, refs.iter().map(String::as_str))
             ));
         }
         for tok in placeholder_tokens(trimmed) {
@@ -2877,8 +2915,9 @@ fn validate_spill_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
             d.push_anchored(
                 idx,
                 &format!(
-                    "[machine.spill.{name}].class: 寄存器类 \"{cls}\" 未声明——\
-                     必须是已声明的 [reg.<名>] 组名或 views 值视图"
+                    "[machine.spill.{name}].class: 寄存器类 \"{cls}\" 未声明{}——\
+                     必须是已声明的 [reg.<名>] 组名或 views 值视图",
+                    hint(&cls, declared_classes.iter().map(String::as_str))
                 ),
             );
         }
@@ -2892,7 +2931,10 @@ fn validate_spill_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
             if !refs.contains(first) {
                 d.push_anchored(
                     idx,
-                    &format!("{path}: 未知指令引用 '{first}'（须是已声明指令名或某条指令的 ref）"),
+                    &format!(
+                        "{path}: 未知指令引用 '{first}'{}（须是已声明指令名或某条指令的 ref）",
+                        hint(first, refs.iter().map(String::as_str))
+                    ),
                 );
             }
             for ph in placeholder_tokens(tpl) {

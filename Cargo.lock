@@ -811,6 +811,8 @@ dependencies = [
  "forge-ir",
  "forge-isa-dsl",
  "serde_json",
+ "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1780,6 +1782,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

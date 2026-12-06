@@ -79,6 +79,154 @@ pub(crate) fn is_instruction_key(key: &str) -> bool {
     key == "asm" || INST_OPTIONAL.contains(&key) || ENC_KEYS.contains(&key)
 }
 
+/// 各节自己的**带单位的键**：`(节路径, 键, 单位, 易错点)`。
+///
+/// 宽度类键几乎全是"位"，少数是"字节"，而其中几个**从名字看不出来**
+/// （`[asm.reloc.<名>].width` 是字节、`[inst.<名字>].width` 是位）。这张表同时喂两处：
+/// schema 的键描述（编辑器悬停可见）与 `markdown_units()` 生成的文档「单位速查表」——
+/// 同源，不会各说各话。`is_inst_key_unit` 之前先按节精确匹配，不按名字全局套。
+pub const KEY_UNITS: &[(&str, &str, &str, &str)] = &[
+    ("[meta]", "mode", "位", ""),
+    (
+        "[meta]",
+        "vector_tiers",
+        "字节",
+        "全谱唯一用**字节**的宽度档位键",
+    ),
+    ("[encoding]", "bits", "位", ""),
+    ("[encoding]", "widths", "位", "列表各元素"),
+    ("[encoding]", "max_len", "字节", "prefix_scan 的最长指令"),
+    ("[encoding]", "default_opsize", "位", "生成代码里换算成字节"),
+    ("[reg.<name>.storage]", "offset", "位", "值最低有效位的位置"),
+    ("[reg.<name>.storage]", "write", "位", "半开区间"),
+    ("[machine.stack]", "slot", "位", "解析期 ÷8 成字节"),
+    ("[machine.stack]", "align", "位", "解析期 ÷8 成字节"),
+    ("[machine]", "byref_bytes", "字节", ""),
+    ("[machine.asm.<类名>]", "max_bits", "位", ""),
+    ("[machine.frame]", "call_push_bytes", "字节", ""),
+    (
+        "[machine.frame.unwind]",
+        "return_bytes",
+        "字节",
+        "与宿主指针宽度无关",
+    ),
+    (
+        "[machine.frame.unwind]",
+        "cfa_offset",
+        "字节",
+        "有符号：入口 SP 到 CFA 的距离",
+    ),
+    (
+        "[machine.frame.unwind.registers.<类>]",
+        "register_bytes",
+        "字节",
+        "",
+    ),
+    (
+        "[machine.frame.stack_probe]",
+        "threshold",
+        "字节",
+        "下降深度；名字不带单位，别当位",
+    ),
+    (
+        "[machine.frame.stack_probe.call]",
+        "stack_align",
+        "字节",
+        "契约 SP % stack_align == stack_residue",
+    ),
+    (
+        "[machine.frame.stack_probe.call]",
+        "stack_residue",
+        "字节",
+        "",
+    ),
+    (
+        "[machine.spill.<模板名>]",
+        "bytes",
+        "字节",
+        "显式槽宽，覆盖类宽",
+    ),
+    (
+        "[machine.spill.<模板名>]",
+        "align",
+        "字节",
+        "最低地址对齐；`[machine.stack].align` 是位",
+    ),
+    (
+        "[asm.reloc.<名>]",
+        "width",
+        "字节",
+        "补丁宽度；指令上的 `width` 是位",
+    ),
+    (
+        "[asm.reloc.<名>]",
+        "page_bits",
+        "位",
+        "页粒度；0 = 字节基准",
+    ),
+    ("[operand.<名字>]", "bits", "位", ""),
+    (
+        "[operand.<名字>]",
+        "unit",
+        "字节",
+        "2 的幂；分支偏移的字节单位",
+    ),
+];
+
+/// 指令 / 族 / form 三节共用的编码键与属性键里带单位的：`(键, 单位, 易错点)`。
+/// 这三节 `flatten` 同一组 `ENC_KEYS`，键空间一致，所以不逐节重复列。
+const INST_KEY_UNITS: &[(&str, &str, &str)] = &[
+    ("width", "位", "指令字长"),
+    ("data_width", "位", "数据宽度"),
+    ("word_size", "位", "降级重载的分派宽度"),
+    ("opsize", "位", "整数写法；也可写操作数名"),
+    ("imm", "位", "变长尾部立即数宽度"),
+];
+
+/// 键的 `(单位, 易错点)`；没有单位的键返回 `None`。
+pub fn key_unit(path: &str, key: &str) -> Option<(&'static str, &'static str)> {
+    if let Some((_, _, unit, note)) = KEY_UNITS
+        .iter()
+        .find(|(p, k, _, _)| *p == path && *k == key)
+    {
+        return Some((unit, note));
+    }
+    // 共享 `ENC_KEYS` 的三节（form / 指令 / 族）才认 `INST_KEY_UNITS`。
+    if SECTIONS
+        .iter()
+        .any(|s| s.path == path && s.flatten == ENC_KEYS)
+        && let Some((_, unit, note)) = INST_KEY_UNITS.iter().find(|(k, _, _)| *k == key)
+    {
+        return Some((unit, note));
+    }
+    None
+}
+
+/// schema 里一个键的描述：`节.键` + 后缀 + 单位（有则附上，编辑器悬停可见）。
+fn key_description(s: &Section, key: &str, suffix: &str) -> String {
+    let mut out = format!("{}.{}{suffix}", s.path, key);
+    if let Some((unit, note)) = key_unit(s.path, key) {
+        out.push_str(&format!("（单位：{unit}"));
+        if !note.is_empty() {
+            out.push_str(&format!("——{note}"));
+        }
+        out.push('）');
+    }
+    out
+}
+
+/// 现行 ISA-DSL 语法版本：`[meta].dsl` 的对照基准，schema 标题也从它来（两处不会漂移）。
+pub const DSL_VERSION: u32 = 22;
+
+/// `[meta].dsl` 的取值：`v` + 版本号（如 `"v22"`）；别的写法返回 `None`。
+pub fn parse_dsl_version(declared: &str) -> Option<u32> {
+    let digits = declared.strip_prefix('v')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// 全部节（含嵌套子表）。守卫按 `model` 字段与模型结构体逐键对照。
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -113,6 +261,7 @@ pub const SECTIONS: &[Section] = &[
         required: &["name"],
         optional: &[
             "version",
+            "dsl",
             "variants",
             "variant_defaults",
             "endian",
@@ -192,15 +341,11 @@ pub const SECTIONS: &[Section] = &[
         additional: false,
         doc: "ModRM 约定（表存在即启用）：reg/rm 位域名 + 强制位移的 base 寄存器号",
     },
-    Section {
-        path: "[conventions.cond]",
-        model: "CondEntry",
-        required: &["code"],
-        optional: &["ir"],
-        flatten: &[],
-        additional: true,
-        doc: "条件码表：键 = 汇编可见的条件名（也允许 `名 = <整数>` 简写）",
-    },
+    // v21 W3b 起 `[conventions.cond]` / `[conventions.bitsets.<table>]` /
+    // `[conventions.imm_names.<table>]` 三节**不再接受**（写它们报未知键）：条件码表、
+    // 位集合表、命名立即数表统一写在 `[enum.<表名>]`（本表下方，由
+    // `enum_decl::lower_enum_layer` 降级进 `Conventions` 的内部字段）。这里不再列出——
+    // 列了等于让编辑器**建议一种会被解析器拒绝的写法**。
     Section {
         path: "[[conventions.prefix_scan]]",
         model: "PrefixScanEntry",
@@ -209,24 +354,6 @@ pub const SECTIONS: &[Section] = &[
         flatten: &[],
         additional: false,
         doc: "变长前缀扫描表（缺省为空）",
-    },
-    Section {
-        path: "[conventions.bitsets.<table>]",
-        model: "",
-        required: &[],
-        optional: &[],
-        flatten: &[],
-        additional: true,
-        doc: "命名位集合表（kind = \"bits\" 的槽用）：表名 → （名字 → 位）——源文本是名字拼接，编码取位或",
-    },
-    Section {
-        path: "[conventions.imm_names.<table>]",
-        model: "",
-        required: &[],
-        optional: &[],
-        flatten: &[],
-        additional: true,
-        doc: "命名立即数表（kind = \"imm\" 的槽用 `names` 指名）：表名 → （名字 → 值）——一个名字 = 一个值；解析认名字也认数字，渲染时值在表里就写名字",
     },
     Section {
         path: "[conventions.mem]",
@@ -244,6 +371,9 @@ pub const SECTIONS: &[Section] = &[
         required: &[],
         optional: &["kind"],
         // 条目表是 `#[serde(flatten)]` 的自由表（名字 → 值/`{ code, ir }`），键名任意。
+        // `entries` 是**内部字段名而不是 TOML 键**（条目名才是键）：守卫靠它核对模型，
+        // 发射器靠 `additional = true` 认出"自由条目表"、不把它当成键写出去
+        // （见 `is_free_entry_table`）。
         flatten: &["entries"],
         additional: true,
         doc: "命名取值表：kind = value（名字 = 值；带 `ir` 的那张是条件码表）| bits（名字拼接、按位或）",
@@ -384,7 +514,7 @@ pub const SECTIONS: &[Section] = &[
         ],
         flatten: &[],
         additional: false,
-        doc: "选择层（**表头即名字、同名可多块**）——Jmp/Br 为分支序列（使用 {true}/{false}/{target} 且只接受 insts）；Ret 由 ABI 计划与通用搬运交付；写了 match 为树型匹配，其余为 op 规则",
+        doc: "选择层（**表头即名字、同名可多块**）。一块是哪一种按序判定：① 名字是终结 op（Jmp/Br/Switch/Unreachable/Invoke）⇒ 终结序列，只接受 insts（Jmp/Br 用 {true}/{false}/{target}；Ret 已删除，返回值由 ABI 计划与通用搬运交付）；② 写了 match ⇒ 树型匹配；③ 其余 ⇒ op 规则（名字就是 op 名）",
     },
     Section {
         path: "[machine]",
@@ -610,6 +740,73 @@ fn section_doc(s: &Section) -> String {
     s.doc.to_string()
 }
 
+/// 自由条目表：`additional = true` **且**带 `flatten` 的节（目前只有 `[enum.<表名>]`）。
+///
+/// 这种节的 `flatten` 字段是"名字 → 条目"的摊平表，**不是 TOML 键**——条目名才是键。
+/// 所以三个发射点（JSON Schema 的 properties、文档键速查表的 `†` 列、未知键的候选）
+/// 都不能把它当普通键列出去：列了等于广告一个不存在的 `entries` 键，还会让编辑器对
+/// `entries` 给出"编码键，可与 form 预设混用"这种驴唇不对马嘴的说明。
+fn is_free_entry_table(s: &Section) -> bool {
+    s.additional && !s.flatten.is_empty()
+}
+
+/// 自由条目表的**条目键**（条目写成内联表 `名字 = { … }` 时允许的键）。
+///
+/// 未知键多半出在条目里（`e = { codee = 4 }`），候选给条目键才对得上；表头自己的键
+/// （`kind`）由调用方并入。
+fn free_entry_keys(s: &Section) -> &'static [&'static str] {
+    match s.model {
+        "EnumDecl" => &["code", "ir"],
+        _ => &[],
+    }
+}
+
+/// `[enum.<表名>]` 的条目形态（JSON Schema）：`名字 = <整数>` 简写，或
+/// `名字 = { code, ir }` 完整写法（两者都可选，缺 `code` 由校验期按表的类别点名）。
+const ENUM_ENTRY_SCHEMA: &str = concat!(
+    r#"{"oneOf":[{"type":"integer"},"#,
+    r#"{"type":"object","additionalProperties":false,"#,
+    r#""properties":{"code":{"type":"integer"},"ir":{"type":"string"}}}]}"#
+);
+
+/// 闭集根表（`conventions` / `asm`）的 schema：`properties` = 以 `key.` 开头的各节，
+/// 按路径第二段分派，`additionalProperties: false`（其余子键 ⇒ 解析期也是未知键）。
+///
+/// 为什么不再标 `free`：`free` 等于告诉编辑器"这张表里写什么都行"，于是
+/// `[conventions.cond]` 这类早已不再接受的节在编辑器里**不报错**，要等到解析期才失败。
+fn closed_root(key: &str, doc: &str) -> String {
+    let mut props: Vec<String> = Vec::new();
+    for (i, s) in SECTIONS.iter().enumerate() {
+        // 内联子表节的路径带中文括号 / ` / `，不是 TOML 路径，`key.` 前缀自然不会命中。
+        let inner = s
+            .path
+            .trim_start_matches("[[")
+            .trim_start_matches('[')
+            .trim_end_matches("]]")
+            .trim_end_matches(']');
+        let Some(rest) = inner.strip_prefix(&format!("{key}.")) else {
+            continue;
+        };
+        let (name, tail) = rest.split_once('.').unwrap_or((rest, ""));
+        let reference = format!("{{\"$ref\":\"#/$defs/section{i}\"}}");
+        let is_array = s.path.starts_with("[[");
+        let prop = if name.starts_with('<') || !tail.is_empty() {
+            // 表头即名字的表（`asm.pseudo.<名>`）：任意键 → 该节。
+            format!("{{\"type\":\"object\",\"additionalProperties\":{reference}}}")
+        } else if is_array {
+            format!("{{\"type\":\"array\",\"items\":{reference}}}")
+        } else {
+            reference
+        };
+        props.push(format!("{}:{prop}", json_str(name)));
+    }
+    format!(
+        "{{\"description\":{},\"type\":\"object\",\"properties\":{{{}}},\"additionalProperties\":false}}",
+        json_str(doc),
+        props.join(",")
+    )
+}
+
 /// 生成 JSON Schema（draft 2020-12）文本。
 /// **未知键建议**（v22）：serde 只说 ``unknown field `xx` ``，不说它在哪一节、更像哪个键。
 /// 这里从错误文本取出键名，按出错行找到所属表头，再用本节的键集合给出候选。
@@ -640,13 +837,19 @@ pub fn unknown_key_hint(source: &str, line: usize, err_text: &str) -> Option<Str
                 .iter()
                 .find(|s| s.path.contains('<') && bare(s.path).split('.').next() == Some(&head_seg))
         })?;
+    // 候选 = 本节的键。自由条目表的 `flatten` 字段不是键（条目名才是），换成**条目键**——
+    // 这种节里的未知键多半写在条目的内联表里（`e = { codee = 4 }`）。
     let mut keys: Vec<&str> = section
         .required
         .iter()
         .chain(section.optional.iter())
-        .chain(section.flatten.iter())
         .copied()
         .collect();
+    if is_free_entry_table(section) {
+        keys.extend_from_slice(free_entry_keys(section));
+    } else {
+        keys.extend_from_slice(section.flatten);
+    }
     keys.sort_unstable();
     keys.dedup();
     let mut best: Option<(usize, &str)> = None;
@@ -672,7 +875,10 @@ pub fn unknown_key_hint(source: &str, line: usize, err_text: &str) -> Option<Str
 }
 
 /// 经典 Levenshtein（只用于给作者提示，不参与判据）。
-fn edit_distance(a: &str, b: &str) -> usize {
+///
+/// 两个建议点共用：这里的未知键建议，与 `diag::closest` 的跨节引用名建议
+/// （`form = "…"`、`insts` 行首的指令名、槽名……这些名字不是 TOML 键，serde 帮不上忙）。
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut cur = vec![0usize; b.len() + 1];
@@ -765,16 +971,28 @@ pub fn schema_json() -> String {
             props.push(format!(
                 "{}:{{\"description\":{}}}",
                 json_str(k),
-                json_str(&format!("{}.{}", s.path, k))
+                json_str(&key_description(s, k, ""))
             ));
         }
         for k in s.flatten {
+            // 自由条目表的 `flatten` 不是键：条目形态写进 `additionalProperties`（见下）。
+            if is_free_entry_table(s) {
+                continue;
+            }
             props.push(format!(
                 "{}:{{\"description\":{}}}",
                 json_str(k),
-                json_str(&format!("{}.{}（编码键，可与 form 预设混用）", s.path, k))
+                json_str(&key_description(s, k, "（编码键，可与 form 预设混用）",))
             ));
         }
+        // 自由条目表：条目名即键，条目形态交给 `additionalProperties` 描述。
+        let additional = if s.model == "EnumDecl" {
+            ENUM_ENTRY_SCHEMA
+        } else if s.additional {
+            "true"
+        } else {
+            "false"
+        };
         defs.push(format!(
             "{}:{{\"title\":{},\"description\":{},\"type\":\"object\",\"properties\":{{{}}},\
              \"required\":{},\"additionalProperties\":{}}}",
@@ -783,7 +1001,7 @@ pub fn schema_json() -> String {
             json_str(&section_doc(s)),
             props.join(","),
             json_arr(s.required),
-            if s.additional { "true" } else { "false" }
+            additional
         ));
     }
     // 根：按 TOML 顶层键把节指过去（数组节用 items 指）。
@@ -814,11 +1032,13 @@ pub fn schema_json() -> String {
     //       "is not of type array"）；
     //   ② `ref`：单表节（`[machine]`）；
     //   ③ `array`：真正的数组节（`[[vectors]]`/`[[override]]`）；
-    //   ④ `free`：只声明是表、键自由（`asm`/`conventions`/`include`）。
+    //   ④ `closed`：**闭集根表**（`conventions`/`asm`）——子键是固定几个，其余报未知键
+    //      （见 `closed_root`）；
+    //   ⑤ `free`：只声明是表、键自由（`include`：由 loader 消费的路径数组）。
     for (key, path, kind) in [
         ("include", "", "free"),
         ("override", "[[override]]", "array"),
-        ("conventions", "", "free"),
+        ("conventions", "", "closed"),
         ("placeholder", "[placeholder.<名字>]", "named"),
         ("operand", "[operand.<名字>]", "named"),
         ("enum", "[enum.<表名>]", "named"),
@@ -827,25 +1047,28 @@ pub fn schema_json() -> String {
         ("family", "[family.<名>]", "named"),
         ("lower", "[lower.<名字>]", "named"),
         ("pred", "[pred.<名字>]", "named"),
-        ("asm", "", "free"),
+        ("asm", "", "closed"),
         ("machine", "[machine]", "ref"),
         ("vectors", "[[vectors]]", "array"),
     ] {
         match kind {
             "free" => root_props.push(format!(
+                "{}:{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}},\"description\":{}}}",
+                json_str(key),
+                json_str("多文件组合：被包含的谱文件（由 loader 合并）")
+            )),
+            "closed" => root_props.push(format!(
                 "{}:{}",
                 json_str(key),
                 match key {
-                    "include" => "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\
-                                   \"description\":\"多文件组合：被包含的谱文件（由 loader 合并）\"}"
-                        .to_string(),
-                    "conventions" => format!(
-                        "{{\"type\":\"object\",\"description\":{}}}",
-                        json_str("bitfields / modrm / cond / prefix_scan / bitsets / imm_names / imm_fn / mem")
+                    "conventions" => closed_root(
+                        key,
+                        "ISA 约定（子键闭集：modrm / prefix_scan / mem）；条件码表、位集合表、\
+                         命名立即数表写在 `[enum.<表名>]`，立即数修饰写在 `[asm.immfn.<名>]`",
                     ),
-                    _ => format!(
-                        "{{\"type\":\"object\",\"description\":{}}}",
-                        json_str("溢出模板表（键 = 名字）")
+                    _ => closed_root(
+                        key,
+                        "汇编器侧数据（子键闭集；表头即名字）：reloc / pseudo / immfn",
                     ),
                 }
             )),
@@ -870,11 +1093,12 @@ pub fn schema_json() -> String {
     format!(
         "{{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \
          \"$id\": \"https://github.com/Yuanzhumoyu/code_forge/isa-dsl.schema.json\",\n  \
-         \"title\": \"ISA-DSL v18 谱（TOML）\",\n  \
+         \"title\": \"ISA-DSL v{} 谱（TOML）\",\n  \
          \"description\": \"由 forge-isa-dsl 的 schema 表发射（v18 S7c）；三方守卫见 crates/frontend/forge-isa-dsl/tests/schema_guard.rs\",\n  \
          \"type\": \"object\",\n  \"properties\": {{{}}},\n  \
          \"required\": {},\n  \
          \"$defs\": {{{}\n  }}\n}}\n",
+        DSL_VERSION,
         root_props.join(",\n    "),
         json_arr(&["meta"]),
         defs.join(",\n    ")
@@ -917,13 +1141,19 @@ pub fn markdown_table() -> String {
                 .join(" ")
         };
         let mut opt: Vec<String> = s.optional.iter().map(|k| format!("`{k}`")).collect();
-        opt.extend(s.flatten.iter().map(|k| format!("`{k}`†")));
+        // `†` 只标真正的编码键；自由条目表的 `flatten` 不是 TOML 键（条目名才是），
+        // 不列——列了等于广告一个不存在的 `entries` 键。
+        if !is_free_entry_table(s) {
+            opt.extend(s.flatten.iter().map(|k| format!("`{k}`†")));
+        }
         let opt = if opt.is_empty() {
             "—".to_string()
         } else {
             opt.join(" ")
         };
-        let extra = if s.additional {
+        let extra = if is_free_entry_table(s) {
+            "（键 = 条目名）"
+        } else if s.additional {
             "（允许额外键）"
         } else {
             ""
@@ -933,6 +1163,40 @@ pub fn markdown_table() -> String {
             "| `{}` | {} | {} | {}{} |\n",
             s.path, req, opt, doc, extra
         ));
+    }
+    out
+}
+
+/// 单位速查表（Markdown）：只列**带单位**的键，按节与键的声明序。
+/// `docs/reference/isa-dsl.md` 里由守卫 `docs_unit_table_matches_schema` 逐字校验——
+/// 与 `markdown_table()` 同一套路：单位只有这一处事实源（`KEY_UNITS` / `INST_KEY_UNITS`）。
+///
+/// 说明列里的 `|` 同样要转义（MD056）。
+pub fn markdown_units() -> String {
+    let mut out = String::from("| 键 | 单位 | 说明 |\n| --- | --- | --- |\n");
+    for s in SECTIONS {
+        for k in s
+            .required
+            .iter()
+            .chain(s.optional.iter())
+            .chain(s.flatten.iter())
+        {
+            if is_free_entry_table(s) && s.flatten.contains(k) {
+                continue;
+            }
+            let Some((unit, note)) = key_unit(s.path, k) else {
+                continue;
+            };
+            // 空说明写成 `| |`（单个空格）：`|  |` 在 markdownlint 的 MD060 眼里是
+            // "竖线旁多一个空格"。
+            let note = note.replace('|', "\\|");
+            let note = if note.is_empty() {
+                note
+            } else {
+                format!(" {note}")
+            };
+            out.push_str(&format!("| `{}.{k}` | {unit} |{note} |\n", s.path));
+        }
     }
     out
 }
@@ -1002,5 +1266,56 @@ mod tests {
         // 文档欠账白名单已删除（S7c：文档里改为**逐字校验**的键速查表，
         // 由 tests/schema_guard.rs 与 markdown_table() 对照）。留此占位提醒：
         // 若将来需要"暂不文档化"的键，请恢复白名单并保留"只减不增"的断言。
+    }
+
+    /// 单位表不许有过期条目：每条都必须落在 schema 里**真实存在**的 `(节, 键)` 上，
+    /// 并且真的被 `markdown_units()` 发出去（否则文档速查表会悄悄漏掉它）。
+    #[test]
+    fn unit_table_entries_all_resolve_to_real_keys() {
+        let table = markdown_units();
+        for (path, key, _, _) in KEY_UNITS {
+            let section = SECTIONS
+                .iter()
+                .find(|s| s.path == *path)
+                .unwrap_or_else(|| panic!("KEY_UNITS 指向不存在的节 `{path}`（键 `{key}`）"));
+            assert!(
+                section.required.contains(key)
+                    || section.optional.contains(key)
+                    || section.flatten.contains(key),
+                "KEY_UNITS 的 `{path}.{key}` 不是该节的键"
+            );
+            assert!(
+                table.contains(&format!("| `{path}.{key}` |")),
+                "`{path}.{key}` 没有出现在单位速查表里"
+            );
+        }
+        for (key, _, _) in INST_KEY_UNITS {
+            assert!(
+                table.contains(&format!("].{key}` |")),
+                "INST_KEY_UNITS 的 `{key}` 没有出现在单位速查表里"
+            );
+        }
+        // 同名不同单位的易错点必须在表里说清楚（这张表存在的理由）。
+        assert!(table.contains("`[inst.<名字>].width` | 位"));
+        assert!(table.contains("`[asm.reloc.<名>].width` | 字节"));
+        assert!(table.contains("`[machine.stack].align` | 位"));
+        assert!(table.contains("`[machine.spill.<模板名>].align` | 字节"));
+        assert!(table.contains("`[meta].vector_tiers` | 字节"));
+    }
+
+    /// schema 的键描述带单位（编辑器悬停就能看到，不必翻文档）。
+    #[test]
+    fn key_descriptions_carry_units() {
+        let json = schema_json();
+        assert!(
+            json.contains(r#""width":{"description":"[asm.reloc.<名>].width（单位：字节——补丁宽度；指令上的 `width` 是位）"}"#),
+            "{json}"
+        );
+        assert!(
+            json.contains(
+                r#""imm":{"description":"[inst.<名字>].imm（编码键，可与 form 预设混用）（单位：位——变长尾部立即数宽度）"}"#
+            ),
+            "{json}"
+        );
     }
 }

@@ -17,3 +17,7 @@ forge-abi = { path = "../../foundation/forge-abi" }
 # v23 M2：`AbiTarget::reg_class` 的返回面是 `forge_ir::RegClass`（谱里的类名串还原成它）。
 forge-ir = { path = "../../foundation/forge-ir" }
 serde_json = "1"
+# v28 P1-4：`fmt` 的规范形态走 `toml_edit` 的无损语法树（它已是 `toml` 的传递依赖，
+# 不新增下载）；`toml` 只用于"整理前后语义相等"的安全网。两者都只进工具 crate，库不引。
+toml = "1.1.5"
+toml_edit = "0.25"

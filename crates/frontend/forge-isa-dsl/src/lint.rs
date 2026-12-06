@@ -5,7 +5,8 @@
 //! 笔误 / 覆盖率如何"（合法但可疑）。所以 lint 有自己的子命令与退出码（`forge-isa lint`），
 //! 且**零误报**是硬要求——凡是有"作者可能故意这么写"空间的规则都不进默认档。
 //!
-//! 规则清单（V4a/V4b/V4c；全部只看模型 / 合并后的文本，锚到 TOML 行列）：
+//! 规则清单（V4a/V4b/V4c；全部只看模型 / 合并后的文本，锚到 TOML 行列）。多文件谱走
+//! [`lint_loaded`]：结论的行号经 `LoadedSpec::map_line` 落回来源文件，与 `validate` 同口径。
 //!
 //! 1. `LINT-UNUSED-SLOT`：`[operand.<名字>]` 没有被任何 `asm` 内联声明引用；
 //! 2. `LINT-UNUSED-FORM`：`[form.<名>]` 没有被任何指令 / 模板 `body.form` 引用；
@@ -37,7 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::dsl::diag::DeclIndex;
-use crate::dsl::model::{Bitfield, EncodingKind, Instruction, IsaModel};
+use crate::dsl::model::{Bitfield, EncKeys, EncodingKind, Instruction, IsaModel};
 use crate::report::DiagLine;
 
 /// 宿主 op 表里**由生成的 `lower_terminator` 处理**的 op（按 `TermKind` 分派）。
@@ -155,6 +156,12 @@ pub struct LintOpts {
     /// **默认关**：合并与否是风格与可读性取舍（有的谱故意把两行写开、便于各自演进），
     /// 只有作者能判；打开它用来找"该用 `vary` 却手抄了两遍"的族。
     pub suggest_vary: bool,
+    /// 报"三条以上手写指令同形状、可合并为一个 `[family.<名>]`"
+    /// （`LINT-FAMILY-CANDIDATE`，v28 P1-3，**只建议**）。
+    ///
+    /// **默认关**：合并与否是可读性取舍（有的谱故意把每条写开、便于逐条演进），只有作者能判；
+    /// 打开它用来找"该用族却手抄了 N 遍"的块（riscv 的 `FCVT` 系就是这样收敛的）。
+    pub suggest_family: bool,
     /// 报同助记符 + 同操作数类 ⇒ 两条写法都能匹配、只能靠声明序兜（`LINT-ASM-AMBIG`，v21 W7）。
     ///
     /// **默认关**：发行谱有 3 处已知文本歧义（x86 `movzx`、riscv64 `jalr`、arm64 `movz`），
@@ -197,6 +204,33 @@ pub fn lint_source_opts(source: &str, opts: &LintOpts) -> Result<LintReport, Vec
     };
     let idx = DeclIndex::build(source);
     Ok(checks(&model, source, &idx, opts))
+}
+
+/// 对**已加载**的谱做体检（支持 `include`）：结论的合并行号映射回来源文件。
+///
+/// [`lint_source_opts`] 看到的是一份合并文本，行号也指向它；多文件谱里那不是用户
+/// 能打开的 `路径:行`。这里与 `report::validate_loaded` 同口径，用
+/// [`crate::loader::LoadedSpec::map_line`] 把每条结论（以及解析失败的诊断）落回
+/// **真正写那一行的文件**——`forge-isa lint` 因此与 `validate` 一样可点击。
+pub fn lint_loaded(
+    spec: &crate::loader::LoadedSpec,
+    opts: &LintOpts,
+) -> Result<LintReport, Vec<DiagLine>> {
+    let map = |d: &mut DiagLine| {
+        let (file, line) = spec.map_line(d.line);
+        d.file = Some(file.display().to_string());
+        d.line = line;
+    };
+    match lint_source_opts(&spec.text, opts) {
+        Ok(mut report) => {
+            report.findings.iter_mut().for_each(map);
+            Ok(report)
+        }
+        Err(mut diags) => {
+            diags.iter_mut().for_each(map);
+            Err(diags)
+        }
+    }
 }
 
 /// 从宿主 op 表（`crates/foundation/forge-ir/ops.toml`）里取 op 名清单。
@@ -445,6 +479,11 @@ fn checks(m: &IsaModel, source: &str, idx: &DeclIndex, opts: &LintOpts) -> LintR
     // ── 9. asm 歧义（v21 W7，`--ambiguity` 才开）：同助记符 + 同操作数类 ⇒ 靠声明序兜 ──
     if opts.check_asm_ambiguity {
         out.extend(asm_ambiguity(m, idx));
+    }
+
+    // ── 10. 可合并为族的手写指令（v28 P1-3，`--suggest` 才开，只建议）──
+    if opts.suggest_family {
+        out.extend(family_candidates(m, idx));
     }
 
     LintReport {
@@ -733,6 +772,115 @@ fn vary_candidates(m: &IsaModel, idx: &DeclIndex) -> Vec<DiagLine> {
                 ),
             ));
         }
+    }
+    out
+}
+
+// ─────────────────────── 规则 10：可合并为族的手写指令（`--suggest`） ───────────────────────
+
+/// 一条手写指令的**形状**：能被一个 `[family.<名>]` 的"公共属性 + 行参数"原样表达的那部分。
+/// 形状相同的指令，恰好对应"公共属性写在族内、助记符与取值按行给"的一个族。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FamilyShape {
+    /// `asm` 去掉开头的助记符字面之后的模板。`asm` 在抽取 pass 之后已是 `{0}`/`{1}` 的
+    /// 规范化形态——槽类型与操作数名在 [`FamilyShape::ops`] 里。
+    asm: String,
+    /// 操作数声明（`名字:槽[:角色]`，按序）：族共享一条 asm，这些必须逐字相同。
+    ops: Vec<String>,
+    form: String,
+    /// `match` 的键名（字典序）；取值不算——那是行参数。
+    match_keys: Vec<String>,
+    /// 编码键的键路径（字典序）；取值不算。
+    enc: Vec<String>,
+}
+
+/// `asm` 去掉助记符：第一个 `{` 之前是助记符字面（含 `lock cmpxchg [` 这类多 token 字面）。
+/// 操作数前置（`{0} = {1}`）与无操作数的模板没有助记符可参数化 ⇒ `None`。
+fn asm_sans_mnemonic(asm: &str) -> Option<&str> {
+    let cut = asm.find('{')?;
+    (cut > 0).then(|| &asm[cut..])
+}
+
+/// 编码键的形状：键路径（表值递归到子键），标量与数组的**取值**不算。
+///
+/// 与 `report::enc_pairs` 同一条路径——serde 把 `EncKeys` 折成表，不维护第二份键名清单。
+fn enc_shape(enc: &EncKeys) -> Vec<String> {
+    let Ok(toml::Value::Table(table)) = toml::Value::try_from(enc) else {
+        return Vec::new();
+    };
+    fn walk(prefix: &str, value: &toml::Value, out: &mut Vec<String>) {
+        match value {
+            toml::Value::Table(t) if !t.is_empty() => {
+                for (k, v) in t {
+                    walk(&format!("{prefix}{k}."), v, out);
+                }
+            }
+            _ => out.push(prefix.trim_end_matches('.').to_string()),
+        }
+    }
+    let mut out = Vec::new();
+    walk("", &toml::Value::Table(table), &mut out);
+    out.sort();
+    out
+}
+
+/// 三条以上**手写**指令同形状 ⇒ 每组一条结论，锚在声明最早的那条上。
+///
+/// 只看手写指令：族展开出来的实例（`from_template` 有值）已经是参数化的了。多别名 `asm`
+/// （数组）不建议——那要靠整值宏提供数组，不是"公共 asm + 行参数"的常见形态。
+fn family_candidates(m: &IsaModel, idx: &DeclIndex) -> Vec<DiagLine> {
+    // 按声明序收集：组内首成员 = 声明最早的那条。组的先后由形状决定（确定性输出）。
+    let mut groups: BTreeMap<FamilyShape, Vec<&Instruction>> = BTreeMap::new();
+    for inst in &m.instructions {
+        if inst.from_template.is_some() || inst.asm.all().len() != 1 {
+            continue;
+        }
+        let Some(asm) = asm_sans_mnemonic(inst.asm.render()) else {
+            continue;
+        };
+        let preset = inst
+            .form
+            .as_ref()
+            .and_then(|name| m.forms.iter().find(|f| &f.name == name));
+        let enc = inst
+            .enc
+            .over(&preset.map(|f| f.keys.clone()).unwrap_or_default());
+        let shape = FamilyShape {
+            asm: asm.to_string(),
+            ops: inst.ops.clone().unwrap_or_default(),
+            form: inst.form.clone().unwrap_or_default(),
+            match_keys: inst.fields.iter().flat_map(|f| f.keys().cloned()).collect(),
+            enc: enc_shape(&enc),
+        };
+        groups.entry(shape).or_default().push(inst);
+    }
+    let mut out = Vec::new();
+    for members in groups.into_values() {
+        if members.len() < 3 {
+            continue;
+        }
+        let first = &members[0];
+        // 成员名单最多点 6 条：16 条的组逐个列出来反而淹没了结论；截断时给出全组条数。
+        let shown = members.len().min(7) - 1;
+        let mut list = members[1..=shown]
+            .iter()
+            .map(|i| format!("`{}`", i.name))
+            .collect::<Vec<_>>()
+            .join("、");
+        if members.len() > shown + 1 {
+            list.push_str(&format!("…（共 {} 条）", members.len()));
+        }
+        out.push(anchor(
+            idx,
+            &format!("[inst.{}]", first.name),
+            "LINT-FAMILY-CANDIDATE",
+            format!(
+                "与 {list} 同形状（form `{}`、同 `match` 键、asm 只差助记符）——可合并为一个 \
+                 `[family.<名>]`，助记符与取值按行给（建议，不是必须）；\
+                 改写后用 `forge-isa diff` 核对规格不变",
+                first.form.as_deref().unwrap_or("（无）")
+            ),
+        ));
     }
     out
 }
@@ -1380,5 +1528,134 @@ name = "Resume"
             "形状不同不该给建议：{:?}",
             report.findings
         );
+    }
+
+    /// v28 P1-3：可合并为族的手写指令只在 `--suggest` 下报——三条同形状成**一条**结论，
+    /// 锚在声明最早的那条上；族展开出来的实例、两条同形状、form 不同的都不报。
+    #[test]
+    fn family_candidates_only_when_opted_in() {
+        // 三条手写指令：同 form、同 `match` 键、asm 只差助记符。
+        let inst = |name: &str, mn: &str, funct3: u32| {
+            format!(
+                "[inst.{name}]\nform = \"RR\"\nopcode = 1\nmatch = {{ funct3 = {funct3} }}\n\
+                 asm = \"{mn} {{dst:g:out}}\"\n\n"
+            )
+        };
+        let three = format!(
+            "{}{}{}",
+            inst("AAA", "aaa", 1),
+            inst("BBB", "bbb", 2),
+            inst("CCC", "ccc", 3)
+        );
+        let on = LintOpts {
+            suggest_family: true,
+            ..Default::default()
+        };
+
+        let src = SPEC.replace("[family.T]", &format!("{three}[family.T]"));
+        let plain = lint_source(&src).expect("谱合法");
+        assert!(
+            plain.iter().all(|d| d.code != "LINT-FAMILY-CANDIDATE"),
+            "默认档不该给建议：{plain:?}"
+        );
+        let report = lint_source_opts(&src, &on).expect("谱合法");
+        let hits: Vec<&DiagLine> = report
+            .findings
+            .iter()
+            .filter(|d| d.code == "LINT-FAMILY-CANDIDATE")
+            .collect();
+        assert_eq!(hits.len(), 1, "同形状三条只报一条：{:?}", report.findings);
+        let msg = &hits[0].msg;
+        assert!(msg.starts_with("[inst.AAA]"), "锚在声明最早的那条：{msg}");
+        assert!(
+            msg.contains("`BBB`") && msg.contains("`CCC`"),
+            "点名同组成员：{msg}"
+        );
+        assert!(
+            !msg.contains("`T1`") && !msg.contains("`ADD`"),
+            "族实例与 `match` 键集不同的指令不进组：{msg}"
+        );
+        assert!(
+            msg.contains("`[family.<名>]`") && msg.contains("forge-isa diff"),
+            "要给出做法与核对手段：{msg}"
+        );
+        assert!(hits[0].line > 1, "锚到了 TOML 行列：{:?}", hits[0]);
+
+        // 两条同形状不报（阈值是三条）。
+        let two = SPEC.replace(
+            "[family.T]",
+            &format!(
+                "{}{}[family.T]",
+                inst("AAA", "aaa", 1),
+                inst("BBB", "bbb", 2)
+            ),
+        );
+        let report = lint_source_opts(&two, &on).expect("谱合法");
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|d| d.code != "LINT-FAMILY-CANDIDATE"),
+            "两条不该报：{:?}",
+            report.findings
+        );
+
+        // form 不同 ⇒ 不是一个族的形状：AAA/BBB/CCC 仍是一组，DDD 不进组。
+        let ddd = inst("DDD", "ddd", 4).replace("form = \"RR\"", "form = \"UNUSED_FORM\"");
+        let src = SPEC.replace("[family.T]", &format!("{three}{ddd}[family.T]"));
+        let report = lint_source_opts(&src, &on).expect("谱合法");
+        let hits: Vec<&DiagLine> = report
+            .findings
+            .iter()
+            .filter(|d| d.code == "LINT-FAMILY-CANDIDATE")
+            .collect();
+        assert_eq!(hits.len(), 1, "{:?}", report.findings);
+        assert!(!hits[0].msg.contains("`DDD`"), "{}", hits[0].msg);
+    }
+
+    /// 多文件谱：结论的行号/文件落回**来源文件**，而不是合并文稿的行号。
+    #[test]
+    fn lint_loaded_maps_findings_back_to_source_files() {
+        let dir =
+            std::env::temp_dir().join(format!("forge_isa_lint_loaded_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 两个 include：base1 是合法骨架，base2 里放一个没人用的槽——结论必须指向 base2。
+        let base1 = dir.join("base1.toml");
+        std::fs::write(
+            &base1,
+            "[meta]\nname = \"linttoy\"\n[encoding]\nkind = \"fixed\"\nbits = 16\n\
+             [reg.gpr1]\nnames = [\"R0\", \"R1\"]\n[operand.g]\nkind = \"reg\"\nclass = \"gpr1\"\n",
+        )
+        .unwrap();
+        let base2 = dir.join("base2.toml");
+        std::fs::write(&base2, "[operand.unused_slot]\nkind = \"imm\"\nbits = 5\n").unwrap();
+        let root = dir.join("root.toml");
+        std::fs::write(
+            &root,
+            "include = [\"base1.toml\", \"base2.toml\"]\n\
+             [form.RR]\nfields = [\"opcode[15:12]\", \"rd[10:8]\", \"funct3[2:0]\"]\n\
+             [inst.ADD]\nform = \"RR\"\nopcode = 1\nasm = \"add {dst:g:out}\"\n",
+        )
+        .unwrap();
+
+        let spec = crate::loader::LoadedSpec::load(&root).expect("谱应能加载");
+        assert!(spec.is_multi_file());
+        let report = lint_loaded(&spec, &LintOpts::default()).expect("谱合法");
+        let hit = report
+            .findings
+            .iter()
+            .find(|d| d.code == "LINT-UNUSED-SLOT")
+            .unwrap_or_else(|| panic!("应报未用槽：{:?}", report.findings));
+        let file = hit.file.as_deref().expect("结论必须带来源文件");
+        assert!(
+            file.ends_with("base2.toml"),
+            "应指向声明它的 include 文件：{file}"
+        );
+        assert!(
+            hit.line <= 3,
+            "应是 base2 内的行号（1–3），不是合并文本的行号：{}",
+            hit.line
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

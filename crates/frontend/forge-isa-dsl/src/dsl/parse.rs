@@ -9,6 +9,26 @@ use super::DslError;
 use super::diag;
 use super::model::IsaModel;
 
+/// 解析失败时从原文里找 `[meta].dsl`（模型还没建起来，只能扫文本）：只认 `[meta]` 节里
+/// 行首的 `dsl = "…"`。注释与别的节里的同名键不算。
+fn declared_dsl(source: &str) -> Option<u32> {
+    let mut in_meta = false;
+    for line in source.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_meta = t.trim_end() == "[meta]";
+        } else if in_meta
+            && let Some(rest) = t.strip_prefix("dsl")
+            && rest.trim_start().starts_with('=')
+        {
+            return rest.split_once('=').and_then(|(_, v)| {
+                crate::schema::parse_dsl_version(v.trim().trim_matches(['"', '\'']))
+            });
+        }
+    }
+    None
+}
+
 /// 解析 TOML 文本为 ISA-DSL 模型（不做语义校验）。
 ///
 /// 解析后立刻展开 `[[lower.<op>]].vary` 行表：下游（validate/codegen）只看到
@@ -24,15 +44,35 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
         let hint = crate::schema::unknown_key_hint(source, line, &e.to_string());
         // toml 的 Display 自带多行 caret 片段，这里保留（信息量大），
         // 位置由前缀给出，两者不冲突。
-        DslError::Parse {
-            line,
-            col,
-            msg: match hint {
-                Some(h) => format!("TOML: {e}\n{h}"),
-                None => format!("TOML: {e}"),
-            },
+        let mut msg = match hint {
+            Some(h) => format!("TOML: {e}\n{h}"),
+            None => format!("TOML: {e}"),
+        };
+        // v28 P1-6：谱自己声明了语法版本且不是现行版本 ⇒ 未知键多半是那一版的写法，点明对照。
+        if e.to_string().contains("unknown field")
+            && let Some(declared) = declared_dsl(source)
+            && declared != crate::schema::DSL_VERSION
+        {
+            msg.push_str(&format!(
+                "\n谱声明 dsl = \"v{declared}\"，本工具链现行 v{}：这个键多半是那一版的写法——\
+                 迁移对照见 `docs/reference/isa-dsl.md` 的「版本与现状」与 `CHANGELOG.md`",
+                crate::schema::DSL_VERSION
+            ));
         }
+        DslError::Parse { line, col, msg }
     })?;
+    // 声明索引只扫一遍源码：下面所有"把 `BTreeMap`（字母序）还原成源码声明序"的查找
+    // 与诊断锚点共用它。节头只认行首的 `[节.名]`——注释、字符串里的同名文本不算
+    // （旧实现用 `source.find` 搜节头文本，会算错）。
+    let idx = diag::DeclIndex::build(source);
+    let anchor_err = |msg: String| {
+        let a = idx.anchor(&msg);
+        DslError::Parse {
+            line: a.line,
+            col: a.col,
+            msg,
+        }
+    };
     // v21 W10：`[pred.<名>]` 降级进内部 `derive`（**表头即属性名**），**按源码声明序**展开；
     // 必须早于 `expand_derives`（下游的 `vary` 判定要看派生名）。`pred_decls` 保留不清空：
     // 它是"面"的存储 ⇒ 模型序列化写回 `[pred.<名>]`，`serialize → parse` 往返无损。
@@ -43,8 +83,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
             .map(|(name, d)| {
                 let mut d = d.clone();
                 d.name = name.clone();
-                let at = source.find(&format!("[pred.{name}]")).unwrap_or(usize::MAX);
-                (at, name.clone(), d)
+                (idx.first_header_line("pred", name), name.clone(), d)
             })
             .collect();
         ordered.sort_by_key(|(at, _, _)| *at);
@@ -52,35 +91,19 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
     }
     // `[pred.<名>]` 展开（v18 S3f）：先于 `vary`——`vary` 的"键是谓词属性还是纯替换
     // 变量"判定要看派生名。
-    let anchor_err = |msg: String| {
-        let idx = diag::DeclIndex::build(source);
-        let a = idx.anchor(&msg);
-        DslError::Parse {
-            line: a.line,
-            col: a.col,
-            msg,
-        }
-    };
     model.expand_derives().map_err(anchor_err)?;
-    // v21 W6-a：`[lower.<名字>]` 降级进内部 `lowering`/`pattern`/`lower_terms`（**表头即名字** ✗）——
-    // 有 `match` ⇒ 树模式；没有 ⇒ op 规则（**名字就是 op 名** ✗）。**按源码声明序**展开 ✗
-    // （`BTreeMap` 是字母序，而声明序是裁决的最后一档 ✗）。`lower_decls` 保留不清空：
-    // 它是"面"的存储 ⇒ 序列化写回 `[lower.*]`，往返无损 ✗。
+    // v21 W6-a：`[lower.<名字>]` 降级进内部 `lowering`/`pattern`/`lower_terms`（**表头即名字**）——
+    // 有 `match` ⇒ 树模式；没有 ⇒ op 规则（**名字就是 op 名**）。**按源码声明序**展开
+    // （`BTreeMap` 是字母序，而声明序是裁决的最后一档）。`lower_decls` 保留不清空：
+    // 它是"面"的存储 ⇒ 序列化写回 `[lower.*]`，往返无损。
     if !model.lower_decls.is_empty() {
-        // 表头即名字，但**同名可有多块**（`[[lower.<名字>]]` 是数组 ✗）⇒ 逐块按**源文位置**
-        // 排序（`BTreeMap` 是字母序；同名的多块靠出现次序还原声明序 ✗）。
+        // 表头即名字，但**同名可有多块**（`[[lower.<名字>]]` 是数组）⇒ 第 i 块对应节头的
+        // 第 i 次出现，逐块按**源文位置**排序（同名的多块靠出现次序还原声明序）。
         let mut ordered: Vec<(usize, String, crate::dsl::model::LowerDecl)> = Vec::new();
         for (name, decls) in &model.lower_decls {
-            let needle = format!("[[lower.{name}]]");
-            let mut from = 0usize;
-            for d in decls {
-                let at = source[from..]
-                    .find(&needle)
-                    .map(|i| from + i)
-                    .unwrap_or(usize::MAX);
-                if at != usize::MAX {
-                    from = at + needle.len();
-                }
+            let heads = idx.header_lines("lower", name);
+            for (i, d) in decls.iter().enumerate() {
+                let at = heads.get(i).copied().unwrap_or(usize::MAX);
                 ordered.push((at, name.clone(), d.clone()));
             }
         }
@@ -107,7 +130,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
                         )));
                     }
                 }
-                // **同名多块按声明序累积**（此前是 `insert` ⇒ 后一块静默覆盖前一块 ✗）。
+                // **同名多块按声明序累积**（此前是 `insert`，后一块会静默覆盖前一块）。
                 model
                     .lower_terms
                     .get_or_insert_with(Default::default)
@@ -165,7 +188,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
         }
     }
     // v21 W6 **进行中**的安全闸：终结序列面只放行已完成接线并验证等价的 `[lower.Jmp]`/`[lower.Br]`
-    // （`Ret` 还缺返回搬移的谱面表达 ✗）⇒ 必须在**路由之后**判，否则 `lower_terms` 还是空的 ✗。
+    // （`Ret` 还缺返回搬移的谱面表达）⇒ 必须在**路由之后**判，否则 `lower_terms` 还是空的。
     crate::dsl::model::check_term_lowering_supported(&model).map_err(anchor_err)?;
     let mut expanded = Vec::with_capacity(model.lowering.len());
     for rule in &model.lowering {
@@ -325,8 +348,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
             .map(|(name, f)| {
                 let mut f = f.clone();
                 f.name = name.clone();
-                let at = source.find(&format!("[form.{name}]")).unwrap_or(usize::MAX);
-                (at, name.clone(), f)
+                (idx.first_header_line("form", name), name.clone(), f)
             })
             .collect();
         ordered.sort_by_key(|(at, _, _)| *at);
@@ -342,8 +364,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
             .map(|(name, i)| {
                 let mut i = i.clone();
                 i.name = name.clone();
-                let at = source.find(&format!("[inst.{name}]")).unwrap_or(usize::MAX);
-                (at, name.clone(), i)
+                (idx.first_header_line("inst", name), name.clone(), i)
             })
             .collect();
         ordered.sort_by_key(|(at, _, _)| *at);
@@ -351,15 +372,7 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
             .instructions
             .extend(ordered.into_iter().map(|(_, _, i)| i));
     }
-    model.expand_templates().map_err(|msg| {
-        let idx = diag::DeclIndex::build(source);
-        let a = idx.anchor(&msg);
-        DslError::Parse {
-            line: a.line,
-            col: a.col,
-            msg,
-        }
-    })?;
+    model.expand_templates().map_err(anchor_err)?;
     // v21 W5：降级重载展开（`word_size` 分派）——指令表齐了之后、生成之前。
     crate::dsl::model::expand_lowering_overloads(&mut model).map_err(anchor_err)?;
     // 命名位集合表摊平进槽（`kind = "bits"`）：生成器与反汇编直接用槽上的条目，

@@ -3,6 +3,9 @@
 *.pdb
 .DS_Store
 /.reasonix
+# ZCode 编辑器的工作区状态（会话计划等），不是仓库内容；不忽略会让 docs 门禁把它
+# 当"未跟踪的新文档"来 lint。
+/.zcode
 
 # markdownlint 的本地 npx 缓存（沙箱下用户级 npm cache 不可写时的替代位置）
 /.npm-cache

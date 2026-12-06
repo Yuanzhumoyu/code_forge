@@ -135,26 +135,14 @@ w = 1
 
 # 命名立即数表（`kind = "imm"` + `names`）：**一个名字 = 一个值**（区别于上面的位集合表——
 # 那是"若干名字拼接、按位或"）。CSR 名就是这张表：`csrrs t1, mstatus, zero` 与
-# `csrrs t2, 0x300, zero` 同义；浮点舍入模式（`rtz`/`dyn`…）将来也走同一机制。
-#
-# 数据来源：上游 LLVM `llvm/lib/Target/RISCV/RISCVSystemOperands.td`（ref `llvmorg-19.1.0`），
-# 机械展开（含 `foreach` 区间 `hpmcounter3..31`、`pmpaddr0..63` 与 `AltName`/`DeprecatedName`
-# 别名），并用**语料自带的期望字节**逐条对账：语料里出现的 429 个名字全部命中、值零不符。
-# **同值多名**（`stval`/`sbadaddr`、`satp`/`sptbr`、`mtval`/`mbadaddr`、`mucounteren`/`mcountinhibit`、
-# `dscratch`/`dscratch0`）渲染取**字典序最小者**，与 `[conventions.cond]` 的"同码取字母序最小名"同口径。
-#
-# 运行时**双向**：解析认名字也认数字；渲染时值在表里就写名字（`disassemble → assemble` 闭合）。
-# 改这张表＝改数据，不动生成器；名字非法/值超出槽的接受值域在 `validate` 期报错。
-# 命名立即数表（`kind = "imm"` + `names`）：**一个名字 = 一个值**（区别于上面的位集合表——
-# 那是"若干名字拼接、按位或"）。CSR 名就是这张表：`csrrs t1, mstatus, zero` 与
-# `csrrs t2, 0x300, zero` 同义；浮点舍入模式（`rtz`/`dyn`…）将来也走同一机制。
+# `csrrs t2, 0x300, zero` 同义；浮点舍入模式（`rtz`/`dyn`…）走同一机制（见 `[enum.rm]`）。
 #
 # 数据来源：上游 LLVM `llvm/lib/Target/RISCV/RISCVSystemOperands.td`（ref `llvmorg-19.1.0`），
 # **机械生成**——生成器 = `crates/tools/forge-tests/asm/gen-riscv-csr-table.mjs`，别手改这张表。
 # 展开含 `foreach` 区间（`hpmcounter3..31`、`pmpaddr0..63`…）与 `AltName`/`DeprecatedName` 别名，
-# 并用**语料自带的期望字节**逐条对账：语料里出现的 400 个名字全部命中、值零不符。
-# **同值多名**（sbadaddr/stval、satp/sptbr、mcountinhibit/mucounteren、mbadaddr/mtval、dscratch/dscratch0）渲染取**字典序最小者**，
-# 与 `[conventions.cond]` 的"同码取字母序最小名"同口径。
+# 并用**语料自带的期望字节**逐条对账：语料里出现的名字全部命中、值零不符（本表现 432 条）。
+# **同值多名**（`stval`/`sbadaddr`、`satp`/`sptbr`、`mtval`/`mbadaddr`、`mucounteren`/`mcountinhibit`、
+# `dscratch`/`dscratch0`）渲染取**字典序最小者**，与 `[enum.cond]` 的"同码取字母序最小名"同口径。
 #
 # 运行时**双向**：解析认名字也认数字；渲染时值在表里就写名字（`disassemble → assemble` 闭合）。
 # 改这张表＝改数据，不动生成器；名字非法/值超出槽的接受值域在 `validate` 期报错。
@@ -963,299 +951,97 @@ opcode = 0x53
 match = { funct3 = 2, funct7 = 0x11 }
 asm = "fsgnjx.d {dst:fpr:out}, {src:fpr}, {src2:fpr}"
 
-# ── 浮点转换（`fcvt.*`）：rm 是操作数（`funct3`）；**省略 rm = `dyn`** ──
-#
-# 与浮点算术同一格局，每族两条并列声明：
-#   ① `<名>`     —— 显式 rm 操作数（`fcvt.w.s a0, fs5, dyn`、`..., rne`…），form `R_RM2`；
-#   ② `<名>_DYN` —— **省略 rm** 的写法（`fcvt.w.s a0, fs5`）：上游把它当 `dyn` 的别名，
-#      所以 `funct3 = 7` 固定。声明序把 ① 放前 ⇒ 解码走 ①（渲染出 `, dyn`，与上游一致）。
-#
-# 从前这里把"省略写法"写成 `funct3 = 0`（= `rne`）——那是**字节错**（上游的缺省是 `dyn`），
-# 由 `fp-default-rounding-mode.s` 的上游期望字节直接守住。`rs2` 挑转换源类型
-# （`fcvt.w.s`/`fcvt.wu.s`/`fcvt.l.s`/`fcvt.lu.s` = rs2 0/1/2/3）：编译期固定字段，不是操作数。
-# L/LU 那 8 条（`fcvt.l.s`、`fcvt.s.l`…）是 **RV64-only**，标 `only_variants`。
-
 # ── 浮点转换（`fcvt.*`）：rm 是操作数（`funct3`）；**省略 rm = `rne`(0)** ──
 #
-# 与浮点算术同一格局，每族两条并列声明：
-#   ① `<名>`     —— 显式 rm 操作数（`fcvt.w.s a0, fs5, dyn`、`..., rne`…），form `R_RM2`；
-#   ② `<名>_RNE` —— **省略 rm** 的写法（`fcvt.w.s a0, fs5`）：`funct3 = 0` 固定。
-#      声明序把 ① 放前 ⇒ 解码走 ①（渲染出 `..., 0` 的名字）。`rs2` 挑转换源类型
-#      （`fcvt.w.s`/`fcvt.wu.s`/`fcvt.l.s`/`fcvt.lu.s` = rs2 0/1/2/3）：编译期固定字段。
+# 与浮点算术同一格局，每种操作数形状两条并列声明：
+#   ① `[family.FCVT_TO_INT_RM]` / `[family.FCVT_TO_FP_RM]` —— 显式 rm 操作数
+#      （`fcvt.w.s a0, fs5, dyn`、`..., rne`…），form `R_RM2`；
+#   ② `[family.FCVT_TO_INT_RNE]` / `[family.FCVT_TO_FP_RNE]` —— **省略 rm** 的写法
+#      （`fcvt.w.s a0, fs5`，实例名带 `_RNE`）：`funct3 = 0` 固定。
+#      声明序把 ① 放前 ⇒ 解码走 ①（渲染出 `..., 0` 的名字）。
+#
+# 助记符是 `fcvt.<to>.<from>`。`rs2` 挑**整数一侧**的类型（`w`/`wu`/`l`/`lu` = rs2 0/1/2/3），
+# `funct7` 见各行——都是编译期固定字段，不是操作数。L/LU 那 8 条（`fcvt.l.s`、`fcvt.s.l`…）
+# 是 **RV64-only**，标 `only_variants`。`fcvt.s.d`/`fcvt.d.s`（浮点 ↔ 浮点）只有两条，保持手写。
+# 族实例在生成物里排在全部手写 `[inst.*]` 之后（规范 `[family.<名>]` 一节）；枚举序由
+# `asm/ratchet/pins.txt` 的 `encoding.digest` 钉着，调整行序或这几族的先后之前先读那里的说明。
 #
 # **为什么算术族是 `dyn` 而转换族是 `rne`**：这不是猜的，是从语料自带的期望字节里**量**出来的
 # （`rv32d-valid.s:15 fadd.s f26, f27, f28` = funct3 7；`rv32d-valid.s:98/120/126`、
 # `rv32zdinx-valid.s:61/83/89`、`rv32zfhmin-valid.s:53/62`、`rv64zhinxmin-valid.s:9`
 # 的 `fcvt.*` 省略写法全是 funct3 0）。两者都是上游自己的 `CHECK-ASM: encoding`。
-# L/LU 那 8 条（`fcvt.l.s`、`fcvt.s.l`…）是 **RV64-only**，标 `only_variants`。
-
-# ── 浮点转换（`fcvt.*`）：rm 是操作数（`funct3`）；**省略 rm = `rne`(0)** ──
-#
-# 与浮点算术同一格局，每族两条并列声明：
-#   ① `<名>`     —— 显式 rm 操作数（`fcvt.w.s a0, fs5, dyn`、`..., rne`…），form `R_RM2`；
-#   ② `<名>_RNE` —— **省略 rm** 的写法（`fcvt.w.s a0, fs5`）：`funct3 = 0` 固定。
-#      声明序把 ① 放前 ⇒ 解码走 ①（渲染出 `..., 0` 的名字）。`rs2` 挑转换源类型
-#      （`fcvt.w.s`/`fcvt.wu.s`/`fcvt.l.s`/`fcvt.lu.s` = rs2 0/1/2/3）：编译期固定字段。
-#
-# **为什么算术族是 `dyn` 而转换族是 `rne`**：这不是猜的，是从语料自带的期望字节里**量**出来的
-# （`rv32d-valid.s:15 fadd.s f26, f27, f28` = funct3 7；`rv32d-valid.s:98/120/126`、
-# `rv32zdinx-valid.s:61/83/89`、`rv32zfhmin-valid.s:53/62`、`rv64zhinxmin-valid.s:9`
-# 的 `fcvt.*` 省略写法全是 funct3 0）。两者都是上游自己的 `CHECK-ASM: encoding`。
-# L/LU 那 8 条（`fcvt.l.s`、`fcvt.s.l`…）是 **RV64-only**，标 `only_variants`。
-
-# ── 浮点转换（`fcvt.*`）：rm 是操作数（`funct3`）；**省略 rm = `rne`(0)** ──
-#
-# 与浮点算术同一格局，每族两条并列声明：
-#   ① `<名>`     —— 显式 rm 操作数（`fcvt.w.s a0, fs5, dyn`、`..., rne`…），form `R_RM2`；
-#   ② `<名>_RNE` —— **省略 rm** 的写法（`fcvt.w.s a0, fs5`）：`funct3 = 0` 固定。
-#      声明序把 ① 放前 ⇒ 解码走 ①（渲染出 `..., 0` 的名字）。`rs2` 挑转换源类型
-#      （`fcvt.w.s`/`fcvt.wu.s`/`fcvt.l.s`/`fcvt.lu.s` = rs2 0/1/2/3）：编译期固定字段。
-#
-# **为什么算术族是 `dyn` 而转换族是 `rne`**：这不是猜的，是从语料自带的期望字节里**量**出来的
-# （`rv32d-valid.s:15 fadd.s f26, f27, f28` = funct3 7；`rv32d-valid.s:98/120/126`、
-# `rv32zdinx-valid.s:61/83/89`、`rv32zfhmin-valid.s:53/62`、`rv64zhinxmin-valid.s:9`
-# 的 `fcvt.*` 省略写法全是 funct3 0）。两者都是上游自己的 `CHECK-ASM: encoding`。
-# L/LU 那 8 条（`fcvt.l.s`、`fcvt.s.l`…）是 **RV64-only**，标 `only_variants`。
 
 
-[inst.FCVT_W_S]
+[family.FCVT_TO_INT_RM]
 form = "R_RM2"
 opcode = 0x53
-match = { funct7 = 0x60, rs2 = 0 }
-asm = "fcvt.w.s {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+match = { funct7 = "${funct7}", rs2 = "${rs2}" }
+asm = "fcvt.${to}.${from} {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+rows = [
+  # ← 单精度（from = "s"）
+  { inst = "FCVT_W_S",  to = "w",  from = "s", funct7 = 0x60, rs2 = 0 },
+  { inst = "FCVT_WU_S", to = "wu", from = "s", funct7 = 0x60, rs2 = 1 },
+  { inst = "FCVT_L_S",  to = "l",  from = "s", funct7 = 0x60, rs2 = 2, only_variants = { xlen = [64] } },
+  { inst = "FCVT_LU_S", to = "lu", from = "s", funct7 = 0x60, rs2 = 3, only_variants = { xlen = [64] } },
+  # ← 双精度（from = "d"）
+  { inst = "FCVT_W_D",  to = "w",  from = "d", funct7 = 0x61, rs2 = 0 },
+  { inst = "FCVT_WU_D", to = "wu", from = "d", funct7 = 0x61, rs2 = 1 },
+  { inst = "FCVT_L_D",  to = "l",  from = "d", funct7 = 0x61, rs2 = 2, only_variants = { xlen = [64] } },
+  { inst = "FCVT_LU_D", to = "lu", from = "d", funct7 = 0x61, rs2 = 3, only_variants = { xlen = [64] } },
+]
 
 
-[inst.FCVT_W_S_RNE]
+[family.FCVT_TO_INT_RNE]
 form = "R"
 opcode = 0x53
-match = { funct3 = 0, funct7 = 0x60, rs2 = 0 }
-asm = "fcvt.w.s {dst:gpr:out}, {src:fpr}"
+match = { funct3 = 0, funct7 = "${funct7}", rs2 = "${rs2}" }
+asm = "fcvt.${to}.${from} {dst:gpr:out}, {src:fpr}"
+rows = [
+  { inst = "FCVT_W_S_RNE",  to = "w",  from = "s", funct7 = 0x60, rs2 = 0 },
+  { inst = "FCVT_WU_S_RNE", to = "wu", from = "s", funct7 = 0x60, rs2 = 1 },
+  { inst = "FCVT_L_S_RNE",  to = "l",  from = "s", funct7 = 0x60, rs2 = 2, only_variants = { xlen = [64] } },
+  { inst = "FCVT_LU_S_RNE", to = "lu", from = "s", funct7 = 0x60, rs2 = 3, only_variants = { xlen = [64] } },
+  { inst = "FCVT_W_D_RNE",  to = "w",  from = "d", funct7 = 0x61, rs2 = 0 },
+  { inst = "FCVT_WU_D_RNE", to = "wu", from = "d", funct7 = 0x61, rs2 = 1 },
+  { inst = "FCVT_L_D_RNE",  to = "l",  from = "d", funct7 = 0x61, rs2 = 2, only_variants = { xlen = [64] } },
+  { inst = "FCVT_LU_D_RNE", to = "lu", from = "d", funct7 = 0x61, rs2 = 3, only_variants = { xlen = [64] } },
+]
 
 
-[inst.FCVT_WU_S]
+[family.FCVT_TO_FP_RM]
 form = "R_RM2"
 opcode = 0x53
-match = { funct7 = 0x60, rs2 = 1 }
-asm = "fcvt.wu.s {dst:gpr:out}, {src:fpr}, {rm:rm3}"
+match = { funct7 = "${funct7}", rs2 = "${rs2}" }
+asm = "fcvt.${to}.${from} {dst:fpr:out}, {src:gpr}, {rm:rm3}"
+rows = [
+  # ← 单精度（to = "s"）
+  { inst = "FCVT_S_W",  to = "s", from = "w",  funct7 = 0x68, rs2 = 0 },
+  { inst = "FCVT_S_WU", to = "s", from = "wu", funct7 = 0x68, rs2 = 1 },
+  { inst = "FCVT_S_L",  to = "s", from = "l",  funct7 = 0x68, rs2 = 2, only_variants = { xlen = [64] } },
+  { inst = "FCVT_S_LU", to = "s", from = "lu", funct7 = 0x68, rs2 = 3, only_variants = { xlen = [64] } },
+  # ← 双精度（to = "d"）
+  { inst = "FCVT_D_W",  to = "d", from = "w",  funct7 = 0x69, rs2 = 0 },
+  { inst = "FCVT_D_WU", to = "d", from = "wu", funct7 = 0x69, rs2 = 1 },
+  { inst = "FCVT_D_L",  to = "d", from = "l",  funct7 = 0x69, rs2 = 2, only_variants = { xlen = [64] } },
+  { inst = "FCVT_D_LU", to = "d", from = "lu", funct7 = 0x69, rs2 = 3, only_variants = { xlen = [64] } },
+]
 
 
-[inst.FCVT_WU_S_RNE]
+[family.FCVT_TO_FP_RNE]
 form = "R"
 opcode = 0x53
-match = { funct3 = 0, funct7 = 0x60, rs2 = 1 }
-asm = "fcvt.wu.s {dst:gpr:out}, {src:fpr}"
-
-
-[inst.FCVT_L_S]
-only_variants = { xlen = [64] }
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x60, rs2 = 2 }
-asm = "fcvt.l.s {dst:gpr:out}, {src:fpr}, {rm:rm3}"
-
-
-[inst.FCVT_L_S_RNE]
-only_variants = { xlen = [64] }
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x60, rs2 = 2 }
-asm = "fcvt.l.s {dst:gpr:out}, {src:fpr}"
-
-
-[inst.FCVT_LU_S]
-only_variants = { xlen = [64] }
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x60, rs2 = 3 }
-asm = "fcvt.lu.s {dst:gpr:out}, {src:fpr}, {rm:rm3}"
-
-
-[inst.FCVT_LU_S_RNE]
-only_variants = { xlen = [64] }
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x60, rs2 = 3 }
-asm = "fcvt.lu.s {dst:gpr:out}, {src:fpr}"
-
-
-[inst.FCVT_W_D]
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x61, rs2 = 0 }
-asm = "fcvt.w.d {dst:gpr:out}, {src:fpr}, {rm:rm3}"
-
-
-[inst.FCVT_W_D_RNE]
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x61, rs2 = 0 }
-asm = "fcvt.w.d {dst:gpr:out}, {src:fpr}"
-
-
-[inst.FCVT_WU_D]
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x61, rs2 = 1 }
-asm = "fcvt.wu.d {dst:gpr:out}, {src:fpr}, {rm:rm3}"
-
-
-[inst.FCVT_WU_D_RNE]
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x61, rs2 = 1 }
-asm = "fcvt.wu.d {dst:gpr:out}, {src:fpr}"
-
-
-[inst.FCVT_L_D]
-only_variants = { xlen = [64] }
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x61, rs2 = 2 }
-asm = "fcvt.l.d {dst:gpr:out}, {src:fpr}, {rm:rm3}"
-
-
-[inst.FCVT_L_D_RNE]
-only_variants = { xlen = [64] }
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x61, rs2 = 2 }
-asm = "fcvt.l.d {dst:gpr:out}, {src:fpr}"
-
-
-[inst.FCVT_LU_D]
-only_variants = { xlen = [64] }
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x61, rs2 = 3 }
-asm = "fcvt.lu.d {dst:gpr:out}, {src:fpr}, {rm:rm3}"
-
-
-[inst.FCVT_LU_D_RNE]
-only_variants = { xlen = [64] }
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x61, rs2 = 3 }
-asm = "fcvt.lu.d {dst:gpr:out}, {src:fpr}"
-
-
-[inst.FCVT_S_W]
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x68, rs2 = 0 }
-asm = "fcvt.s.w {dst:fpr:out}, {src:gpr}, {rm:rm3}"
-
-
-[inst.FCVT_S_W_RNE]
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x68, rs2 = 0 }
-asm = "fcvt.s.w {dst:fpr:out}, {src:gpr}"
-
-
-[inst.FCVT_S_WU]
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x68, rs2 = 1 }
-asm = "fcvt.s.wu {dst:fpr:out}, {src:gpr}, {rm:rm3}"
-
-
-[inst.FCVT_S_WU_RNE]
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x68, rs2 = 1 }
-asm = "fcvt.s.wu {dst:fpr:out}, {src:gpr}"
-
-
-[inst.FCVT_S_L]
-only_variants = { xlen = [64] }
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x68, rs2 = 2 }
-asm = "fcvt.s.l {dst:fpr:out}, {src:gpr}, {rm:rm3}"
-
-
-[inst.FCVT_S_L_RNE]
-only_variants = { xlen = [64] }
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x68, rs2 = 2 }
-asm = "fcvt.s.l {dst:fpr:out}, {src:gpr}"
-
-
-[inst.FCVT_S_LU]
-only_variants = { xlen = [64] }
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x68, rs2 = 3 }
-asm = "fcvt.s.lu {dst:fpr:out}, {src:gpr}, {rm:rm3}"
-
-
-[inst.FCVT_S_LU_RNE]
-only_variants = { xlen = [64] }
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x68, rs2 = 3 }
-asm = "fcvt.s.lu {dst:fpr:out}, {src:gpr}"
-
-
-[inst.FCVT_D_W]
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x69, rs2 = 0 }
-asm = "fcvt.d.w {dst:fpr:out}, {src:gpr}, {rm:rm3}"
-
-
-[inst.FCVT_D_W_RNE]
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x69, rs2 = 0 }
-asm = "fcvt.d.w {dst:fpr:out}, {src:gpr}"
-
-
-[inst.FCVT_D_WU]
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x69, rs2 = 1 }
-asm = "fcvt.d.wu {dst:fpr:out}, {src:gpr}, {rm:rm3}"
-
-
-[inst.FCVT_D_WU_RNE]
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x69, rs2 = 1 }
-asm = "fcvt.d.wu {dst:fpr:out}, {src:gpr}"
-
-
-[inst.FCVT_D_L]
-only_variants = { xlen = [64] }
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x69, rs2 = 2 }
-asm = "fcvt.d.l {dst:fpr:out}, {src:gpr}, {rm:rm3}"
-
-
-[inst.FCVT_D_L_RNE]
-only_variants = { xlen = [64] }
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x69, rs2 = 2 }
-asm = "fcvt.d.l {dst:fpr:out}, {src:gpr}"
-
-
-[inst.FCVT_D_LU]
-only_variants = { xlen = [64] }
-form = "R_RM2"
-opcode = 0x53
-match = { funct7 = 0x69, rs2 = 3 }
-asm = "fcvt.d.lu {dst:fpr:out}, {src:gpr}, {rm:rm3}"
-
-
-[inst.FCVT_D_LU_RNE]
-only_variants = { xlen = [64] }
-form = "R"
-opcode = 0x53
-match = { funct3 = 0, funct7 = 0x69, rs2 = 3 }
-asm = "fcvt.d.lu {dst:fpr:out}, {src:gpr}"
+match = { funct3 = 0, funct7 = "${funct7}", rs2 = "${rs2}" }
+asm = "fcvt.${to}.${from} {dst:fpr:out}, {src:gpr}"
+rows = [
+  { inst = "FCVT_S_W_RNE",  to = "s", from = "w",  funct7 = 0x68, rs2 = 0 },
+  { inst = "FCVT_S_WU_RNE", to = "s", from = "wu", funct7 = 0x68, rs2 = 1 },
+  { inst = "FCVT_S_L_RNE",  to = "s", from = "l",  funct7 = 0x68, rs2 = 2, only_variants = { xlen = [64] } },
+  { inst = "FCVT_S_LU_RNE", to = "s", from = "lu", funct7 = 0x68, rs2 = 3, only_variants = { xlen = [64] } },
+  { inst = "FCVT_D_W_RNE",  to = "d", from = "w",  funct7 = 0x69, rs2 = 0 },
+  { inst = "FCVT_D_WU_RNE", to = "d", from = "wu", funct7 = 0x69, rs2 = 1 },
+  { inst = "FCVT_D_L_RNE",  to = "d", from = "l",  funct7 = 0x69, rs2 = 2, only_variants = { xlen = [64] } },
+  { inst = "FCVT_D_LU_RNE", to = "d", from = "lu", funct7 = 0x69, rs2 = 3, only_variants = { xlen = [64] } },
+]
 
 
 [inst.FCVT_S_D]

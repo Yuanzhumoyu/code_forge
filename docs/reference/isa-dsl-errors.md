@@ -36,12 +36,12 @@
 | 错误码 | 对应节 | 典型问题 |
 | --- | --- | --- |
 | `DSL-TOML` | TOML 语法/结构 | 键名打错（`deny_unknown_fields`）、表重复、缺必填字段 |
-| `DSL-META` | `[meta]` | ISA 名非法、`comment_char` 不是单字符、宽度键指向未声明的组、**变体参数未声明或取值越界**（`--params`/`params` 传了 `[meta].variants` 里没有的名字，或取值不在声明域内，v19 V5） |
+| `DSL-META` | `[meta]` | ISA 名非法、`comment_char` 不是单字符、宽度键指向未声明的组、**变体参数未声明或取值越界**（`--params`/`params` 传了 `[meta].variants` 里没有的名字，或取值不在声明域内，v19 V5）、`dsl` 声明格式非法或比本工具链现行版本新（v28 P1-6；声明得更旧则合法，只在未知键的诊断后追加版本对照） |
 | `DSL-ENCODING` | `[encoding]`（v18 S4） | `kind` 与键结构不匹配（`fixed` 写 `widths`/`max_len`、`prefix_scan` 写 `bits`、`mixed` 写 `max_len`）、`widths` 为空/重复/含 0、`bits = 0`、`default_opsize = 0`、逐指令 `width` 不在 `widths` 里或与 `bits` 不一致、`prefix_scan` 下写 `width` |
 | `DSL-REG` | `[reg.*]` | 缺 GPR 组、`names`/`count` 不一致、组名宽度非法、生成式声明参数不全 |
 | `DSL-STACK` | `[machine.stack]`（v21 W9 前叫 `[stack]`，单位由字节改**位**） | `slot`/`align` 为 0、不是 8 的整数倍或未指向已声明组 |
 | `DSL-TYPES` | `[machine.classes]`（v21 W9 前叫 `[types]`） | 类型名非法、目标寄存器组未声明、类宽 < 类型宽（会静默截断） |
-| `DSL-CONV` | `[conventions.*]` | 位域越界/重叠、`modrm` 字段未声明、条件码表为空/`code` 超 4 位/`ir` 名非法或重复映射、`cond` 槽却没有表、用了 `{cc}` 却没映射全 10 个 IR 条件、`prefix_scan` 条目非法 |
+| `DSL-CONV` | `[conventions.*]` | 位域越界/重叠、`modrm` 字段未声明、`prefix_scan` 条目非法（条件码表在 `[enum.<表名>]`，其诊断见 §3.6） |
 | `DSL-SLOT` | `[operand.<名字>]` | 重名、`kind` 与字段不匹配、`imm` 宽为 0、`class` 未声明、`byte` 用错组 |
 | `DSL-FORM` | `[form.<名字>]` | 位域未声明、既无 `opcode_field` 也无 `modrm`、`modrm` 引用不存在的操作数 |
 | `DSL-INST` | `[inst.<名字>]` | `form` 未声明、**操作数槽未声明**、角色与槽 `roles` 不符、定宽字段未声明、操作数多于 `operand_fields`、缺少编码信息、`ref` 为空/与指令名冲突、`reloc` 名字未声明/绑定的槽不在操作数里、`asm` 里的 `{参数名}`（`[meta].variants`）**本次没传值**（v19 V5）；**重名表头由 TOML 自身拒绝**（`DSL-TOML`/`duplicate key`） |
@@ -55,8 +55,8 @@
 | `DSL-MACHINE` | `[machine]`（v20 A5-3 前这一节叫 `[abi]`；码名随 v26 与节名对齐） | 寄存器名未在 `[reg.*]` 声明（`fixed`/`scratch`/`link`；v21 W9 前的 `fixed_regs`/`spill_scratch`/`link_reg` 已改名） |
 | `DSL-EMIT` | `[machine.text]` / `[emit]` | 机器事实类（`[machine.text]` 的字段/模板）——**序/尾声键已随 v20 A4 删除**，该码本身仍在使用 |
 | `DSL-SPILL` | `[machine.spill.<模板名>]`（v21 W9 前叫 `[spill.<名>]`） | 指令引用未声明、占位符不是 `{N}`、`base` 未在 `[reg.*]` 声明、`class` 未声明 |
-| `LINT-*` | `forge-isa lint`（**静态体检，不是校验错误**） | `LINT-UNUSED-SLOT`/`LINT-UNUSED-FORM`/`LINT-UNUSED-BITFIELD`（默认档）、`LINT-BITFIELD-OVERLAP`（默认档）、`LINT-ASM-AMBIG`（`--strict-asm-ambig`：同助记符 + 同操作数类只能靠声明序兜）、`LINT-FORM-FIELD-UNUSED`（`[form.<名>]` 的字段没有任何指令绑定）、`LINT-OP-GAP`（`--ops`）、`LINT-REF-UNUSED`（`--refs`）、`LINT-UNASSIGNED-BITS`（`--bits`）、`LINT-VARY-CANDIDATE`（`--suggest`，只建议）——判据与档位见 `docs/reference/isa-dsl.md`「静态体检」 |
-| `DSL-INCLUDE` | `include`（v18 S7） | 文件缺失、循环 include、同名标量冲突 |
+| `LINT-*` | `forge-isa lint`（**静态体检，不是校验错误**） | `LINT-UNUSED-SLOT`/`LINT-UNUSED-FORM`/`LINT-UNUSED-BITFIELD`（默认档）、`LINT-BITFIELD-OVERLAP`（默认档）、`LINT-ASM-AMBIG`（`--strict-asm-ambig`：同助记符 + 同操作数类只能靠声明序兜）、`LINT-FORM-FIELD-UNUSED`（`[form.<名>]` 的字段没有任何指令绑定）、`LINT-OP-GAP`（`--ops`）、`LINT-REF-UNUSED`（`--refs`）、`LINT-UNASSIGNED-BITS`（`--bits`）、`LINT-VARY-CANDIDATE`（`--suggest`，只建议）、`LINT-FAMILY-CANDIDATE`（`--suggest`，只建议：三条以上**手写**指令同形状——同 form、同 `match` 键、同操作数声明、asm 只差助记符——可合并为一个 `[family.<名>]`）——判据与档位见 `docs/reference/isa-dsl.md`「静态体检」 |
+| `DSL-INCLUDE` | `include` / `[[override]]`（v18 S7 组合层） | 文件缺失、循环 include、同名标量冲突、`[[override]]` 的目标键/表在合并结果里不存在（消息带「最接近：'…'？」建议）——CLI 渲染时带根文件路径，行列记 `1:1`（组合错误没有单一行可指） |
 | `DSL-OTHER` | 无节可归 | 模型级错误（如缺 `[reg.*]` 顶层派生失败）——**出现即说明该消息缺节前缀，应报 bug** |
 
 ## 3. 常见修法与"为什么这样报"
@@ -101,26 +101,33 @@
 
 | 消息 | 修法 |
 | --- | --- |
-| `rows 不能为空（模板至少要一行）` | 模板至少要写一行 `{ inst = "…" }` |
-| `第 N 行的 inst 不能为空` | 补上 `inst`（= 指令名，全 ISA 唯一） |
-| `行 'NAME' 的字段非法：unknown field 'k'` | 行键写错了：`body` 里有同名键 = 覆盖，body 用 `{k}` 引用的 = 纯参数，其余都会被 `Instruction` 当字段解析 |
-| `指令缺少编码信息——至少要给 opcode/fields，或 opcode_reg/modrm/vex/evex/imm 之一` | 该指令没有任何编码来源（`form` 只给 `opcode_field` 之类的修饰不算） |
-| `ref 不能为空` / `ref 'X' 与指令名冲突（引用名与指令名同池）` | `ref` 要么省略，要么给一个不与任何指令名重名的非空名字 |
-| `duplicate instruction name 'X'` | 模板实例名与别的指令/实例重名（模板之间、模板与手写指令之间同池） |
-| `body 必须是内联表（指令字段的集合）` | `body = { … }`，不能是字符串/数组 |
+| `[family.X]: rows 不能为空（至少要一行）` | 模板至少要写一行 `{ inst = "…" }` |
+| `[family.X].rows[N] 变体 NAME：inst 不能为空或重复` | 补上 `inst`（= 指令名，全 ISA 唯一） |
+| `[family.X].rows[N] 变体 NAME：行内不能覆盖 asm，请使用共享 asm 的参数或片段` | 形状差异用 `${参数}` 片段或 `${参数=默认值}` 表达，行内只给参数值 |
+| `[family.X].rows[N] 变体 NAME：未知宏参数或指令属性 K，共享模板没有引用该参数` | 行键写错了：共享模板用 `${k}` 引用的 = 参数，其余必须是合法指令属性；两样都不是 ⇒ 删掉 |
+| `[family.X]：非法宏参数 EXPR，只支持 ${参数}、${参数.lower} 和 ${参数=默认值}` | 宏插值只有这三种形态；`.lower` 只对 `inst` 有意义（`${inst.lower}`） |
+| `[family.X]：参数 K 重复声明默认值，首次声明在 …` / `[family.X]：内置参数 inst 由行提供，不能声明默认值` | 同名参数整个族只声明一次默认值；`inst` 是行键，不是可声明默认值的参数 |
+| `[inst.X]: 指令缺少编码信息——至少要给 opcode/fields，或 opcode_reg/modrm/vex/evex/imm 之一` | 该指令没有任何编码来源（`form` 只给修饰键不算） |
+| `[inst.X]: ref 不能为空` / `[inst.X]: ref X 与指令名冲突（引用名与指令名同池）` | `ref`（TOML 键名 `group`）要么省略，要么给一个不与任何指令名重名的非空名字 |
+| `[inst.X]: duplicate instruction name X` | 模板实例名与别的指令/实例重名（模板之间、模板与手写指令之间同池） |
+| `[family.X].rows[N] 变体 NAME：展开后的指令字段非法（模板位置：…）：…` | 展开后的实例没通过指令校验——按内层消息修（槽未声明、缺编码信息等），定位在族声明的对应行 |
 
-### 3.6 条件码（`[conventions.cond]`，v18 S3b）
+### 3.6 条件码（`[enum.cond]`，v18 S3b；v21 W3b 起住进 `[enum.<表名>]`）
 
 键 = 本 ISA 汇编/反汇编可见的条件名，`code` 是编码，`ir` 是它实现的 IR 整数条件。
+整数表约定叫 `[enum.cond]`；浮点谓词表（如 `[enum.fcond]`）与标志位表（如
+`[enum.flagcond]`）的消息同形，只是表名不同。旧节名 `[conventions.cond]` 已删除
+（v21 W3b）——写它报 `unknown field`，见 §3.1 的模式。
 
 | 消息 | 修法 |
 | --- | --- |
-| `条件码表不能为空（要么整节不写，要么至少一条）` | 删掉空的 `[conventions.cond]`，或补上条目 |
-| `code M 超出条件字段宽度（4 位，0..=15）` | 条件码占 opcode 低 4 位（定宽 ISA 的 cond 位域同理），编码值改到 0..=15 |
-| `ir 'X' 不是 IR 整数条件名（可用：eq / ne / …）` | `ir` 只认那 10 个名字；纯汇编别名请省略 `ir`（键名不是 IR 条件名时自动视为别名） |
-| `IR 条件 'eq' 被 'e' 与 'e2' 重复映射` | 一个 IR 条件只能映射到一个编码（否则 `{cc}` 取谁没有答案） |
-| `操作数槽 'X' 的 kind = "cond" 需要条件码表` | 声明 `[conventions.cond]`（v18 S3b 起不再回退 x86 的 16 项表） |
-| `用了 {cc} 但 [conventions.cond] 没把所有 IR 整数条件映射全——缺 slt / uge` | 给缺的条件各找一条汇编名加 `ir = "<条件名>"`（漏映射会在运行期静默退化成 0 = 溢出条件） |
+| `[enum.cond]: 条件码表不能为空（要么整节不写，要么至少一条）` | 删掉空的 `[enum.cond]`，或补上条目 |
+| `[enum.cond.<名>]: code M 超出条件字段宽度（4 位，0..=15）` | 条件码占 opcode 低 4 位（定宽 ISA 的 cond 位域同理），编码值改到 0..=15 |
+| `[enum.cond.<名>].ir 'X' 不是 IR 整数条件名（可用：eq / ne / …）` | `ir` 只认那 10 个名字；纯汇编别名请省略 `ir`（键名不是 IR 条件名时自动视为别名） |
+| `[enum.cond]: IR 条件 'eq' 被 'e' 与 'e2' 重复映射` | 一个 IR 条件只能映射到一个编码（否则 `{cc}` 取谁没有答案） |
+| `[enum.cond]: 操作数槽 'X' 的 kind = "cond" 需要条件码表——声明 [enum.cond]（键 = 本 ISA 汇编可见的条件名）` | 声明 `[enum.cond]`（v18 S3b 起不再回退 x86 的 16 项表） |
+| `[[lower.<op>]]: 用了 {cc}（当前 IR 条件 → 本 ISA 编码）但 [enum.cond] 没把所有 IR 整数条件映射全——缺 slt / uge（每条用 ir = "<条件名>" 指出它实现哪个条件）` | 给缺的条件各找一条汇编名加 `ir = "<条件名>"`（漏映射会在运行期静默退化成 0 = 溢出条件） |
+| `[enum.<名>]：整数 类条件码表已经有一张了（固定两类，各一张）`（或"同时含…"） | 整数/浮点/标志位各一张：把混装的两类拆成 `[enum.cond]` + `[enum.fcond]`（+ `[enum.flagcond]`） |
 
 ### 3.7 指令宽度三态（`[encoding]`，v18 S4）
 
@@ -142,15 +149,16 @@
 
 ### 3.8 多文件组合与部件选择（v18 S7d）
 
-`include` / `[[override]]` 在**加载期**（`forge-isa-dsl::loader`）处理，所以这类错误不带
-`路径:行:列`（还不是"某一行的语法/语义错"），但一定点名**具体文件或键**：
+`include` / `[[override]]` 在**加载期**（`forge-isa-dsl::loader`）处理，所以这类错误没有
+可指的单一行（CLI 渲染为 `根文件:1:1: DSL-INCLUDE: …`），但一定点名**具体文件或键**——
+`[[override]]` 拼错目标键时还会给出"最接近"的真实点分路径：
 
 | 消息 | 修法 |
 | --- | --- |
 | `Cannot read ISA file 'nope.toml'` | `include` 里的路径相对**写这一行的文件**解析；检查拼写与相对位置 |
 | `include 成环 / 同一文件被包含两次` | 公共片段只能被包含一次（A→B→A 也会被拒）；把公共部分再抽一层或改用 `[[override]]` |
 | `同名标量冲突：<键> 在 <文件A> 与 <文件B> 都给了值` | 表节跨文件合并，但同一个**标量键**只能有一处给值；要覆盖就写 `[[override]]`（消息里 `<键>`/`<文件>` 是占位符，实际会填上键名与两个来源文件） |
-| `[[override]] key = "…" 在任何文件里都没有对应的 \`… = …\` 行` | 覆盖只能改**已存在**的键（拼错了？还是要新增键？新增直接写在根文件里） |
+| `[[override]] key = "…" 在任何文件里都没有对应的 \`… = …\` 行（最接近：'…'？）` | 覆盖只能改**已存在**的键（拼错了？还是要新增键？新增直接写在根文件里）；建议按编辑距离 ≤ 2 给出真实点分路径（`inst.ADDD.opcode` → `inst.ADD.opcode`） |
 | `[[override]] key = "…" 缺少 \`value\`` | 显式覆盖必须给新值 |
 | `[[override]] key = "…"：目标表 [节名] 在合并结果里不存在` | 被包含文件里没有这一节（先确认节名，或把该节写进根文件） |
 | `include 需要经多文件加载器展开`（或 `[[override]]` 版本） | 用 `isa_from_file!` / `forge-isa` CLI / `forge_isa_dsl::expand_file` 这些入口（它们自动处理 include 与 override），不要绕过去把裸文本交给解析器 |

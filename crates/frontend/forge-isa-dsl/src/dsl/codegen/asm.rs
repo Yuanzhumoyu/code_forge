@@ -713,6 +713,47 @@ fn gen_asm_primitives(model: &IsaModel, infos: &[InstInfo]) -> Result<TokenStrea
         Some("#") => quote! { it.eat(&__Tok::Hash) },
         _ => quote! { false },
     };
+    // 二元运算的**优先级臂**与**值语义臂**都从运算符表发射（`dsl::expr`，与占位符表达式
+    // 的解析器同一张表）：谁先算（C 式优先级）只定义一次。值语义是汇编这一侧的
+    // `checked_*`：溢出、除零、移位越界都判为"本条候选不匹配"。
+    use crate::dsl::expr::{MIN_PREC, Profile, Sem, bin_ops};
+    let bin_prec_arms: Vec<TokenStream> = bin_ops(Profile::Asm)
+        .map(|op| {
+            let tok = format_ident!("{}", op.asm_tok);
+            let prec = op.prec;
+            quote! { Some(__Tok::#tok) => #prec, }
+        })
+        .collect();
+    let bin_apply_arms: Vec<TokenStream> = bin_ops(Profile::Asm)
+        .map(|op| {
+            let tok = format_ident!("{}", op.asm_tok);
+            let body = match op.sem {
+                Sem::Add => quote! { lhs.checked_add(rhs)? },
+                Sem::Sub => quote! { lhs.checked_sub(rhs)? },
+                Sem::Mul => quote! { lhs.checked_mul(rhs)? },
+                Sem::Div => quote! {
+                    if rhs == 0 { return None; }
+                    lhs.checked_div(rhs)?
+                },
+                Sem::Rem => quote! {
+                    if rhs == 0 { return None; }
+                    lhs.checked_rem(rhs)?
+                },
+                Sem::Shl => quote! {
+                    if !(0..64).contains(&rhs) { return None; }
+                    lhs.checked_shl(rhs as u32)?
+                },
+                Sem::Shr => quote! {
+                    if !(0..64).contains(&rhs) { return None; }
+                    lhs.checked_shr(rhs as u32)?
+                },
+                Sem::And => quote! { lhs & rhs },
+                Sem::Or => quote! { lhs | rhs },
+                Sem::Xor => quote! { lhs ^ rhs },
+            };
+            quote! { Some(__Tok::#tok) => { #body } }
+        })
+        .collect();
     {
         out.extend(quote! {
             /// 立即数/表达式求值：数字、正负号、括号、算术（+ - * / % << >> & | ^ ~）、
@@ -769,80 +810,38 @@ fn gen_asm_primitives(model: &IsaModel, infos: &[InstInfo]) -> Result<TokenStrea
                 Some(v)
             }
 
-            /// 递归下降表达式求值（优先级爬升）。
-            fn __expr(it: &mut __Iter, float: bool) -> Option<i64> {
-                let save = it.pos;
-                let mut lhs = __term(it, float)?;
-                loop {
-                    match it.toks.get(it.pos) {
-                        Some(__Tok::Plus) => {
-                            it.pos += 1;
-                            let rhs = __term(it, float)?;
-                            lhs = lhs.checked_add(rhs)?;
-                        }
-                        Some(__Tok::Minus) => {
-                            it.pos += 1;
-                            let rhs = __term(it, float)?;
-                            lhs = lhs.checked_sub(rhs)?;
-                        }
-                        Some(__Tok::Pipe) => {
-                            it.pos += 1;
-                            let rhs = __term(it, float)?;
-                            lhs |= rhs;
-                        }
-                        _ => break,
-                    }
+            /// 二元运算符的优先级（越大越紧；0 = 当前 token 不是二元运算符）。
+            /// 臂由运算符表（`dsl::expr`）发射——C 式：`|` < `^` < `&` < `<< >>` < `+ -` < `* / %`。
+            fn __bin_prec(t: Option<&__Tok>) -> u8 {
+                match t {
+                    #(#bin_prec_arms)*
+                    _ => 0,
                 }
-                let _ = save;
-                Some(lhs)
             }
 
-            /// 乘除/移位/位与（+/- 之下、一元之上）。
-            fn __term(it: &mut __Iter, float: bool) -> Option<i64> {
+            /// 表达式求值（优先级爬升）：数字、正负号、括号、算术（+ - * / % << >> & | ^ ~）、
+            /// 符号常量（`.equ`/`.set`）、**（声明了 `symbols` 的槽）符号引用**。
+            fn __expr(it: &mut __Iter, float: bool) -> Option<i64> {
+                __expr_at_least(it, float, #MIN_PREC)
+            }
+
+            /// 先取一个一元操作数；之后只要当前 token 是**优先级 ≥ 下限**的二元运算符就
+            /// 吃掉它，右侧按"更高一档"递归（同档左结合）。值语义的臂同样来自运算符表：
+            /// 溢出、除零、移位越界都回 `None`（本条候选不匹配）。
+            fn __expr_at_least(it: &mut __Iter, float: bool, min_prec: u8) -> Option<i64> {
                 let mut lhs = __unary(it, float)?;
                 loop {
-                    match it.toks.get(it.pos) {
-                        Some(__Tok::Star) => {
-                            it.pos += 1;
-                            let rhs = __unary(it, float)?;
-                            lhs = lhs.checked_mul(rhs)?;
-                        }
-                        Some(__Tok::Slash) => {
-                            it.pos += 1;
-                            let rhs = __unary(it, float)?;
-                            if rhs == 0 { return None; }
-                            lhs = lhs.checked_div(rhs)?;
-                        }
-                        Some(__Tok::Percent) => {
-                            it.pos += 1;
-                            let rhs = __unary(it, float)?;
-                            if rhs == 0 { return None; }
-                            lhs = lhs.checked_rem(rhs)?;
-                        }
-                        Some(__Tok::Shl) => {
-                            it.pos += 1;
-                            let rhs = __unary(it, float)?;
-                            if !(0..64).contains(&rhs) { return None; }
-                            lhs = lhs.checked_shl(rhs as u32)?;
-                        }
-                        Some(__Tok::Shr) => {
-                            it.pos += 1;
-                            let rhs = __unary(it, float)?;
-                            if !(0..64).contains(&rhs) { return None; }
-                            lhs = lhs.checked_shr(rhs as u32)?;
-                        }
-                        Some(__Tok::Ampersand) => {
-                            it.pos += 1;
-                            let rhs = __unary(it, float)?;
-                            lhs &= rhs;
-                        }
-                        Some(__Tok::Caret) => {
-                            it.pos += 1;
-                            let rhs = __unary(it, float)?;
-                            lhs ^= rhs;
-                        }
-                        _ => break,
+                    let at = it.pos;
+                    let prec = __bin_prec(it.toks.get(at));
+                    if prec == 0 || prec < min_prec {
+                        break;
                     }
+                    it.pos = at + 1;
+                    let rhs = __expr_at_least(it, float, prec + 1)?;
+                    lhs = match it.toks.get(at) {
+                        #(#bin_apply_arms)*
+                        _ => unreachable!("二元运算符的优先级与值语义来自同一张表"),
+                    };
                 }
                 Some(lhs)
             }

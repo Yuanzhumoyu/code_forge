@@ -435,6 +435,25 @@ impl DeclIndex {
         self.sections.get(kind).and_then(|v| v.first().copied())
     }
 
+    /// "表头即名字"的节在源码里各次出现的**行号**（升序；同名多块每块一条）。
+    ///
+    /// 解析期用它把 `BTreeMap`（字母序）还原成**声明序**。只认行首的 `[节.名]` /
+    /// `[[节.名]]` 头——注释、字符串里的同名文本不算。旧实现用 `source.find` 全局搜
+    /// 节头文本，谱里一句"见 `[[lower.X]]`"的注释排在真节之前，就会把顺序算错。
+    pub fn header_lines(&self, kind: &str, name: &str) -> Vec<usize> {
+        self.lookup(kind, name)
+            .map(|decls| decls.iter().map(|d| d.pos.line).collect())
+            .unwrap_or_default()
+    }
+
+    /// [`Self::header_lines`] 的首次出现；没有该节头时为 `usize::MAX`（排序时落到最后）。
+    pub fn first_header_line(&self, kind: &str, name: &str) -> usize {
+        self.header_lines(kind, name)
+            .first()
+            .copied()
+            .unwrap_or(usize::MAX)
+    }
+
     /// 在块内把位置精准到"出错的那一行"。
     ///
     /// 做法：从消息里抽出**被引号/花括号括起来的值**（校验器统一这么点名出错的值），
@@ -509,6 +528,46 @@ impl DeclIndex {
             other_decls: other,
         }
     }
+}
+
+/// **"你是不是想写"**：在候选里找与 `needle` 最接近的名字；没有近候选返回 `None`。
+///
+/// 与未知键建议（`schema::unknown_key_hint`）同一判据（编辑距离 ≤ 2），用在
+/// **名字不是 TOML 键**的跨节引用上——`form = "R_TYPO"`、`[[lower.*]].insts` 行首的指令名、
+/// 槽名、`[enum.<表名>]` 的表名、物理寄存器名……这些拼错时 serde 帮不上忙，原文只有一句
+/// "未声明"，作者得自己翻谱找正确拼写。
+///
+/// 比较前先归一（忽略大小写与 `_`/`-`）：引用名在谱里是 PascalCase（`ADD_RM_R`），
+/// 写成 `add_rm_r` 只是大小写/下划线不同也该被认出来。**单字符名不给建议**
+/// （任何单字符名互相距离都是 1，建议纯属噪音）；距离必须小于名字长度
+/// （`ab` → `ax` 可以，`ab` → `abcd` 这种"多一半"的不算拼错）。
+pub(crate) fn closest<'a>(
+    needle: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let key = normalize_name(needle);
+    if key.is_empty() {
+        return None;
+    }
+    candidates
+        .into_iter()
+        .map(|c| (c, crate::schema::edit_distance(&key, &normalize_name(c))))
+        .filter(|(_, d)| *d <= 2 && *d < key.len())
+        // 距离相同取先出现的候选：结果只取决于候选的声明序，确定。
+        .min_by_key(|(_, d)| *d)
+        .map(|(c, _)| c)
+}
+
+/// [`closest`] 的消息后缀：`（最接近：'X'？）`；没有近候选时是空串（原文照旧）。
+pub(crate) fn hint<'a>(needle: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
+    closest(needle, candidates).map_or_else(String::new, |c| format!("（最接近：'{c}'？）"))
+}
+
+fn normalize_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// 抽出消息里"被引号/花括号括起来的值"——校验器点名出错值时统一这么写。
@@ -711,5 +770,49 @@ insts = ["ADD {out}, {0}, {1}"]
         assert_eq!(d.len(), MAX_DIAGS);
         assert_eq!(d.dropped(), 2 + 5);
         assert!(text.contains("另有 7 条错误未列出"), "{text}");
+    }
+
+    /// 节头只认行首的 `[节.名]`：注释里的伪节头不占号、同名多块按出现序各给一条。
+    #[test]
+    fn header_lines_follow_real_headers_in_order() {
+        let idx = DeclIndex::build(
+            "# [[lower.A]]\n[[lower.B]]\n[[lower.A]]\n[inst.X]\n  # [inst.Y]\n[inst.Y]\n[inst.A]\n",
+        );
+        assert_eq!(idx.header_lines("lower", "A"), [3]);
+        assert_eq!(idx.header_lines("lower", "B"), [2]);
+        assert_eq!(idx.header_lines("inst", "Y"), [6]);
+        assert_eq!(
+            idx.header_lines("inst", "A"),
+            [7],
+            "`[inst.A]` 不被 `[[lower.A]]` 顶替"
+        );
+        assert_eq!(idx.header_lines("inst", " Nope"), []);
+        assert_eq!(
+            idx.first_header_line("pred", "p"),
+            usize::MAX,
+            "没有的节头落到最后"
+        );
+    }
+
+    /// 跨节引用名的"最接近"：忽略大小写与 `_`/`-`；单字符名与"多一半"的名字不给建议。
+    #[test]
+    fn closest_suggests_only_real_near_misses() {
+        let names = ["ADD", "ADD_RM_R", "SUB_RM_R", "gpr64", "fpr64", "imm12"];
+        assert_eq!(closest("add_rm_r", names), Some("ADD_RM_R"));
+        assert_eq!(closest("ADD-RM-R", names), Some("ADD_RM_R"));
+        assert_eq!(closest("ADB", names), Some("ADD"));
+        assert_eq!(closest("gpr62", names), Some("gpr64"));
+        assert_eq!(closest("gprx", ["gpr64"]), Some("gpr64"));
+        // 距离相同（都是 2）取先出现的候选 ⇒ 结果只取决于声明序。
+        assert_eq!(closest("gprx", ["gpr64", "gpr32"]), Some("gpr64"));
+        assert_eq!(closest("gprx", ["gpr32", "gpr64"]), Some("gpr32"));
+        // 不给建议：没有近候选、单字符名、距离不小于名字长度、空串。
+        assert_eq!(closest("MOV", names), None);
+        assert_eq!(closest("x", ["g", "i"]), None);
+        assert_eq!(closest("x", ["X"]), Some("X"), "只差大小写仍算同一个名字");
+        assert_eq!(closest("ab", ["abcd"]), None);
+        assert_eq!(closest("", ["a"]), None);
+        assert_eq!(hint("MOV", names), "", "没有近候选时原文照旧");
+        assert_eq!(hint("ADB", names), "（最接近：'ADD'？）");
     }
 }

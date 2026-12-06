@@ -1,6 +1,6 @@
 # ISA-DSL 教程：30 分钟接入一个小 ISA
 
-> 状态：[active]（2026-09-21 起）。对应语法：[`docs/reference/isa-dsl.md`](../reference/isa-dsl.md)（v18）；
+> 状态：[active]（2026-09-21 起；2026-12-05 与 v22 规范对齐）。对应语法：[`docs/reference/isa-dsl.md`](../reference/isa-dsl.md)（v22）；
 > 错误码速查：[`docs/reference/isa-dsl-errors.md`](../reference/isa-dsl-errors.md)；
 > 旧语法历史：[`docs/archive/isa-dsl-v12-v17.md`](../archive/isa-dsl-v12-v17.md)。
 
@@ -140,7 +140,7 @@ targets = ["toy16"]
 
 注意三点：
 
-1. **寄存器组名的数字是字节宽**：`gpr8` = 1 字节，`gpr64` = 8 字节。生成物里的类/宽度/栈槽全都由它派生，
+1. **寄存器组名的数字是位宽**：`gpr8` = 8 位 = 1 字节，`gpr64` = 64 位 = 8 字节。生成物里的类/宽度/栈槽全都由它派生，
    不需要在别处再写一遍"8 字节"。
 2. **位域名（`rd`/`rs1`/`imm`）不是生成的字段名**——它只决定"第 i 个操作数编到哪一段位"。
    生成的 `Inst` 字段名取 `asm` 里 `{名字:槽[:角色]}` 的声明名（见第 3 步）。

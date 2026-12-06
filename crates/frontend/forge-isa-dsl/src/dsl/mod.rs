@@ -16,6 +16,7 @@ pub(crate) mod codegen;
 pub(crate) mod diag;
 pub(crate) mod doc;
 pub(crate) mod enum_decl;
+pub(crate) mod expr;
 pub(crate) mod field_decl;
 pub(crate) mod inline_ops;
 pub(crate) mod match_tree;
@@ -30,6 +31,8 @@ pub(crate) mod stream_decl;
 pub(crate) mod template_macro;
 pub(crate) mod validate;
 
+#[cfg(test)]
+mod decl_order_tests;
 #[cfg(test)]
 mod diag_matrix_tests;
 #[cfg(test)]

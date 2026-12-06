@@ -6,7 +6,8 @@
 //!    常量池、立即数、条件码、终结块、返回槽；
 //! 2. **原语函数**（纯整数/位表达式）：`bits/sext/zext/round/sat_sub/
 //!    vconst_*`；
-//! 3. **表达式解析/求值**：字面量、`+ - * / & | ^ << >>`、一元 `- ~`、括号；
+//! 3. **表达式解析/求值**：字面量、`+ - * / & | ^ << >>`、一元 `- ~`、括号
+//!    （运算符与优先级是 `dsl::expr` 的运算符表，与汇编文本的生成物共用）；
 //! 4. 由表达式派生的 kind / 临时寄存器 / xreg。
 //!
 //! 谱里这样定义（`[placeholder.<名>]`）：
@@ -21,6 +22,7 @@
 //! 表达式只能引用已知原语/定义；未知名字、循环定义、把 Mem/Cond 参与算术都会
 //! 在生成期报错，**绝不回退字面量 0**。
 
+use super::super::expr::{Profile, Sem, UNARY_PLACEHOLDER, bin_ops};
 use super::super::model::{IsaModel, OperandKind, OperandSlot};
 use super::field_ctor_expr;
 use proc_macro2::TokenStream;
@@ -441,17 +443,22 @@ impl PlaceholderTable {
                 b.require_imm("二元运算")?;
                 let at = &a.tokens;
                 let bt = &b.tokens;
-                let tk = match op.as_str() {
-                    "+" => quote! { + },
-                    "-" => quote! { - },
-                    "*" => quote! { * },
-                    "/" => quote! { / },
-                    "&" => quote! { & },
-                    "|" => quote! { | },
-                    "^" => quote! { ^ },
-                    "<<" => quote! { << },
-                    ">>" => quote! { >> },
-                    other => return Err(format!("未知二元运算符 `{other}`")),
+                // 文本 → 值语义走运算符表：表里新增一个运算符，解析与这里同时生效。
+                let sem = bin_ops(Profile::Placeholder)
+                    .find(|cand| cand.text == op.as_str())
+                    .map(|cand| cand.sem)
+                    .ok_or_else(|| format!("未知二元运算符 `{op}`"))?;
+                let tk = match sem {
+                    Sem::Add => quote! { + },
+                    Sem::Sub => quote! { - },
+                    Sem::Mul => quote! { * },
+                    Sem::Div => quote! { / },
+                    Sem::Rem => quote! { % },
+                    Sem::Shl => quote! { << },
+                    Sem::Shr => quote! { >> },
+                    Sem::And => quote! { & },
+                    Sem::Or => quote! { | },
+                    Sem::Xor => quote! { ^ },
                 };
                 let mut n = Node::imm(quote! { ((#at) #tk (#bt)) });
                 n.kind = a.kind;
@@ -795,7 +802,8 @@ impl<'a> Parser<'a> {
             false
         }
     }
-    /// 运算符优先级：| 1, ^ 2, & 3, << >> 4, + - 5, * / 6。
+    /// 运算符与优先级来自 `dsl::expr` 的运算符表（占位符 profile；C 式优先级，
+    /// 与汇编文本的生成物同一张表）。
     fn parse_bin(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut lhs = self.parse_unary()?;
         loop {
@@ -812,35 +820,27 @@ impl<'a> Parser<'a> {
             self.pos += op.len();
             let next = prec + 1;
             let rhs = self.parse_bin(next)?;
-            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
+            lhs = Expr::Bin(op.to_string(), Box::new(lhs), Box::new(rhs));
         }
         Ok(lhs)
     }
-    fn operator(&mut self) -> Option<(String, u8)> {
+    /// 表里没有互为前缀的运算符文本（`<<`/`>>` 之外没有单字符的 `<`/`>`），
+    /// 所以按表序取首个匹配即可。
+    fn operator(&mut self) -> Option<(&'static str, u8)> {
         let rest = &self.src[self.pos..];
-        for (s, prec) in [
-            ("<<", 4u8),
-            (">>", 4),
-            ("+", 5),
-            ("-", 5),
-            ("*", 6),
-            ("/", 6),
-            ("&", 3),
-            ("|", 1),
-            ("^", 2),
-        ] {
-            if rest.starts_with(s.as_bytes()) {
-                return Some((s.to_string(), prec));
-            }
-        }
-        None
+        bin_ops(Profile::Placeholder)
+            .find(|op| rest.starts_with(op.text.as_bytes()))
+            .map(|op| (op.text, op.prec))
     }
     fn parse_unary(&mut self) -> Result<Expr, String> {
-        if self.eat(b'-') {
-            return Ok(Expr::Unary('-', Box::new(self.parse_unary()?)));
-        }
-        if self.eat(b'~') {
-            return Ok(Expr::Unary('~', Box::new(self.parse_unary()?)));
+        for op in UNARY_PLACEHOLDER {
+            debug_assert_eq!(op.len(), 1);
+            if self.eat(op.as_bytes()[0]) {
+                return Ok(Expr::Unary(
+                    op.as_bytes()[0] as char,
+                    Box::new(self.parse_unary()?),
+                ));
+            }
         }
         self.parse_primary()
     }

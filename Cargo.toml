@@ -76,3 +76,10 @@ incremental = false
 [profile.dev-full]
 inherits = "dev"
 debug = "full"
+
+# 禁用 alloca 的调试符号以解决 MSVC 命令行长度限制问题
+[profile.dev.package.alloca]
+debug = false
+
+[profile.dev-full.package.alloca]
+debug = false

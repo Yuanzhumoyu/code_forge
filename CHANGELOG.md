@@ -11,6 +11,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-06) — ISA-DSL v22 语法审查落地
+
+- `forge-isa fmt` 缺省改为**规范形态格式化**（只归一空白、保留注释与键序；`--check` 只核对、退出 1，`--merge` 保留旧的 include 合并语义）；多行内联表（非法 TOML 1.0）报位置拒绝。
+- 新增可选 `[meta].dsl` 语法版本声明：声明得比工具链新即 `DSL-META` 拒绝；声明旧版且遇未知键时诊断附版本对照。
+- 新增 `LINT-FAMILY-CANDIDATE`（`--suggest`，只建议：三条以上同形状手写指令可并成 `[family.<名>]`）；跨节引用名（form/槽/寄存器类/reloc/enum/`[[override]]` 目标键等）报错带"最接近"建议。
+- 汇编期表达式与 lowering 占位符共享 C 式运算符表：`4 & 3 + 1` / `1 << 2 + 1` 改按 C 优先级求值（与 GNU as / LLVM MC 一致）；仓库 154 份汇编语料逐条核对，机器码零漂移。
+- schema 撤下 v21 已删除的 `[conventions.cond|bitsets|imm_names]` 三节（写它们本就被解析器拒绝）；参考文档补「单位速查表」「花括号语法总表」，教程单位口径改为位宽。
+- 多文件谱的 `forge-isa lint` 行号经来源映射落回真正写那一行的文件；加载期组合错误统一归 `DSL-INCLUDE`（不再落 `DSL-OTHER`），`[[override]]` 拼错目标键带建议。
+- 测试基线：arm64 重设计后 `roundtrip.derived` 2907 → 3000、`spec_totals` 694 → 735、arm64 编码指纹刷新（x86/riscv64 分量不变）；`abi list` 的 Win64 sret 期望对齐现行 `source_parameter` 形态。
+
 ### Fixed (2026-12-04) — 门禁守卫回归（E0464 修复后暴露的存量漂移）
 
 - 错误分类学：内联汇编的 12 处裸 `IrError::Unsupported` 改分类——目标目录缺类/修饰/视图、寄存器池耗尽与不支持的值形状记为 `[cap:INLINE_ASM]` 能力缺口，未声明的值操作数寄存器名记为 `Semantic`（使用错误）。

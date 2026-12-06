@@ -191,6 +191,9 @@ const FLATTEN_FIELDS: &[(&str, &str, &str)] = &[
 /// 文档里键速查表的起止标记。
 const TABLE_BEGIN: &str = "<!-- BEGIN: schema-keys";
 const TABLE_END: &str = "<!-- END: schema-keys -->";
+/// 文档里单位速查表的起止标记（与键速查表同一套逐字互锁）。
+const UNIT_TABLE_BEGIN: &str = "<!-- BEGIN: schema-units";
+const UNIT_TABLE_END: &str = "<!-- END: schema-units -->";
 
 /// 从模型源码里抽 `pub struct X { … }` 的字段：`(TOML 键, 是否 #[serde(skip)])`。
 ///
@@ -400,22 +403,27 @@ fn internal_fields_are_real_and_skipped() {
     }
 }
 
-/// 文档的键速查表区段（含标记之间的内容）。
-fn docs_table_region() -> String {
+/// `docs/reference/isa-dsl.md` 里被 `begin` / `end` 标记圈住的区段（不含标记行）。
+fn docs_region(begin: &str, end: &str, what: &str) -> String {
     let path = repo_root().join("docs/reference/isa-dsl.md");
     let docs = read_lf(&path).expect("读 docs/reference/isa-dsl.md");
-    let Some(start) = docs.find(TABLE_BEGIN) else {
-        panic!("docs/reference/isa-dsl.md 缺少键速查表起始标记 `{TABLE_BEGIN}`");
+    let Some(start) = docs.find(begin) else {
+        panic!("docs/reference/isa-dsl.md 缺少{what}起始标记 `{begin}`");
     };
     let after = &docs[start..];
     let Some(head_end) = after.find('\n') else {
-        panic!("起始标记行不完整");
+        panic!("{what}起始标记行不完整");
     };
     let rest = &after[head_end + 1..];
-    let Some(end) = rest.find(TABLE_END) else {
-        panic!("docs/reference/isa-dsl.md 缺少键速查表结束标记 `{TABLE_END}`");
+    let Some(end) = rest.find(end) else {
+        panic!("docs/reference/isa-dsl.md 缺少{what}结束标记 `{end}`");
     };
     rest[..end].trim_matches('\n').to_string()
+}
+
+/// 文档的键速查表区段（含标记之间的内容）。
+fn docs_table_region() -> String {
+    docs_region(TABLE_BEGIN, TABLE_END, "键速查表")
 }
 
 /// **schema ↔ 文档**：键速查表必须与 `schema::markdown_table()` 逐字相同。
@@ -449,6 +457,29 @@ fn print_schema_key_table() {
     eprintln!("SCHEMA-TABLE-BEGIN");
     eprint!("{}", markdown_table());
     eprintln!("SCHEMA-TABLE-END");
+}
+
+/// **schema ↔ 文档**：单位速查表必须与 `schema::markdown_units()` 逐字相同。
+/// 与键速查表同一条纪律：单位只有 `KEY_UNITS` / `INST_KEY_UNITS` 一处事实源。
+#[test]
+fn docs_unit_table_matches_schema() {
+    let want = forge_isa_dsl::schema::markdown_units()
+        .trim_matches('\n')
+        .to_string();
+    let got = docs_region(UNIT_TABLE_BEGIN, UNIT_TABLE_END, "单位速查表");
+    assert_eq!(
+        got, want,
+        "docs/reference/isa-dsl.md 的单位速查表与 schema 不一致——改了 KEY_UNITS / \
+         INST_KEY_UNITS 就要同步该标记区段（`print_schema_unit_table` 可取）"
+    );
+}
+
+/// 打印可粘贴的单位速查表（`--nocapture`）。
+#[test]
+fn print_schema_unit_table() {
+    eprintln!("SCHEMA-UNITS-BEGIN");
+    eprint!("{}", forge_isa_dsl::schema::markdown_units());
+    eprintln!("SCHEMA-UNITS-END");
 }
 
 /// **已删除的键不许回来，且"去处"必须存在**（v20 A5-3 / A6）。
@@ -504,6 +535,127 @@ fn deleted_abi_keys_stay_deleted_and_their_destinations_exist() {
             "`[machine]` 行里缺少 `{key}`——它是某个已删 `[abi]` 键的去处"
         );
     }
+}
+
+/// **已撤出作者面的节不许回到 schema，且解析器必须拒绝它们**（v21 W3b 起条件码表、
+/// 位集合表、命名立即数表统一写在 `[enum.<表名>]`）。
+///
+/// 这条守卫补的是一个真空档：`schema_matches_model_structs` 只按 SECTIONS 逐节核对，
+/// 而 `Conventions` 没有自己的模型节（三个活子节各自成节），它的 `#[serde(skip)]` 字段
+/// 从不被核对。于是 schema 一度仍在**广告** `[conventions.cond]` /
+/// `[conventions.bitsets.<table>]` / `[conventions.imm_names.<table>]`，可解析器对它们
+/// 一律报未知键——编辑器按 schema 补全出来的是一种必然失败的写法。
+///
+/// 两个方向都钉：① schema 里不许有这些路径；② 真写进谱里必须失败（防止哪天有人
+/// 加回兼容层却没更新 schema——那反而是"接受却不广告"）。
+#[test]
+fn retired_sections_stay_out_of_schema_and_are_rejected() {
+    // `(节路径, 写进谱里的正文, 期望被点名的未知键)`
+    let retired = [
+        (
+            "[conventions.cond]",
+            "e = { code = 4, ir = \"eq\" }\n",
+            "cond",
+        ),
+        ("[conventions.bitsets.f]", "i = 8\n", "bitsets"),
+        ("[conventions.imm_names.t]", "x = 1\n", "imm_names"),
+        (
+            "[conventions.bitfields.x]",
+            "x = { offset = 0, width = 4 }\n",
+            "bitfields",
+        ),
+        // v21 W7 起三个表住在 `[asm.*]`：根表是闭集，别的子键同样报未知键。
+        ("[conventions.bogus]", "x = 1\n", "bogus"),
+        ("[asm.bogus.x]", "y = 1\n", "bogus"),
+    ];
+    for (path, _, _) in retired {
+        assert!(
+            !SECTIONS.iter().any(|s| s.path == path),
+            "schema 又开始广告已撤出作者面的节 `{path}`——写它会报未知键"
+        );
+    }
+    // 对照组：不含废弃节的同一份骨架必须能过（否则下面的"失败"证明不了什么）。
+    let base = "[meta]\nname = \"t\"\n[encoding]\nkind = \"fixed\"\nbits = 16\n[reg.gpr16]\ncount = 8\n\
+                [operand.i4]\nkind = \"imm\"\nbits = 4\n";
+    assert!(
+        forge_isa_dsl::report::insts(base).is_ok(),
+        "最小骨架自身不合法：{:?}",
+        forge_isa_dsl::report::insts(base).unwrap_err()
+    );
+    for (path, body, unknown) in retired {
+        let err = format!(
+            "{:?}",
+            forge_isa_dsl::report::insts(&format!("{base}{path}\n{body}")).unwrap_err()
+        );
+        assert!(
+            err.contains(&format!("unknown field `{unknown}`")),
+            "写 `{path}` 必须被解析器以未知键拒绝：{err}"
+        );
+    }
+}
+
+/// **自由条目表不广告它的 `flatten` 字段**：`[enum.<表名>]` 的 `entries` 是内部字段名，
+/// TOML 里没有这个键（条目名才是键）。schema 把它当成 `additionalProperties` 的条目形态，
+/// 键速查表不列 `entries`，未知键候选给的是条目键（`code`/`ir`）。
+#[test]
+fn free_entry_tables_do_not_advertise_their_flatten_field() {
+    let json = forge_isa_dsl::schema::schema_json();
+    assert!(
+        !json.contains("\"entries\""),
+        "schema 把内部字段名 `entries` 当成了 TOML 键"
+    );
+    assert!(
+        json.contains(r#""additionalProperties":{"oneOf":[{"type":"integer"},{"type":"object","additionalProperties":false,"properties":{"code""#),
+        "条目形态（整数或 {{code, ir}}）要写进 additionalProperties"
+    );
+    let table = markdown_table();
+    assert!(
+        !table.contains("`entries`"),
+        "键速查表不该列 `entries`：{table}"
+    );
+    let enum_row = table
+        .lines()
+        .find(|l| l.starts_with("| `[enum.<表名>]`"))
+        .expect("键速查表缺少 `[enum.<表名>]` 行");
+    assert!(enum_row.contains("（键 = 条目名）"), "{enum_row}");
+
+    // 未知键出在条目里 ⇒ 候选是条目键，不是表头的 `kind`。
+    let src = "[meta]\nname = \"t\"\n[encoding]\nkind = \"fixed\"\nbits = 16\n[reg.g]\ncount = 8\n\
+               [enum.cond]\ne = { code = 4, irr = \"eq\" }\n";
+    let err = format!("{:?}", forge_isa_dsl::report::insts(src).unwrap_err());
+    assert!(
+        err.contains("unknown field `irr`"),
+        "条目里的未知键必须被点名（以前被 untagged 静默吞掉）：{err}"
+    );
+    assert!(
+        err.contains("你是不是想写 `ir`"),
+        "条目里的拼错要按条目键给建议：{err}"
+    );
+}
+
+/// `conventions` / `asm` 是**闭集根表**：只接受各自的子键，`additionalProperties: false`。
+/// 以前标成 `free`（任何子键都放行），编辑器对 `[conventions.cond]` 不报错。
+#[test]
+fn convention_and_asm_roots_are_closed() {
+    let json = forge_isa_dsl::schema::schema_json();
+    let root_prop = |key: &str| -> String {
+        let start = json
+            .find(&format!("\n    \"{key}\":"))
+            .unwrap_or_else(|| panic!("schema 根缺少 `{key}`"));
+        let rest = &json[start + 1..];
+        let end = rest.find("\n    \"").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let conv = root_prop("conventions");
+    for k in ["\"modrm\":", "\"prefix_scan\":", "\"mem\":"] {
+        assert!(conv.contains(k), "`conventions` 根缺少子键 {k}：{conv}");
+    }
+    assert!(conv.contains("\"additionalProperties\":false"), "{conv}");
+    let asm = root_prop("asm");
+    for k in ["\"reloc\":", "\"pseudo\":", "\"immfn\":"] {
+        assert!(asm.contains(k), "`asm` 根缺少子键 {k}：{asm}");
+    }
+    assert!(asm.contains("\"additionalProperties\":false"), "{asm}");
 }
 
 /// 仓库根那份 `isa-dsl.schema.json` 必须与发射器**逐字相同**（编辑器补全的事实源）。

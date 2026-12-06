@@ -79,6 +79,7 @@
 
 | 文件 | 内容（归档原因） |
 | --- | --- |
+| [`archive/isa-dsl-syntax-improvements.md`](archive/isa-dsl-syntax-improvements.md) | ISA-DSL v22 语法审查与改进方案（**2026-12-06 归档**：P0–P2-2 全部落地、P2-3 为 roadmap；遗留两项与两条验收阻塞已收口；现行入口 = `reference/isa-dsl.md` + `reference/isa-dsl-errors.md`） |
 | `archive/calling-convention-redesign-plan.md` | 调用约定重设计 v20 A1–A8（**2026-10-08 归档**：A1–A8 全部落地 —— A7 异域钩子 = `forge-abi/tests/exotic_hooks.rs`、A8 文档一致性收口；现行参考 = `reference/calling-conventions.md`） |
 | `archive/forge-rustc-v27-milestones.md` | forge-rustc v27 的**逐轮记录与旧施工图**（**2026-10-19 归档**：原活账本 3200+ 行，状态与历史混在一起 —— 状态留 [`archive/forge-rustc-v27-plan.md`](archive/forge-rustc-v27-plan.md)、决策留 `reference/backend-gaps.md`；本文只作历史证据） |
 | `archive/forge-rustc-vec_push-plan.md` | forge-rustc vec 族方案（**2026-10-11 归档**：§4 验收 4/4 达成 —— `e2e.rs` 103 条用例全部 `known_failure: false`、CI job `forge-rustc (e2e, Windows)` 绿；现行入口 = `tests/e2e.rs` 用例表 + 该 CI job） |

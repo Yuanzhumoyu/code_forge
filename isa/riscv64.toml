@@ -1044,6 +1044,30 @@ bytes = [0x1B, 0x95, 0x35, 0x00]
 asm = "lh t1, !1(zero)"
 bytes = [0x03, 0x13, 0x00, 0x00]
 
+# 二元运算符是 **C 式优先级**（`* / %` > `+ -` > `<< >>` > `&` > `^` > `|`，同档左结合），与 GNU as /
+# LLVM MC 一致；lowering 的占位符表达式与汇编立即数共用同一张运算符表。旧的两档求值器把下面
+# 两条算成 1 与 5（`[0x13,0x85,0x15,0x00]` / `[0x13,0x85,0x55,0x00]`）。
+[[vectors]]
+asm = "addi X10, X11, 4 & 3 + 1"
+bytes = [0x13, 0x85, 0x45, 0x00]
+
+
+[[vectors]]
+asm = "addi X10, X11, 1 << 2 + 1"
+bytes = [0x13, 0x85, 0x85, 0x00]
+
+
+# `!0` = 1、`!1` = 0：逻辑非的两个方向。
+[[vectors]]
+asm = "addi X10, X11, !0"
+bytes = [0x13, 0x85, 0x15, 0x00]
+
+
+[[vectors]]
+asm = "addi X10, X11, !1"
+bytes = [0x13, 0x85, 0x05, 0x00]
+
+
 # ── 第十一批：分支补 BGEU、Zicsr 六条、fence.i/fence.tso 与别名 unimp ──
 
 

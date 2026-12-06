@@ -20,6 +20,7 @@ use std::process::ExitCode;
 use forge_isa_dsl::report::{self, DiagLine, Explain, InstRow, SpecDiff};
 
 mod abi;
+mod fmt;
 mod isa_test;
 
 const USAGE: &str = "\
@@ -39,9 +40,14 @@ forge-isa — ISA-DSL 工具链（v18 S7b）
                                              静态体检（未用的槽/form/位域、位域重叠…）；
                                              `--ops` 报能力缺口（终结/宿主管线/真缺口三类分开）、
                                              `--refs` 未引用的 ref、`--bits` 未指定位、`--suggest` 可合并的 vary 族
+                                             与同形状的手写指令族（只建议）
   forge-isa schema   [--out <file>]         打印（或写出）ISA-DSL 的 JSON Schema
-  forge-isa fmt      <谱.toml> [--out <file>] 打印（或写出）**合并后**的规范文稿
-                                             （include 展开 + override 应用，供人核对）
+  forge-isa fmt      <谱.toml> [--out <file>] [--check]
+                                             规范形态：只归一空白（键值两侧各一个空格、去行尾空白、
+                                             文末补换行），注释/键序/空行/数组排版原样保留；
+                                             `--check` 只核对，把不规范的行逐条列出（退出 1）
+  forge-isa fmt      --merge <谱.toml> [--out <file>]
+                                             **合并后**的规范文稿（include 展开 + override 应用，供人核对）
   forge-isa migrate <谱.toml> [--out <file>] 将旧字段、操作数和指令族转换为共享 ASM 宏
                                              默认打印结果；保留编码顺序、散射布局和内存标记
   forge-isa abi list                        列出内置调用约定与寄存器绑定
@@ -178,13 +184,24 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             abi::run(&rest, json)
         }
         "fmt" => {
-            let out = flag_value(&args[1..], "--out")?;
-            let files = paths(&args[1..], &["--out"])?;
-            // `--out <file>` 的值会被 paths() 当成位置参数 → 允许 1~2 个并取第一个。
-            let Some(file) = files.first() else {
+            // v28 P1-4：默认 = 规范形态（只整理空白，保注释与键序）；`--merge` = 旧语义
+            // （include 展开 + override 应用后的合并文稿）；`--check` = 只核对、不写。
+            // `--out` 连值一起摘掉：它能原地改写，不能再让 `paths()` 把值当成谱文件。
+            let (rest, out) = split_flag_value(&args[1..], "--out")?;
+            let merge = has_flag(&rest, "--merge");
+            let check = has_flag(&rest, "--check");
+            if merge && check {
+                return Err("`--check` 核对的是单个文件的规范形态，不能与 `--merge` 同用".into());
+            }
+            let files = paths(&rest, &["--merge", "--check"])?;
+            let [file] = files.as_slice() else {
                 return Err("fmt 需要一个谱文件".into());
             };
-            Ok(cmd_fmt(file, out))
+            if merge {
+                Ok(cmd_fmt(file, out))
+            } else {
+                Ok(cmd_fmt_canonical(file, out, check))
+            }
         }
         "schema" => {
             // `--out <file>`：写文件（仓库根的 `isa-dsl.schema.json` 就是这样生成的）；
@@ -277,12 +294,14 @@ fn split_flag_value(args: &[String], flag: &str) -> Result<(Vec<String>, Option<
 /// 宿主覆盖不到"的声明。
 ///
 /// 退出码与 `validate` 一致：`0` 干净、`1` 有结论或有诊断、`2` 用法错误。
-/// 多文件谱：先按 `validate` 的口径报诊断（诊断带**来源文件**），体检查询跑在**合并后**的
-/// 文稿上（行号与 `forge-isa fmt` 的文稿一致——已在消息里写明路径前缀）。
+/// 多文件谱：先按 `validate` 的口径报诊断（诊断带**来源文件**），体检查询跑在合并后的模型上，
+/// 但结论的行号经 `LoadedSpec::map_line` 落回**来源文件**（与 `validate` 一样可点击；
+/// 合并文稿本身用 `forge-isa fmt --merge` 查看）。
 ///
 /// 四个可选档（V4c/V4d）：`--ops <宿主 op 表>` 走能力缺口检查（三类分开报，另打印覆盖率口径）、
 /// `--refs` 报"声明了却没被任何模板行首引用的 `ref`"、`--bits` 报"指令字里没有位域覆盖的位段"、
-/// `--suggest` 报"可合并为 `vary` 的族"（后三者默认关——预留名字/保留位/写法取舍都属作者意图）。
+/// `--suggest` 报"可合并为 `vary` 的族"与"三条以上同形状、可合并为 `[family.<名>]` 的手写指令"
+/// （后三者默认关——预留名字/保留位/写法取舍都属作者意图）。
 fn cmd_lint(
     files: &[PathBuf],
     json: bool,
@@ -296,6 +315,7 @@ fn cmd_lint(
         check_unused_refs: refs,
         check_unassigned_bits: bits,
         suggest_vary: suggest,
+        suggest_family: suggest,
         check_asm_ambiguity: ambiguity,
         ..Default::default()
     };
@@ -333,7 +353,16 @@ fn cmd_lint(
             clean = false;
             continue;
         }
-        let result = forge_isa_dsl::lint::lint_source_opts(&spec.text, &opts).unwrap_or_default();
+        // v28 遗留：走 `lint_loaded`——多文件谱的结论按来源文件渲染，与 `validate` 同口径
+        // （此前跑在合并文本上，行号指向用户打不开的合并文稿）。
+        let result = match forge_isa_dsl::lint::lint_loaded(&spec, &opts) {
+            Ok(r) => r,
+            Err(diags) => {
+                print_diags(f, &diags);
+                clean = false;
+                continue;
+            }
+        };
         let found = &result.findings;
         if found.is_empty() {
             if !json {
@@ -342,24 +371,18 @@ fn cmd_lint(
         } else {
             clean = false;
             for d in found {
+                let file = d.file.clone().unwrap_or_else(|| f.display().to_string());
                 if json {
                     json_rows.push(format!(
                         "{{\"spec\":{},\"code\":{},\"line\":{},\"col\":{},\"msg\":{}}}",
-                        json_str(&f.display().to_string()),
+                        json_str(&file),
                         json_str(&d.code),
                         d.line,
                         d.col,
                         json_str(&d.msg)
                     ));
                 } else {
-                    println!(
-                        "{}:{}:{}: {}: {}",
-                        f.display(),
-                        d.line,
-                        d.col,
-                        d.code,
-                        d.msg
-                    );
+                    println!("{}:{}:{}: {}: {}", file, d.line, d.col, d.code, d.msg);
                 }
             }
         }
@@ -417,9 +440,9 @@ fn json_str(s: &str) -> String {
     out
 }
 
-/// `fmt`：把 **include 展开 + override 应用**后的规范文稿打出来（人工核对用）。
+/// `fmt --merge`：把 **include 展开 + override 应用**后的规范文稿打出来（人工核对用）。
 ///
-/// 不做"原地重排/美化"——那会丢掉注释与用户排版；它的价值是让多文件谱有一个
+/// 这是 `fmt` 在 v28 P1-4 之前的全部语义，保留为显式的 `--merge`——多文件谱由此有一个
 /// **确定性、可 diff** 的等价单文件视图（诊断的行号也指向这份文稿）。
 fn cmd_fmt(file: &Path, out: Option<PathBuf>) -> ExitCode {
     let spec = match report::load_spec(file) {
@@ -451,6 +474,70 @@ fn cmd_fmt(file: &Path, out: Option<PathBuf>) -> ExitCode {
         },
         None => {
             print!("{}", spec.text);
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// `forge-isa fmt <谱> [--out <文件>] [--check]`：规范形态（v28 P1-4，规则见 [`fmt`] 模块头）。
+///
+/// 默认打印到 stdout；`--out` 写文件（与输入同路径即原地整理）；`--check` 只核对——
+/// 有需要整理的行就逐行列出并退出 1，不写任何东西。
+fn cmd_fmt_canonical(file: &Path, out: Option<PathBuf>, check: bool) -> ExitCode {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("读 {} 失败：{e}", file.display());
+            return ExitCode::from(1);
+        }
+    };
+    let formatted = match fmt::canonical(&text) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{}: {e}", file.display());
+            return ExitCode::from(1);
+        }
+    };
+    let changed = fmt::changed_lines(&text, &formatted);
+    if check {
+        if formatted == text {
+            println!("{}：已是规范形态", file.display());
+            return ExitCode::SUCCESS;
+        }
+        for (line, old, new) in changed.iter().take(10) {
+            println!("{}:{line}: 需要整理", file.display());
+            println!("  - {old}");
+            println!("  + {new}");
+        }
+        if changed.is_empty() {
+            println!("{}：文件末尾缺一个换行", file.display());
+        } else {
+            println!("共 {} 行需要整理", changed.len());
+        }
+        println!(
+            "原地整理：forge-isa fmt {} --out {}",
+            file.display(),
+            file.display()
+        );
+        return ExitCode::from(1);
+    }
+    match out {
+        Some(path) => match std::fs::write(&path, &formatted) {
+            Ok(()) => {
+                println!(
+                    "写出 {}（规范形态；{} 行有调整）",
+                    path.display(),
+                    changed.len()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("写 {} 失败：{e}", path.display());
+                ExitCode::from(1)
+            }
+        },
+        None => {
+            print!("{formatted}");
             ExitCode::SUCCESS
         }
     }

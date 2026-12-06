@@ -401,15 +401,15 @@ pub struct IsaModel {
     pub instructions: Vec<Instruction>,
 
     /// 指令族（`[family.<名>]`）：共享 ASM 宏与逐行变体，公共属性直接声明。
-    /// **族名同时是"多态引用名"**（即指令上的 `group`）——解析期**降级**成一条
-    /// [`Template`]，代码生成无需知道 `family` 的存在。
+    /// 解析期**降级**成一条 [`Template`] 并展开为指令，代码生成无需知道 `family` 的存在。
+    /// 族名**只用于组织与诊断**，不会自动成为指令的 `group`——多态引用要在指令/行上显式声明。
     #[serde(default, rename = "family")]
     pub families: Option<std::collections::BTreeMap<String, FamilyDecl>>,
 
     /// 参数化指令模板（**内部载体**，v21 W5 起不再是 TOML 面）。
     ///
-    /// `[family.<名>]` 在解析期降级进这里，再展开为指令 + 别名；TOML 里写 `[family.<名>]`
-    /// 会被未知键守卫拒绝（`serde(skip)`）。
+    /// `[family.<名>]` 在解析期降级进这里，再展开为指令 + 别名。TOML 面是 `family`；
+    /// 被挡在外面的是内部键 `templates` 本身（`serde(skip)`，写它会被未知键守卫拒绝）。
     #[serde(default, skip)]
     pub templates: Vec<Template>,
     /// 终结指令 lowering（**内部载体**，v21 W6-a 起 TOML 面是 `[lower.<名字>]`）。
@@ -870,6 +870,11 @@ pub struct Meta {
     pub name: String,
     #[serde(default)]
     pub version: Option<String>,
+    /// **语法版本声明**（v28 P1-6，可选）：形如 `"v22"`。声明得比本工具链新 ⇒ 校验期报错
+    /// （谱可能用了这里还不认识的语法）；声明得旧 ⇒ 合法——只要写法仍是现行语法，
+    /// 遇到未知键时诊断会带上"谱声明 vNN、现行 v22"的对照提示。不写 = 不做任何推断。
+    #[serde(default)]
+    pub dsl: Option<String>,
     /// **参数化变体声明**（v19 V5）：参数名 → 允许取值集合。
     ///
     /// 传了 `params`（宏参数 `params = { xlen = 32 }` / CLI `--params xlen=32`）时：
@@ -1764,8 +1769,13 @@ pub enum EnumKind {
 }
 
 /// v21 W3b：命名取值表的一条。两种写法：`z = 4` 与 `e = { code = 4, ir = "eq" }`。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+///
+/// **手写 `Deserialize`，不用 `#[serde(untagged)]`**：条目内联表的键是闭集（`code`/`ir`），
+/// 必须拒绝未知键。派生的 untagged 枚举走"逐变体试、失败换下一个"——条目里拼错的
+/// `irr = "eq"` 在 `Table` 变体里被**静默忽略**（变体照样匹配成功），映射就此丢失；
+/// 就算让它匹配失败，错误也只有"data did not match any variant"一句，不点名是哪个键。
+/// 手写后：整数 ⇒ 简写；表 ⇒ 按闭集反序列化（未知键点名 `unknown field \`irr\``）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum EnumEntry {
     /// 简写：直接给值。
     Value(i64),
@@ -1776,6 +1786,63 @@ pub enum EnumEntry {
         #[serde(default)]
         ir: Option<String>,
     },
+}
+
+/// [`EnumEntry::Table`] 的内联表（键闭集）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnumEntryTable {
+    #[serde(default)]
+    pub code: Option<i64>,
+    #[serde(default)]
+    pub ir: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for EnumEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EntryVisitor;
+
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = EnumEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("`名字 = <整数>` 或 `名字 = { code, ir }`")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                i64::try_from(v)
+                    .map(EnumEntry::Value)
+                    .map_err(|_| E::custom(format!("命名取值表的条目值超出 i64：{v}")))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(EnumEntry::Value(v))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let t =
+                    EnumEntryTable::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(EnumEntry::Table {
+                    code: t.code,
+                    ir: t.ir,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(EntryVisitor)
+    }
 }
 
 /// v21 W3b：**`[enum.<表名>]` 声明**——统一原三张表（`cond` / `bitsets` / `imm_names`）。

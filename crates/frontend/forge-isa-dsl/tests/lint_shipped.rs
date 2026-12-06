@@ -297,6 +297,46 @@ fn vary_candidate_inventory() {
     }
 }
 
+/// v28 P1-3 的"可合并为族的手写指令"清单（**opt-in** `--suggest`，只建议、不当门槛）。
+///
+/// 判据：三条以上**手写**指令同形状（同 form、同 `match` 键、同操作数声明、asm 只差助记符）。
+/// 数字变了 ⇒ 有人把同形状的手写指令并成了族（好事就同步本快照），或新增/拆出了同形状的块。
+/// riscv64 13 → 9 / riscv32 12 → 8（2026-12-05）：`FCVT` 系 32 条手写指令并成四个族
+/// （整数←浮点 / 浮点←整数 × 显式 rm / 省略 rm），四条建议随之消失；展开后逐字段相同，
+/// 逐指令编码字节的多重集不变（只是声明序变了，见 `asm/ratchet/pins.txt` 的指纹说明）。
+/// 其余建议（CSR、访存、移位…）保留手写：那些块按语义各自演进，不强行并族。
+#[test]
+fn family_candidate_inventory() {
+    for (path, spec) in common::shipped_specs() {
+        let isa = path.file_name().unwrap().to_string_lossy();
+        // 值在 `asm/ratchet/pins.txt`（B2 快照）：`lint.family_candidates.<isa>`
+        let want: usize = read_pins()
+            .get(&format!("lint.family_candidates.{isa}"))
+            .unwrap_or_else(|| {
+                panic!("快照缺少 lint.family_candidates.{isa}（见 asm/ratchet/pins.txt）")
+            })
+            .parse()
+            .expect("lint.family_candidates.* 应为整数");
+        let opts = LintOpts {
+            suggest_family: true,
+            ..Default::default()
+        };
+        let report = lint_source_opts(&spec.text, &opts).expect("谱合法");
+        let n = report
+            .findings
+            .iter()
+            .filter(|d| d.code == "LINT-FAMILY-CANDIDATE")
+            .count();
+        assert_eq!(n, want, "{isa} 的族建议条数变了：{:?}", report.findings);
+        // 默认档必须仍然零结论（建议不进门槛）。
+        let plain = lint_source(&spec.text).expect("谱合法");
+        assert!(
+            plain.iter().all(|d| d.code != "LINT-FAMILY-CANDIDATE"),
+            "{isa} 默认档不该给族建议"
+        );
+    }
+}
+
 fn host_ops() -> Vec<String> {
     let text = std::fs::read_to_string(root().join("crates/foundation/forge-ir/ops.toml"))
         .expect("读宿主 op 表");
