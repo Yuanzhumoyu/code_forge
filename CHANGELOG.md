@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 门禁新增 `perf-schema` 与 `perf-contract`（只校验格式与解析器，不跑基准）；方法说明见 `docs/performance/comparison-methodology.md`。
 - 首个 run-v1 基线 `perf/baselines/windows-x86_64/2026-12-07-3ad16744.json` 与生成报告 `docs/performance/COMPARISONS.md`：`setup/session` 79.4 µs、`codegen/simple_add` 887.9 µs、`opt_o2/simple_add` 7.9 µs；事件分项显示小函数 `blocks`/`frame` 已超过 regalloc（S2 立项证据）。
 
+### Changed (2026-12-07) — 分配器静态配置改为 Arc 共享
+
+- `RegAllocConfig` 的 `topology`/`classes`/`scratch_regs` 改为 `Arc`；`CompileContext` 缓存 `RegAllocMachineStatic`，`MachineCompiler` 跨函数共享。逐函数只克隆指针，不再重建或深拷贝 HashMap/Vec。
+- release A/B（相对 frame-cache 基线）：`codegen/simple_add` 823→367 µs、`complex` 959→425、`loop` 991→469、`many_ops` 1031→495，约 **2.1–2.25×**。此前“缓存 + 深克隆”的 30–38% 回退由此修正；no-go 记录保留。
+
 ### Changed (2026-12-07) — 帧布局按调用计划缓存
 
 - `CompileContext` 按 `AbiPlan` 缓存 `FrameLayoutInfo`（只依赖机器 + plan，不含函数体），`MachineCompiler` 跨函数共享；命中时只克隆少量槽表，不再逐函数重跑 `register_topology`/`fixed_save_layout`。

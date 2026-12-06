@@ -19,7 +19,7 @@ fn make_config(num_gp: u32, num_fp: u32) -> RegAllocConfig {
     let mut cfg = RegAllocConfig::new(num_gp, num_fp, 4, Some(5));
     // 溢出编辑由分配器产出后，"scratch 池够不够"在**分配期**就判——测试给一个，
     // 好让"可改写字段上的 def spill"这类用例走到它本意的那条路（借用 scratch 写回）。
-    cfg.scratch_regs = vec![PReg::new(15, RegClass::GPR64)];
+    cfg.scratch_regs = std::sync::Arc::new(vec![PReg::new(15, RegClass::GPR64)]);
     cfg
 }
 
@@ -52,7 +52,7 @@ fn call_spills_only_occupants_intersecting_the_clobber_range() {
         for value_bits in [bits, bits * 2] {
             let mut config = make_config(8, 0);
             let class = RegClass::GPR(value_bits);
-            config.classes.insert(
+            std::sync::Arc::make_mut(&mut config.classes).insert(
                 class,
                 crate::pipeline::alloc_config::ClassConfig {
                     allocatable: vec![3],
@@ -96,7 +96,7 @@ fn spill_slot_uses_declared_layout_and_rejects_cursor_overflow() {
     for bytes in [1u8, 2, 4, 8] {
         let mut cfg = make_config(2, 0);
         let class = RegClass::GPR(u16::from(bytes) * 8);
-        cfg.classes.insert(
+        std::sync::Arc::make_mut(&mut cfg.classes).insert(
             class,
             crate::pipeline::alloc_config::ClassConfig {
                 allocatable: vec![0, 1],
@@ -131,7 +131,7 @@ fn spill_capacity_and_alignment_are_independent_of_register_width() {
         ] {
             let mut cfg = make_config(2, 0);
             let class = RegClass::GPR(bits);
-            cfg.classes.insert(
+            std::sync::Arc::make_mut(&mut cfg.classes).insert(
                 class,
                 crate::pipeline::alloc_config::ClassConfig {
                     allocatable: vec![0, 1],
@@ -161,7 +161,10 @@ fn spill_capacity_and_alignment_are_independent_of_register_width() {
 #[test]
 fn forced_stack_parameter_propagates_missing_spill_layout() {
     let mut cfg = make_config(2, 0);
-    cfg.classes.get_mut(&RegClass::GPR64).unwrap().spill = None;
+    std::sync::Arc::make_mut(&mut cfg.classes)
+        .get_mut(&RegClass::GPR64)
+        .unwrap()
+        .spill = None;
     cfg.param_xregs = vec![xgpr(0)];
     cfg.param_reg_count = 0;
     let error = BacktrackingAllocator::new()
@@ -237,7 +240,7 @@ fn test_reg_class_width_from_config() {
 fn test_all_regclasses_have_allocatable() {
     // 验证所有寄存器类都有非空的可分配列表
     let config = make_config(16, 16);
-    for (class, cfg) in &config.classes {
+    for (class, cfg) in config.classes.iter() {
         assert!(
             !cfg.allocatable.is_empty(),
             "{:?} should have allocatable registers",
@@ -262,8 +265,7 @@ fn test_param_vregs_preassign() {
 fn test_spill_slot_width_aware() {
     // 验证 BT 分配器在仅有 1 个可分配寄存器时仍能完成分配
     let mut config = make_config(8, 8);
-    config
-        .classes
+    std::sync::Arc::make_mut(&mut config.classes)
         .get_mut(&RegClass::GPR64)
         .unwrap()
         .allocatable = vec![3]; // RBX only

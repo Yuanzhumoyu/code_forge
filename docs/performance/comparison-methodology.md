@@ -118,6 +118,26 @@ A/B（同机、release、`comparison/(codegen|setup)`）：
 Criterion 对 loop 报告 “Performance has improved”。收益小于理论上的 314 µs：
 `frame_us` 之外还有逐函数的保存/帧尺寸工作；剩余 `blocks`/`regalloc` 仍是主项。
 
+### S2 落地：分配器静态配置改为 Arc 共享（修正 no-go）
+
+上一轮“缓存 + 深克隆”失败后，改为让 `RegAllocConfig` 直接持有
+`Arc<RegTopology>`/`Arc<HashMap<...>>`/`Arc<Vec<PReg>>`，`CompileContext` 缓存
+`RegAllocMachineStatic`、`MachineCompiler` 跨函数共享；逐函数只克隆指针。
+
+A/B（相对 frame-cache 基线，同机 release）：
+
+| 用例 | 改前 | 改后 | 比值 |
+| --- | ---: | ---: | ---: |
+| `comparison/codegen/simple_add` | 823.4 µs | 367.4 µs | **2.24×** |
+| `comparison/codegen/complex` | 958.7 µs | 425.4 µs | **2.25×** |
+| `comparison/codegen/loop` | 991.1 µs | 468.5 µs | **2.12×** |
+| `comparison/codegen/many_ops` | 1031.0 µs | 494.5 µs | **2.09×** |
+| `comparison/setup/session` | 78.1 µs | 75.2 µs | 1.04× |
+
+结论：**深克隆是上一轮回退的原因**；共享静态表把 codegen 降到约 0.37–0.49 ms。
+`regalloc_us` 不再是配置构造（事件口径待下一轮复测），剩余主项转为
+`blocks`/`frame` 与真实分配算法。
+
 ## 7. 复现
 
 ```bash

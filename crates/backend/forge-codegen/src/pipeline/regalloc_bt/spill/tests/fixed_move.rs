@@ -61,8 +61,9 @@ fn fixed_reload_obeys_declared_storage_and_rejects_other_live_sources() {
                 forge_ir::RegRegion::new(731, 0, u32::from(bits)),
                 forge_ir::RegRegion::new(731, 0, u32::from(bits)),
             );
-            config.topology =
-                forge_ir::RegTopology::new([(fixed, storage), (alias, storage)]).unwrap();
+            config.topology = std::sync::Arc::new(
+                forge_ir::RegTopology::new([(fixed, storage), (alias, storage)]).unwrap(),
+            );
             let slots = [Some(SpillSlot {
                 offset: 0,
                 size: u32::from(bits / 8),

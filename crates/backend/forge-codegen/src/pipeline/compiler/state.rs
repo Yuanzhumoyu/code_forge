@@ -1,7 +1,7 @@
 //! 从 `compiler.rs` 拆出（v25 M4：逐字搬移，不改行为）。
 
 use crate::machine::target::TargetMachine;
-use crate::pipeline::alloc_config::{ClassConfig, RegAllocConfig as NewRegAllocConfig};
+use crate::pipeline::alloc_config::RegAllocConfig as NewRegAllocConfig;
 use crate::pipeline::alloc_result::AllocResult;
 use crate::pipeline::regalloc_bt::BacktrackingAllocator;
 use crate::{IrError, LowerCtx, MachineInst, VBlockId, VCode};
@@ -33,6 +33,9 @@ pub(crate) struct CompileState<I: MachineInst> {
     /// 块参数独立 XReg 与目标寄存器类；各入边按此表发并行拷贝。
     pub(crate) block_param_xregs: SecondaryMap<Block, Vec<(XReg, crate::prelude::RegClass)>>,
     pub(crate) ctx: LowerCtx,
+    /// 机器静态的分配器配置（请求级缓存；`MachineCompiler` 跨函数共享）。
+    pub(crate) regalloc_static:
+        std::sync::Arc<crate::pipeline::alloc_config::RegAllocMachineStatic>,
     pub(crate) param_xregs: Vec<XReg>,
     pub(crate) entry_sret_value: Option<Value>,
     /// Alloca 指令 → 帧槽偏移（预扫描分配；lowering 时经 ctx.current_alloca_offset
@@ -67,6 +70,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
         diagnostics: crate::pipeline::trace::FunctionDiagnostics,
     ) -> Result<Self, IrError> {
         let machine = request.machine();
+        let regalloc_static = request.regalloc_static()?;
         // 取一次读锁（v3 S3 读路径纪律）：本函数只读类型，内部不再逐次取锁。
         // 先从 func.types clone 出 TypeContext（Arc，O(1)）再取**一次快照**——守卫借的是
         // 这个局部，不与 func 的 &mut 借用冲突；快照交给 LowerCtx（lowering 期间类型表
@@ -185,6 +189,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
             block_map: SecondaryMap::new(),
             block_param_xregs: SecondaryMap::new(),
             ctx,
+            regalloc_static,
             param_xregs: Vec::new(),
             entry_sret_value,
             alloca_offsets: SecondaryMap::new(),
@@ -199,25 +204,12 @@ impl<I: MachineInst + 'static> CompileState<I> {
     pub(super) fn run_regalloc<M2: TargetMachine<Inst = I>>(
         &mut self,
         allocator: &BacktrackingAllocator,
-        machine: &M2,
+        _machine: &M2,
     ) -> Result<AllocResult, IrError> {
-        let ri = machine.reg_info();
-
-        // Build RegAllocConfig from TargetRegInfo — 类表 = **ISA 声明**。
-        // DSL 生成的 `RegInfo::register_classes()` 由 `[reg.*]`/`[meta]`/`[abi]`
-        // 派生（每个可请求的类指向同族物理寄存器文件）；**不再有编造的 fallback
-        // 类表**（2026-09-13，R1）：未声明的类不会出现在分配器配置里，请求即
-        // 编译期 Unsupported（此前 GPR(2)/FPR(16)/VEC(16)… 会被凭空造出并借池）。
-        let mut classes: HashMap<RegClass, ClassConfig> = HashMap::new();
-        for info in ri.register_classes() {
-            classes.insert(
-                info.reg_class,
-                ClassConfig {
-                    allocatable: info.allocatable.clone(),
-                    spill: machine.frame_lowering().spill_layout(info.reg_class)?,
-                },
-            );
-        }
+        // 类表/拓扑/spill/scratch/SP/FP 是**机器**事实：生成器每次调用都会重建。
+        // 复用请求（或 MachineCompiler 跨函数）缓存；逐函数只克隆 `Arc`，不做
+        // HashMap/Vec 深拷贝。ABI 相关的 callee-saved/形参个数仍按本次请求计算。
+        let static_config = &self.regalloc_static;
 
         // v20 A5-3 ④：callee-saved 是**约定事实**——有 plan 就用 plan 的（同一台机器
         // 换约定必须跟着换：sysv64 的 RDI/RSI 不是 callee-saved，win64 是）。谱里那份
@@ -242,17 +234,14 @@ impl<I: MachineInst + 'static> CompileState<I> {
         };
 
         let reg_info = NewRegAllocConfig {
-            topology: ri.register_topology(),
+            topology: std::sync::Arc::clone(&static_config.topology),
             diagnostics: self.diagnostics.clone(),
-            classes,
-            sp_reg: match ri.sp_reg() {
-                FrameAccess::Register(r) => Some(PReg::new(r.to_index(), r.class())),
-                FrameAccess::StackOffset(_) | FrameAccess::None => None,
-            },
-            fp_reg: ri.fp_reg().map(|r| PReg::new(r.to_index(), r.class())),
+            classes: std::sync::Arc::clone(&static_config.classes),
+            sp_reg: static_config.sp_reg,
+            fp_reg: static_config.fp_reg,
             callee_saved,
             protected_regs: self.protected_regs.clone(),
-            scratch_regs: ri.scratch_regs(),
+            scratch_regs: std::sync::Arc::clone(&static_config.scratch_regs),
             param_xregs: self.param_xregs.clone(),
             // 寄存器参数数 = **布局里在寄存器里落一个值的形参个数**（v20 A5-3：谱面的
             // `[abi.arg_class]` 已删除，不再用"int 参数槽上限"这个生成期近似——

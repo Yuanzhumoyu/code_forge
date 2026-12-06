@@ -17,7 +17,7 @@ fn make_config(num_gp: u32, num_fp: u32) -> RegAllocConfig {
     let mut cfg = RegAllocConfig::new(num_gp, num_fp, 4, Some(5));
     // 溢出编辑由分配器产出后，"scratch 池够不够"在**分配期**就判——测试给一个，
     // 好让"可改写字段上的 def spill"这类用例走到它本意的那条路（借用 scratch 写回）。
-    cfg.scratch_regs = vec![PReg::new(15, RegClass::GPR64)];
+    cfg.scratch_regs = std::sync::Arc::new(vec![PReg::new(15, RegClass::GPR64)]);
     cfg
 }
 
@@ -36,8 +36,7 @@ fn clobber_vcode() -> crate::VCode<DummyInst> {
 #[test]
 fn test_clobber_use_owner_not_spilled() {
     let mut config = make_config(16, 16);
-    config
-        .classes
+    std::sync::Arc::make_mut(&mut config.classes)
         .get_mut(&RegClass::GPR64)
         .unwrap()
         .allocatable = vec![0, 1]; // RAX + RCX
@@ -64,8 +63,7 @@ fn test_clobber_use_owner_not_spilled() {
 #[test]
 fn test_clobber_blocks_fresh_alloc() {
     let mut config = make_config(16, 16);
-    config
-        .classes
+    std::sync::Arc::make_mut(&mut config.classes)
         .get_mut(&RegClass::GPR64)
         .unwrap()
         .allocatable = vec![0];
@@ -94,7 +92,7 @@ fn test_clobber_blocks_fresh_alloc() {
 fn scratch_reg_numbers_are_never_allocated() {
     const SCRATCH: u32 = 3;
     let mut config = RegAllocConfig::new(8, 8, 7, Some(6));
-    config.scratch_regs = vec![PReg::new(SCRATCH, RegClass::GPR64)];
+    config.scratch_regs = std::sync::Arc::new(vec![PReg::new(SCRATCH, RegClass::GPR64)]);
     let x0 = xgpr(0);
     let x1 = xgpr(1);
     let vcode = clobber_vcode();
@@ -123,7 +121,7 @@ fn scratch_reg_numbers_are_never_allocated() {
 #[test]
 fn scratch_reservation_only_excludes_physical_aliases() {
     let mut config = RegAllocConfig::new(8, 8, 7, Some(6));
-    config.scratch_regs = vec![PReg::new(3, RegClass::GPR(8))];
+    config.scratch_regs = std::sync::Arc::new(vec![PReg::new(3, RegClass::GPR(8))]);
     let state = super::state::BtState::new(&config, Default::default());
     assert!(!state.is_candidate(PReg::new(3, RegClass::GPR64)));
     assert!(state.is_candidate(PReg::new(3, RegClass::FPR64)));
@@ -132,8 +130,7 @@ fn scratch_reservation_only_excludes_physical_aliases() {
 #[test]
 fn test_no_clobber_allocates_rax() {
     let mut config = make_config(16, 16);
-    config
-        .classes
+    std::sync::Arc::make_mut(&mut config.classes)
         .get_mut(&RegClass::GPR64)
         .unwrap()
         .allocatable = vec![0];
@@ -161,8 +158,7 @@ fn test_no_clobber_allocates_rax() {
 #[test]
 fn test_def_spill_on_settable_field_ok() {
     let mut config = make_config(16, 16);
-    config
-        .classes
+    std::sync::Arc::make_mut(&mut config.classes)
         .get_mut(&RegClass::GPR64)
         .unwrap()
         .allocatable = vec![0]; // 仅 RAX，且被 clobber → def 只能 spill
@@ -220,8 +216,7 @@ fn test_def_spill_on_fixed_field_errors() {
     }
 
     let mut config = make_config(16, 16);
-    config
-        .classes
+    std::sync::Arc::make_mut(&mut config.classes)
         .get_mut(&RegClass::GPR64)
         .unwrap()
         .allocatable = vec![0];

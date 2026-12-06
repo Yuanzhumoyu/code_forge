@@ -1,6 +1,6 @@
 //! 编译层的类型擦除边界；运行层机器不依赖编译器，也不注册管线工厂。
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use forge_abi::AbiRegistry;
 use forge_ir::{FuncRef, Function, IrError, Module};
@@ -76,6 +76,12 @@ pub struct MachineCompiler<M: TargetMachine> {
             )>,
         >,
     >,
+    /// 跨函数共享的分配器机器静态配置。
+    regalloc_static: Arc<
+        std::sync::OnceLock<
+            Result<Arc<crate::pipeline::alloc_config::RegAllocMachineStatic>, IrError>,
+        >,
+    >,
 }
 
 impl<M: TargetMachine> MachineCompiler<M> {
@@ -84,6 +90,7 @@ impl<M: TargetMachine> MachineCompiler<M> {
             name: machine.isa_info().name().into(),
             machine,
             frame_layout_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
+            regalloc_static: Arc::new(OnceLock::new()),
         }
     }
 
@@ -117,7 +124,8 @@ impl<M: TargetMachine> ErasedCompiler for MachineCompiler<M> {
                 context.with_module_sigs(module.signature_table()?)
             }
         }
-        .with_frame_layout_cache(Arc::clone(&self.frame_layout_cache));
+        .with_frame_layout_cache(Arc::clone(&self.frame_layout_cache))
+        .with_regalloc_static_cache(Arc::clone(&self.regalloc_static));
         CompileSession::from_context(Arc::new(context))
             .compile(function)
             .map_err(crate::CompileError::into_ir)

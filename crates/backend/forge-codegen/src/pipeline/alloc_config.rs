@@ -5,6 +5,7 @@
 use forge_ir::*;
 pub use forge_isa_runtime::machine::frame::SpillLayout;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// 寄存器分配器配置 — ISA 特定的分配参数。
 ///
@@ -12,11 +13,11 @@ use std::collections::HashMap;
 #[derive(Clone, Debug)]
 pub struct RegAllocConfig {
     /// 后端物理资源描述；值类或编码号自身不决定别名关系。
-    pub topology: RegTopology,
+    pub topology: Arc<RegTopology>,
     /// 当前函数的显式诊断快照；独立分配器调用也不隐式读取环境。
     pub diagnostics: crate::pipeline::trace::FunctionDiagnostics,
     /// 所有寄存器类及其分配参数
-    pub classes: HashMap<RegClass, ClassConfig>,
+    pub classes: Arc<HashMap<RegClass, ClassConfig>>,
 
     /// 栈指针物理视图；保留关系来自拓扑，不能假设它与整数类同号。
     pub sp_reg: Option<PReg>,
@@ -33,7 +34,7 @@ pub struct RegAllocConfig {
     pub callee_saved: Vec<(RegClass, u32)>,
 
     /// scratch 寄存器池（spill reload 时借用）
-    pub scratch_regs: Vec<PReg>,
+    pub scratch_regs: Arc<Vec<PReg>>,
     /// 指令开始前已装入、后续仍需读取的固定物理值；溢出暂存也必须避开。
     /// 与 clobber 不同，这些寄存器此刻保存有效值，不能当作空闲 scratch。
     pub protected_regs: HashMap<usize, Vec<PReg>>,
@@ -74,6 +75,50 @@ pub struct ClassConfig {
     pub spill: Option<SpillLayout>,
 }
 
+/// 与函数无关的分配器静态配置：类表、拓扑、scratch、SP/FP 视图。
+///
+/// `spill_layout`/`register_classes`/`register_topology` 都是**机器**事实，但生成器
+/// 每次调用都会重建；逐函数重建会让小函数的 regalloc 被配置构造淹没。本类型由
+/// `CompileContext` 缓存、`MachineCompiler` 跨函数共享；共享的是 `Arc`，逐函数只
+/// 克隆指针，不做 HashMap/Vec 深拷贝。ABI 相关的 `callee_saved`/形参个数仍按请求计算。
+#[derive(Clone, Debug)]
+pub struct RegAllocMachineStatic {
+    pub topology: Arc<RegTopology>,
+    pub classes: Arc<HashMap<RegClass, ClassConfig>>,
+    pub sp_reg: Option<PReg>,
+    pub fp_reg: Option<PReg>,
+    pub scratch_regs: Arc<Vec<PReg>>,
+}
+
+impl RegAllocMachineStatic {
+    pub(crate) fn build<M: crate::machine::target::TargetMachine>(
+        machine: &M,
+    ) -> Result<Self, IrError> {
+        let ri = machine.reg_info();
+        let frame = machine.frame_lowering();
+        let mut classes = HashMap::new();
+        for info in ri.register_classes() {
+            classes.insert(
+                info.reg_class,
+                ClassConfig {
+                    allocatable: info.allocatable.clone(),
+                    spill: frame.spill_layout(info.reg_class)?,
+                },
+            );
+        }
+        Ok(Self {
+            topology: Arc::new(ri.register_topology()),
+            classes: Arc::new(classes),
+            sp_reg: match ri.sp_reg() {
+                FrameAccess::Register(r) => Some(PReg::new(r.to_index(), r.class())),
+                FrameAccess::StackOffset(_) | FrameAccess::None => None,
+            },
+            fp_reg: ri.fp_reg().map(|r| PReg::new(r.to_index(), r.class())),
+            scratch_regs: Arc::new(ri.scratch_regs()),
+        })
+    }
+}
+
 impl RegAllocConfig {
     /// 从原始参数构造最小配置（用于测试）。
     #[cfg(test)]
@@ -94,16 +139,16 @@ impl RegAllocConfig {
             },
         );
         Self {
-            topology: test_topology(),
+            topology: Arc::new(test_topology()),
             diagnostics: Default::default(),
-            classes,
+            classes: Arc::new(classes),
             sp_reg: Some(PReg::new(sp_reg, RegClass::GPR64)),
             fp_reg: fp_reg.map(|num| PReg::new(num, RegClass::GPR64)),
             callee_saved: Vec::new(),
             // 空池：真正的后端由 TargetRegInfo::scratch_regs() 填（这里有值就是写死类，
             // 会撞「宿主生产代码不得出现写死寄存器类」守卫）。测试若要走溢出编辑，在测试
             // 模块里自己塞一个（见 egalloc_bt.rs 的 make_config）。
-            scratch_regs: Vec::new(),
+            scratch_regs: Arc::new(Vec::new()),
             protected_regs: HashMap::new(),
             param_xregs: Vec::new(),
             param_reg_count: 0,

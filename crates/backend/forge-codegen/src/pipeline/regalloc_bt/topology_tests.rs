@@ -30,7 +30,7 @@ fn reserved_aliases_are_excluded_from_free_selection_and_eviction() {
             match kind {
                 0 => config.sp_reg = Some(whole),
                 1 => config.fp_reg = Some(whole),
-                _ => config.scratch_regs = vec![whole],
+                _ => config.scratch_regs = std::sync::Arc::new(vec![whole]),
             }
             let mut state = BtState::new(&config, HashMap::new());
             assert!(state.pop_free(low.class).is_none());
@@ -76,14 +76,16 @@ fn ranked_candidates_recheck_dynamic_constraints_and_saved_subviews() {
 fn narrow_write_extension_blocks_a_disjoint_live_value() {
     for bits in [8, 16, 32] {
         let (mut config, [low, high, whole, float]) = config(bits);
-        config.topology = RegTopology::new([low, high, whole, float].map(|reg| {
-            let mut storage = config.topology.require(reg);
-            if reg == low {
-                storage.write = config.topology.require(whole).value;
-            }
-            (reg, storage)
-        }))
-        .unwrap();
+        config.topology = std::sync::Arc::new(
+            RegTopology::new([low, high, whole, float].map(|reg| {
+                let mut storage = config.topology.require(reg);
+                if reg == low {
+                    storage.write = config.topology.require(whole).value;
+                }
+                (reg, storage)
+            }))
+            .unwrap(),
+        );
         let mut state = BtState::new(&config, HashMap::new());
         state.set_reg_owner(high, XReg::new(0, high.class));
         assert!(
@@ -110,7 +112,8 @@ fn incomplete_backend_topology_is_a_compile_error() {
             .to_string()
             .contains("clobber range")
     );
-    config.topology = RegTopology::new([(low, config.topology.require(low))]).unwrap();
+    config.topology =
+        std::sync::Arc::new(RegTopology::new([(low, config.topology.require(low))]).unwrap());
     let error = BacktrackingAllocator::new()
         .allocate(&vcode, &config, &[], &[])
         .unwrap_err();
@@ -128,7 +131,7 @@ fn config(bits: u16) -> (RegAllocConfig, [PReg; 4]) {
     let float = PReg::new(400, RegClass::FPR(bits * 2));
     let mut config = RegAllocConfig::new(0, 0, 600, None);
     config.sp_reg = None;
-    config.classes = HashMap::from([
+    config.classes = std::sync::Arc::new(HashMap::from([
         (
             low.class,
             ClassConfig {
@@ -159,20 +162,22 @@ fn config(bits: u16) -> (RegAllocConfig, [PReg; 4]) {
                 }),
             },
         ),
-    ]);
-    config.topology = RegTopology::new(
-        [
-            (low, RegRegion::new(80_000, 0, u32::from(bits))),
-            (
-                high,
-                RegRegion::new(80_000, u32::from(bits), u32::from(bits) * 2),
-            ),
-            (whole, RegRegion::new(80_000, 0, u32::from(bits) * 2)),
-            (float, RegRegion::new(2, 0, u32::from(bits) * 2)),
-        ]
-        .map(|(reg, region)| (reg, RegStorage::new(region, region))),
-    )
-    .unwrap();
+    ]));
+    config.topology = std::sync::Arc::new(
+        RegTopology::new(
+            [
+                (low, RegRegion::new(80_000, 0, u32::from(bits))),
+                (
+                    high,
+                    RegRegion::new(80_000, u32::from(bits), u32::from(bits) * 2),
+                ),
+                (whole, RegRegion::new(80_000, 0, u32::from(bits) * 2)),
+                (float, RegRegion::new(2, 0, u32::from(bits) * 2)),
+            ]
+            .map(|(reg, region)| (reg, RegStorage::new(region, region))),
+        )
+        .unwrap(),
+    );
     (config, [low, high, whole, float])
 }
 

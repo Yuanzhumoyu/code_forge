@@ -34,6 +34,13 @@ pub struct CompileContext<M: TargetMachine> {
             )>,
         >,
     >,
+    /// 机器静态的分配器配置（类表/拓扑/spill/scratch/SP/FP）。跨派生请求共享；
+    /// 与 ABI 无关，逐函数只克隆 `Arc`。
+    regalloc_static: Arc<
+        std::sync::OnceLock<
+            Result<Arc<crate::pipeline::alloc_config::RegAllocMachineStatic>, forge_ir::IrError>,
+        >,
+    >,
     options: CompileOptions,
     input: InputContext,
     resources: CompileResources,
@@ -59,6 +66,7 @@ impl<M: TargetMachine> Clone for CompileContext<M> {
             default_abi_target: self.default_abi_target.clone(),
             object_link: self.object_link.clone(),
             frame_layout_cache: Arc::clone(&self.frame_layout_cache),
+            regalloc_static: Arc::clone(&self.regalloc_static),
             options: self.options.clone(),
             input: self.input.clone(),
             resources: self.resources.clone(),
@@ -113,6 +121,7 @@ impl<M: TargetMachine> CompileContext<M> {
             abi,
             object_link: Default::default(),
             frame_layout_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
+            regalloc_static: Arc::new(std::sync::OnceLock::new()),
             options,
             input: InputContext::Function(None),
             resources,
@@ -301,6 +310,38 @@ impl<M: TargetMachine> CompileContext<M> {
         }
         cache.push((plan.clone(), info.clone()));
         Ok(info)
+    }
+
+    /// 机器静态的分配器配置；首次成功构建后由请求（及其派生/共享缓存）复用。
+    /// 缓存与 ABI 无关（callee-saved/形参个数不在其中）。
+    pub(crate) fn regalloc_static(
+        &self,
+    ) -> Result<Arc<crate::pipeline::alloc_config::RegAllocMachineStatic>, forge_ir::IrError> {
+        if let Some(cached) = self.regalloc_static.get() {
+            return cached.clone();
+        }
+        let built = crate::pipeline::alloc_config::RegAllocMachineStatic::build(self.machine())?;
+        let _ = self.regalloc_static.set(Ok(Arc::new(built)));
+        self.regalloc_static
+            .get()
+            .expect("regalloc static cache just initialized")
+            .clone()
+    }
+
+    /// 跨函数共享分配器静态配置（`MachineCompiler` 使用）。
+    pub(crate) fn with_regalloc_static_cache(
+        mut self,
+        cache: Arc<
+            std::sync::OnceLock<
+                Result<
+                    Arc<crate::pipeline::alloc_config::RegAllocMachineStatic>,
+                    forge_ir::IrError,
+                >,
+            >,
+        >,
+    ) -> Self {
+        self.regalloc_static = cache;
+        self
     }
 
     /// 跨函数共享帧布局缓存（`MachineCompiler` 使用）。

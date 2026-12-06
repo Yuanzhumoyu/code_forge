@@ -16,7 +16,7 @@ pub(super) fn validate<I: MachineInst>(
             ))
         })
     };
-    for (&class, info) in &config.classes {
+    for (&class, info) in config.classes.iter() {
         if let Some(layout) = info.spill {
             layout.validate(class.bytes())?;
         }

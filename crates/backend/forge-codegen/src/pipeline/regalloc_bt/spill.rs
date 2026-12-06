@@ -290,9 +290,11 @@ mod tests {
 
     fn cfg(scratch: usize) -> RegAllocConfig {
         let mut c = RegAllocConfig::new(8, 8, 30, None);
-        c.scratch_regs = (9..9 + scratch as u32)
-            .map(|n| PReg::new(n, RegClass::GPR(64)))
-            .collect();
+        c.scratch_regs = std::sync::Arc::new(
+            (9..9 + scratch as u32)
+                .map(|n| PReg::new(n, RegClass::GPR(64)))
+                .collect(),
+        );
         c
     }
 
@@ -329,7 +331,8 @@ mod tests {
             ];
             let mut config = cfg(1);
             assert!(build_spill_edits(&vcode, &binds, &[], &slots, &config).is_err());
-            config.scratch_regs.push(PReg::new(9, RegClass::FPR(64)));
+            std::sync::Arc::make_mut(&mut config.scratch_regs)
+                .push(PReg::new(9, RegClass::FPR(64)));
             let edits = build_spill_edits(&vcode, &binds, &[], &slots, &config).unwrap();
             let reloads: Vec<_> = edits[0]
                 .iter()
