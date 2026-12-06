@@ -1,5 +1,6 @@
 //! 一次编译请求的共享状态；函数管线只持有它的 Arc，不修改请求配置。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use forge_ir::{Module, ModuleSigs};
@@ -41,6 +42,8 @@ pub struct CompileContext<M: TargetMachine> {
             Result<Arc<crate::pipeline::alloc_config::RegAllocMachineStatic>, forge_ir::IrError>,
         >,
     >,
+    /// 约定级 clobbers（空签名的 plan）按约定名缓存；签名无关，跨函数共享。
+    conv_clobbers: Arc<std::sync::Mutex<HashMap<String, Vec<forge_ir::RegClobber>>>>,
     options: CompileOptions,
     input: InputContext,
     resources: CompileResources,
@@ -67,6 +70,7 @@ impl<M: TargetMachine> Clone for CompileContext<M> {
             object_link: self.object_link.clone(),
             frame_layout_cache: Arc::clone(&self.frame_layout_cache),
             regalloc_static: Arc::clone(&self.regalloc_static),
+            conv_clobbers: Arc::clone(&self.conv_clobbers),
             options: self.options.clone(),
             input: self.input.clone(),
             resources: self.resources.clone(),
@@ -122,6 +126,7 @@ impl<M: TargetMachine> CompileContext<M> {
             object_link: Default::default(),
             frame_layout_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
             regalloc_static: Arc::new(std::sync::OnceLock::new()),
+            conv_clobbers: Arc::new(std::sync::Mutex::new(HashMap::new())),
             options,
             input: InputContext::Function(None),
             resources,
@@ -341,6 +346,22 @@ impl<M: TargetMachine> CompileContext<M> {
         >,
     ) -> Self {
         self.regalloc_static = cache;
+        self
+    }
+
+    /// 约定级 clobbers 缓存（键 = 约定名；空签名的 plan 与函数无关）。
+    pub(crate) fn conv_clobbers_cache(
+        &self,
+    ) -> &std::sync::Mutex<HashMap<String, Vec<forge_ir::RegClobber>>> {
+        &self.conv_clobbers
+    }
+
+    /// 跨函数共享约定级 clobbers（`MachineCompiler` 使用）。
+    pub(crate) fn with_conv_clobbers_cache(
+        mut self,
+        cache: Arc<std::sync::Mutex<HashMap<String, Vec<forge_ir::RegClobber>>>>,
+    ) -> Self {
+        self.conv_clobbers = cache;
         self
     }
 

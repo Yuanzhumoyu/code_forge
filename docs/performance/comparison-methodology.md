@@ -157,6 +157,24 @@ A/B（相对 frame-cache 基线，同机 release）：
 **`CompileState::new` 的 ABI plan/clobbers 构造**（空签名 clobbers 是签名无关的，
 可缓存）。帧布局缓存已把 `frame_prep` 压到 4 µs，不再是目标。
 
+### S2 落地：约定级 clobbers 缓存
+
+`setup_conv` 每次函数都为空签名再规划一次 plan 来取约定级 clobbers；这份数据与函数
+签名无关。改为按约定名缓存在 `CompileContext`、`MachineCompiler` 跨函数共享。
+
+A/B（相对 Arc 基线）：
+
+| 用例 | 改前 | 改后 | 比值 |
+| --- | ---: | ---: | ---: |
+| `comparison/codegen/simple_add` | 314.6 µs | 258.3 µs | 1.22× |
+| `comparison/codegen/complex` | 396.1 µs | 335.5 µs | 1.18× |
+| `comparison/codegen/loop` | 452.4 µs | 374.4 µs | 1.21× |
+| `comparison/codegen/many_ops` | 474.9 µs | 399.2 µs | 1.19× |
+| `comparison/setup/session` | 77.2 µs | 75.4 µs | 1.02× |
+
+剩余 `blocks` 主项转向 `legalize::schedule::run`（115 µs 量级）与 `CompileState::new`
+里函数签名相关的 plan/类型快照；下一刀应对无宽值/无地址改写的函数做批处理早退。
+
 ## 7. 复现
 
 ```bash

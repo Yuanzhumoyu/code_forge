@@ -138,6 +138,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
             func,
             module_sigs,
             &diagnostics,
+            Some(request.conv_clobbers_cache()),
         )?;
 
         // 固定保存与 ABI 保存槽统一布局；局部平移只包含实际位于 FP 下方的区域。

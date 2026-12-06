@@ -82,6 +82,9 @@ pub struct MachineCompiler<M: TargetMachine> {
             Result<Arc<crate::pipeline::alloc_config::RegAllocMachineStatic>, IrError>,
         >,
     >,
+    /// 跨函数共享的约定级 clobbers（空签名 plan）。
+    conv_clobbers:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<forge_ir::RegClobber>>>>,
 }
 
 impl<M: TargetMachine> MachineCompiler<M> {
@@ -91,6 +94,7 @@ impl<M: TargetMachine> MachineCompiler<M> {
             machine,
             frame_layout_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
             regalloc_static: Arc::new(OnceLock::new()),
+            conv_clobbers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -125,7 +129,8 @@ impl<M: TargetMachine> ErasedCompiler for MachineCompiler<M> {
             }
         }
         .with_frame_layout_cache(Arc::clone(&self.frame_layout_cache))
-        .with_regalloc_static_cache(Arc::clone(&self.regalloc_static));
+        .with_regalloc_static_cache(Arc::clone(&self.regalloc_static))
+        .with_conv_clobbers_cache(Arc::clone(&self.conv_clobbers));
         CompileSession::from_context(Arc::new(context))
             .compile(function)
             .map_err(crate::CompileError::into_ir)

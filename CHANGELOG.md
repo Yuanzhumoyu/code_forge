@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 门禁新增 `perf-schema` 与 `perf-contract`（只校验格式与解析器，不跑基准）；方法说明见 `docs/performance/comparison-methodology.md`。
 - 首个 run-v1 基线 `perf/baselines/windows-x86_64/2026-12-07-3ad16744.json` 与生成报告 `docs/performance/COMPARISONS.md`：`setup/session` 79.4 µs、`codegen/simple_add` 887.9 µs、`opt_o2/simple_add` 7.9 µs；事件分项显示小函数 `blocks`/`frame` 已超过 regalloc（S2 立项证据）。
 
+### Changed (2026-12-07) — 约定级 clobbers 缓存
+
+- `setup_conv` 的空签名 plan（约定级 clobbers，与函数签名无关）按约定名缓存；`CompileContext` 持有、`MachineCompiler` 跨函数共享，逐函数不再重复规划。
+- release A/B（相对 Arc 基线）：`codegen/simple_add` 315→258 µs（-18%）、`complex` 396→336（-15%）、`loop` 452→374（-17%）、`many_ops` 475→399（-16%）。
+
 ### Changed (2026-12-07) — 分配器静态配置改为 Arc 共享
 
 - `RegAllocConfig` 的 `topology`/`classes`/`scratch_regs` 改为 `Arc`；`CompileContext` 缓存 `RegAllocMachineStatic`，`MachineCompiler` 跨函数共享。逐函数只克隆指针，不再重建或深拷贝 HashMap/Vec。

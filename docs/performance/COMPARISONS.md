@@ -132,3 +132,46 @@
 | qemu_system_aarch64 | qemu-system-aarch64 不在 PATH、显式目录或 FORGE_* 覆盖中 |
 | qemu_system_riscv64 | qemu-system-riscv64 不在 PATH、显式目录或 FORGE_* 覆盖中 |
 | cranelift | perf/harness 尚未建立 |
+
+## 运行 20261206T185702Z-3dd3ad2816b6
+
+- 采集：2026-12-06T18:57:02.843265+00:00
+- 机器：windows-amd64-Intel64 Family 6 Model 154 Stepping 3, GenuineIntel（Intel64 Family 6 Model 154 Stepping 3,
+  GenuineIntel；16890978304 bytes）
+- 提交：`3dd3ad2816b64f8e90ce0aef8fe047f792686acc`；dirty：True
+- 工具：rustc `rustc 1.102.0-nightly (8eb778d04 2026-11-12)`（LLVM 23.1.5）、clang `clang version 20.1.8`、gcc `gcc.EXE (GCC)
+  15.2.0`、cranelift `-`
+
+### 用例
+
+| family | case | opt | compile (µs) | runtime (ns) | artifact bytes | .text bytes | instrs | branches | spills | edits | peak live |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| forge | code_size/complex/size | criterion | 340.9 | - | - | - | - | - | - | - | - |
+| forge | code_size/many_ops/size | criterion | 413.6 | - | - | - | - | - | - | - | - |
+| forge | code_size/multi_block/size | criterion | 375.0 | - | - | - | - | - | - | - | - |
+| forge | code_size/simple_add/size | criterion | 245.7 | - | - | - | - | - | - | - | - |
+| forge | comparison/codegen/complex | criterion | 333.3 | - | - | - | - | - | - | - | - |
+| forge | comparison/codegen/loop | criterion | 374.2 | - | - | - | - | - | - | - | - |
+| forge | comparison/codegen/many_ops | criterion | 413.2 | - | - | - | - | - | - | - | - |
+| forge | comparison/codegen/simple_add | criterion | 243.4 | - | - | - | - | - | - | - | - |
+| forge | comparison/opt_o2/complex | criterion | 28.0 | - | - | - | - | - | - | - | - |
+| forge | comparison/opt_o2/loop | criterion | 28.2 | - | - | - | - | - | - | - | - |
+| forge | comparison/opt_o2/many_ops | criterion | 31.5 | - | - | - | - | - | - | - | - |
+| forge | comparison/opt_o2/simple_add | criterion | 7.99 | - | - | - | - | - | - | - | - |
+| forge | comparison/setup/session | criterion | 76.7 | - | - | - | - | - | - | - | - |
+| forge | comparison/size/complex | criterion | 327.6 | - | - | - | - | - | - | - | - |
+| forge | comparison/size/loop | criterion | 359.6 | - | - | - | - | - | - | - | - |
+| forge | comparison/size/many_ops | criterion | 415.7 | - | - | - | - | - | - | - | - |
+| forge | comparison/size/simple_add | criterion | 256.6 | - | - | - | - | - | - | - | - |
+
+### 对比
+
+（本次运行没有生成配对比值。）
+
+### 不可用工具/家族
+
+| 工具/家族 | 原因 |
+| --- | --- |
+| qemu_system_aarch64 | qemu-system-aarch64 不在 PATH、显式目录或 FORGE_* 覆盖中 |
+| qemu_system_riscv64 | qemu-system-riscv64 不在 PATH、显式目录或 FORGE_* 覆盖中 |
+| cranelift | perf/harness 尚未建立 |

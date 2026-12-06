@@ -119,6 +119,7 @@ pub(crate) fn va_info_for_expansion<M: crate::machine::target::TargetMachine>(
         func,
         module_sigs,
         diagnostics,
+        None,
     )?;
     // 只要求"有 `va_list` 信息 + 有 plan"：形状/初值齐不齐由 `expand_va` 报错（消息更近现场）。
     // 变参外壳现在挂在 `CallConvCtx::va`（v23 M2：plan 本身直接给发射端读，外壳只剩

@@ -32,6 +32,9 @@ pub(crate) fn setup_conv<M: TargetMachine>(
     func: &Function,
     module_sigs: Option<std::sync::Arc<forge_ir::ModuleSigs>>,
     diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
+    clobbers_cache: Option<
+        &std::sync::Mutex<std::collections::HashMap<String, Vec<forge_ir::RegClobber>>>,
+    >,
 ) -> Result<AbiPlan, forge_ir::IrError> {
     // ① IR 声明的那份标识 + 解析成注册表键（未注册 ⇒ fail-closed，消息里列出已注册的名字）。
     ctx.conv.id = func.calling_convention.clone();
@@ -71,17 +74,42 @@ pub(crate) fn setup_conv<M: TargetMachine>(
     ctx.conv.layout = Some(plan.clone());
 
     // ④ 约定级破坏集（签名无关）：空签名问一次；拿不到就保持空 ⇒ 生成物在调用点 fail-closed。
-    if let Ok(p) = crate::pipeline::abi_target::plan_for_signature(
+    // 结果按约定名缓存（机器/约定固定，与函数签名无关），逐函数不再重复规划。
+    let clobbers = if let Some(cache) = clobbers_cache {
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.get(&ctx.conv.name) {
+            cached.clone()
+        } else {
+            let computed = crate::pipeline::abi_target::plan_for_signature(
+                machine,
+                reg,
+                &ctx.conv.name,
+                &Signature::new(Vec::new(), None),
+                pointer,
+            )
+            .map(|p| {
+                // 分配器使用各文件内的物理号；ABI index 仅用于引擎池记账，不能直接
+                // 传入机器层。否则后续文件的寄存器会被误编号，漏掉真实调用破坏。
+                p.clobbers.iter().map(|r| r.physical()).collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+            cache.insert(ctx.conv.name.clone(), computed.clone());
+            computed
+        }
+    } else if let Ok(p) = crate::pipeline::abi_target::plan_for_signature(
         machine,
         reg,
         &ctx.conv.name,
         &Signature::new(Vec::new(), None),
         pointer,
     ) {
-        // 分配器使用各文件内的物理号；ABI index 仅用于引擎池记账，不能直接
-        // 传入机器层。否则后续文件的寄存器会被误编号，漏掉真实调用破坏。
-        ctx.conv.clobbers = p.clobbers.iter().map(|r| r.physical()).collect();
-    }
+        p.clobbers.iter().map(|r| r.physical()).collect()
+    } else {
+        Vec::new()
+    };
+    ctx.conv.clobbers = clobbers;
     Ok(plan)
 }
 
@@ -115,6 +143,7 @@ mod tests {
             func,
             None,
             &Default::default(),
+            None,
         )
         .expect("装配成功");
         (ctx, plan)
@@ -189,6 +218,7 @@ mod tests {
             &probe(CallConvId::named("no_such_conv")),
             None,
             &Default::default(),
+            None,
         )
         .expect_err("未注册 ⇒ 必须报错");
         let msg = err.to_string();
@@ -216,6 +246,7 @@ mod tests {
             &probe(CallConvId::builtin(ConvName::Win64)),
             Some(sigs),
             &Default::default(),
+            None,
         )
         .expect("装配成功");
         assert_eq!(
