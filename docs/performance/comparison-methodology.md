@@ -138,6 +138,25 @@ A/B（相对 frame-cache 基线，同机 release）：
 `regalloc_us` 不再是配置构造（事件口径待下一轮复测），剩余主项转为
 `blocks`/`frame` 与真实分配算法。
 
+### S2 下一步证据：`blocks` 阶段细分（2026-12-07）
+
+`FORGE_TRACE_TIMING=1` 下对 `comparison/codegen/simple_add` 采样 9999 次，临时把
+`blocks` 标记拆成五段（零事件写盘干扰）：
+
+| 子段 | 中位 |
+| --- | ---: |
+| `precheck` | 1.0 µs |
+| `legalize::schedule::run` | **115.4 µs** |
+| `CompileState::new`（含 `setup_conv`/ABI plan） | **75.6 µs** |
+| `frame_prep`（局部帧/帧尺寸/JitSig，含帧布局缓存） | 4.1 µs |
+| `create_blocks` | 0.1 µs |
+
+同一轮 `[codegen]` 分项：`total=317.3µs`、`blocks=209.5`、`emit=75.9`、
+`regalloc=19.5`、`lower=10.2`、`frame=0.7`。⇒ 下一刀应切
+**legalize 的逐函数批处理**（尤其是对无宽值/无地址改写函数的早退）与
+**`CompileState::new` 的 ABI plan/clobbers 构造**（空签名 clobbers 是签名无关的，
+可缓存）。帧布局缓存已把 `frame_prep` 压到 4 µs，不再是目标。
+
 ## 7. 复现
 
 ```bash

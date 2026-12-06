@@ -32,7 +32,9 @@
 //! scaled-up input.
 
 use code_forge::backend::x86::{TargetMachine, ensure_registered};
-use code_forge::backend::{CompileOptions, CompileSession, CompiledFunction, DiagnosticOptions};
+use code_forge::backend::{
+    CompileOptions, CompileSession, CompiledFunction, DiagnosticOptions, Trace,
+};
 use code_forge::ir::*;
 use code_forge::optimize::*;
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -888,12 +890,22 @@ fn compile_fn(func: &Function) -> CompiledFunction {
             // 诊断出口与 rustc 入口同源：设置 FORGE_CODEGEN_EVENTS 时把阶段事件写进
             // 该文件，供 perf 脚本按 stage 分解（默认关闭，不改变基准结果）。
             let mut options = CompileOptions::new();
+            let mut diagnostics = DiagnosticOptions::new();
+            let mut custom = false;
             if let Ok(path) = std::env::var("FORGE_CODEGEN_EVENTS") {
                 if !path.is_empty() {
-                    options = options.with_diagnostics(
-                        DiagnosticOptions::new().with_event_path(Some(path.into())),
-                    );
+                    diagnostics = diagnostics.with_event_path(Some(path.into()));
+                    custom = true;
                 }
+            }
+            // `FORGE_TRACE_TIMING=1`：阶段计时以 `[codegen …]` 行输出，适合在基准里
+            // 取无事件写盘干扰的分项（计时在打印之前完成）。
+            if std::env::var_os("FORGE_TRACE_TIMING").is_some() {
+                diagnostics = diagnostics.with_traces([Trace::Timing]);
+                custom = true;
+            }
+            if custom {
+                options = options.with_diagnostics(diagnostics);
             }
             CompileSession::new(TargetMachine::new()).with_options(options)
         };
