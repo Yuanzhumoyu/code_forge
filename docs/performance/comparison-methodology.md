@@ -195,6 +195,25 @@ A/B（相对 Arc 基线）：
 为假、且签名/指令没有向量/超原生宽整数/栈参数/调用边界时跳过该批；**不能**只看
 聚合——标量栈参数与调用边界同样由这一批登记（注释见 `needs_scalar_legalize`）。
 
+### S2 落地：整签名 ABI plan 缓存
+
+`Classifier::plan_for_signature` 对同一 `(约定, Signature, 指针视图)` 的结果是稳定的；
+改为请求级缓存（`CompileContext` 持有、`MachineCompiler` 跨函数共享），命中时不再
+询问 forge-abi 引擎。
+
+A/B（相对 clobber 基线）：
+
+| 用例 | 改前 | 改后 | 比值 |
+| --- | ---: | ---: | ---: |
+| `comparison/codegen/simple_add` | 243.4 µs | 145.2 µs | 1.68× |
+| `comparison/codegen/complex` | 333.3 µs | 224.0 µs | 1.49× |
+| `comparison/codegen/loop` | 374.2 µs | 268.7 µs | 1.39× |
+| `comparison/codegen/many_ops` | 413.2 µs | 402.8 µs | 1.03× |
+
+`many_ops` 的签名也命中缓存，但它的剩余成本主要不在 ABI 计划；下一轮用同一分项
+再定位。缓存键含参数名（`Signature` 的 `Eq` 语义），不同参数名不会命中——这是
+保守取舍，不是漏检。
+
 ## 7. 复现
 
 ```bash

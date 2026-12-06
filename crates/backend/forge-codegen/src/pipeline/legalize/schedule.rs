@@ -135,6 +135,7 @@ pub(crate) fn run<M: TargetMachine>(
             diagnostics.clone(),
         );
         lctx.module_sigs = module_sigs;
+        lctx.plan_cache = Some(request.plan_cache().clone());
         lctx.target_features = request.options().target_features().clone();
         lctx.relocation_model = request.options().relocation_model();
         lctx.object_format = request

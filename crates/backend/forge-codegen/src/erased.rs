@@ -85,6 +85,8 @@ pub struct MachineCompiler<M: TargetMachine> {
     /// 跨函数共享的约定级 clobbers（空签名 plan）。
     conv_clobbers:
         Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<forge_ir::RegClobber>>>>,
+    /// 跨函数共享的整签名 ABI plan 缓存。
+    plan_cache: Arc<crate::pipeline::legalize::classify::AbiPlanCache>,
 }
 
 impl<M: TargetMachine> MachineCompiler<M> {
@@ -95,6 +97,7 @@ impl<M: TargetMachine> MachineCompiler<M> {
             frame_layout_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
             regalloc_static: Arc::new(OnceLock::new()),
             conv_clobbers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            plan_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -130,7 +133,8 @@ impl<M: TargetMachine> ErasedCompiler for MachineCompiler<M> {
         }
         .with_frame_layout_cache(Arc::clone(&self.frame_layout_cache))
         .with_regalloc_static_cache(Arc::clone(&self.regalloc_static))
-        .with_conv_clobbers_cache(Arc::clone(&self.conv_clobbers));
+        .with_conv_clobbers_cache(Arc::clone(&self.conv_clobbers))
+        .with_plan_cache(Arc::clone(&self.plan_cache));
         CompileSession::from_context(Arc::new(context))
             .compile(function)
             .map_err(crate::CompileError::into_ir)

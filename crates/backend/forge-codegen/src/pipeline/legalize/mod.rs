@@ -79,6 +79,8 @@ pub(crate) struct LegalizeCtx<'a, M: TargetMachine> {
     /// **ABI 边界计划**（v24 M1 Phase A 的产物）：由 `PlanPass` 只读地算出，
     /// 供 `MaterializePass` 消费。`None` = 还没跑计划相。
     pub edges: Option<AbiEdges>,
+    /// 请求级整签名计划缓存；`None` = 独立测试/一次性调用。
+    pub plan_cache: Option<std::sync::Arc<crate::pipeline::legalize::classify::AbiPlanCache>>,
     /// **变参展开的输入**：`(va 形状信息, 预先排布的 ABI 槽)`。
     ///
     /// 由编译入口排好（槽深度依赖前端局部槽，只有 lowering 前那次预扫算得出），
@@ -110,6 +112,7 @@ impl<'a, M: TargetMachine> LegalizeCtx<'a, M> {
             sret_ptr: None,
             entry_sret_value: None,
             edges: None,
+            plan_cache: None,
             va: None,
         }
     }
@@ -494,12 +497,13 @@ impl<M: TargetMachine> LegalizePass<M> for PlanPass {
     }
     fn run(&self, func: &mut Function, ctx: &mut LegalizeCtx<'_, M>) -> Result<ChangeSet, IrError> {
         let before = IrSize::of(func);
-        let edges = plan::plan_abi_edges(
+        let edges = plan::plan_abi_edges_cached(
             func,
             ctx.machine,
             ctx.registry,
             &ctx.conv,
             ctx.module_sigs.as_deref(),
+            ctx.plan_cache.as_deref(),
         )?;
         // **机读出口**（v25 M3）：计划规模与"问了几次引擎"落成事件（CI 可统计）。
         crate::pipeline::events::emit(

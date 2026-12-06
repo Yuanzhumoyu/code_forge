@@ -27,7 +27,7 @@
 //!   守卫 `place_is_written_once` 钉住）。
 
 use crate::IrError;
-use crate::pipeline::legalize::classify::{Classifier, scalar_stack_is_a_data_error};
+use crate::pipeline::legalize::classify::{AbiPlanCache, Classifier, scalar_stack_is_a_data_error};
 use forge_abi::{ArgLoc, Placement, RetLoc};
 use forge_ir::*;
 use forge_isa_runtime::machine::target::TargetMachine;
@@ -154,6 +154,19 @@ pub(crate) fn plan_abi_edges(
     conv: &str,
     module_sigs: Option<&ModuleSigs>,
 ) -> Result<AbiEdges, IrError> {
+    plan_abi_edges_cached(func, machine, registry, conv, module_sigs, None)
+}
+
+/// 与 [`plan_abi_edges`] 相同，但可复用请求级整签名计划缓存（机器/注册表/
+/// 指针视图由调用方保证一致）。
+pub(crate) fn plan_abi_edges_cached(
+    func: &Function,
+    machine: &impl TargetMachine,
+    registry: &forge_abi::AbiRegistry,
+    conv: &str,
+    module_sigs: Option<&ModuleSigs>,
+    plan_cache: Option<&AbiPlanCache>,
+) -> Result<AbiEdges, IrError> {
     // 读路径纪律：入口取一次读锁，内部把 `&TypeStore` 传下去（不再逐次 borrow）。
     let types = func.types.clone();
     let store = types.borrow();
@@ -169,7 +182,7 @@ pub(crate) fn plan_abi_edges(
             || (store.is_int(ty) && store.size_bytes(ty) > native_bytes)
     };
     let pointer = forge_abi::TyView::from_ir_type(&store, TypeId::PTR);
-    let mut clf = Classifier::new(machine, registry, conv, pointer);
+    let mut clf = Classifier::new(machine, registry, conv, pointer).with_cache(plan_cache);
     let entry = clf.plan(&crate::pipeline::sig_view::signature_view_with_store(
         func, &store,
     )?)?;

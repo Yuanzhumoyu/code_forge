@@ -3,9 +3,14 @@
 //! 参数落点取决于前缀占用的寄存器、栈槽和隐藏返回参数，不能按 TypeId 缓存。
 //! AbiEdges 从完整计划中摘取需要改写的边界，物化 pass 只消费结果，不自行分类。
 
+use std::sync::Mutex;
+
 use crate::IrError;
 use forge_abi::{AbiPlan, Signature};
 use forge_isa_runtime::machine::target::TargetMachine;
+
+/// 整签名 `AbiPlan` 的请求级缓存。键含约定名与指针视图；机器/注册表由持有者固定。
+pub(crate) type AbiPlanCache = Mutex<Vec<(String, Signature, forge_abi::TyView, AbiPlan)>>;
 
 pub(crate) struct Classifier<'a, M: TargetMachine> {
     machine: &'a M,
@@ -13,6 +18,7 @@ pub(crate) struct Classifier<'a, M: TargetMachine> {
     conv: &'a str,
     plans: usize,
     pointer: forge_abi::TyView,
+    cache: Option<&'a AbiPlanCache>,
 }
 
 impl<'a, M: TargetMachine> Classifier<'a, M> {
@@ -28,7 +34,14 @@ impl<'a, M: TargetMachine> Classifier<'a, M> {
             conv,
             plans: 0,
             pointer,
+            cache: None,
         }
+    }
+
+    /// 复用请求级整签名计划缓存（机器/注册表/指针由调用方保证一致）。
+    pub fn with_cache(mut self, cache: Option<&'a AbiPlanCache>) -> Self {
+        self.cache = cache;
+        self
     }
 
     /// 所有形参与返回同时进入引擎；sret 预留和寄存器耗尽只由引擎处理。
@@ -43,8 +56,19 @@ impl<'a, M: TargetMachine> Classifier<'a, M> {
         signature: &Signature,
         conv: &str,
     ) -> Result<AbiPlan, IrError> {
+        if let Some(cache) = self.cache {
+            let cached = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, _, _, plan)) = cached
+                .iter()
+                .find(|(c, s, pointer, _)| c == conv && s == signature && *pointer == self.pointer)
+            {
+                return Ok(plan.clone());
+            }
+        }
         self.plans += 1;
-        crate::pipeline::abi_target::plan_for_signature(
+        let plan = crate::pipeline::abi_target::plan_for_signature(
             self.machine,
             self.registry,
             conv,
@@ -56,7 +80,19 @@ impl<'a, M: TargetMachine> Classifier<'a, M> {
                 "AGG_ABI_PLAN_UNAVAILABLE",
                 format!("ABI 边界整签名规划：约定 `{conv}` 失败（{e}）"),
             )
-        })
+        })?;
+        if let Some(cache) = self.cache {
+            cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((
+                    conv.to_string(),
+                    signature.clone(),
+                    self.pointer.clone(),
+                    plan.clone(),
+                ));
+        }
+        Ok(plan)
     }
 
     pub fn plans(&self) -> usize {
@@ -75,6 +111,23 @@ pub(crate) fn scalar_stack_is_a_data_error(conv: &str, size: u32) -> IrError {
 mod tests {
     use super::*;
     use forge_abi::{RetLoc, TyView};
+
+    #[test]
+    fn identical_signature_plans_only_once() {
+        let machine = crate::arch::x86::TargetMachine::new();
+        let registry = forge_abi::builtin::registry().unwrap();
+        let cache = AbiPlanCache::default();
+        let mut classifier =
+            Classifier::new(&machine, &registry, "win64", TyView::ptr(8)).with_cache(Some(&cache));
+        let signature = Signature::new(
+            vec![("a".into(), TyView::int(8, 32))],
+            Some(TyView::int(8, 32)),
+        );
+        let first = classifier.plan(&signature).unwrap();
+        let second = classifier.plan(&signature).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(classifier.plans(), 1, "同一签名只应询问引擎一次");
+    }
 
     #[test]
     fn whole_signature_reserves_hidden_return_before_arguments() {

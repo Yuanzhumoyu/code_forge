@@ -44,6 +44,8 @@ pub struct CompileContext<M: TargetMachine> {
     >,
     /// 约定级 clobbers（空签名的 plan）按约定名缓存；签名无关，跨函数共享。
     conv_clobbers: Arc<std::sync::Mutex<HashMap<String, Vec<forge_ir::RegClobber>>>>,
+    /// 整签名 ABI plan 缓存（约定名 + 签名 + 指针视图）；跨函数共享。
+    plan_cache: Arc<crate::pipeline::legalize::classify::AbiPlanCache>,
     options: CompileOptions,
     input: InputContext,
     resources: CompileResources,
@@ -71,6 +73,7 @@ impl<M: TargetMachine> Clone for CompileContext<M> {
             frame_layout_cache: Arc::clone(&self.frame_layout_cache),
             regalloc_static: Arc::clone(&self.regalloc_static),
             conv_clobbers: Arc::clone(&self.conv_clobbers),
+            plan_cache: Arc::clone(&self.plan_cache),
             options: self.options.clone(),
             input: self.input.clone(),
             resources: self.resources.clone(),
@@ -127,6 +130,7 @@ impl<M: TargetMachine> CompileContext<M> {
             frame_layout_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
             regalloc_static: Arc::new(std::sync::OnceLock::new()),
             conv_clobbers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            plan_cache: Arc::new(std::sync::Mutex::new(Vec::new())),
             options,
             input: InputContext::Function(None),
             resources,
@@ -354,6 +358,20 @@ impl<M: TargetMachine> CompileContext<M> {
         &self,
     ) -> &std::sync::Mutex<HashMap<String, Vec<forge_ir::RegClobber>>> {
         &self.conv_clobbers
+    }
+
+    /// 整签名 ABI plan 缓存（约定名 + 签名 + 指针视图；机器/注册表随请求固定）。
+    pub(crate) fn plan_cache(&self) -> &Arc<crate::pipeline::legalize::classify::AbiPlanCache> {
+        &self.plan_cache
+    }
+
+    /// 跨函数共享整签名 plan 缓存（`MachineCompiler` 使用）。
+    pub(crate) fn with_plan_cache(
+        mut self,
+        cache: Arc<crate::pipeline::legalize::classify::AbiPlanCache>,
+    ) -> Self {
+        self.plan_cache = cache;
+        self
     }
 
     /// 跨函数共享约定级 clobbers（`MachineCompiler` 使用）。
