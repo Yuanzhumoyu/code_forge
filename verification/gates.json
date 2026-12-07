@@ -68,10 +68,10 @@
     },
     {
       "id": "perf-contract",
-      "description": "性能对比校验器、产物指标解析器与工具身份探测的自测",
+      "description": "性能对比校验器、产物指标解析器、工具身份探测与基线棘轮的自测",
       "groups": ["all", "quick", "linux", "windows", "macos", "audit"],
       "kind": "command",
-      "command": ["python", "-B", "verification/required_unittests.py", "test_perf_validate", "test_artifact_metrics"]
+      "command": ["python", "-B", "verification/required_unittests.py", "test_perf_validate", "test_artifact_metrics", "test_ratchet"]
     },
     {
       "id": "perf-smoke",
