@@ -33,7 +33,12 @@ pub(crate) fn setup_conv<M: TargetMachine>(
     module_sigs: Option<std::sync::Arc<forge_ir::ModuleSigs>>,
     diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
     clobbers_cache: Option<
-        &std::sync::Mutex<std::collections::HashMap<String, Vec<forge_ir::RegClobber>>>,
+        &std::sync::Mutex<
+            std::collections::HashMap<
+                (Option<(String, String)>, String),
+                Vec<forge_ir::RegClobber>,
+            >,
+        >,
     >,
 ) -> Result<AbiPlan, forge_ir::IrError> {
     // ① IR 声明的那份标识 + 解析成注册表键（未注册 ⇒ fail-closed，消息里列出已注册的名字）。
@@ -74,12 +79,18 @@ pub(crate) fn setup_conv<M: TargetMachine>(
     ctx.conv.layout = Some(plan.clone());
 
     // ④ 约定级破坏集（签名无关）：空签名问一次；拿不到就保持空 ⇒ 生成物在调用点 fail-closed。
-    // 结果按约定名缓存（机器/约定固定，与函数签名无关），逐函数不再重复规划。
+    // 结果按**注册表作用域 + 约定名**缓存（与函数签名无关），逐函数不再重复规划。
+    // 作用域不可省：`c` 在 windows-msvc 上是 win64、在 linux-gnu 上是 sysv64，破坏集不同；
+    // `MachineCompiler` 的缓存会跨不同目标的请求共享。
+    let scope = reg
+        .target_scope()
+        .map(|(target, frontend)| (target.to_owned(), frontend.to_owned()));
     let clobbers = if let Some(cache) = clobbers_cache {
+        let key = (scope.clone(), ctx.conv.name.clone());
         let mut cache = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = cache.get(&ctx.conv.name) {
+        if let Some(cached) = cache.get(&key) {
             cached.clone()
         } else {
             let computed = crate::pipeline::abi_target::plan_for_signature(
@@ -95,7 +106,7 @@ pub(crate) fn setup_conv<M: TargetMachine>(
                 p.clobbers.iter().map(|r| r.physical()).collect::<Vec<_>>()
             })
             .unwrap_or_default();
-            cache.insert(ctx.conv.name.clone(), computed.clone());
+            cache.insert(key, computed.clone());
             computed
         }
     } else if let Ok(p) = crate::pipeline::abi_target::plan_for_signature(

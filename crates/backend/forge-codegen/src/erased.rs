@@ -82,9 +82,15 @@ pub struct MachineCompiler<M: TargetMachine> {
             Result<Arc<crate::pipeline::alloc_config::RegAllocMachineStatic>, IrError>,
         >,
     >,
-    /// 跨函数共享的约定级 clobbers（空签名 plan）。
-    conv_clobbers:
-        Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<forge_ir::RegClobber>>>>,
+    /// 跨函数共享的约定级 clobbers（空签名 plan；键含注册表作用域）。
+    conv_clobbers: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                (Option<(String, String)>, String),
+                Vec<forge_ir::RegClobber>,
+            >,
+        >,
+    >,
     /// 跨函数共享的整签名 ABI plan 缓存。
     plan_cache: Arc<crate::pipeline::legalize::classify::AbiPlanCache>,
 }

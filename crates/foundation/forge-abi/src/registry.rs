@@ -122,6 +122,17 @@ impl AbiRegistry {
         self
     }
 
+    /// 当前快照的解析作用域：`(目标三元组, 前端名)`；`None` 表示未声明目标。
+    ///
+    /// **跨请求缓存必须把它纳入键**：同一份规则在不同目标下解析出的物理约定
+    /// 不同（例如 `c` 在 windows-msvc 上是 `win64`、在 linux-gnu 上是 `sysv64`），
+    /// 只按约定名 + 签名缓存会把一套目标的 plan 复用到另一套目标上。
+    pub fn target_scope(&self) -> Option<(&str, &str)> {
+        self.target
+            .as_ref()
+            .map(|(target, frontend)| (target.as_str(), frontend.as_str()))
+    }
+
     /// 按已选 ISA、完整目标及前端规范名解析绑定，不沿用通用 IR 别名或默认 C。
     ///
     /// 同 ISA 可同时注册多套系统 ABI。零匹配或多匹配均拒绝，声明顺序、模式

@@ -42,9 +42,12 @@ pub struct CompileContext<M: TargetMachine> {
             Result<Arc<crate::pipeline::alloc_config::RegAllocMachineStatic>, forge_ir::IrError>,
         >,
     >,
-    /// 约定级 clobbers（空签名的 plan）按约定名缓存；签名无关，跨函数共享。
-    conv_clobbers: Arc<std::sync::Mutex<HashMap<String, Vec<forge_ir::RegClobber>>>>,
-    /// 整签名 ABI plan 缓存（约定名 + 签名 + 指针视图）；跨函数共享。
+    /// 约定级 clobbers（空签名的 plan）按**注册表作用域 + 约定名**缓存；签名无关，
+    /// 跨函数共享。作用域必须进键——`c` 在不同目标上解析成 win64/sysv64，破坏集不同。
+    conv_clobbers: Arc<
+        std::sync::Mutex<HashMap<(Option<(String, String)>, String), Vec<forge_ir::RegClobber>>>,
+    >,
+    /// 整签名 ABI plan 缓存（注册表作用域 + 约定名 + 签名 + 指针视图）；跨函数共享。
     plan_cache: Arc<crate::pipeline::legalize::classify::AbiPlanCache>,
     options: CompileOptions,
     input: InputContext,
@@ -353,14 +356,15 @@ impl<M: TargetMachine> CompileContext<M> {
         self
     }
 
-    /// 约定级 clobbers 缓存（键 = 约定名；空签名的 plan 与函数无关）。
+    /// 约定级 clobbers 缓存（键 = 注册表作用域 + 约定名；空签名的 plan 与函数无关）。
     pub(crate) fn conv_clobbers_cache(
         &self,
-    ) -> &std::sync::Mutex<HashMap<String, Vec<forge_ir::RegClobber>>> {
+    ) -> &std::sync::Mutex<HashMap<(Option<(String, String)>, String), Vec<forge_ir::RegClobber>>>
+    {
         &self.conv_clobbers
     }
 
-    /// 整签名 ABI plan 缓存（约定名 + 签名 + 指针视图；机器/注册表随请求固定）。
+    /// 整签名 ABI plan 缓存（注册表作用域 + 约定名 + 签名 + 指针视图）。
     pub(crate) fn plan_cache(&self) -> &Arc<crate::pipeline::legalize::classify::AbiPlanCache> {
         &self.plan_cache
     }
@@ -377,7 +381,11 @@ impl<M: TargetMachine> CompileContext<M> {
     /// 跨函数共享约定级 clobbers（`MachineCompiler` 使用）。
     pub(crate) fn with_conv_clobbers_cache(
         mut self,
-        cache: Arc<std::sync::Mutex<HashMap<String, Vec<forge_ir::RegClobber>>>>,
+        cache: Arc<
+            std::sync::Mutex<
+                HashMap<(Option<(String, String)>, String), Vec<forge_ir::RegClobber>>,
+            >,
+        >,
     ) -> Self {
         self.conv_clobbers = cache;
         self

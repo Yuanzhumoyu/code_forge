@@ -9,8 +9,21 @@ use crate::IrError;
 use forge_abi::{AbiPlan, Signature};
 use forge_isa_runtime::machine::target::TargetMachine;
 
-/// 整签名 `AbiPlan` 的请求级缓存。键含约定名与指针视图；机器/注册表由持有者固定。
-pub(crate) type AbiPlanCache = Mutex<Vec<(String, Signature, forge_abi::TyView, AbiPlan)>>;
+/// 整签名 `AbiPlan` 的请求级缓存。键含**注册表作用域**（目标三元组、前端名）、
+/// 约定名与指针视图。
+///
+/// 作用域必须进键：同一份规则在不同目标下把抽象名解析成不同的物理约定
+/// （`c` 在 windows-msvc 上是 `win64`、在 linux-gnu 上是 `sysv64`），而
+/// `MachineCompiler`/`CompileContext` 的缓存会跨不同目标的请求共享。
+pub(crate) type AbiPlanCache = Mutex<
+    Vec<(
+        Option<(String, String)>,
+        String,
+        Signature,
+        forge_abi::TyView,
+        AbiPlan,
+    )>,
+>;
 
 pub(crate) struct Classifier<'a, M: TargetMachine> {
     machine: &'a M,
@@ -56,14 +69,18 @@ impl<'a, M: TargetMachine> Classifier<'a, M> {
         signature: &Signature,
         conv: &str,
     ) -> Result<AbiPlan, IrError> {
+        // 作用域取自注册表快照：同一份规则在不同目标下解析出的物理约定不同。
+        let scope = self
+            .registry
+            .target_scope()
+            .map(|(target, frontend)| (target.to_owned(), frontend.to_owned()));
         if let Some(cache) = self.cache {
             let cached = cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((_, _, _, plan)) = cached
-                .iter()
-                .find(|(c, s, pointer, _)| c == conv && s == signature && *pointer == self.pointer)
-            {
+            if let Some((_, _, _, _, plan)) = cached.iter().find(|(s, c, sig, pointer, _)| {
+                *s == scope && c == conv && sig == signature && *pointer == self.pointer
+            }) {
                 return Ok(plan.clone());
             }
         }
@@ -86,6 +103,7 @@ impl<'a, M: TargetMachine> Classifier<'a, M> {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push((
+                    scope,
                     conv.to_string(),
                     signature.clone(),
                     self.pointer.clone(),
@@ -127,6 +145,43 @@ mod tests {
         let second = classifier.plan(&signature).unwrap();
         assert_eq!(first, second);
         assert_eq!(classifier.plans(), 1, "同一签名只应询问引擎一次");
+    }
+
+    #[test]
+    fn plan_cache_is_scoped_by_registry_target() {
+        // 回归：缓存只按 (约定名, 签名, 指针) 命中时，把 linux 的 sysv64 plan
+        // 复用给 windows 请求（`function_target` 集成测试实测 get 到 sysv64）。
+        // 同一个共享缓存、同一份抽象约定名 `c`，不同目标必须得到各自物理约定。
+        let machine = crate::arch::x86::TargetMachine::new();
+        let signature = Signature::new(
+            vec![("a".into(), TyView::int(8, 32))],
+            Some(TyView::int(8, 32)),
+        );
+        let windows = forge_abi::builtin::registry()
+            .unwrap()
+            .with_target(Some("x86_64-pc-windows-msvc".into()), "forge-ir");
+        let linux = forge_abi::builtin::registry()
+            .unwrap()
+            .with_target(Some("x86_64-unknown-linux-gnu".into()), "forge-ir");
+        let cache = AbiPlanCache::default();
+
+        let mut win =
+            Classifier::new(&machine, &windows, "c", TyView::ptr(8)).with_cache(Some(&cache));
+        assert_eq!(win.plan(&signature).unwrap().conv, "win64");
+
+        let mut penguin =
+            Classifier::new(&machine, &linux, "c", TyView::ptr(8)).with_cache(Some(&cache));
+        assert_eq!(penguin.plan(&signature).unwrap().conv, "sysv64");
+        assert_eq!(win.plans() + penguin.plans(), 2, "两个目标各问引擎一次");
+
+        // 反序（先 linux 后 windows）同样不能命中对方的 plan。
+        let cache = AbiPlanCache::default();
+        let mut penguin =
+            Classifier::new(&machine, &linux, "c", TyView::ptr(8)).with_cache(Some(&cache));
+        assert_eq!(penguin.plan(&signature).unwrap().conv, "sysv64");
+        let mut win =
+            Classifier::new(&machine, &windows, "c", TyView::ptr(8)).with_cache(Some(&cache));
+        assert_eq!(win.plan(&signature).unwrap().conv, "win64");
     }
 
     #[test]
