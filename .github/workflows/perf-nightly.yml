@@ -1,0 +1,38 @@
+name: Perf nightly
+
+on:
+  schedule:
+    # 每天 03:00 UTC；需要固定机器/工具身份，结果只与同机历史比较。
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  perf-smoke:
+    name: Perf smoke (run-v1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: perf-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Performance smoke gate
+        run: cargo run -p cargo-forge -- gate --subset perf
+
+      - name: Upload run-v1 result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-smoke-${{ github.run_id }}
+          path: target/perf/*.json
+          if-no-files-found: warn
