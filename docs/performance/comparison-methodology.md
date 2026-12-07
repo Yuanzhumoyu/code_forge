@@ -256,6 +256,22 @@ Criterion 吻合：
 CFI 描述共享已去掉逐函数重建，emit 的剩余部分需继续细分（序言/尾声 transaction、
 编码与 fixup）；regalloc 则是多指令函数的结构性成本。
 
+### S2 反证：序言的 CFI 校验不是 emit 成本
+
+为降低生成的 `emit_prologue`（~40 µs），尝试把 `start_cfi` 的整表 `validate()`
+移到生成物静态初始化、逐函数调用不校验的 `start_cfi_validated`。用同一环境
+交替 3 轮（直接跑两个预编译 `--bench` 二进制）控制噪声：
+
+| 轮次 | 每函数 validate | validate-once |
+| --- | ---: | ---: |
+| 1 | 122.12 µs | 121.81 µs |
+| 2 | 124.51 µs | 122.39 µs |
+| 3 | 122.58 µs | 121.34 µs |
+
+中位差 ~0.6%，在噪声内 ⇒ **CFI 校验不是序言成本的来源**，该改动已回滚。
+序言剩余成本在 `CodeSink::transaction`/生成序列与编码，下一步需继续在第 7 节
+口径下细分。
+
 ## 7. 复现
 
 ```bash
