@@ -272,6 +272,14 @@ CFI 描述共享已去掉逐函数重建，emit 的剩余部分需继续细分�
 序言剩余成本在 `CodeSink::transaction`/生成序列与编码，下一步需继续在第 7 节
 口径下细分。
 
+### S2 反证：`CodeSink::transaction` 本身不是 emit 成本
+
+对 `transaction` 的闭包体按批记录**最小值与均值**（`FORGE_TRACE_TIMING`，每 1000 次
+重置一批）。`simple_add` 稳定为 `min=0.100µs`、`mean≈20µs`；每函数 3 次事务
+（序言、返回块 `jmp`、共享尾声）。⇒ 事务机制与单条 `jmp` 的事务只 ~0.1µs，均值
+由序言/尾声两个帧序列事务抬高；成本在**生成的帧序列本身**，不在事务/提交
+（此前测得 setup/commit 各 0.1/0.2µs）。
+
 ## 7. 复现
 
 ```bash
