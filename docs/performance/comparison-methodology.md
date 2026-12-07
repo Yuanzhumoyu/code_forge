@@ -51,6 +51,8 @@
 ## 5. 门禁与棘轮
 
 - PR：`bench-check` 仍只编译基准；`perf-contract`/`perf-schema` 只校验脚本与基线格式。
+- 本机显式口径：`cargo forge gate --subset perf` 跑 `perf/run.py smoke`（只在该子集，
+  不进 `all`/`quick`）。
 - nightly：跑 `perf-smoke`/`perf-full`，产物存 CI artifact。
 - 棘轮（连续三次稳定 nightly 后启用）：
   - 确定性指标：`.text`/指令数 +0.5% 即红；spills/edits +1% 或 +1 绝对即红；

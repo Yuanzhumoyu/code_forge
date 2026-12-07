@@ -256,6 +256,7 @@ cargo forge gate --guards                 # 只跑守卫注册表（条数以 GU
 cargo forge gate --subset quick           # fmt + 守卫 + 文档
 cargo forge gate --subset linux|windows   # CI 的两套口径（Linux 不含 forge-codegen 的 JIT 测试）
 cargo forge gate --subset rustc           # **只跑后端**（fmt + e2e + 三个后端守卫 + 文档，约 3–4 分钟）
+cargo forge gate --subset perf            # 性能 smoke（显式子集，不进 all/quick；约 5–6 分钟）
 cargo forge gate --list                   # 只列出将要跑的步骤
 cargo forge gate --json                   # 机器可读汇总
 

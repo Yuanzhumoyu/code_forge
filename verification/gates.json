@@ -9,7 +9,8 @@
     "rustc",
     "features",
     "macos",
-    "audit"
+    "audit",
+    "perf"
   ],
   "steps": [
     {
@@ -71,6 +72,13 @@
       "groups": ["all", "quick", "linux", "windows", "macos", "audit"],
       "kind": "command",
       "command": ["python", "-B", "verification/required_unittests.py", "test_perf_validate", "test_artifact_metrics"]
+    },
+    {
+      "id": "perf-smoke",
+      "description": "性能 smoke：跑 Forge Criterion 子集并写出 run-v1 结果（显式 perf 子集，不进 all/quick）",
+      "groups": ["perf"],
+      "kind": "command",
+      "command": ["python", "-B", "perf/run.py", "smoke", "--measurement-time", "1"]
     },
     {
       "id": "storage-contract",
