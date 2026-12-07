@@ -56,6 +56,8 @@
 - nightly：跑 `perf-smoke`/`perf-full`，产物存 CI artifact。入口是
   `.github/workflows/perf-nightly.yml`（每日 03:00 UTC + 手动触发），执行
   `cargo forge gate --subset perf` 并上传 `target/perf/*.json`。
+- 棘轮检查脚本：`python -B perf/ratchet.py --previous 3`（默认扫描
+  `perf/baselines/**/*.json`；只比较同机连续基线，最新一次 vs 前 N 次中位数）。
 - 棘轮（连续三次稳定 nightly 后启用）：
   - 确定性指标：`.text`/指令数 +0.5% 即红；spills/edits +1% 或 +1 绝对即红；
   - 时间：同机中位数相对前三次回退 >8% 且复现才红；
