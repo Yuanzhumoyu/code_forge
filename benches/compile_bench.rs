@@ -1328,6 +1328,19 @@ fn bench_comparison(c: &mut Criterion) {
         ("loop", build_multi_block_function()),
     ];
 
+    // 外部编译器对比：`FORGE_DUMP_CASE_IR=<目录>` 导出同一份基准 IR（LLVM canonical）。
+    if let Ok(directory) = std::env::var("FORGE_DUMP_CASE_IR") {
+        std::fs::create_dir_all(&directory).unwrap();
+        for (name, func) in &cases {
+            let text = forge_ir::text::function_to_string(func);
+            std::fs::write(
+                std::path::Path::new(&directory).join(format!("{name}.ll")),
+                text,
+            )
+            .unwrap();
+        }
+    }
+
     for (name, func) in &cases {
         let ir_insts = count_ir_insts(func);
 

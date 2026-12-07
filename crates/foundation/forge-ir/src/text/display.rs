@@ -1,15 +1,16 @@
 //! IR 文本输出 — Display impl for Function, Module, DFG entities。
 //!
-//! 输出 **LLVM 风格的 Forge 文本**，不是 LLVM IR：标签写成 `%b0:`（LLVM 是
-//! `b0:`）、浮点类型写成 `f64`（LLVM 是 `double`）、入口块参数写在 `define`
-//! 头里。`clang -x ir` / `llc` 不能直接解析这份输出；它只与本 crate 的
-//! `parser`（logos+lalrpop）双向 round-trip：
-//! parse → display → parse 结构等价（见 tests/display_llvm.rs）。
-//! 其余拼写（`define i32 @add(i32 %a, i32 %b)`、`icmp eq`/`sext ... to`、
-//! `ret`/`br`/`switch`/`unreachable`）与 LLVM 对齐。
+//! 输出 **LLVM canonical 文本**（可被 `clang -x ir`/`llc` 解析的语法）：
+//! 块标签在定义处写 `"entry":`（引用处 `%entry`）、浮点类型写
+//! `half/float/double/fp128/bfloat`。标准 IR 与本 crate 的 `parser`
+//! （logos+lalrpop）双向 round-trip：parse → display → parse 结构等价
+//! （见 tests/display_llvm.rs）。
 //! 约定：iconst/undef/poison 内联为操作数字面量（不输出指令行）；
-//! 块参数经 LLVM 扩展 `label %t(i32 %v)` 传递；Nop tombstone 省略；
-//! 名字由 NameResolver 消歧（%x/%x_1），参数名优先 value_names 绑定。
+//! 非入口块参数以块首 `phi` 输出（入口参数由 `define` 头绑定）；
+//! Nop tombstone 省略；名字由 NameResolver 消歧（%x/%x_1），参数名优先
+//! value_names 绑定。
+//! 扩展：Forge 专有构造（`asm_br`、非标准浮点格式 `f<exp>_<mant>` 等）没有
+//! LLVM 对应，仍按扩展文本输出。
 
 use crate::entity::map::SecondaryMap;
 use crate::entity::*;
@@ -642,8 +643,11 @@ impl<'a> fmt::Display for BlockDisplay<'a> {
         // 块标签：LLVM 标准无块参数；entry 块参数由 define 头绑定。
         // 非 entry 块的参数（forge 块参数）以 phi 指令形式输出在块首。
         let is_entry = self.func.layout.block_order.first() == Some(&self.block);
-        write!(f, "  %{}", self.names.block(self.block))?;
-        writeln!(f, ":")?;
+        // LLVM 块标签：定义处不带 `%`，且用引号形态 `"entry":` 避开裸标签与
+        // “以标识符开头的指令”的 LALR(1) 歧义；引用处仍是 `%entry`（LLVM 允许
+        // 定义用引号、引用用裸名，clang 实测通过）。
+        write!(f, "  \"{}\":", fmt_quoted(self.names.block(self.block)))?;
+        writeln!(f)?;
 
         // 块参数 → phi 指令行（每个参数一条；入边来自各前驱跳转的对应位）。
         // 前驱按块索引排序保证文本输出确定性（predecessors 是 HashMap）。
@@ -1525,14 +1529,36 @@ impl<'a> fmt::Display for InstDisplay<'a> {
         // 类型化操作数（常量/undef 内联）
         if !instruction.operands.is_empty() {
             write!(f, " ")?;
+            // LLVM 二元/比较指令只写一次类型：`add i32 %a, %b`、`icmp slt i32 %a, %b`。
+            // 第二个类型前缀会被 clang 拒绝（"expected value token"）；parser 的
+            // `BinaryOps`/`CmpOps` 也按"第二操作数类型由第一推导"解析。
+            let single_ty = is_llvm_single_typed_binop(&instruction.opcode);
+            let first_ty = self.func.dfg.value_type(instruction.operands[0]);
             for (i, &op) in instruction.operands.iter().enumerate() {
                 if i > 0 {
                     write!(f, ", ")?;
                 }
+                let ty = self.func.dfg.value_type(op);
                 match value_as_literal(self.func, self.store, self.module, op) {
-                    Some(lit) => write!(f, "{}", lit)?,
+                    Some(lit) => {
+                        // 后续操作数的字面量去掉类型前缀；类型不同（如 Iadd 的
+                        // 指针+整数偏移）时保留，否则 reparse 会把它改绑成首操作数类型。
+                        if single_ty
+                            && i > 0
+                            && let Some(ty) = ty
+                            && first_ty == Some(ty)
+                            && let Some(rest) =
+                                lit.strip_prefix(&format!("{} ", fmt_llvm_type(self.store, ty)))
+                        {
+                            write!(f, "{}", rest)?;
+                        } else {
+                            write!(f, "{}", lit)?;
+                        }
+                    }
                     None => {
-                        if let Some(ty) = self.func.dfg.value_type(op) {
+                        if !(single_ty && i > 0)
+                            && let Some(ty) = ty
+                        {
                             write!(f, "{} ", fmt_llvm_type(self.store, ty))?;
                         }
                         write!(f, "%{}", self.names.value(op))?;
@@ -1963,6 +1989,41 @@ fn fmt_operand_llvm(d: &InstDisplay<'_>, v: Value) -> String {
     }
 }
 
+/// LLVM 文本语法只写一次类型的二元/比较指令：`add i32 %a, %b`、
+/// `icmp slt i32 %a, %b`（`select`/`store`/`call` 等按各自语法重复类型，不在此列）。
+///
+/// 集合对应 parser 的 `BinaryOp`/`CompareOp` 规则（第二操作数类型由第一推导）。
+/// 向量 `Vadd`/`Vsub`/`Vmul` 的文本名就是 `add`/`sub`/`mul`，同样走 `BinaryOps`；
+/// `Vdiv` 的文本名 `div` 不在 LLVM/`BinaryOp` 集合里，走通用类型化操作数规则。
+fn is_llvm_single_typed_binop(opcode: &Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::Iadd
+            | Opcode::Isub
+            | Opcode::Imul
+            | Opcode::Udiv
+            | Opcode::Sdiv
+            | Opcode::Urem
+            | Opcode::Srem
+            | Opcode::Fadd
+            | Opcode::Fsub
+            | Opcode::Fmul
+            | Opcode::Fdiv
+            | Opcode::Frem
+            | Opcode::Band
+            | Opcode::Bor
+            | Opcode::Bxor
+            | Opcode::Ishl
+            | Opcode::Ushr
+            | Opcode::Sshr
+            | Opcode::Icmp
+            | Opcode::Fcmp
+            | Opcode::Vadd
+            | Opcode::Vsub
+            | Opcode::Vmul
+    )
+}
+
 fn rmw_op_name(im: Option<&Immediate>) -> String {
     match im.and_then(|i| i.as_u64()) {
         Some(0) => "xchg".into(),
@@ -2032,17 +2093,21 @@ fn fmt_phi_value(
                 // 历史实现恒按 `f64::from_bits` 还原 → f32 常量（如 1.5，
                 // 位模式 0x3FC0_0000）作为 phi 入边被打印成反规格化 f64
                 // 的错误十进制值（2026-09-14 审计发现）。
-                let width = match func.dfg.value_type(v) {
-                    Some(ty) => match store.entry_opt(ty) {
-                        Some(crate::ir::types::TypeEntry::Float { fmt }) => fmt.total_bits(),
-                        _ => bv.width as u16,
-                    },
-                    None => bv.width as u16,
-                };
-                match width {
-                    16 => write!(f, "0xH{:04x}", bv.bits as u16),
-                    32 => write!(f, "{}", f32::from_bits(bv.bits as u32)),
-                    _ => write!(f, "{}", f64::from_bits(bv.bits as u64)),
+                // LLVM 文本浮点常量一律用位精确 hex 形态（与 `value_as_literal`
+                // 的 Fconst 分支同源）：十进制整数形态（如 `1`）不是 `double`
+                // 的合法字面量，clang 报 "integer constant must have integer type"。
+                let ty = func.dfg.value_type(v);
+                match ty.and_then(|ty| store.entry_opt(ty)) {
+                    Some(crate::ir::types::TypeEntry::Float { fmt: FloatFmt::F16 }) => {
+                        write!(f, "0xH{:04x}", bv.bits as u16)
+                    }
+                    Some(crate::ir::types::TypeEntry::Float {
+                        fmt: FloatFmt::BF16,
+                    }) => write!(f, "0xR{:04x}", bv.bits as u16),
+                    Some(crate::ir::types::TypeEntry::Float { fmt: FloatFmt::F32 }) => {
+                        write!(f, "0x{:08x}", bv.bits as u32)
+                    }
+                    _ => write!(f, "0x{:016x}", bv.bits),
                 }
             } else {
                 write!(f, "undef")
@@ -2420,9 +2485,16 @@ pub(crate) fn fmt_llvm_type(store: &TypeStore, ty: TypeId) -> String {
         TypeEntry::Int { bits: 0 } => "void".to_string(),
         TypeEntry::Int { bits: 1 } => "i1".to_string(),
         TypeEntry::Int { bits } => format!("i{bits}"),
-        // 三段格式的规范名：已知格式 `f16/f32/f64/f128/bf16`，其余 `f<exp>_<mant>`
-        // （与解析侧 `float_fmt_from_text` 互逆 ⇒ 文本层对任意浮点格式可往返）。
-        TypeEntry::Float { fmt } => fmt.name(),
+        // LLVM 规范拼写：half/float/double/fp128/bfloat。非标准三段格式保留
+        // `f<exp>_<mant>` 扩展（parser 可读回，LLVM 无对应类型）。
+        TypeEntry::Float { fmt } => match *fmt {
+            FloatFmt::F16 => "half".to_string(),
+            FloatFmt::F32 => "float".to_string(),
+            FloatFmt::F64 => "double".to_string(),
+            FloatFmt::F128 => "fp128".to_string(),
+            FloatFmt::BF16 => "bfloat".to_string(),
+            other => other.name(),
+        },
         TypeEntry::Vector { elem, len } => {
             format!("<{len} x {}>", fmt_llvm_type(store, *elem))
         }
@@ -2683,7 +2755,7 @@ mod tests {
             text
         );
         assert!(
-            text.contains("add i32 %x, i32 %x"),
+            text.contains("add i32 %x, %x"),
             "expected add opcode, got: {}",
             text
         );
@@ -2905,12 +2977,12 @@ mod tests {
             }
         );
         assert!(
-            text.contains("define i32 @test(i32 %a, f64 %b)"),
+            text.contains("define i32 @test(i32 %a, double %b)"),
             "expected define header with params, got: {}",
             text
         );
         assert!(
-            text.contains("i32 %a, f64 %b"),
+            text.contains("i32 %a, double %b"),
             "expected typed params, got: {}",
             text
         );
@@ -2944,7 +3016,7 @@ mod tests {
             text
         );
         assert!(
-            text.contains("add i32 %x, i32 %x"),
+            text.contains("add i32 %x, %x"),
             "param name used in operands, got: {}",
             text
         );
@@ -3011,7 +3083,7 @@ mod tests {
             }
         );
         assert!(
-            text.contains("%x_1 = add i32 %x, i32 %x"),
+            text.contains("%x_1 = add i32 %x, %x"),
             "duplicate names disambiguated, got: {}",
             text
         );
@@ -3076,7 +3148,11 @@ mod tests {
                 module: None,
             }
         );
-        assert!(text.contains("%entry:"), "block name shown, got: {}", text);
+        assert!(
+            text.contains("\"entry\":"),
+            "block name shown, got: {}",
+            text
+        );
     }
 
     /// 三段浮点格式的文本往返：`bf16` 与任意 `f<exp>_<mant>`（`f5_2` = 1+5+2 = 8 位）

@@ -562,7 +562,7 @@ mod semantics_tests {
         let text = format!("{}", m);
         for frag in [
             "@g = global i32 42",
-            "@c = constant f32 1.5",
+            "@c = constant float 1.5",
             "@n = global ptr",
             "align 16",
             "load i32, ptr @g",

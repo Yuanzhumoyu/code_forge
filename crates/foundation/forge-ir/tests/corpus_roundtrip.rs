@@ -200,13 +200,15 @@ mod fidelity {
     /// `f16`（1+5+10）——两者同为 16 位但尾数/阶码不同，混为一谈会静默丢格式。
     #[test]
     fn vector_element_type_names_are_not_guessed() {
+        // display 现在是 LLVM canonical 拼写；输入侧的 `f32/f64/...` 也会规范化为
+        // 这些名字（`x86_fp80` 按 128 位口径归到 fp128）。
         for (elem, want) in [
-            ("float", "f32"),
-            ("double", "f64"),
-            ("half", "f16"),
-            ("bfloat", "bf16"),
-            ("fp128", "f128"),
-            ("x86_fp80", "f128"),
+            ("float", "float"),
+            ("double", "double"),
+            ("half", "half"),
+            ("bfloat", "bfloat"),
+            ("fp128", "fp128"),
+            ("x86_fp80", "fp128"),
             ("ptr", "ptr"),
             ("i33", "i33"),
             ("b7", "i7"),

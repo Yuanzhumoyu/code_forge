@@ -1732,10 +1732,10 @@ fn display_strict_llvm_format() {
         text.contains("define i32 @add(i32 %a, i32 %b)"),
         "define header: {text}"
     );
-    assert!(text.contains("%entry:"), "block label: {text}");
+    assert!(text.contains("\"entry\":"), "block label: {text}");
     assert!(
-        text.contains("%s = add i32 %a, i32 %b"),
-        "typed operands: {text}"
+        text.contains("%s = add i32 %a, %b"),
+        "single type on binop: {text}"
     );
     assert!(text.contains("ret i32 %s"), "ret: {text}");
     assert!(!text.contains("fn "), "no old forge fn header: {text}");
@@ -1754,7 +1754,7 @@ fn display_constant_inline_format() {
     .unwrap();
     let text = m.to_string();
     // iconst 内联为操作数常量，无独立 iconst 指令行
-    assert!(text.contains("add i32 40, i32 2"), "inline const: {text}");
+    assert!(text.contains("add i32 40, 2"), "inline const: {text}");
     assert!(!text.contains("iconst"), "no iconst instruction: {text}");
 }
 
