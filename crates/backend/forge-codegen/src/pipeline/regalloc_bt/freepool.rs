@@ -26,7 +26,7 @@ impl BtState<'_> {
 
     pub(super) fn pop_free_avoiding(&mut self, class: RegClass, avoid: &[PReg]) -> Option<PReg> {
         let config = self.config;
-        if !self.free_candidates.contains_key(&class) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.free_candidates.entry(class) {
             // 配置在本次分配内不可变。原先每个虚拟寄存器都重算完整保留关系，
             // 现在只为实际出现的类排序一次。布尔偏好和编码号均取降序，与原 max 规则一致。
             //
@@ -65,7 +65,7 @@ impl BtState<'_> {
                     }
                 }
             };
-            self.free_candidates.insert(class, ranked);
+            slot.insert(ranked);
         }
         // 只缓存顺序，不弹出或禁用任何视图：占用、clobber 和入口约束每次按当前状态判断。
         self.free_candidates[&class].iter().copied().find(|p| {

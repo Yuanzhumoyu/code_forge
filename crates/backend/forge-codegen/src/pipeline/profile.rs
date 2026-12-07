@@ -54,7 +54,7 @@ impl Profile {
         thread_local! {
             static STATS: std::cell::RefCell<
                 std::collections::BTreeMap<String, Vec<Vec<u128>>>,
-            > = std::cell::RefCell::new(std::collections::BTreeMap::new());
+            > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
         }
         let key = format!("{label}|{function}");
         STATS.with(|cell| {
@@ -88,7 +88,7 @@ impl Profile {
         thread_local! {
             static STATS: std::cell::RefCell<
                 std::collections::BTreeMap<String, (u64, Vec<Sample>)>,
-            > = std::cell::RefCell::new(std::collections::BTreeMap::new());
+            > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
         }
         const STAGES: [&str; 7] = [
             "blocks", "vreg", "lower", "peep", "regalloc", "frame", "emit",

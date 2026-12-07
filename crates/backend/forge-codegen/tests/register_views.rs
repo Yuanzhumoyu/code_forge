@@ -3,6 +3,7 @@ use forge_abi::{AbiBinding, AbiTarget, TyView};
 use forge_codegen::TargetMachine;
 use forge_codegen::pipeline::abi_target::MachineAbiTarget;
 use forge_ir::{PReg, RegClass};
+use std::sync::Arc;
 
 include!("isa/declarations/register_views.rs");
 
@@ -224,32 +225,34 @@ fn external_files_reach_the_allocator_without_builtin_registration() {
     let machine = external_views::TargetMachine::new();
     let ri = machine.reg_info();
     let config = RegAllocConfig {
-        topology: ri.register_topology(),
+        topology: Arc::new(ri.register_topology()),
         diagnostics: Default::default(),
-        classes: ri
-            .register_classes()
-            .into_iter()
-            .map(|c| {
-                (
-                    c.reg_class,
-                    ClassConfig {
-                        allocatable: c.allocatable,
-                        spill: machine.frame_lowering().spill_layout(c.reg_class).unwrap(),
-                    },
-                )
-            })
-            .collect(),
+        classes: Arc::new(
+            ri.register_classes()
+                .into_iter()
+                .map(|c| {
+                    (
+                        c.reg_class,
+                        ClassConfig {
+                            allocatable: c.allocatable,
+                            spill: machine.frame_lowering().spill_layout(c.reg_class).unwrap(),
+                        },
+                    )
+                })
+                .collect(),
+        ),
         sp_reg: match ri.sp_reg() {
             FrameAccess::Register(r) => Some(PReg::new(r.to_index(), r.class())),
             _ => None,
         },
         fp_reg: ri.fp_reg().map(|r| PReg::new(r.to_index(), r.class())),
         callee_saved: vec![],
-        scratch_regs: ri.scratch_regs(),
+        scratch_regs: Arc::new(ri.scratch_regs()),
         protected_regs: Default::default(),
         param_xregs: vec![],
         param_reg_count: 0,
         entry_arg_srcs: vec![],
+        ranked_candidates: Default::default(),
     };
     let classes = [RegClass::FPR(32), RegClass::VEC(256), RegClass::KReg(8)];
     let values: Vec<_> = classes
@@ -283,13 +286,22 @@ fn external_files_reach_the_allocator_without_builtin_registration() {
     // 同一个外部后端故意耗尽掩码文件，分配器须消费其一字节模板布局，
     // 不能因主 GPR 是 32 位而把槽扩大到四字节或把区域补到 16 字节。
     let mut pressure = config.clone();
-    pressure
-        .classes
+    // 配置里的类表与 scratch 池是跨函数共享的 Arc；这里复制内容后再改，
+    // 不能就地 `get_mut`/`push`（那会让其它请求看到被改过的共享配置）。
+    let mut classes = (*pressure.classes).clone();
+    classes
         .get_mut(&RegClass::KReg(8))
         .unwrap()
         .allocatable
         .clear();
-    pressure.scratch_regs.push(PReg::new(98, RegClass::KReg(8)));
+    pressure.classes = Arc::new(classes);
+    let mut scratch_regs = (*pressure.scratch_regs).clone();
+    scratch_regs.push(PReg::new(98, RegClass::KReg(8)));
+    pressure.scratch_regs = Arc::new(scratch_regs);
+    // 候选顺序缓存按 `(类, callee-saved 集合)` 复用——它假定类表不变。这里
+    // 故意抽空了 KReg(8) 的可分配表，必须换一份空缓存，否则会命中前一次分配
+    // 缓存的候选顺序，继续把 value 2 放进已排空的类（测试要测的是溢出路径）。
+    pressure.ranked_candidates = Default::default();
     let spilled = BacktrackingAllocator::new()
         .allocate(&code, &pressure, &operands, &[])
         .unwrap();
