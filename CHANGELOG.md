@@ -21,8 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed (2026-12-07) — `FORGE_TRACE_TIMING` 改为低开销汇总
 
-- 逐次 `eprintln` 改为线程内按函数名累计、每 1000 次打印一行平均值（`[codegen-summary]`），避免写盘时间混入后续编译与基准（实测逐次输出会把 total 抬到 3×）。
-- 汇总口径下 `simple_add` total 129µs（emit 62.6 / blocks 39.4 / regalloc 16.7），`many_ops` 398µs（regalloc 180.7 / blocks 103.1 / emit 71.3），与 Criterion 吻合。
+- 逐次 `eprintln` 改为线程内收集最近 1000 次样本、打印中位数与均值（`[codegen-summary]`），避免写盘时间混入后续编译与基准（实测逐次输出会把 total 抬到 3×）。
+- 中位数口径：`simple_add` total 124.8µs（emit 60.9 / blocks 38.1 / regalloc 15.9），`many_ops` 386.2µs（regalloc 174.2 / blocks 99.6 / emit 69.0）；均值会被一次性初始化/抢占长尾抬高，不再作为分项依据。
 
 ### Changed (2026-12-07) — 生成物 CFI 描述共享
 

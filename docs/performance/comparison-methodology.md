@@ -243,18 +243,18 @@ A/B（相对 plan-cache 基线）：
 
 ### S2 低开销汇总与当前阶段分布（2026-12-07）
 
-`FORGE_TRACE_TIMING` 已改为线程内累计、每 1000 次打印平均值（逐次打印会把写盘
-时间混进后续编译，实测把 total 抬到 3×）。两用例在 release 下的稳定平均值与
-Criterion 吻合：
+`FORGE_TRACE_TIMING` 改为线程内收集最近 1000 次样本、打印**中位数与均值**
+（逐次打印会把写盘时间混进后续编译，实测把 total 抬到 3×；均值还会被一次性初始化/
+抢占长尾抬高，min 可低到 0.1 µs 而 mean≈20 µs）。两用例在 release 下的稳定中位数：
 
 | 用例 | total | blocks | lower | regalloc | emit | Criterion |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `simple_add` | 129 µs | 39.4 | 8.8 | 16.7 | **62.6** | ~139 µs |
-| `many_ops` | 398 µs | 103.1 | 41.2 | **180.7** | 71.3 | ~410 µs |
+| `simple_add` | 124.8 µs | 38.1 | 8.5 | 15.9 | **60.9** | ~139 µs |
+| `many_ops` | 386.2 µs | 99.6 | 38.9 | **174.2** | 69.0 | ~407 µs |
 
-⇒ `simple_add` 剩余主项是 **emit（~48%）**；`many_ops` 是 **regalloc（~45%）**。
-CFI 描述共享已去掉逐函数重建，emit 的剩余部分需继续细分（序言/尾声 transaction、
-编码与 fixup）；regalloc 则是多指令函数的结构性成本。
+⇒ `simple_add` 剩余主项是 **emit（~49%）**；`many_ops` 是 **regalloc（~45%）**。
+CFI 描述共享已去掉逐函数重建；transaction 的 min/mean 证据表明成本在**生成的帧
+序列本身**，regalloc 则是多指令函数的结构性成本。
 
 ### S2 反证：序言的 CFI 校验不是 emit 成本
 

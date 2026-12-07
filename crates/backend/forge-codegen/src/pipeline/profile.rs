@@ -45,13 +45,15 @@ impl Profile {
             .unwrap_or_default()
     }
 
-    /// `FORGE_TRACE_TIMING` 的**低开销汇总**：按函数名在线程内累计，每 1000 次
-    /// 打印一行平均值。逐次 `eprintln` 会把写盘时间混进后续编译与基准（实测 trace
-    /// 的 total 可被抬到 3×），汇总口径只做一次线程内累加。
+    /// `FORGE_TRACE_TIMING` 的**低开销稳态汇总**：按函数名在线程内收集最近
+    /// 1000 次样本，打印中位数与均值。逐次 `eprintln` 会把写盘时间混进后续编译与
+    /// 基准（实测 trace 的 total 可被抬到 3×）；中位数用于剔除一次性初始化/抢占
+    /// 极值（曾观察到 min=0.1µs、mean≈20µs 的长尾分布）。
     pub(crate) fn summarize_if_due(&self, function: &str) {
+        type Sample = [u128; 8]; // total + 7 stages
         thread_local! {
             static STATS: std::cell::RefCell<
-                std::collections::BTreeMap<String, (u64, u128, [u128; 7])>,
+                std::collections::BTreeMap<String, (u64, Vec<Sample>)>,
             > = std::cell::RefCell::new(std::collections::BTreeMap::new());
         }
         const STAGES: [&str; 7] = [
@@ -61,26 +63,37 @@ impl Profile {
             let mut stats = cell.borrow_mut();
             let entry = stats
                 .entry(function.to_string())
-                .or_insert((0, 0, [0u128; 7]));
+                .or_insert_with(|| (0, Vec::with_capacity(1000)));
+            let mut sample = [0u128; 8];
+            sample[0] = self.total().as_nanos();
+            for (i, name) in STAGES.iter().enumerate() {
+                sample[i + 1] = self.get(name).as_nanos();
+            }
             entry.0 += 1;
-            entry.1 += self.total().as_nanos();
-            for (slot, name) in entry.2.iter_mut().zip(STAGES) {
-                *slot += self.get(name).as_nanos();
+            entry.1.push(sample);
+            if entry.1.len() < 1000 {
+                return;
             }
-            if entry.0 % 1000 == 0 {
-                let n = entry.0 as f64;
-                let stages = STAGES
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| format!("{name}={:.1}", entry.2[i] as f64 / n / 1000.0))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                eprintln!(
-                    "[codegen-summary {function}] n={} total_avg={:.1}us {stages}",
-                    entry.0,
-                    entry.1 as f64 / n / 1000.0
-                );
+            let n = entry.1.len() as f64;
+            let mut medians = [0u128; 8];
+            for (i, median) in medians.iter_mut().enumerate() {
+                let mut column: Vec<u128> = entry.1.iter().map(|s| s[i]).collect();
+                column.sort_unstable();
+                *median = column[column.len() / 2];
             }
+            let mean = |i: usize| entry.1.iter().map(|s| s[i]).sum::<u128>() as f64 / n;
+            let stages = STAGES
+                .iter()
+                .enumerate()
+                .map(|(i, name)| format!("{name}={:.1}", medians[i + 1] as f64 / 1000.0))
+                .collect::<Vec<_>>()
+                .join(" ");
+            eprintln!(
+                "[codegen-summary {function}] n=1000 total_med={:.1}us total_avg={:.1}us {stages}",
+                medians[0] as f64 / 1000.0,
+                mean(0) / 1000.0,
+            );
+            entry.1.clear();
         });
     }
 }
