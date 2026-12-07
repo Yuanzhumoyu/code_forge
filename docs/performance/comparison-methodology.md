@@ -331,6 +331,19 @@ process / result），最近 1000 次中位数：
 语义等价。交替 A/B：`complex` 230→224 µs、`loop` 267→262（约 2%），`simple_add`/
 `many_ops` 在噪声内；低于 regalloc 的 10% 阈值，改动已回滚、不入库。
 
+### S2 regalloc 逐指令分项
+
+`process_block` 每条指令再分 prep（use/def/clobber/expire/reserve）、assign
+（use/def 分配与驱逐）、tail（fail-closed/标记活跃）。中位数（µs/指令）：
+
+| 用例 | prep | assign | tail | 合计 |
+| --- | ---: | ---: | ---: | ---: |
+| `simple_add` | 0.5 | 0.3 | 0.3 | ~1.1 |
+| `many_ops` | 0.4 | 0.5 | 0.2 | ~1.1 |
+
+`many_ops` 的 ~60 条指令 × ~1 µs/条即可解释 process 的主体。三块都在同一量级，
+不存在单一热点；继续下降需要稠密状态/bitset（计划 S2.1），局部替换已验证无收益。
+
 ## 7. 复现
 
 ```bash

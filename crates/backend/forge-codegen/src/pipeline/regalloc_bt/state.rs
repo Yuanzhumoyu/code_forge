@@ -98,7 +98,9 @@ impl<'a> BtState<'a> {
         clobber_map: &[Vec<RegClobber>],
         global_inst_start: &mut usize,
     ) -> Result<(), IrError> {
+        let timing = self.config.diagnostics.enabled(crate::Trace::Timing);
         for (inst_idx, inst) in block.instructions.iter().enumerate() {
+            let t_prep = timing.then(std::time::Instant::now);
             let inst_u32 = inst_idx as u32;
             let use_point = ProgPoint::inst_start(block_idx, inst_u32);
             let _def_point = ProgPoint::inst_end(block_idx, inst_u32);
@@ -191,6 +193,8 @@ impl<'a> BtState<'a> {
                 }
             }
             self.current_clobbers = clobbers;
+            let d_prep = t_prep.map(|t| t.elapsed()).unwrap_or_default();
+            let t_assign = timing.then(std::time::Instant::now);
 
             // 2. 确保所有 XReg 在寄存器中——先 use 后 def（use-before-def）。
             // 同一条指令内 def 与 use 若分配同一寄存器，必须保证"先读旧值再写新值"；
@@ -246,6 +250,8 @@ impl<'a> BtState<'a> {
                     )?;
                 }
             }
+            let d_assign = t_assign.map(|t| t.elapsed()).unwrap_or_default();
+            let t_tail = timing.then(std::time::Instant::now);
 
             // 1.9 fail-closed（WORKAROUNDS WA-40）：spilled def 的正确性依赖
             // emission 用 `set_reg_field` 把该 def 的字段改写成 scratch 后 store
@@ -287,6 +293,17 @@ impl<'a> BtState<'a> {
                 }
             }
             self.peak_active = self.peak_active.max(self.active.len());
+            if timing {
+                crate::pipeline::profile::Profile::summarize_stages(
+                    "regalloc-inst",
+                    "",
+                    &[
+                        ("prep", d_prep),
+                        ("assign", d_assign),
+                        ("tail", t_tail.map(|t| t.elapsed()).unwrap_or_default()),
+                    ],
+                );
+            }
         }
 
         Ok(())
