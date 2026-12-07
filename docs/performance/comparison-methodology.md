@@ -214,6 +214,18 @@ A/B（相对 clobber 基线）：
 再定位。缓存键含参数名（`Signature` 的 `Eq` 语义），不同参数名不会命中——这是
 保守取舍，不是漏检。
 
+### S2 下一步证据：emit 的逐函数 CFI/拓扑构造
+
+`emit` 在 `simple_add` 上约 76 µs。生成的 `emit_prologue` 每函数都构造一份
+`CfiDescription`：其中 `topology:` 直接调用生成的 `register_topology()`（完整
+寄存器/视图表），`registers:` 也是完整 CFI 寄存器清单的字面量 `vec![…]`。这与
+此前修掉的“逐函数重建类表/拓扑”同源，是下一刀最明确的候选：把 CFI 描述与拓扑
+变成生成物内的 `OnceLock`/共享 `Arc`，而不是每次序言重建。
+
+注意：本轮用 `FORGE_TRACE_TIMING` 复测时 trace 的 `total`（~547 µs）与 Criterion
+（145 µs）不一致——大量 `eprintln` 写盘会扭曲阶段计时，后续分项应换成低开销
+采样，或只在同一 trace 运行内比较相对占比。
+
 ## 7. 复现
 
 ```bash
