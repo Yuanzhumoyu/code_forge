@@ -241,6 +241,21 @@ A/B（相对 plan-cache 基线）：
 | `comparison/codegen/loop` | 275.8 µs | 258.6 µs | 1.07× |
 | `comparison/codegen/complex` | 229.2 µs | 218.9 µs | 1.05× |
 
+### S2 低开销汇总与当前阶段分布（2026-12-07）
+
+`FORGE_TRACE_TIMING` 已改为线程内累计、每 1000 次打印平均值（逐次打印会把写盘
+时间混进后续编译，实测把 total 抬到 3×）。两用例在 release 下的稳定平均值与
+Criterion 吻合：
+
+| 用例 | total | blocks | lower | regalloc | emit | Criterion |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `simple_add` | 129 µs | 39.4 | 8.8 | 16.7 | **62.6** | ~139 µs |
+| `many_ops` | 398 µs | 103.1 | 41.2 | **180.7** | 71.3 | ~410 µs |
+
+⇒ `simple_add` 剩余主项是 **emit（~48%）**；`many_ops` 是 **regalloc（~45%）**。
+CFI 描述共享已去掉逐函数重建，emit 的剩余部分需继续细分（序言/尾声 transaction、
+编码与 fixup）；regalloc 则是多指令函数的结构性成本。
+
 ## 7. 复现
 
 ```bash

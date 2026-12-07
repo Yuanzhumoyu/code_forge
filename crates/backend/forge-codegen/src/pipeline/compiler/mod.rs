@@ -411,18 +411,8 @@ impl<M: TargetMachine> CompileSession<M> {
         // v26 M4：原名 `CF_CODEGEN_TIMING`——它属于**第三个命名族**、绕过了观测开关台账
         // （M1 的守卫只认 `FORGE_TRACE_*`，所以它一直没被发现）。改名并登记进 `KNOBS`。
         if diagnostics.enabled(crate::Trace::Timing) {
-            eprintln!(
-                "[codegen {}] total={:?} blocks={:?} vreg={:?} lower={:?} peep={:?} regalloc={:?} frame={:?} emit={:?}",
-                func_ref.name,
-                profile.total(),
-                profile.get("blocks"),
-                profile.get("vreg"),
-                profile.get("lower"),
-                profile.get("peep"),
-                profile.get("regalloc"),
-                profile.get("frame"),
-                profile.get("emit")
-            );
+            // 逐次打印会把写盘时间混进后续编译/基准；改为线程内累计、每 1000 次打印平均值。
+            profile.summarize_if_due(func_ref.name.as_ref());
         }
         if diagnostics.enabled(crate::Trace::FunctionSize) {
             eprintln!("[codegen] fn={} code_bytes={code_bytes}", func_ref.name);

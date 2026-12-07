@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 门禁新增 `perf-schema` 与 `perf-contract`（只校验格式与解析器，不跑基准）；方法说明见 `docs/performance/comparison-methodology.md`。
 - 首个 run-v1 基线 `perf/baselines/windows-x86_64/2026-12-07-3ad16744.json` 与生成报告 `docs/performance/COMPARISONS.md`：`setup/session` 79.4 µs、`codegen/simple_add` 887.9 µs、`opt_o2/simple_add` 7.9 µs；事件分项显示小函数 `blocks`/`frame` 已超过 regalloc（S2 立项证据）。
 
+### Changed (2026-12-07) — `FORGE_TRACE_TIMING` 改为低开销汇总
+
+- 逐次 `eprintln` 改为线程内按函数名累计、每 1000 次打印一行平均值（`[codegen-summary]`），避免写盘时间混入后续编译与基准（实测逐次输出会把 total 抬到 3×）。
+- 汇总口径下 `simple_add` total 129µs（emit 62.6 / blocks 39.4 / regalloc 16.7），`many_ops` 398µs（regalloc 180.7 / blocks 103.1 / emit 71.3），与 Criterion 吻合。
+
 ### Changed (2026-12-07) — 生成物 CFI 描述共享
 
 - 生成的 `emit_prologue` 改为函数内 `OnceLock<Arc<CfiDescription>>` 只构造一次；`CodeSink::start_cfi` 接受 `Into<Arc<CfiDescription>>`、`CfiRecorder::new_arc` 共享。此前每个函数都重建 `register_topology()` 与整张 CFI 寄存器清单。
