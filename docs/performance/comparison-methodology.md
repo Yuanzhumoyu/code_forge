@@ -45,6 +45,10 @@
 - GCC（w64devkit）目标是 mingw，与 Windows MSVC 的 Forge/rustc 比 `.text` 与运行时间，
   不比整文件大小/链接时间；Linux CI 用 `x86_64-linux-gnu` 对齐。
 - Cranelift 是后端级比较（不经过 rustc 前端）；不与 GCC 进程级时间混表。
+- **Forge 文本 IR 不是 LLVM IR**：标签写作 `%b0:`、浮点类型是 `f64` 而非
+  `double`，直接 `clang -x ir` 会报语法错（2026-12-07 实测）。S3 的“同输入”
+  必须来自 C/Rust 源或显式 IR 翻译器，不能把 `forge_ir::text` 的打印结果直接喂
+  `llc`/`clang`。
 - Forge 的 `ALLOC-SUMMARY`/`COMPILE-DONE`/`EMIT-SUMMARY` 来自编译事件出口，
   不是源码猜测；事件字段见 `docs/reference/backend-pipeline.md` §7。
 
