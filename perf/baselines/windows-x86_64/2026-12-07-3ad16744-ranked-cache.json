@@ -1,0 +1,257 @@
+{
+  "schema_version": 1,
+  "run": {
+    "id": "20261207T103507Z-1f5035a75fbf",
+    "utc": "2026-12-07T10:35:07.681045+00:00",
+    "git_sha": "1f5035a75fbfdb2853067e3e3063ee7f02789ae8",
+    "dirty": true,
+    "host": "windows-amd64-Intel64 Family 6 Model 154 Stepping 3, GenuineIntel",
+    "os": "windows",
+    "arch": "amd64",
+    "cpu": "Intel64 Family 6 Model 154 Stepping 3, GenuineIntel",
+    "memory_bytes": 16890978304,
+    "cargo_lock_sha256": "86e5caba8e0690b195305414eeddff9f0503403698e50308a554a1958f24506a",
+    "rustc_identity_sha256": "4adfd4bbb4babd275139dd98d5f486b3fdd0f329aaf12d865007488004237a6e"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.102.0-nightly (8eb778d04 2026-11-12)",
+    "rustc_llvm": "23.1.5",
+    "clang": "clang version 20.1.8",
+    "gcc": "gcc.EXE (GCC) 15.2.0",
+    "gnu_as": "GNU assembler (GNU Binutils) 2.45",
+    "cranelift": null,
+    "llvm_objdump": "LLVM version 20.1.8",
+    "ld_lld": "LLD 20.1.8 (compatible with GNU linkers)",
+    "python": "3.14.4"
+  },
+  "method": {
+    "warmup": 0,
+    "samples": 1,
+    "statistic": "median",
+    "comparison_statistic": "paired median of ratios",
+    "noise_floor_pct": 5,
+    "interleaved": true,
+    "notes": "Criterion estimates; compile_us 已由 ns 换算"
+  },
+  "cases": [
+    {
+      "family": "forge",
+      "case": "code_size/complex/size",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 200.85543953375426,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "code_size/many_ops/size",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 375.43688271604935,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "code_size/multi_block/size",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 258.31439205955337,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "code_size/simple_add/size",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 129.5622658652502,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/codegen/complex",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 215.888125,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/codegen/loop",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 249.73574561403512,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/codegen/many_ops",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 379.2765151515151,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/codegen/simple_add",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 125.18547619047618,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/opt_o2/complex",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 24.729166666666664,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/opt_o2/loop",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 28.710277777777776,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/opt_o2/many_ops",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 31.25015243902439,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/opt_o2/simple_add",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 7.84723470973471,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/setup/session",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 73.2545138888889,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/size/complex",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 203.745625,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/size/loop",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 258.8344583987441,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/size/many_ops",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 370.79362824675326,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/size/simple_add",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 125.1796780873494,
+          "n": 100
+        }
+      }
+    }
+  ],
+  "comparisons": [],
+  "unavailable": [
+    {
+      "tool": "qemu_system_aarch64",
+      "reason": "qemu-system-aarch64 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "qemu_system_riscv64",
+      "reason": "qemu-system-riscv64 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "cranelift",
+      "reason": "perf/harness 尚未建立"
+    }
+  ]
+}

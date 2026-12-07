@@ -7,11 +7,12 @@ use crate::pipeline::alloc_result::{AllocResult, FrameInfo, SpillSlot};
 use crate::pipeline::liverange::{self, ProgPoint};
 use forge_ir::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub(super) struct BtState<'a> {
     pub(super) config: &'a RegAllocConfig,
     /// 每个用到的类只建一次静态候选顺序；活跃所有者、破坏集及调用入口回避表不缓存。
-    pub(super) free_candidates: HashMap<RegClass, Vec<PReg>>,
+    pub(super) free_candidates: HashMap<RegClass, Arc<Vec<PReg>>>,
     /// XReg → LiveInterval (for liveness queries)
     pub(super) intervals: HashMap<XReg, liverange::LiveInterval>,
 

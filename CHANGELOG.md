@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 门禁新增 `perf-schema` 与 `perf-contract`（只校验格式与解析器，不跑基准）；方法说明见 `docs/performance/comparison-methodology.md`。
 - 首个 run-v1 基线 `perf/baselines/windows-x86_64/2026-12-07-3ad16744.json` 与生成报告 `docs/performance/COMPARISONS.md`：`setup/session` 79.4 µs、`codegen/simple_add` 887.9 µs、`opt_o2/simple_add` 7.9 µs；事件分项显示小函数 `blocks`/`frame` 已超过 regalloc（S2 立项证据）。
 
+### Changed (2026-12-07) — 候选寄存器顺序跨函数缓存
+
+- 每个函数首次 `pop_free` 都会按类重建候选顺序（含 callee-saved 保留检查）；顺序只取决于 `(类, 排序后的 callee-saved 集合)`，改为缓存在 `RegAllocMachineStatic` 并跨函数/派生请求共享，`BtState` 持 `Arc<Vec<PReg>>`。
+- 交替 A/B（两个预编译 `--bench` 二进制，各 2 轮）：`simple_add` 142.8→136.2 µs（-4.6%）、`many_ops` 434.0→399.1（-8.0%）、`complex` 234.4→221.4（-5.5%）、`loop` 在噪声内（~1%）。
+
 ### Changed (2026-12-07) — `FORGE_TRACE_TIMING` 改为低开销汇总
 
 - 逐次 `eprintln` 改为线程内收集最近 1000 次样本、打印中位数与均值（`[codegen-summary]`），避免写盘时间混入后续编译与基准（实测逐次输出会把 total 抬到 3×）。

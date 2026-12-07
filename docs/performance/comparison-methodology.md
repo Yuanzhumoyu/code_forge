@@ -309,6 +309,22 @@ process / result），最近 1000 次中位数：
 **prealloc**（首次 `pop_free` 按类重建候选顺序，含 callee-saved 保留检查）；
 多指令函数是 **process**（58%）与 **liveness**（28%）。
 
+### S2 落地：候选寄存器顺序跨函数缓存
+
+`BtState` 每个函数首次 `pop_free` 重建一次候选顺序，排序键只取决于机器类表、
+保留寄存器与约定的 callee-saved 集合。缓存键取 `(类, 排序后的 callee-saved)`，
+值存 `Arc<Vec<PReg>>`，由 `RegAllocMachineStatic` 持有并跨函数共享；`BtState`
+只在首次查表。
+
+交替 A/B（两个预编译 `--bench` 二进制，各 2 轮）：
+
+| 用例 | 改前 | 改后 | 比值 |
+| --- | ---: | ---: | ---: |
+| `simple_add` | 142.8 µs | 136.2 µs | 1.05× |
+| `many_ops` | 434.0 µs | 399.1 µs | 1.09× |
+| `complex` | 234.4 µs | 221.4 µs | 1.06× |
+| `loop` | 274.6 µs | ~277 µs | 噪声内 |
+
 ## 7. 复现
 
 ```bash

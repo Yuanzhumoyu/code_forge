@@ -64,7 +64,15 @@ pub struct RegAllocConfig {
     /// （实测 `float_param_live_across_call`：期望 10、得到 9）。用 [`PReg`] 表达
     /// "号 + 类"这一对事实，比裸 `(u32, RegClass)` 元组更难用错。
     pub entry_arg_srcs: Vec<PReg>,
+
+    /// 按 `(类, 排序后的 callee-saved 集合)` 缓存的候选顺序（跨函数共享）。
+    /// 顺序只取决于机器类表、保留寄存器与本约定的 callee-saved。
+    pub ranked_candidates: Arc<RankedCandidateCache>,
 }
+
+/// 候选顺序缓存：键含约定相关的 callee-saved 集合。
+pub type RankedCandidateCache =
+    std::sync::Mutex<HashMap<(RegClass, Vec<(RegClass, u32)>), Arc<Vec<PReg>>>>;
 
 /// 单个寄存器类的配置。
 #[derive(Clone, Debug)]
@@ -88,6 +96,8 @@ pub struct RegAllocMachineStatic {
     pub sp_reg: Option<PReg>,
     pub fp_reg: Option<PReg>,
     pub scratch_regs: Arc<Vec<PReg>>,
+    /// 候选顺序缓存（机器固定；键另含约定的 callee-saved 集合）。
+    pub ranked_candidates: Arc<RankedCandidateCache>,
 }
 
 impl RegAllocMachineStatic {
@@ -115,6 +125,7 @@ impl RegAllocMachineStatic {
             },
             fp_reg: ri.fp_reg().map(|r| PReg::new(r.to_index(), r.class())),
             scratch_regs: Arc::new(ri.scratch_regs()),
+            ranked_candidates: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 }
@@ -153,6 +164,7 @@ impl RegAllocConfig {
             param_xregs: Vec::new(),
             param_reg_count: 0,
             entry_arg_srcs: Vec::new(),
+            ranked_candidates: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 }

@@ -243,6 +243,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
             callee_saved,
             protected_regs: self.protected_regs.clone(),
             scratch_regs: std::sync::Arc::clone(&static_config.scratch_regs),
+            ranked_candidates: std::sync::Arc::clone(&static_config.ranked_candidates),
             param_xregs: self.param_xregs.clone(),
             // 寄存器参数数 = **布局里在寄存器里落一个值的形参个数**（v20 A5-3：谱面的
             // `[abi.arg_class]` 已删除，不再用"int 参数槽上限"这个生成期近似——
