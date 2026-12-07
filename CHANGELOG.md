@@ -11,6 +11,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-08) — forge-ir 文本输出可直接喂 LLVM 工具
+
+- `forge_ir::text` 打印改为 LLVM canonical 语法：块标签定义写 `"b0":`（引用仍是 `%b0`）、浮点类型写 `half/float/double/fp128/bfloat`、二元/比较指令只写一次类型（`add i32 %a, %b`）、phi 浮点入边改用位精确 hex（`[ 0x3ff0000000000000, %b1 ]`）。
+- 四个 bench 对比内核（`simple_add`/`many_ops`/`complex`/`loop`）经 `clang -x ir -O2 -c` 实测通过；`benches/compile_bench.rs` 新增 `FORGE_DUMP_CASE_IR` 导出钩子。Forge 专有扩展（`asm_br`、`stack_addr`、`Vdiv` 的 `div` 文本名、非标准浮点格式）仍是扩展文本，无 LLVM 对应。
+
 ### Added (2026-12-07) — 性能与编译器对比基座（S0）
 
 - 新增 `perf/`：`run.py`（identity/validate/smoke/stdlib/full/render）、run-v1 JSON schema 与无依赖校验器、工具身份探测（只走环境变量/PATH，不写死本机目录）、追加式基线目录。

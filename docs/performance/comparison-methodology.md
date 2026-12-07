@@ -45,10 +45,15 @@
 - GCC（w64devkit）目标是 mingw，与 Windows MSVC 的 Forge/rustc 比 `.text` 与运行时间，
   不比整文件大小/链接时间；Linux CI 用 `x86_64-linux-gnu` 对齐。
 - Cranelift 是后端级比较（不经过 rustc 前端）；不与 GCC 进程级时间混表。
-- **Forge 文本 IR 不是 LLVM IR**：标签写作 `%b0:`、浮点类型是 `f64` 而非
-  `double`，直接 `clang -x ir` 会报语法错（2026-12-07 实测）。S3 的“同输入”
-  必须来自 C/Rust 源或显式 IR 翻译器，不能把 `forge_ir::text` 的打印结果直接喂
-  `llc`/`clang`。
+- **Forge 文本 IR 已对齐 LLVM canonical 语法**（2026-12-08）：标准构造能被
+  `clang -x ir`/`llc` 直接解析——块标签写 `"b0":`、浮点类型写 LLVM 拼写
+  （`half`/`float`/`double`/`fp128`/`bfloat`）、二元/比较指令只写一次类型、
+  phi 浮点入边用位精确 hex。四个对比内核经 `clang -x ir -O2 -c` 实测通过
+  （`benches/compile_bench.rs` 的 `FORGE_DUMP_CASE_IR` 负责导出）。S3 的
+  “同输入”因此可以直接使用 `forge_ir::text` 的打印结果；仅当内核使用 Forge
+  专有扩展（`asm_br`、`stack_addr`、`Vdiv` 的 `div` 文本名、非标准浮点格式）
+  时才需要 C/Rust 源或显式翻译。LLVM 工具在缺 triple 时只警告
+  `overriding the module target triple`，不影响对象生成。
 - Forge 的 `ALLOC-SUMMARY`/`COMPILE-DONE`/`EMIT-SUMMARY` 来自编译事件出口，
   不是源码猜测；事件字段见 `docs/reference/backend-pipeline.md` §7。
 
