@@ -355,6 +355,20 @@ process / result），最近 1000 次中位数：
 两条都低于阈值且为负收益，已回滚。SCCP 的 15–16 µs 不是当前值得投入的
 热点，S2.2 暂缓。
 
+### S2 反证：leaf 优先 caller-saved（no-go）
+
+检测“函数内无调用”后让分配器优先 caller-saved，期望减少 callee-saved 保存。
+交替 A/B：
+
+| 用例 | 改前 | 改后 |
+| --- | ---: | ---: |
+| `comparison/codegen/simple_add` | 136.9 µs | 137.7 µs（噪声内） |
+| `many_ops` | 396.1 µs | 415.3 µs（慢 ~5%） |
+| `complex` / `loop` | — | 噪声内到略慢 |
+
+没有可测收益，`many_ops` 反而回退；改动已回滚。现有分配器的寄存器压力与保存集
+不是小函数的主要成本，S2.3 暂缓。
+
 ## 7. 复现
 
 ```bash
