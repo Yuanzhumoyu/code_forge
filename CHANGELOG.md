@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 门禁新增 `perf-schema` 与 `perf-contract`（只校验格式与解析器，不跑基准）；方法说明见 `docs/performance/comparison-methodology.md`。
 - 首个 run-v1 基线 `perf/baselines/windows-x86_64/2026-12-07-3ad16744.json` 与生成报告 `docs/performance/COMPARISONS.md`：`setup/session` 79.4 µs、`codegen/simple_add` 887.9 µs、`opt_o2/simple_add` 7.9 µs；事件分项显示小函数 `blocks`/`frame` 已超过 regalloc（S2 立项证据）。
 
+### Changed (2026-12-07) — 生成物 CFI 描述共享
+
+- 生成的 `emit_prologue` 改为函数内 `OnceLock<Arc<CfiDescription>>` 只构造一次；`CodeSink::start_cfi` 接受 `Into<Arc<CfiDescription>>`、`CfiRecorder::new_arc` 共享。此前每个函数都重建 `register_topology()` 与整张 CFI 寄存器清单。
+- release A/B（相对 plan-cache 基线）：`codegen/simple_add` 147→132 µs（-10%）、`many_ops` 402→372（-8%）、`loop` 276→259（-6%）、`complex` 229→219（-5%）。
+
 ### Changed (2026-12-07) — 整签名 ABI plan 缓存
 
 - `Classifier` 按 `(约定名, Signature, 指针视图)` 缓存 `plan_for_signature`；缓存由 `CompileContext` 持有、`MachineCompiler` 跨函数共享。命中时不再向 forge-abi 引擎提问（`LEGALIZE-PLAN.plans` 不计）。

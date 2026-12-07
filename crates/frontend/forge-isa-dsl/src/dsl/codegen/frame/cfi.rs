@@ -76,13 +76,21 @@ pub(super) fn start(model: &IsaModel) -> Result<TokenStream, String> {
         None => quote! { None },
     };
     Ok(quote! {
-        __sink.start_cfi(crate::machine::cfi::CfiDescription {
-            topology: <RegInfo as crate::machine::reg_info::TargetRegInfo>::register_topology(&RegInfo),
-            entry: crate::machine::cfi::CfiEntry {
-                stack_register: #sp, frame_register: #fp, return_register: #ra,
-                cfa_offset: #offset, return_offset: #ra_offset, return_bytes: #bytes,
-            },
-            registers: vec![#(#mappings),*],
-        })?;
+        // CFI 描述（含完整寄存器拓扑）只构造一次；此前每个函数的序言都重建
+        // `register_topology()` 与整张寄存器清单，emit 阶段被这份静态数据淹没。
+        static __FORGE_CFI_DESCRIPTION: std::sync::OnceLock<
+            std::sync::Arc<crate::machine::cfi::CfiDescription>,
+        > = std::sync::OnceLock::new();
+        let __forge_cfi = __FORGE_CFI_DESCRIPTION.get_or_init(|| {
+            std::sync::Arc::new(crate::machine::cfi::CfiDescription {
+                topology: <RegInfo as crate::machine::reg_info::TargetRegInfo>::register_topology(&RegInfo),
+                entry: crate::machine::cfi::CfiEntry {
+                    stack_register: #sp, frame_register: #fp, return_register: #ra,
+                    cfa_offset: #offset, return_offset: #ra_offset, return_bytes: #bytes,
+                },
+                registers: vec![#(#mappings),*],
+            })
+        });
+        __sink.start_cfi(std::sync::Arc::clone(__forge_cfi))?;
     })
 }

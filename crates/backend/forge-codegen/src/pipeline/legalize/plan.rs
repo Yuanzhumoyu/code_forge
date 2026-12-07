@@ -147,6 +147,7 @@ impl AbiEdges {
 ///
 /// 落点决策一律来自 `forge-abi`，并只经 [`Classifier`]（`legalize/classify.rs`），
 /// 需要"按值整块"还是"按引用"由**数据**说了算——这里没有任何约定名分支。
+#[cfg(test)]
 pub(crate) fn plan_abi_edges(
     func: &Function,
     machine: &impl TargetMachine,

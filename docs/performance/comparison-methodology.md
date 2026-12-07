@@ -226,6 +226,21 @@ A/B（相对 clobber 基线）：
 （145 µs）不一致——大量 `eprintln` 写盘会扭曲阶段计时，后续分项应换成低开销
 采样，或只在同一 trace 运行内比较相对占比。
 
+### S2 落地：生成物 CFI 描述共享
+
+生成的 `emit_prologue` 每函数构造 `CfiDescription`（含 `register_topology()` 与完整
+CFI 寄存器清单）。改为函数内 `OnceLock<Arc<CfiDescription>>` 构造一次；
+`CodeSink::start_cfi` 接受 `Into<Arc<CfiDescription>>`，`CfiRecorder` 直接共享。
+
+A/B（相对 plan-cache 基线）：
+
+| 用例 | 改前 | 改后 | 比值 |
+| --- | ---: | ---: | ---: |
+| `comparison/codegen/simple_add` | 147.0 µs | 132.0 µs | 1.11× |
+| `comparison/codegen/many_ops` | 402.0 µs | 371.8 µs | 1.08× |
+| `comparison/codegen/loop` | 275.8 µs | 258.6 µs | 1.07× |
+| `comparison/codegen/complex` | 229.2 µs | 218.9 µs | 1.05× |
+
 ## 7. 复现
 
 ```bash

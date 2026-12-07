@@ -237,15 +237,16 @@ impl CodeSink {
     /// 后端在序言开始前提交入口与寄存器映射，缺省不生成 CFI。
     pub fn start_cfi(
         &mut self,
-        description: crate::machine::cfi::CfiDescription,
+        description: impl Into<std::sync::Arc<crate::machine::cfi::CfiDescription>>,
     ) -> Result<(), crate::IrError> {
         if self.cfi.is_some() || self.offset() != 0 {
             return Err(crate::IrError::Emit(
                 "CFI must start once at function entry".into(),
             ));
         }
+        let description = description.into();
         description.validate().map_err(crate::IrError::Emit)?;
-        self.cfi = Some(crate::machine::cfi::CfiRecorder::new(description));
+        self.cfi = Some(crate::machine::cfi::CfiRecorder::new_arc(description));
         Ok(())
     }
 

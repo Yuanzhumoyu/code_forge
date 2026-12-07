@@ -186,7 +186,13 @@ pub(crate) struct CfiRecorder {
 }
 
 impl CfiRecorder {
+    #[cfg(test)]
     pub fn new(description: CfiDescription) -> Self {
+        Self::new_arc(std::sync::Arc::new(description))
+    }
+
+    /// 生成物/宿主已有共享描述时不再克隆整份拓扑与寄存器清单。
+    pub fn new_arc(description: std::sync::Arc<CfiDescription>) -> Self {
         Self {
             function: FunctionCfi {
                 entry: description.entry.clone(),
@@ -198,7 +204,7 @@ impl CfiRecorder {
                 use_fp: false,
             },
             states: Vec::new(),
-            description: std::sync::Arc::new(description),
+            description,
         }
     }
 
