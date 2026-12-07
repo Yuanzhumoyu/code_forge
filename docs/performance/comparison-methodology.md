@@ -325,6 +325,12 @@ process / result），最近 1000 次中位数：
 | `complex` | 234.4 µs | 221.4 µs | 1.06× |
 | `loop` | 274.6 µs | ~277 µs | 噪声内 |
 
+### S2 反证：活区间扩展按块反转（no-go）
+
+把结尾的 `vreg × block` 双重扫描改为按块遍历活集（`O(B·V)` → `O(Σ|live|)`），
+语义等价。交替 A/B：`complex` 230→224 µs、`loop` 267→262（约 2%），`simple_add`/
+`many_ops` 在噪声内；低于 regalloc 的 10% 阈值，改动已回滚、不入库。
+
 ## 7. 复现
 
 ```bash
