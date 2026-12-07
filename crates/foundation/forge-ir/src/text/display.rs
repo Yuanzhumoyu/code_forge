@@ -1,9 +1,12 @@
 //! IR 文本输出 — Display impl for Function, Module, DFG entities。
 //!
-//! 输出严格 LLVM IR 文本（`define i32 @add(i32 %a, i32 %b)`、类型化操作数、
-//! `icmp eq`/`sext ... to`、`ret`/`br`/`switch`/`unreachable`），可与
+//! 输出 **LLVM 风格的 Forge 文本**，不是 LLVM IR：标签写成 `%b0:`（LLVM 是
+//! `b0:`）、浮点类型写成 `f64`（LLVM 是 `double`）、入口块参数写在 `define`
+//! 头里。`clang -x ir` / `llc` 不能直接解析这份输出；它只与本 crate 的
 //! `parser`（logos+lalrpop）双向 round-trip：
 //! parse → display → parse 结构等价（见 tests/display_llvm.rs）。
+//! 其余拼写（`define i32 @add(i32 %a, i32 %b)`、`icmp eq`/`sext ... to`、
+//! `ret`/`br`/`switch`/`unreachable`）与 LLVM 对齐。
 //! 约定：iconst/undef/poison 内联为操作数字面量（不输出指令行）；
 //! 块参数经 LLVM 扩展 `label %t(i32 %v)` 传递；Nop tombstone 省略；
 //! 名字由 NameResolver 消歧（%x/%x_1），参数名优先 value_names 绑定。
