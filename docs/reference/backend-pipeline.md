@@ -645,7 +645,7 @@ IR 构建器的 `with_instruction_trace(bool)` 默认关闭；前端将同一快
 | `FORGE_TRACE_SLOT` | 栈槽分配（forge-rustc mod.rs） |
 | `FORGE_TRACE_SPILL` | 溢出与回填（emission / regalloc_bt） |
 | `FORGE_TRACE_STACK` | 栈槽与帧布局（lowering） |
-| `FORGE_TRACE_TIMING` | 编译阶段计时：线程内按函数名收集最近 1000 次样本，打印 `[codegen-summary 名字] n=1000 total_med=… total_avg=… blocks=…`（中位数剔除一次性初始化/抢占极值；逐次打印会把写盘混进基准；原名 `CF_CODEGEN_TIMING`） |
+| `FORGE_TRACE_TIMING` | 编译阶段计时：线程内按函数名收集最近 1000 次样本，打印 `[codegen-summary 名字] n=1000 total_med=… total_avg=… blocks=…`；另打印 `[codegen-regalloc-split]`（validate/liveness/prealloc/process/result）。（中位数剔除一次性初始化/抢占极值；逐次打印会把写盘混进基准；原名 `CF_CODEGEN_TIMING`） |
 | `FORGE_TRACE_STMT` | MIR statement 级跟踪（forge-rustc） |
 | `FORGE_TRACE_STORE` | store lowering（forge-rustc） |
 | `FORGE_TRACE_SUBSTS` | 泛型替换解析（FnDef → instance，forge-rustc mod.rs） |

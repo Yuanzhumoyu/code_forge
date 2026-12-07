@@ -295,6 +295,20 @@ CFI 描述共享已去掉逐函数重建；transaction 的 min/mean 证据表明
 `loop` 的 Criterion 变化为 +458%（p<0.01）。总收益为负，改动已回滚、不入库。
 同一轮整程序 smoke 也因外部负载出现 3× 失真（complex/loop），未生成基线。
 
+### S2 regalloc 分项（仅用占比）
+
+`FORGE_TRACE_TIMING` 下 `allocate_named` 细分（validate / liveness / prealloc /
+process / result），最近 1000 次中位数：
+
+| 用例 | validate | liveness | prealloc | process | result |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `simple_add` | 9.3 | 5.4 | **23.4** | 3.8 | 2.4 µs |
+| `many_ops` | 16.9 | 72.3 | 4.9 | **152.1** | 14.5 µs |
+
+采集时机器有外部负载，绝对值约 3× 偏高，只用同轮占比：小函数主项是
+**prealloc**（首次 `pop_free` 按类重建候选顺序，含 callee-saved 保留检查）；
+多指令函数是 **process**（58%）与 **liveness**（28%）。
+
 ## 7. 复现
 
 ```bash

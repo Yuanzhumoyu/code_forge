@@ -63,8 +63,12 @@ impl BacktrackingAllocator {
         inst_ops: &[smallvec::SmallVec<[crate::machine::lowering::OperandBind; 2]>],
         clobber_map: &[Vec<forge_ir::RegClobber>],
     ) -> Result<AllocResult, IrError> {
+        let timing = config.diagnostics.enabled(crate::Trace::Timing);
+        let t_validate = std::time::Instant::now();
         // 1. 计算 LiveInterval（XReg → 微指令字段映射驱动）
         contract::validate(vcode, config, clobber_map)?;
+        let d_validate = t_validate.elapsed();
+        let t_live = std::time::Instant::now();
         let intervals = liverange::compute_live_intervals(
             vcode,
             inst_ops,
@@ -72,8 +76,10 @@ impl BacktrackingAllocator {
             func_name,
             &config.diagnostics,
         );
+        let d_live = t_live.elapsed();
 
         // 2. 构建状态
+        let t_pre = std::time::Instant::now();
         let mut state = BtState::new(config, intervals);
 
         // 3. 预分配前 param_reg_count 个参数 XReg，确保它们在函数入口处有
@@ -150,12 +156,15 @@ impl BacktrackingAllocator {
             }
         }
 
+        let d_pre = t_pre.elapsed();
+        let t_proc = std::time::Instant::now();
         // 4. 逐块处理（按 inst_ops 分配 XReg）
         let mut global_inst = 0usize;
         for (block_idx, block) in vcode.blocks().enumerate() {
             let block_u32 = block_idx as u32;
             state.process_block(block_u32, block, inst_ops, clobber_map, &mut global_inst)?;
         }
+        let d_proc = t_proc.elapsed();
 
         // 5. 构建 AllocResult，并补上**逐指令溢出编辑**（决策在分配器里做）
         //
@@ -178,6 +187,7 @@ impl BacktrackingAllocator {
         if config.diagnostics.enabled(crate::Trace::AllocDump) {
             dump::dump_alloc(func_name, vcode, inst_ops, &state);
         }
+        let t_result = std::time::Instant::now();
         let mut result = state.build_result()?;
         result.edits = build_spill_edits(
             vcode,
@@ -186,6 +196,20 @@ impl BacktrackingAllocator {
             &result.spill_slots,
             config,
         )?;
+        let d_result = t_result.elapsed();
+        if timing {
+            crate::pipeline::profile::Profile::summarize_stages(
+                "regalloc-split",
+                func_name,
+                &[
+                    ("validate", d_validate),
+                    ("liveness", d_live),
+                    ("prealloc", d_pre),
+                    ("process", d_proc),
+                    ("result", d_result),
+                ],
+            );
+        }
         Ok(result)
     }
 }

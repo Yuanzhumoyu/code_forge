@@ -45,6 +45,40 @@ impl Profile {
             .unwrap_or_default()
     }
 
+    /// 任意具名子阶段的稳态汇总（最近 1000 次样本的中位数）。
+    pub(crate) fn summarize_stages(
+        label: &str,
+        function: &str,
+        stages: &[(&'static str, Duration)],
+    ) {
+        thread_local! {
+            static STATS: std::cell::RefCell<
+                std::collections::BTreeMap<String, Vec<Vec<u128>>>,
+            > = std::cell::RefCell::new(std::collections::BTreeMap::new());
+        }
+        let key = format!("{label}|{function}");
+        STATS.with(|cell| {
+            let mut stats = cell.borrow_mut();
+            let samples = stats.entry(key).or_default();
+            samples.push(stages.iter().map(|(_, d)| d.as_nanos()).collect());
+            if samples.len() < 1000 {
+                return;
+            }
+            let parts = stages
+                .iter()
+                .enumerate()
+                .map(|(i, (name, _))| {
+                    let mut column: Vec<u128> = samples.iter().map(|s| s[i]).collect();
+                    column.sort_unstable();
+                    format!("{name}={:.1}", column[column.len() / 2] as f64 / 1000.0)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            eprintln!("[codegen-{label} {function}] n=1000 {parts}");
+            samples.clear();
+        });
+    }
+
     /// `FORGE_TRACE_TIMING` 的**低开销稳态汇总**：按函数名在线程内收集最近
     /// 1000 次样本，打印中位数与均值。逐次 `eprintln` 会把写盘时间混进后续编译与
     /// 基准（实测 trace 的 total 可被抬到 3×）；中位数用于剔除一次性初始化/抢占
