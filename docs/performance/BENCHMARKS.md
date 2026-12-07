@@ -445,38 +445,39 @@ From `cargo test -p forge-tests --features "isa-x86_64,isa-aarch64,isa-riscv64" 
 ## LLVM vs. code-forge Comparison Template
 
 > **2026-12-07**：对外对比改由 `perf/` 生成机读 run-v1 JSON 与
-> [`COMPARISONS.md`](COMPARISONS.md)；本文保留模板与 Forge-only 历史中位数。
+> [`COMPARISONS.md`](COMPARISONS.md)；下表 code-forge 列已按最新本机基线
+> （`perf/baselines/windows-x86_64/2026-12-07-3ad16744-ranked-cache.json`）重采。
+> LLVM/Cranelift/GCC 列待 S3 harness 建立，不再用占位空单元格充当结果。
 > 方法与噪声口径见 [`comparison-methodology.md`](comparison-methodology.md)。
-
-Use the table below to record performance comparisons. All tests are run on
-the same machine, same input functions, at equivalent optimization levels.
 
 ### Compilation Time (microseconds, lower is better)
 
 Run with: `cargo bench -- comparison`
 
-| Test Case | IR Instructions | code-forge Opt | code-forge Codegen | code-forge Total | LLVM Total | Ratio |
-| ---------: | ---------: | ---------: | ---------: | ---------: | --------- | --------- |
-| simple_add | 3 | `3.4` | `6.7` | `11.9` | `____` | `____` |
-| many_ops | 61 | `531.8` | `84.2` | `631` | `____` | `____` |
-| complex | 17 | `28.5` | `24.1` | `67` | `____` | `____` |
-| loop | 10 | `30.7` | `20.1` | `64` | `____` | `____` |
+| Test Case | IR Instructions | code-forge O2 | code-forge Codegen | code-forge Total | LLVM Total |
+| ---------: | ---------: | ---------: | ---------: | ---------: | --------- |
+| simple_add | 3 | 8.2 | 125.2 | 133.4 | 待 S3 harness |
+| many_ops | 61 | 31.8 | 379.3 | 411.1 | 待 S3 harness |
+| complex | 17 | 25.3 | 215.9 | 241.2 | 待 S3 harness |
+| loop | 10 | 29.5 | 249.7 | 279.2 | 待 S3 harness |
 
 ### Code Size (bytes, lower is better)
 
-| Test Case | IR Instructions | code-forge Size | LLVM -O0 | LLVM -O2 | Notes |
-| ---------: | ---------: | ---------: | ---------: | ---------: | --------- |
-| simple_add | 3 | 44 | `____` | `____` | |
-| many_ops | 61 | 497 | `____` | `____` | |
-| complex | 17 | 156 | `____` | `____` | |
-| loop | 10 | 122 | `____` | `____` | |
+| Test Case | IR Instructions | code-forge Size | LLVM -O0 | LLVM -O2 |
+| ---------: | ---------: | ---------: | ---------: | ---------: |
+| simple_add | 3 | 44 | 待 S3 harness | 待 S3 harness |
+| many_ops | 61 | 497 | 待 S3 harness | 待 S3 harness |
+| complex | 17 | 156 | 待 S3 harness | 待 S3 harness |
+| loop | 10 | 122 | 待 S3 harness | 待 S3 harness |
 
 ### Notes
 
-- LLVM measurements use `llc -O2` (or `clang -O2 -c`) on equivalent C/Rust input.
-- code-forge measurements from `cargo bench` Criterion reports in `target/criterion/`.
-- All times are median wall-clock time in microseconds.
-- code-forge total = IR build + optimization (O2) + lowering + register allocation + emit.
+- `code-forge O2` = `comparison/opt_o2/*`；`Codegen` = `comparison/codegen/*`
+  （含 legalize/regalloc/emit，**不是**旧表里的纯后端数字）；`Total` 为两者之和。
+- Code size 来自生成物字节数；最近一轮优化（缓存/共享）不改变机器码字节。
+- LLVM 测量将使用 `llc -O2`（或 `clang -O2 -c`）对等价输入，Cranelift/GCC 走
+  S3 的独立 harness；跨机绝对值不比较。
+- 所有时间为同机 Criterion 中位数（µs）。
 
 ## Getting LLVM Baseline Numbers
 
