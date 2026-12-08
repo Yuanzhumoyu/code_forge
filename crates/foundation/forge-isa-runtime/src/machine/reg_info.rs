@@ -226,6 +226,11 @@ pub fn class_for_type_in_pool(
     fpr_pool: Option<RegClass>,
     vector_tiers: &[u16],
 ) -> Option<RegClass> {
+    // `void` 不承载值，也就没有寄存器：`from_type_id(VOID)` 的兜底是 GPR(8)，
+    // 那是历史缺省，不能让 void 看起来像"8 位值"（墓碑值 / 无返回值）。
+    if ty == TypeId::VOID {
+        return None;
+    }
     // 布尔谓词占用目标整数值载体；单个有效位不意味着八字节物理寄存器。
     if ty == TypeId::BOOL {
         return Some(gpr_pool);
