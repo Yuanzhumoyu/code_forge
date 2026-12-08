@@ -134,6 +134,15 @@ fn alignment_is_applied_before_allocation_for_scalars_objects_and_variadics() {
             ];
             if variadic {
                 sig = sig.variadic(1);
+                // 线性 va 游标的起点在**首个未命名实参之前**冻结（caller 与 callee
+                // 必须得到同一初值），调用方不能在游标不会跳过的位置插入 64 字节
+                // 填充。与 `aapcs_alignment::mixed_stack_units_follow_linear_va_cursors_
+                // without_natural_padding` 的契约一致：声明对齐无法由载体保证时，
+                // plan 必须报错，而不是静默降级。
+                let err = forge_abi::plan_fn(&target, &rules, &binding, &sig, None)
+                    .expect_err("变参栈载体无法保证声明对齐时必须拒绝");
+                assert!(err.to_string().contains("声明对齐"), "{err}");
+                continue;
             }
             let plan = forge_abi::plan_fn(&target, &rules, &binding, &sig, None).unwrap();
             assert_eq!(plan.args[1].place.stack_offset(), Some(72));
@@ -406,7 +415,17 @@ fn packed_named_stack_and_variadic_start_share_one_checked_boundary() {
             }
             assert_eq!(definition.stack.arg_area_bytes, start);
             assert_eq!(caller.stack.arg_area_bytes, start + 2 * slot);
-            assert_eq!(caller.va_area, definition.va_area);
+            // `va_area` 的描述部分（shape/start/arg_rules/…）只由被调方约定决定，
+            // 与调用点实参数量无关；`stack_operands` 是**调用点**实际传递的未命名
+            // 栈载体，只出现在调用方计划里（定义侧没有未命名实参）。
+            let mut caller_area = caller.va_area.clone().unwrap();
+            assert_eq!(
+                caller_area.stack_operands.len(),
+                2,
+                "调用方应记录两个未命名栈载体"
+            );
+            caller_area.stack_operands.clear();
+            assert_eq!(Some(caller_area), definition.va_area);
             let area = caller.va_area.unwrap();
             assert_eq!(
                 (area.start.stack_bytes, area.arg_rules.int.step),
