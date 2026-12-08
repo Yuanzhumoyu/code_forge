@@ -37,6 +37,9 @@ fn equal_lines_in_different_files_and_terminators_keep_their_source() {
         .line_entries
         .iter()
         .map(|(_, loc)| loc.clone())
+        // 序言/尾声与入口搬运没有源位置；行表仍需要这些 default 行来结束上一段
+        // 行区间（DWARF 语义）。本测试只核对**带来源**的发射指令。
+        .filter(|loc| loc.file.is_some())
         .collect();
     // Return 可能只由共享尾声编码，本测试只要求实际发射指令有正确来源。
     assert!(locations.starts_with(&expected[..3]), "{locations:?}");

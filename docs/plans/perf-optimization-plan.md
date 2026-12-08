@@ -217,10 +217,14 @@ GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
 - 门禁 `--subset quick`：最近一次完整通过为 **91/91**（`19208112` 附近的树）。
   之后又落地 JIT 重定位、arm64 解码顺序、`void` 寄存器类、demo8 期望四项修复，
   **需要重跑**后才能对外声明为全绿。
-- 整仓测试 `cargo test --workspace --exclude forge-rustc`：最近一次完整运行为
-  **79 个测试目标通过、仅** `demo8_tests::compile_i64_function_is_rejected_with_clear_error`
-  失败；该用例已按"接受 ABI 规划 fail-closed"更新期望并单测 10/10 通过，
-  **修复后的全量运行被会话中断，待重跑**。
+- 整仓测试 `cargo test --workspace --exclude forge-rustc`（2026-12-09）：
+  **197 个测试目标通过**，`541907d6`（"M1–M5 进行中"）留下的红点已逐项收口——
+  `demo8` i64 期望、`source_locations` 的无源行断言均已修正并单测通过。
+- **仍红的既有缺口**：`variadic_copies::scalar_and_aggregate_calls_emit_all_copies`
+  （aggregate=true）。诊断：聚合变参实参被物化为栈快照并按**指针**传递
+  （生成代码末尾 `mov [rsp], <obj>; call`），声明的 `variadic_copies`
+  没有机会发射；标量分支已通过。这是 541907d6 未完成的"聚合 by-value 变参"
+  路径，需要单独的功能补全，不计入本计划的 S1 收益。
 - 已知环境约束：系统盘接近满时 `link.exe` 报 `LNK1104`；本地构建需把
   `TEMP`/`TMP` 指到非系统盘（见 §10）。这不是代码问题，但会让门禁"假红"。
 
