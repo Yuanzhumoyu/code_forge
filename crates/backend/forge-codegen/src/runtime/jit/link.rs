@@ -464,9 +464,18 @@ fn link<M: TargetMachine>(
                         ))
                     })?
             };
-            if !memory::address_fits(target, 1, module.target.pointer_bits()) {
+            // 绝对重定位按**字段宽度**校验地址：编码结果取决于该字段自身的字节数，
+            // 不能拿 IR 数据布局声明的指针宽度当载体（布局数据可以故意写错，
+            // `relocation_encoding_is_independent_of_ir_data_endianness_and_pointer_width`
+            // 就覆盖这种情形）。相对重定位写的是位移，仍按目标指针宽度约束地址。
+            let carrier_bits = if reloc.kind.is_relative() {
+                module.target.pointer_bits()
+            } else {
+                reloc.kind.width_bytes().saturating_mul(8)
+            };
+            if !memory::address_fits(target, 1, carrier_bits) {
                 return Err(IrError::Semantic(
-                    "JIT reference address does not fit target pointer width".into(),
+                    "JIT reference address does not fit relocation carrier width".into(),
                 ));
             }
             let target = if reloc.kind.needs_got() {
