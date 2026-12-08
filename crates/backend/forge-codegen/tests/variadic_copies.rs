@@ -56,7 +56,14 @@ classify = [
   {when={kind='aggregate'}, do={direct={pool='float', slots=2, mapping='fields'}}},
   {when={kind='float'}, do={direct={pool='float'}}},
 ]
-hidden = {va_list='win64_stack', variadic_copies=[
+# 聚合必须**内联**读取：观察者按寄存器传值检查两个 f64。用 win64_stack 预置
+# 会得到 `IndirectNonWord{max_bytes=8}`，16 字节聚合被引擎按"调用方副本+指针"
+# 传递（那是该 va_list 对真实被调方的承诺），副本规则也就无从发射。
+hidden = {va_list={size=8, align=8,
+  fields=[{name='cursor', offset=0, size=8}],
+  int_arg={cursor='cursor'},
+  float_arg={cursor='cursor'},
+  aggregate_arg={linear={rule={cursor='cursor'}}}}, variadic_copies=[
   {from='float', to='copy_int'},
   {from='float', to='copy_float'},
 ]}

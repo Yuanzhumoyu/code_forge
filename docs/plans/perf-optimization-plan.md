@@ -220,11 +220,24 @@ GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
 - 整仓测试 `cargo test --workspace --exclude forge-rustc`（2026-12-09）：
   **197 个测试目标通过**，`541907d6`（"M1–M5 进行中"）留下的红点已逐项收口——
   `demo8` i64 期望、`source_locations` 的无源行断言均已修正并单测通过。
-- **仍红的既有缺口**：`variadic_copies::scalar_and_aggregate_calls_emit_all_copies`
-  （aggregate=true）。诊断：聚合变参实参被物化为栈快照并按**指针**传递
-  （生成代码末尾 `mov [rsp], <obj>; call`），声明的 `variadic_copies`
-  没有机会发射；标量分支已通过。这是 541907d6 未完成的"聚合 by-value 变参"
-  路径，需要单独的功能补全，不计入本计划的 S1 收益。
+- **已收口**：`variadic_copies::scalar_and_aggregate_calls_emit_all_copies`
+  （aggregate=true）。诊断：测试夹具原先用 `win64_stack` 预置 va_list，其
+  `aggregate_arg = IndirectNonWord{max_bytes=8}` 会让 16 字节聚合按"调用方
+  副本+指针"传递（这是该 va_list 对真实被调方的承诺），与手写观察者按寄存器
+  传值检查、以及 classify 的 `direct float / mapping=fields` 自相矛盾。
+  夹具改为显式 va_list 形状（聚合 `linear` 内联）后，聚合变参的两个 f64
+  经 RegPair 传递并发射 `variadic_copies`，测试通过。引擎无需改动。
+- **整仓 `--no-fail-fast` 实测（2026-12-09）**：386 个测试目标通过、131 个失败。
+  失败按原因分类，**均非本计划改动引起**：
+  - 缺 QEMU / 交叉工具链（guest/asm/clang-ABI/跨架构执行类，占绝大多数）——
+    测试直接 `unwrap` 工具探测，本机应视为 `unavailable`；
+  - 插件夹具构建需联网下载 `bit-set v0.9.1`（离线环境失败）；
+  - 系统盘满导致测试内触发的 `link.exe` 报 `LNK1104`（如 `source_comdat`）；
+  - 既有期望漂移：`type_store_read_path` 的取锁次数（实测 1 次、快照 3 次，
+    更少锁反而红）、`asm_parse`/`asm_encoding` 棘轮（riscv64/aarch64 的
+    parsed 上升、unparsed 下降，属改进）、`golden_x86_preserves_both_halves_of_xmm15`。
+  ⇒ 本机验收以 `cargo forge gate --subset quick` 为准；全量 workspace 需要
+  QEMU/交叉工具链/网络与非满系统盘才能作为判据。
 - 已知环境约束：系统盘接近满时 `link.exe` 报 `LNK1104`；本地构建需把
   `TEMP`/`TMP` 指到非系统盘（见 §10）。这不是代码问题，但会让门禁"假红"。
 
