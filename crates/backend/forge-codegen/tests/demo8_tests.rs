@@ -328,7 +328,12 @@ fn compile_i8_function_with_opt_level_skips_tombstoned_values() {
     assert_eq!(cf.code.len() % 4, 0, "定宽 4 字节指令序列");
 }
 
-/// 宽类型（i64）在 1 字节值池上 → 编译期 `Unsupported`（点名值池宽度）。
+/// 宽类型（i64）在 1 字节寄存器池上 → 编译期 fail-closed 拒绝。
+///
+/// 入口值池门对**宽整数**是放行的（留给计算肢拆分），所以 i64 签名会先被
+/// ABI 整签名规划拒绝：约定把 scalar 归为 `direct`，一个 1 字节寄存器盖不住
+/// 8 字节对象。拒绝必须发生在编译期并点明对象大小；中间值的值池门
+/// （`precheck::lowered`）仍负责拆分后的残余宽值。
 #[test]
 fn compile_i64_function_is_rejected_with_clear_error() {
     let ctx = TypeContext::new();
@@ -346,14 +351,18 @@ fn compile_i64_function_is_rejected_with_clear_error() {
         .expect_err("1 字节值池不得静默承载 i64");
     let msg = format!("{err}");
     eprintln!("i64 拒绝信息：{msg}");
-    // 必须命中值池门的**具体**文案（`Unsupported` 单独出现不足以证明是本门
-    // 拒绝——别的 Unsupported 也会满足）。
-    assert!(msg.contains("值池无法承载"), "必须是值池门拒绝：{msg}");
-    assert!(msg.contains("i64"), "必须点名类型：{msg}");
+    // 具体到 ABI 规划的 fail-closed 拒绝（`Unsupported` 单独出现不足以证明
+    // 是本条拒绝——别的 Unsupported 也会满足）。对象大小必须点名，否则用户
+    // 无从判断是值池太窄还是约定写错。
     assert!(
-        msg.contains("GPR") || msg.contains("值池"),
-        "必须点名值池：{msg}"
+        msg.contains("AGG_ABI_PLAN_UNAVAILABLE"),
+        "必须命中 ABI 规划能力缺口：{msg}"
     );
+    assert!(
+        msg.contains("寄存器不能覆盖完整对象"),
+        "必须点明寄存器无法覆盖对象：{msg}"
+    );
+    assert!(msg.contains("8 字节"), "必须点名对象大小：{msg}");
 }
 
 /// **夹具现在真的有 plan**（v20 A5-3 的前置）：注册测试本地约定后，编译产物必须带上
