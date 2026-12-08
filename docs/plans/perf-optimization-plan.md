@@ -1,0 +1,248 @@
+# 性能优化计划（基准驱动，允许破坏性更新）
+
+> [progress] 2026-12-08 · **本文件按仓库证据与 2026-12-07 的拆分实验记录恢复**
+> （原始会话上下文已丢失）。阶段定义中标注"待确认"的条目以作者回复为准；
+> 其余内容均可在仓库中找到出处。
+>
+> 摘要：先把"和谁比、比什么、怎么比"固化成对比基座（S0），再用同一台机器、
+> 配对交错的实测数据定位热点（S1）；允许破坏性重构内部 API 与生成物，但不留
+> 兼容层；没有统计意义的尝试记录 no-go 并回滚。
+
+## 1. 目标与成功判据
+
+**目标**：在同一输入族上降低编译时延与静态代码质量成本，同时不劣化（能提升更好）
+内核运行时间。一切改动以**配对实测**为准，不以直觉或单次跑分立项。
+
+| 观测量 | 来源 | 用途 |
+| --- | --- | --- |
+| 编译时间 | Criterion（`compile_bench` 的 parse/opt/codegen/e2e 组）、`perf/run.py smoke\|stdlib`、S3 进程墙钟 | 判定 S1 收益 |
+| 静态质量 | `.text`/可执行字节、指令数、分支数、spills/edits/peak_live（`ALLOC-SUMMARY`/`EMIT-SUMMARY`） | 防止"更快但更差"的改动 |
+| 运行时间 | S3 内核自计时（`time_ns`）、stdlib 整程序 | 代码质量兜底 |
+| 开发循环 | 冷 `cargo check -p forge-codegen`（S1.1） | 解析器依赖图成本 |
+
+**单轮成功判据**：同机、同轮、配对交错；`p<0.05` 且相对变化 ≥5%
+（regalloc 等阶段计时 ≥10%）。跨轮以棘轮守住确定性指标与时间；棘轮阈值只按
+实测下调，不允许放宽。
+
+**破坏性边界**：内部 API、生成物结构、文本 IR、二进制 IR 均可改；但必须同步
+守卫、基线、文档与 CHANGELOG，且不保留 deprecation shim。是否允许改公开
+API 以第 12 节为准。
+
+## 2. 工作流（每轮固定步骤）
+
+1. **基线**：`perf/run.py smoke`（或 `full`/`kernels`），run-v1 JSON 落
+   `perf/baselines/<host>/`（append-only）。
+2. **定位**：`FORGE_TRACE_TIMING` 阶段分解、`ALLOC-SUMMARY`/`EMIT-SUMMARY`、
+   `docs/performance/codegen_stage_profile.md` 的归因。
+3. **实现**：允许破坏性重构；一次只动一个假设，保持可回滚。
+4. **A/B**：同机同轮、warmup 后交错采样；报告配对中位数比值与 95% bootstrap CI。
+5. **收口**：达标 → 门禁 + CHANGELOG（数字、采集日期、命令、代码基线）；
+   不达标 → 回滚 + 记一条 no-go（见 §6.3）。
+6. **棘轮**：只把已稳定复现的改善写进基线；工具版本不符标 `version_mismatch`
+   并排除该轮。
+
+## 3. 阶段总览
+
+| 阶段 | 内容 | 状态 | 入口 |
+| --- | --- | --- | --- |
+| **S0** | 性能与编译器对比基座 | **已完成 2026-12-07** | [perf/README.md](../../perf/README.md)、[comparison-methodology.md](../performance/comparison-methodology.md)、[COMPARISONS.md](../performance/COMPARISONS.md) |
+| **S1** | 热点优化轮（codegen/regalloc/缓存/观测开销） | **进行中** | 本文件 §6 |
+| **S1.1** | 拆 IR 文本解析器（把 lalrpop/logos 移出主依赖图） | **未开工** | 本文件 §7 |
+| **S2** | 待作者定义（候选方向见 §8） | **未定义** | 本文件 §8 |
+| **S3** | 内核级跨编译器对比（forge/llvm/gcc/cranelift） | **进行中**（作者工作区未提交） | [perf/README.md](../../perf/README.md) §S3、`perf/kernels/`、`perf/harness/` |
+
+## 4. S0 — 对比基座（已完成）
+
+交付物（以代码与文档为准）：
+
+- `perf/run.py`：`identity` / `validate` / `smoke` / `collect` / `stdlib` /
+  `kernels` / `full` / `render`；工具身份只走环境变量与 `PATH`，不写死本机目录。
+- run-v1 JSON schema（`perf/schema/run-v1.schema.json`）与无依赖校验器；
+  基线 append-only，只存中位数/比值；`unavailable` 必须带原因，不写 0。
+- 门禁步骤 `perf-schema` / `perf-contract`（只校验格式与解析器，不跑基准）。
+- 事件指标：`COMPILE-DONE` / `ALLOC-SUMMARY` / `EMIT-SUMMARY`；
+  `verification/artifact_metrics.py` 用 `llvm-readobj`/`llvm-objdump`
+  （缺工具回退 GNU binutils）。
+- 首份基线 `perf/baselines/windows-x86_64/2026-12-07-3ad16744.json` 与
+  生成报告 [COMPARISONS.md](../performance/COMPARISONS.md)；方法学见
+  [comparison-methodology.md](../performance/comparison-methodology.md)。
+
+**已知缺口**：最近的 `COMPARISONS.md` 运行只落了 forge 条目，尚未生成配对比值；
+cranelift 在 `perf/harness` 未构建时记 `unavailable`；`asm` 家族尚未接线。
+
+## 5. 主流编译器对比参考
+
+完整契约以 [comparison-methodology.md](../performance/comparison-methodology.md)
+§1/§4 为准（单一事实源）；本节只列优化决策时实际使用的参考系。
+
+| 参考系 | 同输入 | 回答的问题 | 公平性约束 | 当前状态（2026-12-08） |
+| --- | --- | --- | --- | --- |
+| rustc + LLVM 23.1.5 | 同一份 `.rs`（只换 codegen backend） | Forge 后端 vs 成熟后端在同一前端/IR 下的编译时间与静态质量 | forge 必须用 **release** 后端（debug 后端单方面抬高耗时）；同机同轮配对交错 | 已接线（`smoke`/`stdlib`）；最近 run 尚未产出配对比值 |
+| GCC 15.2.0（w64devkit，mingw） | 逐位等价的 `.c` | 与主流 C 编译器在同语义内核上的编译时间、`.text`/指令数、运行时间 | 目标不同（mingw vs MSVC）：只比 `.text` 与运行时间，不比整文件大小/链接时间 | S3 家族在作者工作区（未提交） |
+| Cranelift（`perf/harness`，等价 IR） | 同一组内核的等价 IR | 后端级比较（不经过 rustc 前端） | 不与 GCC 进程级时间混表 | harness 未构建时记 `unavailable` + 原因 |
+| GNU as / LLVM MC | 已 fetch 的 `.s` 语料 | 汇编器逐指令字节 | — | family 尚未接线（显式 `unavailable`） |
+
+**工具身份**（最近一次 `COMPARISONS.md` 运行，2026-12-06）：rustc
+`1.102.0-nightly (8eb778d04 2026-11-12)`（其 LLVM 23.1.5）、clang 20.1.8、
+GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
+
+**读数纪律**（与 [comparison-methodology.md](../performance/comparison-methodology.md) §3 一致）：
+
+- 只比较同机、同一轮、配对交错的相对比值；声明收益需 `p<0.05` 且变化 ≥5%
+  （阶段计时 ≥10%）。
+- 跨机/跨版本绝对时间不比较；工具版本与基线不符标 `version_mismatch` 并排除棘轮。
+- QEMU 下的运行时间只做正确性，不做性能。
+- 缺工具/家族必须 `unavailable` + 原因，不写 0、不静默省略。
+
+**对 S1 的含义**：优化项以"相对最近一次基线/对比的配对中位数比值"判定是否落地；
+与主流编译器的差距只作为**方向参考**，不作为单轮验收阈值（本机跨组噪声可达 2–4×）。
+
+## 6. S1 — 热点优化轮（进行中）
+
+### 6.1 当前归因
+
+- codegen 里 **regalloc 占 55–70%**（`codegen_mem`/`codegen_big_loop`/`many_ops`
+  实测），lowering 约 7–20%，emit 约 4–20%；`frame`/`blocks`/`vreg`/`peep`
+  合计 <1%（[codegen_stage_profile.md](../performance/codegen_stage_profile.md)）。
+- 编译入口的整签名 ABI 规划、约定级 clobbers、调用点 plan 是小函数的主要固定成本
+  （S0 首份基线里占 `codegen/simple_add` 的大头）。
+
+### 6.2 已落地（全部带实测 A/B）
+
+| 提交 | 改动 | 实测收益（见 CHANGELOG 同日条目） |
+| --- | --- | --- |
+| `ce534a72` | 整签名 ABI plan 缓存（约定名 + 签名 + 指针视图） | simple_add −40%、complex −33%、loop −28% |
+| `bd180128` | 约定级 clobbers 缓存 | codegen −15%～−18% |
+| `3901c86f` | FrameLayoutInfo 按调用计划缓存 | codegen −3%～−13% |
+| `df998e03` | 分配器静态配置改 `Arc` 共享 | codegen 2.1–2.7× |
+| `e3660a01` | 生成物 CFI 描述共享 | simple_add −10%、many_ops −8%、loop −6%、complex −5% |
+| `1e63058f` | 候选寄存器顺序跨函数缓存 | simple_add −4.6%、many_ops −8.0%、complex −5.5% |
+| `0e4a508c`、`9120adea` | `FORGE_TRACE_TIMING` 改为低开销汇总（中位数/均值） | 逐次输出曾把 total 抬到 3× |
+| `1f5035a7`、`9061ecc3` | regalloc 分项计时（validate/liveness/prealloc/process/result、逐指令） | 观测与定位手段 |
+
+### 6.3 已记录 no-go（回滚，避免重复尝试）
+
+| 提交 | 尝试 | 结论 |
+| --- | --- | --- |
+| `a5a3fd46` | 指令级 SCCP | 慢 ~13% |
+| `c430048c` | SCCP 操作数版本签名 | 慢 ~10% |
+| `96f37e93` | leaf-first caller-saved | 无收益/略慢 |
+| `c7807fb4` | 活区间扩展反转 | 仅 ~2% |
+| `32127900` | 帧候选表缓存 | loop 回退 |
+| `aaecfd88` | 序言 CFI 的 null A/B | 无收益 |
+
+### 6.4 剩余候选（来自现有分析文档）
+
+- **S8b `TargetLowering` 臂表化**：x86 生成代码上限约 −33%
+  （[bench_baseline.md](../performance/bench_baseline.md) 文末）。
+- **`const_fold`（O1 最贵 pass）**：P2 可实施
+  （[OPTIMIZATION.md](../performance/OPTIMIZATION.md) §0）。
+- **`codegen_float`**：需分段归因。
+- **小函数 prologue 开销**：可实施但需谨慎（`codegen_simple_add` 6.9 µs vs
+  程序化构建 1.9 µs）。
+- **verify 成本**：观察项（`verify_many_ops` 约 24 µs）。
+
+## 7. S1.1 — 拆 IR 文本解析器（未开工）
+
+**动机**：`lalrpop`/`logos` 只服务文本层；它们留在 `forge-codegen` 的普通依赖图里，
+会让冷 `cargo check` 与任何下游构建付出解析器成本。
+
+**2026-12-07 拆分实验（已整体回滚）确认的约束**：
+
+1. `forge-ir/src/text/display.rs` 依赖 `text::parser::llvm_mapping`
+   （`llvm_mnemonic`）——**display 并不独立**。先把 `llvm_mapping` 移到共享位置。
+2. 给 `forge-codegen`/`forge-opt` 加
+   `[dev-dependencies] forge-ir = { features = ["text"] }` **不够**：Cargo 的
+   feature 合并会把 dev-dep 的 `text` 也算进普通解析图，`cargo check -p
+   forge-codegen --lib` 仍编译 parser。
+3. 正确做法：新建 `forge-ir-parser` crate（`forge-ir` 只留 display），parser
+   消费者（测试/bench/forge-object 等）改依赖新 crate。这是**破坏性 API 迁移**，
+   需单独立项。
+
+**实施步骤（建议顺序）**：
+
+1. `llvm_mapping` 迁到共享位置，display 只依赖共享模块；
+2. 新建 `forge-ir-parser`（lexer/grammar/semantics 全量迁入，依赖 logos+lalrpop）；
+3. 消费者改依赖：`forge-codegen` 测试/bench、`forge-object`、根 `benches`；
+4. 清理 feature 判定与 `text` 门控，更新 `docs/forge-ir/README.md` 与守卫；
+5. 验收与门禁，不达标则回滚并记 no-go。
+
+**验收**：冷 `cargo check -p forge-codegen` 改善 **≥8%** 才落地。
+测量口径需固定：清 `forge-codegen` 的增量产物、同工具链、同机、重复多次取中位数。
+
+## 8. S2 — 待定义
+
+原始会话中该阶段的正式定义已丢失。以下是**候选方向**（需作者确认后写死）：
+
+- 编译时延：缩小与 rustc+LLVM 在同一 `.rs` 上的差距（整程序 `stdlib` 口径）；
+- 静态质量：`.text`/指令数向 GCC/LLVM 靠拢；
+- 管线预算：为 optimize/legalize 的 pass 组合设时间预算与棘轮；
+- 运行时间：以 S3 内核为回归网，确保优化不劣化生成代码。
+
+与 S3 的先后关系、验收阈值（以及是否采用"与主流编译器差距"作为目标）均待定。
+
+## 9. S3 — 内核级跨编译器对比（进行中）
+
+三组逐位等价内核（`simple_add`、`many_ops`、`loop`），每组有 `.rs` 与 `.c`：
+
+- forge 与 llvm 用**同一份** `.rs`（rustc 只换 codegen backend），forge 用
+  release 构建的 `forge-rustc` 后端；gcc 用等价 `.c`；cranelift 由
+  `perf/harness` 的独立 workspace 用等价 IR 构建（不经过 rustc 前端）。
+- 内核协议：stdout `checksum=<u64>`，stderr 自计时 `time_ns=<u64>`；
+  checksum 跨实现必须逐位一致，否则记 `error`。
+- 指标：编译墙钟（warmup 后交错采样）+ 内核自计时（不含进程启动）；
+  原始样本与产物落 `target/perf/kernels/`，不入库。
+- 缺工具必须 `unavailable` + 原因；cranelift 需先构建 harness。
+
+**状态**：`perf/kernels/`、`perf/harness/`、`perf/families.py` 与 nightly 工作流
+在作者工作区进行中（未提交）；配对比值、CI 归档与棘轮分组规则以最终落盘为准。
+
+## 10. 验收与运行环境
+
+- 门禁：`cargo forge gate`（全套），子集 `quick`/`linux`/`windows`/`rustc`/`perf`；
+  改了守卫用 `--guards`，只列步骤用 `--list`。
+- 棘轮：`python -B perf/ratchet.py --previous 3`；按机器分组，工具身份不符的
+  旧基线不参与；阈值只按实测下调。
+- 沙箱/低磁盘环境：`CARGO_HOME`、`TEMP`、`TMP`、`npm_config_cache` 指向仓库
+  `target/` 内；**不要用系统盘 %TEMP%**——C: 接近满时 `link.exe` 报
+  `LNK1104: 无法打开 ...\lnk{GUID}.tmp`（与代码无关）。
+- **提交粒度**：按"可验收的变更集"一次提交（见 `CLAUDE.md`「Build Commands」的
+  门禁纪律）；同类修复/测试调整/文档修订先在本地累积，验证通过后合并为一条；
+  WIP/试错提交在收口前 squash。不要按文件或单个小修复拆成多次提交。
+
+## 11. 当前验证状态（2026-12-08，随迭代漂移）
+
+> 状态以代码与测试为准；本节只记录采集时点，提交号随迭代漂移。
+
+- 门禁 `--subset quick`：最近一次完整通过为 **91/91**（`19208112` 附近的树）。
+  之后又落地 JIT 重定位、arm64 解码顺序、`void` 寄存器类、demo8 期望四项修复，
+  **需要重跑**后才能对外声明为全绿。
+- 整仓测试 `cargo test --workspace --exclude forge-rustc`：最近一次完整运行为
+  **79 个测试目标通过、仅** `demo8_tests::compile_i64_function_is_rejected_with_clear_error`
+  失败；该用例已按"接受 ABI 规划 fail-closed"更新期望并单测 10/10 通过，
+  **修复后的全量运行被会话中断，待重跑**。
+- 已知环境约束：系统盘接近满时 `link.exe` 报 `LNK1104`；本地构建需把
+  `TEMP`/`TMP` 指到非系统盘（见 §10）。这不是代码问题，但会让门禁"假红"。
+
+## 12. 待作者确认
+
+1. S1/S2 的正式定义与验收阈值（目前只有 S1.1 的 ≥8% 有记录）。
+2. 当前优先级：S1.1 parser 拆分 vs S3 内核 harness 收口。
+3. 「允许破坏性」的边界：公开 API / IR 文本格式 / 二进制格式是否都可改
+   （文本 IR canonical 化已是一次破坏性变更）。
+4. 是否把与主流编译器（rustc+LLVM / GCC / Cranelift）的**差距**设为 S2 的
+   验收目标与阈值；目前它只作方向参考。
+5. 是否把 `asm` 家族（GNU as / LLVM MC 逐字节）纳入门禁或仅作人工抽查。
+
+## 13. 参考索引
+
+- 基座与报告：[perf/README.md](../../perf/README.md)、
+  [comparison-methodology.md](../performance/comparison-methodology.md)、
+  [COMPARISONS.md](../performance/COMPARISONS.md)。
+- 优化分析：[OPTIMIZATION.md](../performance/OPTIMIZATION.md)、
+  [bench_baseline.md](../performance/bench_baseline.md)、
+  [codegen_stage_profile.md](../performance/codegen_stage_profile.md)、
+  [generated_compile_profile.md](../performance/generated_compile_profile.md)。
+- 历史与契约：[CHANGELOG](../../CHANGELOG.md)、
+  [backend-pipeline.md](../reference/backend-pipeline.md)、
+  [backend-gaps.md](../reference/backend-gaps.md)。
