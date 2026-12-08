@@ -23,7 +23,10 @@ ambiguity.x86 = ADC_R_IMM32,ADC_R_IMM8S,ADD_R_IMM32,ADD_R_IMM8S,AND_R_IMM32,AND_
 # 枚举条目 2907 → 3000、指令总数 694 → 735，指纹 95104b22b794545c → 0d2ed0c8e610e1bf；
 # x86/riscv64 两分量逐字不变（953ada37b7b157d8 / 7889e7083c907a61）。改动前该分量就与
 # 快照不符，此前按基线归属留待核实；本次以实测值对齐，谱未在本方案内改动。
-encoding.digest = 953ada37b7b157d8,7889e7083c907a61,0d2ed0c8e610e1bf
+# 2026-12-08：GOT_LOAD 与 LDRX 同码，声明移到 LDRX 之后使解码渲染回 `ldr`
+# （此前每条 LDR 都反汇编成内部伪指令 got_load）。仅枚举顺序变化，条目数仍为
+# x86 1625 / riscv64 668 / arm64 3000；指纹只有 arm64 分量变化，其余分量未动。
+encoding.digest = 953ada37b7b157d8,7889e7083c907a61,e5a232018a22e99f
 # v28 P1-3：可合并为族的手写指令（`forge-isa lint --suggest`，只建议、不进门槛）。
 # 2026-12-05：RV64 13 → 9、RV32 12 → 8——FCVT 系 32 条并成四个族，四条建议随之消失；
 # 展开后的规格逐字段相同，逐指令编码字节的多重集不变（见上面 encoding.digest 的说明）。

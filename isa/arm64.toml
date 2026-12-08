@@ -852,14 +852,6 @@ match = { adr_op = 1 }
 asm = "got_page {dst:r64:out}, {offset:adrp_off}"
 reloc = "got_page21"
 
-[inst.GOT_LOAD]
-form = "TLS_IE_LOAD_F"
-opcode = 0xF9
-match = { opc = 1 }
-asm = "got_load {dst:r64:out}, {base:r64}, {offset:imm12x}"
-reloc = "got_lo12"
-effect = ["Read"]
-
 # TLSDESC 辅助调用以 X0 传描述符地址，并返回线程指针偏移；X1 保存解析器地址。
 # 保守使用 AAPCS64 调用破坏集，固定序列内再加目标线程指针得到真实地址。
 [operand.tls_x0]
@@ -2056,6 +2048,17 @@ form = "LSUI"
 opcode = 0xB9
 match = { opc2 = 0 }
 asm = "str {src:r32}, [{base:rsp64}, #{imm:imm12w}]"
+
+# GOT 载体与 LDRX 同码（0xF9/opc=1）；**声明在真实 LDRX 之后**，解码按声明序
+# 裁决时才会渲染回 `ldr`，而不是把每条 LDR 都反汇编成内部伪指令 `got_load`。
+# 编码/汇编不受影响（asm 首词是独立的 `got_load`）。
+[inst.GOT_LOAD]
+form = "TLS_IE_LOAD_F"
+opcode = 0xF9
+match = { opc = 1 }
+asm = "got_load {dst:r64:out}, {base:r64}, {offset:imm12x}"
+reloc = "got_lo12"
+effect = ["Read"]
 
 [inst.LDURX]
 form = "LSUN"
