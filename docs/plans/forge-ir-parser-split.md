@@ -236,6 +236,8 @@ forge_ir::text::parser::lexer           → forge_ir_llvm_parser::lexer
 ## 10. 参考索引
 
 - [性能优化计划 §7（S1.1）](perf-optimization-plan.md)
+- [LLVM IR 文本方言（严格）](../reference/llvm-ir-text.md)
+- [Forge IR 文本方言（人体工学）](forge-ir-text-syntax.md)
 - [forge-ir README](../forge-ir/README.md)、[forge-ir backlog](../forge-ir/backlog.md)
 - [testing-notes.md](../guides/testing-notes.md)（生成物落盘、门禁口径）
 - 代码：`crates/foundation/forge-ir/Cargo.toml`、`build.rs`、

@@ -15,6 +15,7 @@
 | `reference/aarch64-encoding-ref.md` | A64 整数核心指令编码参考（isa 表/golden 测试依据，尾节含 arm64 实现状态） | active |
 | `reference/imm_str.md` | ImmStr 不可变字符串类型设计（已实现，forge-ir 代码注释引用） | active |
 | `reference/plugin-protocol.md` | 动态 ISA 插件 v36：普通地址身份、GOT页基准、TLS 位置与指令寻址基准、声明感知隐藏结果地址与 InReg 分类、FnAbi consecutive 分组、产物对象链接契约、逻辑重定位位段、实例运行时名字空间、结果实例编码、动态库与执行资源保活、完整编译响应、精确源契约与实际 ABI 计划、产物目标记录、请求 ABI 快照、重定位字段端序、函数入口 CFI 契约、代码入口对齐、结构化符号引用、实际栈对象位置、显式优化与诊断配置、单次结果句柄、错误与释放、初始化事务和原生库信任边界 | active |
+| `reference/llvm-ir-text.md` | **LLVM IR 文本方言（严格）语法与教程**：官方 LangRef 语法子集、EBNF、指令/常量/属性逐步讲解、打印器口径、与 Forge 内存 IR 的映射与方言边界 | active |
 | `reference/calling-conventions.md` | **调用约定层（`forge-abi`，v20 A1/A2）**：三层数据（规则/绑定/计划）+ 通用引擎、IR 侧 `CallConvId`（`Builtin`/`Named`/`Index`，未注册即 fail-closed）、内置四份约定与参考绑定、`AbiTarget` 能力视图、`AbiHooks`、`forge-isa abi list\|check\|plan`、已知缺口与"加自己的约定" | active |
 | `reference/binary-format.md` | forge-ir 二进制格式（IR bitcode **v20**：TLS 地址模型与 FnAbi consecutive 分组；旧版本直接拒绝）规范：容器/段/编码/压缩/确定性/版本策略/验证边界 | active |
 | `reference/backend-pipeline.md` | **后端编译管线契约**（现行；v24 建立，v28/v29 后仍适用）：编译入口（`CompileSession`/`CompiledModule`/`JitLoader`）、**管线阶段表**（由守卫与 `pipeline::STAGES` 集合相等钉住）、**合法化两相**（计划只读 + 物化单遍）与 pass 合并次序、聚合/变参表示契约、**值描述单一来源**、能力缺口与观测开关的台账指针 | active |
@@ -35,6 +36,7 @@
 | `plans/backend-v31-verification.md` | **后端 v31 合法化后全量 IR 校验**：`CompileOptions::verify`、合法化后完整 `Verifier`、25 条不变量违例清零、三 ISA 校验矩阵 | progress |
 | `plans/backend-v32-jit-bind.md` | **后端 v32 JIT 调用绑定**：`JitType`/`JitTarget`、`bind`/`bind_source`/`bind_raw`、`JitFn` 0–16；M1 已落地，M1b/M2/M3（128 位/聚合/变参）进行中 | progress |
 | [性能优化计划（基准驱动）](plans/perf-optimization-plan.md) | **基准驱动的优化轮次（允许破坏性更新）**：S0 对比基座、S1 热点优化（已落地/已 no-go 清单）、S1.1 解析器拆分、S3 内核级跨编译器对比；恢复自仓库证据，S1/S2 阈值待作者补全 | progress |
+| [Forge IR 文本方言（人体工学）语法与教程](plans/forge-ir-text-syntax.md) | **Forge 自有文本方言设计（S1.1b/c）**：类型一次、块参数替代 phi、`%block` 引用（与值同符号）、EBNF、指令类型规则、与 LLVM 方言对照、往返与版本化 | progress |
 | [forge-ir 解析器拆分设计（S1.1）](plans/forge-ir-parser-split.md) | **把 logos/lalrpop 移出 forge-codegen 普通依赖图**：目标结构、llvm_mapping 拆分、72 个消费文件迁移、守卫与冷构建测量协议（≥8% 验收） | progress |
 | [`archive/backend-v30-ergonomics.md`](archive/backend-v30-ergonomics.md) | **后端 v30 人体工学重构**（破坏性 · 无兼容层）：`CompileOptions`/`CompileError`、`Stage` 枚举、JIT 拆文件与类型安全调用；硬判据 = 重构前后机器码逐字节相同 | archive |
 | —（已归档） | **forge v28 通用性整治**：M0–M7 全部收口；见 [`archive/forge-v28-generality-plan.md`](archive/forge-v28-generality-plan.md) | archive |
