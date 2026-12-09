@@ -84,8 +84,9 @@ fn golden_x86_preserves_both_halves_of_xmm15() {
             return Outcome::Unavailable { reason };
         }
         let machine = backend::x86::TargetMachine::new();
-        // 独立调用者按 Linux SysV 汇编 ⇒ 金标也用 SysV 生成被测体。
-        let conv = ir::CallConvId::Builtin(ir::ConvName::SysV64);
+        // 金标核对 XMM6–15（Win64 callee-saved）逐位保留：被测体必须按 Win64
+        // 生成。SysV 下 XMM8–15 是 caller-saved，用它写不出这条断言。
+        let conv = ir::CallConvId::Builtin(ir::ConvName::Win64);
         let code = golden_cases::code_for(machine.clone(), "f64_add", conv);
         let caller = llvm_caller::assemble(
             "x86-xmm",
