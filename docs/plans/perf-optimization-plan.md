@@ -142,7 +142,10 @@ GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
   程序化构建 1.9 µs）。
 - **verify 成本**：观察项（`verify_many_ops` 约 24 µs）。
 
-## 7. S1.1 — 拆 IR 文本解析器（未开工）
+## 7. S1.1 — 拆 IR 文本解析器（设计已出，未开工）
+
+> **设计文档**：[forge-ir-parser-split.md](forge-ir-parser-split.md)（目标结构、
+> 消费者迁移清单、守卫与冷构建测量协议）。
 
 **动机**：`lalrpop`/`logos` 只服务文本层；它们留在 `forge-codegen` 的普通依赖图里，
 会让冷 `cargo check` 与任何下游构建付出解析器成本。
