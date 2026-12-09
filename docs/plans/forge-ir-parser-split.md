@@ -11,8 +11,9 @@
 >    （互操作/语料/对比），`text::forge` 为 Forge 自有的人体工学语法。
 > 2. **默认 `Display` 用 Forge 方言**；LLVM 严格输出走显式
 >    `text::llvm::*` API。为避免半套状态，本轮（S1.1）先只拆 LLVM parser 并
->    固定 `text::llvm::print` 入口，**Display 的切换放到 S1.1b**（Forge 方言
->    printer 落地时一次完成）。
+>    固定 `text::llvm::print` 入口，**Display 的切换与 Forge 解析器同批**
+>    （S1.1c）——S1.1b 先落地显式 `text::forge::print`；若在解析器之前切换，
+>    所有"打印→解析→打印"往返测试将失去可解析文本。
 > 3. **Forge 方言的解析器复用 logos/lalrpop**，放**独立 crate**（只作
 >    dev-dependency，S1.1c 落地），与 LLVM 解析器一样不进入普通依赖图。
 >
@@ -165,11 +166,30 @@ P6 冷构建中位改善 **58.2%**（见 §7 实测）。
 
 ### 后续阶段（不在本轮）
 
-- **S1.1b（默认方言切换）**：实现 Forge 方言打印机，`Display for Module/Function`
-  改为 Forge 方言；`text::llvm::print` 成为 clang/llc 验证与语料工具的显式入口；
-  现有断言 LLVM 文本的测试改指向该入口。
+- **S1.1b（Forge 打印机）**：核心已落地（2026-12-10）——
+  `text::forge::print::{module_to_string, function_to_string}` 覆盖模块头/全局/
+  函数/块参数/常量/算术/比较/转换/内存/调用与 ret/jmp/br/switch/unreachable；
+  形态测试在 `tests/forge_display.rs`。**默认 `Display` 暂不切换**，留给 S1.1c
+  与解析器同批完成（否则往返测试无可解析文本）。
 - **S1.1c（Forge 方言解析）**：新建 `forge-ir-forge-parser`（logos+lalrpop，
   只作 dev-dependency），自定义语法的 round-trip 测试与版本声明。
+  实施草案：
+  - **crate 结构**：`src/lexer.rs`（logos）、`src/grammar.lalrpop`、
+    `src/ast.rs`（语法树）、`src/build.rs`（AST→IR 语义）、
+    `tests/roundtrip.rs`；build.rs 只做 lalrpop 生成。
+  - **v1 语法范围**：`forge-text 1`、`target triple/layout`、`source`、
+    `module_asm`、`global/constant`（基础）、`fn`/`decl`、块与块参数、
+    指令行（`[结果 =] 助记符 参数...`，参数是类型/常量/名字）、
+    `ret/jmp/br/switch/unreachable`；类型支持 `iN`、浮点名与
+    `f<exp>_<mant>`、`ptr`、数组/向量/结构体/命名类型。
+  - **语义**：两遍——先按块头建好全部块（前向引用），再按 layout 发射；
+    值名→`Value` 映射、常量用 `FunctionBuilder` 的 `const_int`/
+    `const_float`，指令按助记符分派到 builder 方法；类型经 `TypeContext`
+    解析。
+  - **验收**：`printer → parser → printer` 逐字节幂等（先覆盖
+    `tests/forge_display.rs` 的三个夹具），随后扩展指令覆盖；解析器
+    覆盖全部打印机输出后，才把默认 `Display` 切到 Forge，并把断言 LLVM
+    文本的测试改指向 `text::llvm::print`。
 
 ## 6. 守卫与门禁改动
 

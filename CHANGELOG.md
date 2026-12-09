@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added (2026-12-10) — Forge 文本方言打印机（S1.1b）
+
+- 新增 `forge_ir::text::forge::print::{module_to_string, function_to_string}`：类型一次、块参数、`const` 内联与 `%block` 引用；覆盖模块头/全局/函数/块、算术/比较/转换/内存/调用与 `ret`/`jmp`/`br`/`switch`/`unreachable`。形态测试见 `crates/foundation/forge-ir/tests/forge_display.rs`。默认 `Display` 暂仍输出 LLVM 文本，待 S1.1c 的 Forge 解析器落地后与 `Display` 一起切换。
+
 ### Changed (2026-12-10) — IR 文本解析器拆分（S1.1）
 
 - **破坏性**：`forge_ir::text::parse_module`/`parse_function` 与 `text::parser` 模块移除；LLVM 文本解析移入新 crate `forge-ir-llvm-parser`（logos + lalrpop），消费者仅作 dev-dependency（测试框架 `forge-tests` 源码除外）。

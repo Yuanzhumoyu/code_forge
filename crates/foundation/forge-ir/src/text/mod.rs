@@ -8,6 +8,7 @@
 //! 本 crate 的普通依赖图不再含 `logos`/`lalrpop`。
 
 pub mod display;
+pub mod forge;
 pub mod llvm;
 pub mod names;
 
