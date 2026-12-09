@@ -233,9 +233,16 @@ GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
     测试直接 `unwrap` 工具探测，本机应视为 `unavailable`；
   - 插件夹具构建需联网下载 `bit-set v0.9.1`（离线环境失败）；
   - 系统盘满导致测试内触发的 `link.exe` 报 `LNK1104`（如 `source_comdat`）；
-  - 既有期望漂移：`type_store_read_path` 的取锁次数（实测 1 次、快照 3 次，
-    更少锁反而红）、`asm_parse`/`asm_encoding` 棘轮（riscv64/aarch64 的
-    parsed 上升、unparsed 下降，属改进）、`golden_x86_preserves_both_halves_of_xmm15`。
+  - 既有期望漂移的处理（2026-12-09）：`type_store_read_path` 锁次数快照已
+    更新为实测 1 次（verify 内部改为入口传 `&TypeStore`，更少锁）；`asm_encoding`
+    与 `asm_parse` 的 riscv64 计数已按实测更新（parsed/checked 上升、unparsed
+    下降，属改进）。**`asm_parse` 的 aarch64 `tail_mismatch` 27 → 263 未回填**——
+    那是 `541907d6` arm64 重设计遗留的解析缺口，棘轮只许收紧、不许放宽，
+    保留红点待补。`golden_x86_preserves_both_halves_of_xmm15` 仍红：生成代码用
+    XMM13/14/15 做临时（`movsd xmm15,xmm0 … addsd xmm13,xmm14`）。SysV 下
+    XMM8–15 是 caller-saved、ABI 不要求被调方保存，而金标要求逐位保留——
+    这是 `541907d6` 后"约定池 vs 机器可分配集"的语义冲突，需设计决策
+    （改金标 / 约束分配器 / 换 Win64 口径），不在本计划内。
   ⇒ 本机验收以 `cargo forge gate --subset quick` 为准；全量 workspace 需要
   QEMU/交叉工具链/网络与非满系统盘才能作为判据。
 - 已知环境约束：系统盘接近满时 `link.exe` 报 `LNK1104`；本地构建需把

@@ -134,9 +134,11 @@ fn verifier_read_locks_do_not_scale_with_ir_size() {
         small, large,
         "取锁次数不得随 IR 规模增长（1 条指令 {small} 次 vs 80 条 {large} 次）"
     );
+    // 2026-12-09 实测：verify 内部已全部改用入口传入的 `&TypeStore`，只剩入口
+    // 1 次读锁（原快照 3 次是转换/立即数/GEB 三处重复取锁时代的值）。
     assert_eq!(
-        small, 3,
-        "校验一次函数的取锁次数应是个小常数（实测 {small} 次；其中 verify.rs 入口 1 次）"
+        small, 1,
+        "校验一次函数的取锁次数应是个小常数（实测 {small} 次；应为 verify.rs 入口 1 次）"
     );
 }
 

@@ -1,10 +1,12 @@
 # 计数棘轮（由 tests/asm_parse.rs 输出；语料或谱一变就要更新本文件）
 # 判定：tail_mismatch（有候选首段对得上、整条没对上）多一个 = 新缺陷/换了语料；
 #       少一个 = 修好了/漏跑。两个方向都红。
+# 2026-12-09 实测更新：parsed 1779 → 1800、no_prefix 240 → 219（语料/谱变化后的
+# 真实计数；tail_mismatch 仍为 0）。
 [suite llvm-mc]
 files = 81
 lines = 11313
-parsed = 1779
-no_prefix = 240
+parsed = 1800
+no_prefix = 219
 tail_mismatch = 0
 corpus_only = 9294

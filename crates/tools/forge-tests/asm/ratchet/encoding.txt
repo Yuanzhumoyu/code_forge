@@ -8,17 +8,20 @@ unparsed = 0
 dropped = 0
 variants = 0
 known = 0
+# 2026-12-09 实测更新：riscv64 checked 1113 → 1130 / unparsed 138 → 121；
+# aarch64 checked 184 → 188 / unparsed 433 → 429（parsed 上升、unparsed 下降，
+# 属语料/谱变化后的改进；known 清单不变）。
 [isa riscv64]
 cases = 1251
-checked = 1113
-unparsed = 138
+checked = 1130
+unparsed = 121
 dropped = 1
 variants = 0
 known = 0
 [isa aarch64]
 cases = 617
-checked = 184
-unparsed = 433
+checked = 188
+unparsed = 429
 dropped = 0
 variants = 0
 known = 0
