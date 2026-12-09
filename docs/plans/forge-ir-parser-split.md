@@ -5,6 +5,17 @@
 > `cargo check -p forge-codegen --lib` 的中位墙钟改善 **≥8%**；允许破坏性 API
 > 迁移（无兼容层）。
 >
+> **架构决策（2026-12-09，作者确认）**：
+>
+> 1. **IR 只有一份内存表示；文本分离成两套方言**：`text::llvm` 严格对齐 LLVM
+>    （互操作/语料/对比），`text::forge` 为 Forge 自有的人体工学语法。
+> 2. **默认 `Display` 用 Forge 方言**；LLVM 严格输出走显式
+>    `text::llvm::*` API。为避免半套状态，本轮（S1.1）先只拆 LLVM parser 并
+>    固定 `text::llvm::print` 入口，**Display 的切换放到 S1.1b**（Forge 方言
+>    printer 落地时一次完成）。
+> 3. **Forge 方言的解析器复用 logos/lalrpop**，放**独立 crate**（只作
+>    dev-dependency，S1.1c 落地），与 LLVM 解析器一样不进入普通依赖图。
+>
 > 背景与已回滚的实验见 [perf-optimization-plan.md §7](perf-optimization-plan.md#7-s11--拆-ir-文本解析器未开工)。
 
 ## 1. 验收判据
@@ -44,44 +55,58 @@
 
 ## 3. 目标结构
 
+**方言分工（S1.1 目标态的最终形态）**：
+
 ```text
-forge-ir                 （display + 核心 IR；无 logos/lalrpop）
+forge-ir（核心 IR + 两套纯格式化打印机；无 logos/lalrpop）
+├── text::llvm::print   严格 LLVM canonical 打印（本轮固定该显式入口）
+├── text::forge::print  人体工学打印（S1.1b；之后成为默认 Display）
+└── text::forge::parse  人体工学解析（S1.1c，独立 crate，logos/lalrpop）
+```
+
+```text
+forge-ir                 （核心 IR + 打印机；无 logos/lalrpop）
    ↑                      普通依赖
-forge-ir-parser          （lexer + grammar.lalrpop + semantics；依赖 logos/lalrpop-util）
+forge-ir-llvm-parser     （LLVM 方言：lexer + grammar.lalrpop + semantics）
+forge-ir-forge-parser    （Forge 方言解析器；S1.1c，同样只作 dev-dependency）
    ↑                      仅 dev-dependency（测试/bench）
 forge-codegen / forge-object / forge-opt / 根 benches
 ```
 
-- `forge-ir`：`src/text/` 只留 `display`（`text/mod.rs` 中 `pub mod display;`
-  与 `function_to_string` 重导出）；`llvm_mnemonic` 移到
-  `src/text/names.rs`（display 专用，输入 `Opcode` + immediates）。删除
-  `logos`/`lalrpop-util` 依赖与 `lalrpop` build-dependency；`build.rs` 只保留
-  `ops.toml` 生成。`text` feature **整体删除**（display 无额外依赖，恒编译）。
-- `forge-ir-parser`（`crates/foundation/forge-ir-parser`）：
+- `forge-ir`：`src/text/` 只留**打印机**；本轮先把 LLVM 打印逻辑收敛到
+  `text::llvm::print`（当前 `display` 逻辑原样搬入，`Display` 暂时仍指向它，
+  见 §5 的分阶段说明）；`llvm_mnemonic` 移到
+  `src/text/names.rs`（打印专用）。删除 `logos`/`lalrpop-util` 依赖与
+  `lalrpop` build-dependency；`build.rs` 只保留 `ops.toml` 生成。`text`
+  feature **整体删除**（打印机无额外依赖，恒编译）。
+- `forge-ir-llvm-parser`（`crates/foundation/forge-ir-llvm-parser`）：
   - 源码 = 现 `src/text/parser/` 整目录迁入（`git mv`）；
-  - 依赖：`forge-ir`（普通，display 已在其内）、`logos`、`lalrpop-util`；
+  - 依赖：`forge-ir`（普通，打印机已在其内）、`logos`、`lalrpop-util`；
     build-dependency `lalrpop`（`process_root` + `rerun-if-changed` 指令随迁）；
   - 重导出：`parse_module`/`parse_function`、`pub mod lexer`、`pub mod llvm_mapping`
     （`opcode`/`int_cc`/`float_cc`/`vector_op`）——即现有消费者用到的全部符号。
-  - `llvm_mnemonic` **不进**本 crate（避免 display 反向依赖）。
+  - `llvm_mnemonic` **不进**本 crate（避免打印机反向依赖解析器）。
+- `forge-ir-forge-parser`（S1.1c，`crates/foundation/forge-ir-forge-parser`）：
+  Forge 方言语法用 logos+lalrpop 实现，**只作 dev-dependency**；普通依赖图同样
+  不含它。语法设计（块标签/块头参数/类型一次/命名立即数/注释等）见 §11。
 
 `llvm_mapping.rs` 的职责拆分：
 
 | 符号 | 去向 | 理由 |
 | --- | --- | --- |
 | `llvm_mnemonic`（Opcode→文本） | `forge-ir` `text/names.rs` | display 专用；只需 `ops.toml` 元数据 |
-| `opcode`/`int_cc`/`float_cc`/`vector_op` | `forge-ir-parser::llvm_mapping` | 解析期名称/条件映射 |
+| `opcode`/`int_cc`/`float_cc`/`vector_op` | `forge-ir-llvm-parser::llvm_mapping` | 解析期名称/条件映射 |
 
 **为什么这次 dev-dependency 不会再把 parser 拉进普通图**：parser 已不在
-`forge-ir` 里，`forge-ir-parser → forge-ir` 的依赖不会开启任何"parser feature"；
+`forge-ir` 里，`forge-ir-llvm-parser → forge-ir` 的依赖不会开启任何"parser feature"；
 普通图里根本不存在的单元无法被 feature 合并带回来。§6 的守卫会静态钉住
-"`forge-codegen` 的 `[dependencies]` 不得出现 `forge-ir-parser`"。
+"`forge-codegen` 的 `[dependencies]` 不得出现 `forge-ir-llvm-parser`"。
 
 ## 4. 消费者迁移
 
 | 消费者 | 迁移方式 | 文件数 |
 | --- | --- | --- |
-| `forge-ir`（自身测试/bench/display 内嵌测试） | `[dev-dependencies] forge-ir-parser`（**dev 环**：parser 依赖 forge-ir，Cargo 允许） | 28 |
+| `forge-ir`（自身测试/bench/display 内嵌测试） | `[dev-dependencies] forge-ir-llvm-parser`（**dev 环**：parser 依赖 forge-ir，Cargo 允许） | 28 |
 | `forge-codegen` | `[dev-dependencies]` + 导入改写（库本体只留 display） | 36 |
 | `forge-object` | `[dev-dependencies]`（现有 6 处均在测试） | 6 |
 | `forge-opt` | `[dev-dependencies]` | 1 |
@@ -90,38 +115,52 @@ forge-codegen / forge-object / forge-opt / 根 benches
 机械改写规则（字面量、全仓断言命中数后执行）：
 
 ```text
-forge_ir::text::parse_module        → forge_ir_parser::parse_module
-forge_ir::text::parse_function      → forge_ir_parser::parse_function
-forge_ir::text::parser::parse_module    → forge_ir_parser::parse_module
-forge_ir::text::parser::parse_function  → forge_ir_parser::parse_function
-forge_ir::text::parser::llvm_mapping    → forge_ir_parser::llvm_mapping
-forge_ir::text::parser::lexer           → forge_ir_parser::lexer
+forge_ir::text::parse_module        → forge_ir_llvm_parser::parse_module
+forge_ir::text::parse_function      → forge_ir_llvm_parser::parse_function
+forge_ir::text::parser::parse_module    → forge_ir_llvm_parser::parse_module
+forge_ir::text::parser::parse_function  → forge_ir_llvm_parser::parse_function
+forge_ir::text::parser::llvm_mapping    → forge_ir_llvm_parser::llvm_mapping
+forge_ir::text::parser::lexer           → forge_ir_llvm_parser::lexer
 ```
 
-`forge_ir::text::display::*` / `forge_ir::text::function_to_string` **不改**。
+`forge_ir::text::display::*` / `forge_ir::text::function_to_string` **本轮不改**
+（它们继续指向 LLVM 打印；S1.1b 切换默认 Display 后，需要严格 LLVM 文本的
+调用点统一迁到 `text::llvm::print`）。
 
 ## 5. 实施步骤
 
 1. **P0 拆 `llvm_mapping`**：把 `llvm_mnemonic` 移到 `forge-ir` 的
-   `text/names.rs` 并让 `display.rs` 改用它；parser 保留其余映射。
+   `text/names.rs` 并让 LLVM 打印机改用它；parser 保留其余映射。
    验证：`cargo test -p forge-ir` 全绿（此时尚未拆 crate）。
-2. **P1 建 crate 并搬源码**：`cargo new --lib crates/foundation/forge-ir-parser`
+2. **P0.5 固定显式打印入口**：把现有 LLVM 打印实现收敛到
+   `text::llvm::print`（`function_to_string`/模块打印），原
+   `display`/`function_to_string` 暂时转发到它——**本轮 `Display` 行为不变**，
+   只把稳定入口先立起来，供 S1.1b 切换默认方言时无歧义引用。
+3. **P1 建 crate 并搬源码**：`cargo new --lib crates/foundation/forge-ir-llvm-parser`
    （edition 2024、publish false）；`git mv` parser 目录；`lalrpop_mod!` 路径改为
    本 crate 相对路径；build.rs 迁入 lalrpop 生成与 `rerun-if-changed`。
-3. **P2 重写内部路径**：parser 内 317 处 `crate::`（`crate::ir` 80、
+4. **P2 重写内部路径**：parser 内 317 处 `crate::`（`crate::ir` 80、
    `crate::util` 36、`crate::entity` 9、`crate::error` 3、`crate::text` 141、
    `crate::` 余项）改为 `forge_ir::…` / 本 crate 内路径；逐个编译修复可见性
    （宁可给 `forge-ir` 增 `pub` 重导出，也不要 `pub(crate)` 盲目放宽）。
-4. **P3 `forge-ir` 瘦身**：删除 parser 目录与 `text` feature、两个运行时依赖、
-   lalrpop build-dep；`text/mod.rs` 只留 display；自身测试/bench 改用
+5. **P3 `forge-ir` 瘦身**：删除 parser 目录与 `text` feature、两个运行时依赖、
+   lalrpop build-dep；`text/mod.rs` 只留打印机；自身测试/bench 改用
    dev-dep（dev 环）并改写导入。
-5. **P4 消费者迁移**：按 §4 表加 dev-dep、执行 §4 的机械改写；`forge-codegen`
+6. **P4 消费者迁移**：按 §4 表加 dev-dep、执行 §4 的机械改写；`forge-codegen`
    库本体确认不再出现 `parse_*`。
-6. **P5 守卫/文档**：重写 `tests/text_feature_gate.rs`（§6）、更新
+7. **P5 守卫/文档**：重写 `tests/text_feature_gate.rs`（§6）、更新
    `verification/gates.json` 中相关步骤、`docs/forge-ir/README.md`、
    `CLAUDE.md` 依赖图与 features 描述、`CHANGELOG.md`（破坏性）。
-7. **P6 验收**：按 §7 测量；跑受影响 crate 测试与 `cargo forge gate`。
+8. **P6 验收**：按 §7 测量；跑受影响 crate 测试与 `cargo forge gate`。
    不达标 ⇒ 回滚 + no-go 记录。
+
+### 后续阶段（不在本轮）
+
+- **S1.1b（默认方言切换）**：实现 Forge 方言打印机，`Display for Module/Function`
+  改为 Forge 方言；`text::llvm::print` 成为 clang/llc 验证与语料工具的显式入口；
+  现有断言 LLVM 文本的测试改指向该入口。
+- **S1.1c（Forge 方言解析）**：新建 `forge-ir-forge-parser`（logos+lalrpop，
+  只作 dev-dependency），自定义语法的 round-trip 测试与版本声明。
 
 ## 6. 守卫与门禁改动
 
@@ -133,11 +172,11 @@ forge_ir::text::parser::lexer           → forge_ir_parser::lexer
 2. `Cargo.toml`：普通依赖与 build-dependencies **不得**出现 `logos`/
    `lalrpop-util`/`lalrpop`；不得再有 `text` feature；
 3. `src/text/` 下不得存在 `parser` 目录或 `grammar.lalrpop`；
-4. `forge-ir-parser/Cargo.toml` 必须存在且普通依赖 `forge-ir`；其
+4. `forge-ir-llvm-parser/Cargo.toml` 必须存在且普通依赖 `forge-ir`；其
    build-dependencies 含 `lalrpop`。
 5. **普通图隔离守卫**（放 `forge-codegen/tests/` 或 split_gate 读取兄弟
    manifest）：`forge-codegen` 的 `[dependencies]` 段不得出现
-   `forge-ir-parser`（只允许在 `[dev-dependencies]`）。
+   `forge-ir-llvm-parser`（只允许在 `[dev-dependencies]`）。
 
 门禁命令：原 `cargo check -p forge-ir --no-default-features --lib` 的
 "文本层门"语义由 split_gate 的静态断言取代；`verification/gates.json` 对应条目
@@ -168,20 +207,31 @@ forge_ir::text::parser::lexer           → forge_ir_parser::lexer
 | 风险 | 应对 |
 | --- | --- |
 | parser 内部 `crate::` 路径大量且可能触及未公开项 | P2 逐个编译修复；优先在 `forge-ir` 增加公开重导出，不改语义 |
-| `forge-ir` 自身测试形成 dev 环 | Cargo 允许 dev-dependency 环；若工具链/CI 不接受，改为把 `benches/ir_parse.rs` 与相关测试迁到 `forge-ir-parser` |
+| `forge-ir` 自身测试形成 dev 环 | Cargo 允许 dev-dependency 环；若工具链/CI 不接受，改为把 `benches/ir_parse.rs` 与相关测试迁到 `forge-ir-llvm-parser` |
 | feature 合并把 parser 重新拉进普通图 | §6 守卫 5 静态钉住；`cargo tree` 作行为证据 |
 | `lalrpop` 生成路径/`rerun-if-changed` 漏迁 | P1 同步迁移并在生成物变更时验证重生成（现 build.rs 的注释记录过该坑） |
 | 冷构建测量受并发/满盘污染 | §7 的安静环境与全新目录；记录 3 次原始值 |
 | 回滚成本 | 每阶段独立可编译；最终验收前不删旧代码路径，失败可整体 revert |
 
-## 9. 开放问题
+## 9. 已定决策与剩余问题
 
-1. `forge-ir` 的 parser 自测/bench 用 dev 环保留，还是迁到 `forge-ir-parser`？
-   （建议先 dev 环，失败再迁。）
-2. 是否保留 `forge_ir::text::parse_*` 的 **deprecated 转发**？本计划按"允许
-   破坏性"**不保留**（无 shim）。
-3. 拆分后是否给 `forge-ir-parser` 增加**解析吞吐基准**（原 `ir_parse`
-   bench 迁移后的归属）作为长期回归网？
+**已定（2026-12-09，作者确认）**：
+
+1. **默认 `Display` 用 Forge 方言**，LLVM 严格输出走显式 `text::llvm::*`；
+   切换本身安排在 S1.1b（本轮先立显式入口，避免半套状态）。
+2. **本轮只拆 LLVM parser**；Forge 方言的 printer/parser 分 S1.1b/S1.1c。
+3. **Forge 方言解析器复用 logos/lalrpop**，放独立 `forge-ir-forge-parser`，
+   只作 dev-dependency。
+4. **不保留** `forge_ir::text::parse_*` 的 deprecated 转发（无 shim）。
+5. `forge-ir` 自身 parser 测试/bench 先用 **dev 环**保留；若工具链/CI 不接受，
+   再迁到 `forge-ir-llvm-parser`。
+
+**剩余问题**：
+
+1. Forge 方言的具体语法（块标签/块头参数/类型一次/命名立即数/注释）需在
+   S1.1b 起草并与解析器/S1.1c 一并评审；是否给方言单独一个文本版本号。
+2. 原 `ir_parse` 基准迁移后的归属（`forge-ir-llvm-parser` 的长期吞吐回归网）。
+3. clang/llc 验证与语料工具切换到 `text::llvm::print` 的具体清单（S1.1b 时梳理）。
 
 ## 10. 参考索引
 
