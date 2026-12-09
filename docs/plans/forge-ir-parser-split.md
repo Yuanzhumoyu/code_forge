@@ -132,6 +132,9 @@ forge_ir::text::parser::lexer           → forge_ir_llvm_parser::lexer
 1. **P0 拆 `llvm_mapping`**：把 `llvm_mnemonic` 移到 `forge-ir` 的
    `text/names.rs` 并让 LLVM 打印机改用它；parser 保留其余映射。
    验证：`cargo test -p forge-ir` 全绿（此时尚未拆 crate）。
+   **✅ 2026-12-10 已完成**：`text::names::llvm_mnemonic`；display 的非测试
+   代码不再引用 `text::parser`；forge-ir 全量测试与
+   `--no-default-features --lib` 均绿。
 2. **P0.5 固定显式打印入口**：把现有 LLVM 打印实现收敛到
    `text::llvm::print`（`function_to_string`/模块打印），原
    `display`/`function_to_string` 暂时转发到它——**本轮 `Display` 行为不变**，

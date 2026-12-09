@@ -20,7 +20,7 @@ use crate::ir::immediate::Immediate;
 use crate::ir::opcode::Opcode;
 use crate::ir::terminator::TermKind;
 use crate::ir::types::{FloatFmt, TypeEntry, TypeStore};
-use crate::text::parser::llvm_mapping::llvm_mnemonic;
+use crate::text::names::llvm_mnemonic;
 use crate::util::imm_str::ImmStr;
 use std::collections::HashSet;
 use std::fmt;

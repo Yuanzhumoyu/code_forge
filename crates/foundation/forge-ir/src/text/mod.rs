@@ -11,6 +11,8 @@
 //! 只少掉"文本 ⇄ IR"的两个端口；边界由 `tests/text_feature_gate.rs` 钉住。
 
 pub mod display;
+pub mod llvm;
+pub mod names;
 pub mod parser;
 
 pub use display::function_to_string;

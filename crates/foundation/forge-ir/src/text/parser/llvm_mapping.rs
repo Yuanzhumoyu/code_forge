@@ -7,12 +7,12 @@
 //! 向量指令由标量名精化…）现在**声明在 `ops.toml` 的 `llvm_parse = false` 上**，
 //! 不再靠"读者自己比对两张表"。
 //!
-//! 本文件只剩与文本层真正绑定的三类：条件名（[`int_cc`]/[`float_cc`]）、
-//! 向量精化（[`vector_op`]）、display 拼装（[`llvm_mnemonic`]）。
+//! 本文件只剩与**解析**真正绑定的两类：条件名（[`int_cc`]/[`float_cc`]）与
+//! 向量精化（[`vector_op`]）。打印侧的名字拼装已移到 [`crate::text::names`]
+//! （S1.1 P0：display 不再依赖解析器）。
 
 use crate::error::IrError;
-use crate::ir::immediate::Immediate;
-use crate::ir::opcode::{CondKind, FloatCC, IntCC, Opcode};
+use crate::ir::opcode::{FloatCC, IntCC, Opcode};
 
 /// LLVM 指令名 → forge Opcode（标量基础；向量类型由 [`vector_op`] 精化）。
 ///
@@ -89,28 +89,5 @@ pub fn vector_op(op: Opcode) -> Opcode {
         Opcode::Fneg => Opcode::Vneg,
         Opcode::Fabs | Opcode::Abs => Opcode::Vabs,
         _ => op,
-    }
-}
-
-/// forge Opcode → LLVM 指令名（display 用）。
-///
-/// base 名来自 `ops.toml` 的 `llvm` 字段；`Icmp`/`Fcmp` 的条件从 `immediates` 取
-/// （`Immediate::IntCC`/`FloatCC`）。转换/向量指令的精确文本由 display 层按操作数
-/// 类型补全。
-///
-/// 条件缺失（IR 未过 verifier 的 `MissingCondImmediate`）时打印 `icmp <cond?>`
-/// ——**响亮地**暴露坏 IR，而不是静默省略条件（省略会让输出看起来合法）。
-pub fn llvm_mnemonic(op: &Opcode, immediates: &[Immediate]) -> String {
-    let base = op.info().llvm;
-    match op.cond_kind() {
-        Some(CondKind::IntCC) => match immediates.iter().find_map(Immediate::as_int_cc) {
-            Some(cc) => format!("{base} {}", cc.mnemonic()),
-            None => format!("{base} <cond?>"),
-        },
-        Some(CondKind::FloatCC) => match immediates.iter().find_map(Immediate::as_float_cc) {
-            Some(cc) => format!("{base} {}", cc.mnemonic()),
-            None => format!("{base} <cond?>"),
-        },
-        None => base.to_string(),
     }
 }
