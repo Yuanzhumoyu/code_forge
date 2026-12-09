@@ -236,8 +236,12 @@ GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
   - 既有期望漂移的处理（2026-12-09）：`type_store_read_path` 锁次数快照已
     更新为实测 1 次（verify 内部改为入口传 `&TypeStore`，更少锁）；`asm_encoding`
     与 `asm_parse` 的 riscv64 计数已按实测更新（parsed/checked 上升、unparsed
-    下降，属改进）。**`asm_parse` 的 aarch64 未回填**——`541907d6` arm64
-    重设计遗留的解析缺口，棘轮只许收紧、不许放宽，保留红点待补。
+    下降，属改进）；NEON 补全后 `asm_encoding` 的 aarch64 也按实测更新
+    （checked 188 → 214、unparsed 429 → 403，`known` 清单为空——无字节差异）。
+    另修复 `demo8_tests` 的隔离竞态：i64 用例原先依赖同二进制其它用例的并发
+    约定注册时序，可能读到“规则已注册、绑定未注册”的中间态；现显式等待
+    `ensure_demo_conventions()`。**`asm_parse` 的 aarch64 未回填**——`541907d6`
+    arm64 重设计遗留的解析缺口，棘轮只许收紧、不许放宽，保留红点待补。
     2026-12-09 已补其中 NEON 浮点寄存器后缀拼法（26 行：fadd/fsub/fmul/fdiv/
     fmax/fmin × 4h/8h/2s/4s/2d），同时修复生成器的汇编候选去重键——imm
     槽的命名表此前未进签名，导致同区间不同表（如 4h/8h 与 2s/4s）的模板被

@@ -345,6 +345,9 @@ fn compile_i64_function_is_rejected_with_clear_error() {
     b.ret(&[v]);
     let func = b.finish().expect("build");
 
+    // 约定注册走 `Once`：必须自己等它完成，不能依赖同二进制里其它用例的并发时序
+    // （否则可能读到“规则已注册、绑定尚未注册”的中间态）。
+    common::ensure_demo_conventions();
     let compiler = CompileSession::new(TargetMachine::new());
     let err = compiler
         .compile(&func)

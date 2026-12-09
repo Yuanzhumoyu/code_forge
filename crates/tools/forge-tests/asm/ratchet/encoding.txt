@@ -18,10 +18,12 @@ unparsed = 121
 dropped = 1
 variants = 0
 known = 0
+# 2026-12-09：NEON 浮点寄存器后缀 26 行转解析后，编码对拍 checked 188 → 214、
+# unparsed 429 → 403（known 清单仍为空：无新增字节差异）。
 [isa aarch64]
 cases = 617
-checked = 188
-unparsed = 429
+checked = 214
+unparsed = 403
 dropped = 0
 variants = 0
 known = 0
