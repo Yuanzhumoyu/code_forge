@@ -20,6 +20,8 @@
    不猜、不静默补默认。
 5. **可往返**：打印 → 解析 → 打印必须幂等；文本与 IR 一一对应。
 6. **版本化**：文件首行可写 `forge-text 1`；不认识的版本直接拒绝。
+7. **完整性**：IR 的每个持久化实体/属性都要有文本对应（§5 覆盖审计逐项列出）；
+   墓碑等纯内部状态不属于语义，不打印、也不接受。
 
 ## 2. 教程
 
@@ -216,61 +218,239 @@ invoke @f(%x) to %ok unwind %pad
 resume %ex
 ```
 
+### 2.11 模块级构造
+
+```text
+forge-text 1
+target triple "x86_64-pc-windows-msvc"
+target layout "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-n8:16:32:64-S128"
+source "demo.rs"
+module_asm "nop"
+
+comdat "ctr" = any
+alias @g_alias: i32 = @counter
+ifunc @resolve: i32 (i32) = @resolver
+```
+
+- `target triple` / `target layout` 用字符串；datalayout 的字符串语法沿用 LLVM。
+- `source` 对应 `source_filename`；`module_asm` 可多条、按序输出。
+- `comdat <名> = <any|exactmatch|largest|nodeduplicate|samesize>`；符号上引用写
+  `comdat(<名>)`。
+- `alias`/`ifunc` 的别名目标与常量表达式（`ptrtoint (...)` 等）**原样沿用
+  LLVM 常量表达式语法**（IR 以文本载荷保存，见 §5）。
+- 元数据定义见 §2.14。
+
+### 2.12 变参、异常与内联汇编
+
+```text
+decl @printf(ptr, ...) -> i32
+
+fn @varargs(ptr %fmt) -> i32 {
+b0:
+  %ap = va_start
+  %arg = va_arg %ap, i64
+  %r = call @printf(ptr %fmt, i64 %arg)
+  ret %r
+}
+
+fn @landing(%x) -> void {
+b0:
+  invoke @f(i64 %x) to %ok unwind %pad
+ok:
+  ret
+pad:
+  %lp = landingpad token cleanup catch ptr @typeinfo
+  resume %lp
+}
+```
+
+- `%ap = va_start`：无操作数，结果 `ptr`；`va_arg %ap, <ty>` 结果显式类型。
+- 异常：`invoke ... to %ok unwind %pad`；`landingpad token` 的从句写
+  `cleanup` / `catch <ty> @sym` / `filter <ty> @sym`（可重复）。
+- 内联汇编：`%r = asm "<模板>", "<约束>"(输入...) -> <ty>`；多输出写
+  `(%a, %b) = asm "..."(...) -> (i32, i64)`。约束串包含 clobber 描述。
+- `asm_br`（汇编分支出口）：`asm_br "<模板>", "<约束>"(输入...)
+  { fallthrough => %next, "cold" => %cold(%x) }`；`fallthrough` 边不交给汇编器。
+- `asm_br` 的捕获块里用 `%v = asm_result <ty>, <index>` 取该边输出。
+
+### 2.13 标志、内存属性与调用点
+
+```text
+fn @flags(i32 %a, i32 %b, f64 %x, f64 %y, ptr %p) -> f64 {
+b0:
+  %s = iadd %a, %b [nsw, nuw]
+  %q = fadd %x, %y [fast]
+  %v = load i32, %p mem(volatile, noalias, unaligned)
+  store %a, %p mem(nt, heap)
+  %g = gep inbounds i8, %p, 4
+  %r = tail call c @f(%a, %b signext) -> i32 signext attrs(nounwind)
+  ret %x
+}
+```
+
+- 指令标志写在操作数后的 `[...]`：`nsw`/`nuw`/`exact`/`noundef`/`inalloca`/
+  `tail`；快速数学可写 `fast` 或逐项 `[fast(nnan, ninf, nsz, arcp, reassoc,
+  contract, afn)]`。
+- `gep inbounds ...` 的 `inbounds` 紧跟助记符（与 IR 的 GEP 标志一致）。
+- 内存访问属性写 `mem(...)`：`volatile` `nt` `inv` `noalias` `notrap` `le`
+  `be` `unaligned` `readonly` `writeonly` `heap` `tls`。
+- 调用点：`[tail|musttail] call [<conv>] @f(实参...) [-> <ty> 返回属性]
+  [attrs(...)]`；变参转发写末尾 `...`（`musttail call @g(%x, ...)`）；
+  实参属性后置（`%b signext`、`%p byval(i32) align(8)`）。
+
+### 2.14 元数据与调试信息
+
+元数据**直接沿用 LLVM 语法**（不重新设计）：附件 `, !<kind> !<id>`，节点定义
+`!<id> = !{...}`、`!<name> = distinct !DI...`；指令的源位置以 `!dbg` 附件表达，
+`metadata` 类型只出现在元数据值里。
+
+```text
+fn @meta() -> void {
+b0:
+  %x = const i32 1, !dbg !5
+  ret, !dbg !6
+}
+
+!5 = !DILocation(line: 3, column: 7, scope: !6)
+!6 = distinct !DISubprogram(name: "meta", scope: null, file: !7, line: 2)
+!llvm.module.flags = !{!8}
+```
+
+- 节点字段值（字符串/整数/浮点/null/节点引用/`key: value`）与 DI 节点种类
+  **全部**由 LLVM metadata 语法承载，不在本方言内另立文法。
+- 全局、函数、指令都可带附件；模块级命名节点写 `!name = !{...}`。
+
 ## 3. EBNF
 
 ```ebnf
 file            = [ version ] { item } ;
 version         = "forge-text" int ;
-item            = type-def | global | function | decl | metadata-def ;
+item            = target | source | module-asm | comdat-def | type-def | global
+                | alias | ifunc | function | decl | metadata-def ;
+
+target          = "target" ( "triple" | "layout" ) string ;
+source          = "source" string ;
+module-asm      = "module_asm" string ;
+comdat-def      = "comdat" name "=" comdat-kind ;
+comdat-kind     = "any" | "exactmatch" | "largest" | "nodeduplicate" | "samesize" ;
 
 type-def        = "type" "%" name "=" type ;
-global          = [ linkage ] [ "extern" ] [ "thread_local" "(" tls-model ")" ]
-                  ( "global" | "constant" ) "@" name ":" type
-                  [ "=" const ] [ global-attr ] ;
-function        = "fn" "@" name "(" [ params ] ")" "->" type
-                  [ return-attrs ] [ calling-conv ] [ "attrs" "(" attr-list ")" ]
-                  "{" block+ "}" ;
-decl            = "decl" "@" name "(" [ type-params ] ")" "->" type
-                  [ return-attrs ] [ calling-conv ] [ "attrs" "(" attr-list ")" ] ;
+alias           = [ symbol-prefix ] "alias" "@" name ":" type "=" const-expr
+                  { metadata } ;
+ifunc           = [ symbol-prefix ] "ifunc" "@" name ":" type "(" [ type-params ] ")"
+                  "=" "@" name { metadata } ;
+
+global          = [ symbol-prefix ] ( "global" | "constant" ) "@" name ":" type
+                  [ "=" ( const | const-expr ) ]
+                  [ "addrspace" "(" int ")" ] [ "align" "(" int ")" ]
+                  { "section" string | "comdat" "(" name ")" | metadata } ;
+symbol-prefix   = { linkage | "extern" | "hidden" | "protected" | "dllimport"
+                  | "dllexport" | "dso_local" | "unnamed_addr" | "discardable"
+                  | "thread_local" "(" tls-model ")" } ;
+linkage         = "private" | "internal" | "available_externally" | "linkonce"
+                | "linkonce_odr" | "weak" | "weak_odr" | "appending" | "common"
+                | "extern_weak" ;
+tls-model       = "general_dynamic" | "local_dynamic" | "initial_exec" | "local_exec" ;
+
+function        = "fn" [ symbol-prefix ] "@" name "(" [ params ] ")" "->" type
+                  [ return-attrs ] [ "cc" "(" conv ")" ] [ "attrs" "(" attr-list ")" ]
+                  [ "personality" "@" name ] "{" block+ "}" ;
+decl            = "decl" [ symbol-prefix ] "@" name "(" [ type-params ] ")" "->" type
+                  [ return-attrs ] [ "cc" "(" conv ")" ] [ "attrs" "(" attr-list ")" ]
+                  { metadata } ;
 params          = param { "," param } ;
 param           = type [ "%" name ] { param-attr } ;
 type-params     = type { "," type } [ "," "..." ] ;
+param-attr      = "zeroext" | "signext" | "noalias" | "readonly" | "writeonly"
+                | "byval" "(" type ")" | "sret" "(" type ")" | "inreg"
+                | "consecutive" | "nocapture" | "nonnull" | "noundef"
+                | "align" "(" int ")" | name ;
+return-attrs    = { param-attr } ;
 
 block           = label [ "(" params ")" ] ":" { instruction } terminator ;
 label           = name | string ;
 
-instruction     = [ results "=" ] op operands [ flags ] [ metadata ] ;
+instruction     = [ results "=" ] op [ "inbounds" ] operands
+                  [ "mem" "(" flag-list ")" ] [ "[" flag-list "]" ] [ metadata ] ;
 results         = "%" name | "(" "%" name { "," "%" name } ")" ;
 operands        = [ operand { "," operand } ] ;
-operand         = value | const | literal ;
+operand         = value | const | const-expr | literal ;
 
 type            = "void" | "i" int-width | float-type | "ptr" [ "addrspace" "(" int ")" ]
                 | "[" int "x" type "]" | "<" int "x" type ">"
-                | "{" [ type { "," type } ] "}" | "%" name | function-type ;
-float-type      = "half" | "float" | "double" | "fp128" | "bfloat" ;
+                | "<" "vscale" "x" int "x" type ">"
+                | "{" [ field { "," field } ] "}" | "<" "{" [ field { "," field } ] "}" ">"
+                | "%" name | function-type | "token" | "metadata" | "opaque" ;
+field           = [ name ":" ] type ;
+float-type      = "half" | "float" | "double" | "fp128" | "bfloat"
+                | "f" int "_" int ;
+function-type   = type "(" [ type { "," type } ] [ "," "..." ] ")" "->" type ;
 
-const           = "const" type const-value | "vconst" type "[" const-value { "," const-value } "]"
-                  [ "big" ] ;
-const-value     = int-lit | float-lit | "undef" | "poison" | "null" | zeroinit
-                | c-string ;
+const           = "const" type const-value
+                | "vconst" type "[" const-value { "," const-value } "]" [ "big" ] ;
+const-value     = int-lit | float-lit | c-string | "undef" | "poison"
+                | "null" | "zeroinitializer" ;
+const-expr      = "(" const-expr-body ")" ;   # LLVM 常量表达式语法原样承载
+
+flag-list       = flag { "," flag } ;
+flag            = "nsw" | "nuw" | "exact" | "noundef" | "inalloca" | "tail"
+                | "musttail" | "fast" | "nnan" | "ninf" | "nsz" | "arcp"
+                | "reassoc" | "contract" | "afn" | mem-flag ;
+mem-flag        = "volatile" | "nt" | "inv" | "noalias" | "notrap" | "le"
+                | "be" | "unaligned" | "readonly" | "writeonly" | "heap" | "tls" ;
 
 metadata        = "," "!" name "!" int ;
+metadata-def    = "!" ( int | name ) "=" [ "distinct" ] metadata-node ;
 ```
 
 终结符/分支的精确产生式：
 
 ```ebnf
-terminator      = ret | jmp | br | switch | unreachable | invoke | resume ;
-ret             = "ret" [ value { "," value } ] ;
-jmp             = "jmp" block-ref [ "(" [ value { "," value } ] ")" ] ;
-br              = "br" value "," block-ref [ args ] "," block-ref [ args ] ;
+terminator      = ret | jmp | br | switch | unreachable | invoke | asm-br | resume ;
+ret             = "ret" [ value { "," value } ] [ metadata ] ;
+jmp             = "jmp" block-ref [ "(" [ value { "," value } ] ")" ] [ metadata ] ;
+br              = "br" value "," block-ref [ args ] "," block-ref [ args ] [ metadata ] ;
 args            = "(" [ value { "," value } ] ")" ;
-switch          = "switch" value "{" case { "," case } "," "default" "=>" block-ref "}" ;
-case            = int-lit "=>" block-ref ;
-invoke          = "invoke" callee "(" [ value { "," value } ] ")"
-                  "to" block-ref "unwind" block-ref ;
-resume          = "resume" value ;
+switch          = "switch" value "{" case { "," case } "," "default" "=>" block-ref "}"
+                  [ metadata ] ;
+case            = const-value "=>" block-ref ;
+invoke          = "invoke" callee "(" [ call-args ] ")" "->" type [ return-attrs ]
+                  "to" block-ref "unwind" block-ref [ metadata ] ;
+asm-br          = "asm_br" string "," string "(" [ value { "," value } ] ")" "{"
+                  [ "fallthrough" "=>" block-ref [ args ] ]
+                  { "," string "=>" block-ref [ args ] } "}" [ metadata ] ;
+resume          = "resume" value [ metadata ] ;
 block-ref       = "%" name | "%" string ;
+
+call            = [ "tail" | "musttail" ] "call" [ conv ] callee
+                  "(" [ call-args ] ")" [ "->" type [ return-attrs ] ]
+                  [ "attrs" "(" attr-list ")" ] [ "[" flag-list "]" ] ;
+callee          = "@" name | value ;
+call-args       = call-arg { "," call-arg } [ "," "..." ] ;
+call-arg        = value { param-attr } ;
+
+asm             = "asm" string "," string "(" [ value { "," value } ] ")"
+                  "->" ( type | "(" type { "," type } ")" ) ;
+asm-result      = "asm_result" type "," int ;
+landingpad      = "landingpad" type { ( "cleanup" | "catch" type "@" name
+                  | "filter" type "@" name ) } ;
+va-start        = "va_start" ;
+va-arg          = "va_arg" value "," type ;
+
+atomic-load     = "atomic_load" type "," value "," order [ "," scope ]
+                  [ ",align" "(" int ")" ] [ ",volatile" ] ;
+atomic-store    = "atomic_store" value "," value "," order [ "," scope ]
+                  [ ",align" "(" int ")" ] [ ",volatile" ] ;
+atomicrmw       = "atomicrmw" atomic-op value "," value "," order [ "," scope ]
+                  [ ",align" "(" int ")" ] ;
+cmpxchg         = "cmpxchg" [ "weak" ] value "," value "," value "," order ","
+                  order [ "," scope ] [ ",align" "(" int ")" ] ;
+fence           = "fence" order [ "," scope ] ;
+order           = "not_atomic" | "unordered" | "monotonic" | "acquire" | "release"
+                | "acq_rel" | "seq_cst" ;
+scope           = "cross_thread" | "single_thread" ;
+atomic-op       = "xchg" | "add" | "sub" | "and" | "nand" | "or" | "xor"
+                | "max" | "min" | "umax" | "umin" | "fadd" | "fsub" ;
 ```
 
 ## 4. 指令目录与类型规则
@@ -285,22 +465,61 @@ block-ref       = "%" name | "%" string ;
 | 移位 | `shl` `ushr` `sshr` | 同型 T，结果 T |
 | 一元 | `ineg` `not` `fneg` `fabs` `fsqrt` `clz` `ctz` `popcnt` `bitreverse` | T → T |
 | 旋转 | `rotl` `rotr` | 同型 T，结果 T |
+| 整数扩展 | `abs` `smin` `smax` `umin` `umax` `sadd_sat` `ssub_sat` `uadd_sat` `usub_sat` `bswap` | 一元 T→T；二元同型 T→T |
+| 溢出 | `sadd_overflow` `uadd_overflow` `ssub_overflow` `usub_overflow` `smul_overflow` `umul_overflow` | 两操作数同型 T；结果 **两个**：`(T, i1)`（值 + 溢出位） |
+| 浮点扩展 | `fma` `fmin` `fmax` `fcopysign` `ffloor` `fceil` `ftrunc` `fround` | `fma` 三操作数同型；其余同型 T→T |
 | 比较 | `icmp <cond>` `fcmp <cond>` | 两操作数同型 T，结果 `i1` |
 | 选择 | `select` | cond `i1`，两值同型 T，结果 T |
 | 转换 | `sextend` `uextend` `ireduce` `fptrunc` `fpext` `fptosi` `fptoui` `sitofp` `uitofp` `ptrtoint` `inttoptr` `bitcast` `addrspacecast` `fptosi_sat` `fptoui_sat` | 源类型由操作数推导，目标 **必须** `to <ty>` |
-| 内存 | `load <ty>, %p` / `store %v, %p` | `load` 显式类型；`store` 值类型来自 SSA |
-| 栈/地址 | `alloca <ty>[, count N][, align(N)]` / `stack_addr <off>` / `tls_addr @g, <model>` / `outgoing_arg_addr <idx>` | 结果为 `ptr` |
-| GEP | `gep <srcty>, %p, <idx>, ...` | 结果为 `ptr` |
-| 调用 | `call @f(...)` / `call_indirect %fp(...) : (T,...) -> R` | 直接调用用声明；间接必须写签名 |
+| 内存 | `load <ty>, %p` / `store %v, %p` / `fload <ty>, %p` / `fstore %v, %p` | `load`/`fload` 显式类型；`store`/`fstore` 值类型来自 SSA；`fload`/`fstore` 保留浮点/向量取值身份 |
+| 栈/地址 | `alloca <ty>[, count N][, align(N)][, addrspace(N)]` / `stack_addr <off>` / `global_addr @g` / `tls_addr @g, <model>` / `outgoing_arg_addr <idx>` / `va_start` | 结果为 `ptr` |
+| GEP | `gep [inbounds] <srcty>, %p, <idx>, ...` | 结果为 `ptr` |
+| 调用 | `call @f(...)` / `call_indirect %fp(...) : (T,...) -> R` | 直接调用用声明；间接必须写签名；调用点见 §2.13 |
 | 聚合 | `extractvalue %agg, i` / `insertvalue %agg, %v, i` | 元素类型由聚合类型与下标推导 |
 | 向量 | `vadd` `vsub` `vmul` `vdiv` `vneg` `vabs` `vbitcast` `vbroadcast` `vsplit` `vconcat` `vextract` `vinsert` `shufflevector` | 同长度/同元素类型；`vextract` 结果为元素类型；`vinsert` 的插入值同元素类型 |
-| 原子 | `atomic_load <ty>, %p, <ord>` / `atomic_store %v, %p, <ord>` / `atomicrmw <op> %p, %v, <ord>` / `cmpxchg %p, %old, %new, <succ>, <fail>` / `fence <ord>` | 值与指针分别由 SSA/显式类型给出 |
+| 原子 | 见 §3 的 `atomic-load` / `atomic-store` / `atomicrmw` / `cmpxchg` / `fence` 产生式 | 对齐、序、同步范围全部显式（缺省值不猜） |
+| 异常/汇编 | `invoke` / `landingpad` / `resume` / `asm` / `asm_result` / `asm_br` | 见 §2.12 与终结符产生式 |
+| 值 | `poison <ty>` / `undef <ty>` | 结果类型显式；也可作为常量操作数出现 |
 | 其它 | `copy` `freeze` `is_null` `is_not_null` `va_arg %p, <ty>` `trap` `nop` | `copy`/`freeze` 同型；`is_null` 结果 `i1`；`va_arg` 显式结果类型 |
+
+**未列出的 opcode 必须写结果类型**：类型规则表是"可推导"的白名单；新增
+opcode 未登记时，语法要求 `%r: <ty> = ...` 形式（冒号类型），否则解析失败。
 
 **常量作为操作数**：`const <ty> <v>` 可出现在任何值位置；其类型必须与
 上下文要求一致，否则报错（不隐式转换）。十进制整数按操作数类型位宽取补码。
 
-## 5. 与 LLVM 方言的对照
+## 5. 覆盖审计（IR 特性 → 文本）
+
+审计基准：`crates/foundation/forge-ir/src/ir/` 的数据模型与 `ops.toml` 的
+**126 个 opcode**（2026-12-09）。状态含义：**已补全** = 本轮补进本文；
+**已覆盖** = 原教程已表达；**派生** = 由 opcode/规则推导，不需文本字段；
+**排除** = 纯内部状态，不属于持久化语义。
+
+| # | IR 特性 | 文本表达 | 状态 |
+| --- | --- | --- | --- |
+| 1 | `target_triple` / `data_layout` / `source_filename` / `module_asm` | `target triple/layout`、`source`、`module_asm` | 已补全（§2.11） |
+| 2 | 符号属性：linkage（11 种）、visibility、dll、section、comdat、TLS、`unnamed_addr`、`dso_local`、`can_discard` | `symbol-prefix`、`section`、`comdat(...)`、`thread_local(...)`、`discardable` | 已补全（§2.11、§3） |
+| 3 | 全局：类型/初值/常量表达式/addrspace/align/metadata/extern/is_constant | §2.6 全局行 + `addrspace(N)` + `align(N)` | 已补全 |
+| 4 | 模块别名 `GlobalAlias`、ifunc | `alias` / `ifunc`；aliasee 常量表达式原样沿用 LLVM 语法 | 已补全（§2.11） |
+| 5 | 函数：签名/参数名/多返回/变参/约定/personality/函数属性/参数与返回属性/未知属性 | `fn`/`decl` 头 + `cc(...)` + `attrs(...)` + `personality` + 后置属性 | 已补全（§2.7、§2.13、§3） |
+| 6 | 块、块参数、边实参、多后继 CFG | 块头参数 + `jmp/br/switch` 携带实参 | 已覆盖（§2.2） |
+| 7 | 类型：iN、任意 IEEE 浮点格式、ptr+addrspace、向量、可伸缩向量、数组、结构体/打包/命名、函数、token、metadata、opaque | §3 `type`；浮点格式 `f<exp>_<mant>` | 已补全（§3） |
+| 8 | 常量：Bits、任意精度 Big、向量（字节+端序）、聚合、undef/poison/null/zeroinitializer、常量表达式、全局地址 | `const` / `vconst [ ... ] [big]` / `null` / `zeroinitializer` / `const-expr` | 已补全（§2.3、§3） |
+| 9 | 126 个 opcode | §4 类型规则表 + §2.12/2.13；未列出的 opcode 需显式结果类型 | 已补全（§4） |
+| 10 | `MemFlags`（volatile/nt/inv/noalias/notrap/端序/unaligned/readonly/writeonly/heap/tls） | `mem(...)` 修饰 | 已补全（§2.13、§3） |
+| 11 | `InstFlags`（nsw/nuw/exact/inbounds/noundef/inalloca/快速数学/tail） | 操作数后的 `[...]`、`gep inbounds`、`fast(...)` | 已补全（§2.13、§3） |
+| 12 | 调用点：约定/签名/返回属性/参数属性/函数属性/`musttail`/变参转发 `...` | `call` 产生式 + 后置属性 + 末尾 `...` | 已补全（§2.13、§3） |
+| 13 | 原子：序（7 种含 not_atomic/unordered）、同步范围、对齐、volatile、RMW 运算（13 种）、weak、失败序 | `atomic-load`/`atomic-store`/`atomicrmw`/`cmpxchg`/`fence` 产生式 | 已补全（§3） |
+| 14 | 元数据 DAG、DI 节点、命名元数据、模块 flags、附件 | 沿用 LLVM metadata 语法（§2.14） | 已覆盖（委托语法） |
+| 15 | 指令源位置 `SourceLocation` | 以 `!dbg` 附件表达 | 已覆盖（§2.14） |
+| 16 | `MAY_UB`/`SIDE_EFFECT`/`ATOMIC` 标志、墓碑、块构建态 | 由 opcode/规则推导；墓碑不持久化 | 派生 / 排除 |
+
+**审计结论**：补全前本文只能描述核心子集（约 2/3 的 IR 特性），无法完整表达
+任意浮点格式、Big/聚合常量、符号链接属性、变参/异常/内联汇编、内存与指令
+标志、原子细节和元数据；补全后上述 16 组特性均有明确文本对应。仍明确**不**在
+文本中出现的是纯内部状态（墓碑、构建中块），它们不影响打印-解析往返。
+
+## 6. 与 LLVM 方言的对照
 
 | 主题 | Forge 方言 | LLVM 方言 |
 | --- | --- | --- |
@@ -313,7 +532,7 @@ block-ref       = "%" name | "%" string ;
 | 注释 | `#` | `;` |
 | Forge 扩展 | 原生支持（`stack_addr` 等） | 不属于该方言 |
 
-## 6. 打印与解析规则
+## 7. 打印与解析规则
 
 - **打印**：每个块一条标签行；有入参时 `b1(T %x, ...):`；每个指令一行；
   结果名省略时打印自动编号 `%0`、`%1`…；常量内联为 `const ...` 操作数。
@@ -324,7 +543,7 @@ block-ref       = "%" name | "%" string ;
   时用双引号形式 `%"..."`/`@"..."`。块名与值名分属不同命名空间。
 - **版本**：首行 `forge-text 1` 可省略；出现未知版本报错。
 
-## 7. 实现与验收
+## 8. 实现与验收
 
 1. **打印机**（S1.1b）：实现于 `forge-ir` 核心（纯格式化，无重依赖）；
    `Display for Module/Function` 切换到本方言，严格 LLVM 文本改由
@@ -335,7 +554,7 @@ block-ref       = "%" name | "%" string ;
    块实参数不符、类型冲突）、与内存 IR 的字段级对照。
 4. **验收**：S1.1b/c 的测试与门禁全绿；LLVM 方言的 clang 验证不受影响。
 
-## 8. 参考
+## 9. 参考
 
 - [LLVM IR 文本方言（严格）](../reference/llvm-ir-text.md)
 - [S1.1 解析器拆分设计](forge-ir-parser-split.md)
