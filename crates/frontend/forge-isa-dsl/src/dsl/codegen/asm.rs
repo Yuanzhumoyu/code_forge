@@ -1779,7 +1779,13 @@ fn type_signature(info: &InstInfo) -> Result<String, String> {
                     ),
                     OperandKind::Imm => {
                         let (lo, hi) = slot.imm_accept_range().unwrap_or((i64::MIN, i64::MAX));
-                        format!("I{lo}:{hi}")
+                        // 命名立即数表必须进签名：同区间但不同表接受的名字不同
+                        // （如 NEON FP 的 4h/8h 与 2s/4s），否则"模板规范化后相同"
+                        // 的候选会被去重误删，汇编尝试只剩第一个。
+                        match &slot.names {
+                            Some(table) => format!("I{lo}:{hi}:{table}"),
+                            None => format!("I{lo}:{hi}"),
+                        }
                     }
                     OperandKind::Label => "L".to_string(),
                     OperandKind::Mem => format!("M{:?}", slot.registers),

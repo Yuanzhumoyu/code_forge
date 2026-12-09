@@ -236,9 +236,15 @@ GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
   - 既有期望漂移的处理（2026-12-09）：`type_store_read_path` 锁次数快照已
     更新为实测 1 次（verify 内部改为入口传 `&TypeStore`，更少锁）；`asm_encoding`
     与 `asm_parse` 的 riscv64 计数已按实测更新（parsed/checked 上升、unparsed
-    下降，属改进）。**`asm_parse` 的 aarch64 `tail_mismatch` 27 → 263 未回填**——
-    那是 `541907d6` arm64 重设计遗留的解析缺口，棘轮只许收紧、不许放宽，
-    保留红点待补。`golden_x86_preserves_both_halves_of_xmm15` 已收口：
+    下降，属改进）。**`asm_parse` 的 aarch64 未回填**——`541907d6` arm64
+    重设计遗留的解析缺口，棘轮只许收紧、不许放宽，保留红点待补。
+    2026-12-09 已补其中 NEON 浮点寄存器后缀拼法（26 行：fadd/fsub/fmul/fdiv/
+    fmax/fmin × 4h/8h/2s/4s/2d），同时修复生成器的汇编候选去重键——imm
+    槽的命名表此前未进签名，导致同区间不同表（如 4h/8h 与 2s/4s）的模板被
+    误当重复而丢弃。实测 parsed 578 → 604、tail_mismatch 263 → 237；剩余
+    237 = 系统寄存器 MRS/CLREX 234 行 + `mrs rndr/rndrrs` 2 行 + `csel nv`
+    1 行（`nv` 无 IntCC 对应，按设计 fail-closed）。
+    `golden_x86_preserves_both_halves_of_xmm15` 已收口：
     `47c3a4a4` 把被测体约定误改成 SysV64，而金标检查的是 **Win64 的
     XMM6–15 callee-saved** 契约（SysV 下 XMM8–15 是 caller-saved，不要求
     被调方保存）；改回 Win64 后被调方正确保存，用例通过。

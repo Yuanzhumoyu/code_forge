@@ -587,6 +587,33 @@ enum = "arr"
 encode = "slice"
 fields = ["vq", "vsize"]
 
+# NEON 浮点排列（寄存器后缀拼法）：FP 的“元素宽”位与整数排列不同（见下），
+# 且 f16 另用 vec_c=0 区分 ⇒ 按元素族拆成三张只驱动 vq 的 1 位表。
+[enum.farr_h]
+"4h" = 0
+"8h" = 1
+
+[enum.farr_s]
+"2s" = 0
+"4s" = 1
+
+[operand.farr_h]
+kind = "imm"
+bits = 1
+enum = "farr_h"
+encode = "slice"
+fields = ["vq"]
+
+[operand.farr_s]
+kind = "imm"
+bits = 1
+enum = "farr_s"
+encode = "slice"
+fields = ["vq"]
+
+#（d 排列只有 `.2d` 一种，直接写字面量后缀，避免"只有值 1"的枚举在自测里
+# 被默认值 0 渲染成无效形态。）
+
 # r64/r32 接受零寄存器；rsp64/rsp32 接受栈指针。完整表同时限定汇编、
 # 编码与解码，物理身份 32（ZR）只有在对应槽中才编码为 31。
 [operand.r64]
@@ -1365,6 +1392,118 @@ form = "VEC3R"
 opcode = 0x0E
 match = { vq = 1, vu = 1, vsize = 0, vec_c = 1, vec_d = 0x37 }
 asm = "fmul.4s {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+# NEON 浮点的**寄存器后缀**拼法（语料 llvm-mc 的 `fadd v0.4h, ...`）。编码经
+# clang --target=aarch64-none-elf -march=armv8.2-a+fp16 逐条核对；元素族由
+# (vec_c, vsize, vec_d) 区分，排列只驱动 vq（f16 用 vec_c=0，故 f16 与
+# f32/f64 的 vec_d 也不同）。助记符后缀形态（FADD4S 等）保留，两种语法并存。
+[inst.FADD_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 1, vec_c = 0, vec_d = 0x05 }
+asm = "fadd {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FADD_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 0, vec_c = 1, vec_d = 0x35 }
+asm = "fadd {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FADD_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 0x35 }
+asm = "fadd {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+[inst.FSUB_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 3, vec_c = 0, vec_d = 0x05 }
+asm = "fsub {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FSUB_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 2, vec_c = 1, vec_d = 0x35 }
+asm = "fsub {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FSUB_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 3, vec_c = 1, vec_d = 0x35 }
+asm = "fsub {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+[inst.FMUL_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vsize = 1, vec_c = 0, vec_d = 0x07 }
+asm = "fmul {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FMUL_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vsize = 0, vec_c = 1, vec_d = 0x37 }
+asm = "fmul {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FMUL_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 0x37 }
+asm = "fmul {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+[inst.FDIV_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vsize = 1, vec_c = 0, vec_d = 0x0f }
+asm = "fdiv {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FDIV_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vsize = 0, vec_c = 1, vec_d = 0x3f }
+asm = "fdiv {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FDIV_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 0x3f }
+asm = "fdiv {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+[inst.FMAX_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 1, vec_c = 0, vec_d = 0x0d }
+asm = "fmax {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FMAX_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 0, vec_c = 1, vec_d = 0x3d }
+asm = "fmax {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FMAX_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 0x3d }
+asm = "fmax {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+[inst.FMIN_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 3, vec_c = 0, vec_d = 0x0d }
+asm = "fmin {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FMIN_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 2, vec_c = 1, vec_d = 0x3d }
+asm = "fmin {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FMIN_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 3, vec_c = 1, vec_d = 0x3d }
+asm = "fmin {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
 
 # add????????????????
 # and????????????????

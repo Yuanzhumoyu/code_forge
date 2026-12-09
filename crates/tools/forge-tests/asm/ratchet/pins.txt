@@ -1,5 +1,5 @@
 # 门禁钉死值快照（B2）：刷新 = FORGE_PIN_WRITE=1 cargo test -p forge-codegen --lib
-ambiguity.arm64 = ADR,ADRP,ADRP_SYM,ADR_SYM,FMOV_D,FMOV_S,LDURD,LDURS,MOVKW_G0_RELO,MOVKW_G1_RELO,MOVKW_G2_RELO,MOVKW_G3_RELO,MOVKX_G0_RELO,MOVKX_G1_RELO,MOVKX_G2_RELO,MOVKX_G3_RELO,MOVNW_G0_RELO,MOVNW_G1_RELO,MOVNW_G2_RELO,MOVNW_G3_RELO,MOVNX_G0_RELO,MOVNX_G1_RELO,MOVNX_G2_RELO,MOVNX_G3_RELO,MOVWIMM_SYM_G0,MOVWIMM_SYM_G1,MOVWIMM_SYM_G2,MOVWIMM_SYM_G3,MOVXIMM_SYM_G0,MOVXIMM_SYM_G1,MOVXIMM_SYM_G2,MOVXIMM_SYM_G3,MOVZW_G0_RELO,MOVZW_G1_RELO,MOVZW_G2_RELO,MOVZW_G3_RELO,MOVZX_G0_RELO,MOVZX_G1_RELO,MOVZX_G2_RELO,MOVZX_G3_RELO,STURD,STURS
+ambiguity.arm64 = ADR,ADRP,ADRP_SYM,ADR_SYM,FADD_ARR_H,FADD_ARR_S,FDIV_ARR_H,FDIV_ARR_S,FMAX_ARR_H,FMAX_ARR_S,FMIN_ARR_H,FMIN_ARR_S,FMOV_D,FMOV_S,FMUL_ARR_H,FMUL_ARR_S,FSUB_ARR_H,FSUB_ARR_S,LDURD,LDURS,MOVKW_G0_RELO,MOVKW_G1_RELO,MOVKW_G2_RELO,MOVKW_G3_RELO,MOVKX_G0_RELO,MOVKX_G1_RELO,MOVKX_G2_RELO,MOVKX_G3_RELO,MOVNW_G0_RELO,MOVNW_G1_RELO,MOVNW_G2_RELO,MOVNW_G3_RELO,MOVNX_G0_RELO,MOVNX_G1_RELO,MOVNX_G2_RELO,MOVNX_G3_RELO,MOVWIMM_SYM_G0,MOVWIMM_SYM_G1,MOVWIMM_SYM_G2,MOVWIMM_SYM_G3,MOVXIMM_SYM_G0,MOVXIMM_SYM_G1,MOVXIMM_SYM_G2,MOVXIMM_SYM_G3,MOVZW_G0_RELO,MOVZW_G1_RELO,MOVZW_G2_RELO,MOVZW_G3_RELO,MOVZX_G0_RELO,MOVZX_G1_RELO,MOVZX_G2_RELO,MOVZX_G3_RELO,STURD,STURS
 ambiguity.riscv64 = ADDI,ADDI_GLOBAL,AUIPC,AUIPC_GLOBAL
 ambiguity.x86 = ADC_R_IMM32,ADC_R_IMM8S,ADD_R_IMM32,ADD_R_IMM8S,AND_R_IMM32,AND_R_IMM8S,CMP_R_IMM32,CMP_R_IMM8S,LEA_R64_SIB,LEA_RBP_OFF,MOV64_RR,MOVABS_GLOBAL,MOVQ_FREG_XMM,MOVQ_XMM_FREG,MOVSD,MOVSD_XMM_FREG,MOV_R8_RM64,MOV_REG_IMM64,MOV_RM8_R64,MOV_RM_R,MOV_RM_R_24,MOV_R_RM,OR_R_IMM32,OR_R_IMM8S,SBB_R_IMM32,SBB_R_IMM8S,SUB_R_IMM32,SUB_R_IMM8S,VADDPS_ZMM_MASK,VADDPS_ZMM_MASKZ,VMOVUPS_MR,VMOVUPS_RM,VMOVUPS_ZMM_MEM,VMOVUPS_ZMM_MR,XOR_R_IMM32,XOR_R_IMM8S
 # x86 新增 CMP_RM8_R 的派生编码；AArch64/RISC-V 编码集合未变。
@@ -26,12 +26,16 @@ ambiguity.x86 = ADC_R_IMM32,ADC_R_IMM8S,ADD_R_IMM32,ADD_R_IMM8S,AND_R_IMM32,AND_
 # 2026-12-08：GOT_LOAD 与 LDRX 同码，声明移到 LDRX 之后使解码渲染回 `ldr`
 # （此前每条 LDR 都反汇编成内部伪指令 got_load）。仅枚举顺序变化，条目数仍为
 # x86 1625 / riscv64 668 / arm64 3000；指纹只有 arm64 分量变化，其余分量未动。
-encoding.digest = 953ada37b7b157d8,7889e7083c907a61,e5a232018a22e99f
+# 2026-12-09：arm64 新增 NEON 浮点寄存器后缀拼法 18 条（fadd/fsub/fmul/fdiv/
+# fmax/fmin × f16/f32/f64），指纹只有 arm64 分量再次变化。
+# 2026-12-09：d 排列改字面量模板后指纹再次变化（x86/riscv 未动）。
+encoding.digest = 953ada37b7b157d8,7889e7083c907a61,8aa5b132d97238cb
 # v28 P1-3：可合并为族的手写指令（`forge-isa lint --suggest`，只建议、不进门槛）。
 # 2026-12-05：RV64 13 → 9、RV32 12 → 8——FCVT 系 32 条并成四个族，四条建议随之消失；
 # 展开后的规格逐字段相同，逐指令编码字节的多重集不变（见上面 encoding.digest 的说明）。
 # 其余建议（CSR、访存、移位…）保留手写，不强行并族。
-lint.family_candidates.arm64.toml = 23
+# 2026-12-09：新增 18 条同形状手写指令（6 op × 3 元素族）⇒ 族建议 23 → 26。
+lint.family_candidates.arm64.toml = 26
 lint.family_candidates.riscv32.toml = 8
 lint.family_candidates.riscv64.toml = 9
 lint.family_candidates.x86.toml = 22
@@ -59,7 +63,9 @@ lint.refs.x86.toml = 7
 # 新增 TLS_DESC_CALL 与 BLR 共用固定零段[0,5)、[10,16)，独立 LLVM 编码已核对。
 # 2026-12-02：arm64.toml 重设计（字段/视图声明重排）后 315 → 328；
 # 新增未指定位均为「按缺省 0 发射」的保留位提示，不是漏声明的必用字段。
-lint.unassigned_bits.arm64.toml = 328
+# 2026-12-09：arm64 新增 NEON FP 寄存器后缀 18 条（VEC3RA 各 1 位 [31] 未覆盖，
+# 与既有 VEC3R 族同指纹）⇒ 未指定位 328 → 346。
+lint.unassigned_bits.arm64.toml = 346
 lint.unassigned_bits.riscv32.toml = 14
 lint.unassigned_bits.riscv64.toml = 13
 lint.unassigned_bits.x86.toml = 0
@@ -99,10 +105,14 @@ lint.strict_overlap.x86.toml = 22
 # x86 FMA 增 4 份，RV64 FMA 与原子顺序增 40 份；GOT／TLSDESC 迁移使 AArch64 净增 5 份。
 # RV64 有符号高位替换 4 份边界标签，不改变枚举总数；全部新字节已独立核对。
 # 2026-12-06：arm64 分量按同一批实测对齐（2907 → 3000，见上一条指纹说明）。
-roundtrip.derived = 1625,668,3000
+# 2026-12-09：arm64 新增 NEON 浮点寄存器后缀拼法 18 条（fadd/fsub/fmul/fdiv/
+# fmax/fmin × f16/f32/f64），派生条目 arm64 3000 → 3252；x86/riscv 分量未变。
+# 2026-12-09：NEON FP 18 条（d 排列改用字面量模板后派生条目 3180）。
+roundtrip.derived = 1625,668,3180
 # 核对生成物：原 304 条完整保留，八条 TLS 各新增两个自测视图，总数 312。
 # 逐件核对当前生成物：AArch64 传统动态五条迁移为描述符四条，695→694。
 # TLSDESC 共用动态页取址与 ADD，新增描述符 LDR；传统 GD/LD 五条迁移为四条。
 # FMA 新增 x86 两条、RV64 四条；RV64 LR／SC 新增十二条显式 aq／rl 组合，旧指令保留。
 # 2026-12-06：arm64 重设计后指令总数 694 → 735（实例来自既有声明，未新增语义）。
-spec_totals = x86:321,riscv64:192,arm64:735
+# 2026-12-09：arm64 指令总数 735 → 753（新增 NEON FP 18 条）。
+spec_totals = x86:321,riscv64:192,arm64:753
