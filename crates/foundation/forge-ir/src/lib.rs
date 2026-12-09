@@ -51,14 +51,10 @@ pub mod error;
 pub mod ir;
 pub mod util;
 
-/// 文本层：LLVM 文本 IR 的**解析器**（`parser`）与**打印机**（`display`）。
+/// 文本层：LLVM 文本 IR 的**打印机**（`display`/`llvm::print`/`names`）。
 ///
-/// crate 里**唯一**的 `text` 门控点（目录归类后 `src/text/`）——关闭后核心 IR
-/// （类型/函数/DFG/verifier/pass/二进制序列化）照常编译，`logos`/`lalrpop-util`
-/// 可选依赖随之消失，`build.rs` 也不再生成 LALRPOP 表（生成开关读
-/// `CARGO_FEATURE_TEXT`，因为 `lalrpop` 是 build-dependency、不可选）。
-/// 边界守卫见 `tests/text_feature_gate.rs`。
-#[cfg(feature = "text")]
+/// 解析器已拆到 `forge-ir-llvm-parser`（只作 dev-dependency）；本 crate 的普通
+/// 依赖图不含 `logos`/`lalrpop`。拆分边界守卫见 `tests/text_feature_gate.rs`。
 pub mod text;
 
 pub mod verify;

@@ -47,7 +47,7 @@ fn compile(target: TestTarget, models: &[&str], shared: bool) -> CompiledModule 
             "define win64 ptr @forge_tls_win64_dynamic() { entry: ret ptr @forge_tls_state\n }\n",
         );
     }
-    let module = forge_ir::text::parse_module(&source).unwrap();
+    let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
     compile_module(target, &module)
 }
 
@@ -422,7 +422,7 @@ fn export_fixture(target: TestTarget, executable_env: &str, shared_env: &str) {
         std::fs::write(path, shared).unwrap();
     }
     if matches!(target, TestTarget::Aarch64) {
-        let module = forge_ir::text::parse_module(
+        let module = forge_ir_llvm_parser::parse_module(
             "@forge_tls_state = external thread_local global i64\n\
              define aapcs64 ptr @forge_tls_initial_exec() { entry: %p = tls_addr ptr @forge_tls_state, initial_exec\n ret ptr %p\n }"
         ).unwrap();

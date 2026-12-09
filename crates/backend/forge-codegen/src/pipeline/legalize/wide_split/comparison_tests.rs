@@ -153,7 +153,7 @@ fn parsed_comparisons_preserve_predicates_on_narrow_computational_limbs() {
             let layout = original.types.borrow().data_layout.to_string();
             let original = forge_ir::text::function_to_string(&original);
             let text = format!("target datalayout = \"{layout}\"\n{original}");
-            let module = forge_ir::text::parser::parse_module(&text).unwrap();
+            let module = forge_ir_llvm_parser::parse_module(&text).unwrap();
             let mut parsed = module.iter_functions().next().unwrap().clone();
             Verifier::with_ctx(parsed.types.clone())
                 .verify(&parsed)

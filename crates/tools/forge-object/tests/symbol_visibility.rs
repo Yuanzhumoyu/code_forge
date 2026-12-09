@@ -584,7 +584,7 @@ fn composition_merges_all_visibility_constraints_and_known_types_in_both_orders(
 
 #[test]
 fn module_adapter_preserves_explicit_data_visibility() {
-    let ir = forge_ir::text::parse_module(
+    let ir = forge_ir_llvm_parser::parse_module(
         r#"
         target datalayout = "e-p:32:32"
         @public = global i32 1

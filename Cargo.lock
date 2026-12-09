@@ -362,6 +362,7 @@ dependencies = [
  "forge-dsl",
  "forge-grammar",
  "forge-ir",
+ "forge-ir-llvm-parser",
  "forge-isa-runtime",
  "forge-object",
  "forge-opt",
@@ -744,6 +745,7 @@ dependencies = [
  "forge-abi-model",
  "forge-dsl",
  "forge-ir",
+ "forge-ir-llvm-parser",
  "forge-isa-dsl",
  "forge-isa-runtime",
  "forge-object",
@@ -794,13 +796,23 @@ dependencies = [
  "bitflags",
  "criterion",
  "dashu",
- "lalrpop",
- "lalrpop-util",
- "logos",
+ "forge-ir-llvm-parser",
  "smallvec",
  "thiserror",
  "toml",
  "xgx_intern",
+]
+
+[[package]]
+name = "forge-ir-llvm-parser"
+version = "0.1.0"
+dependencies = [
+ "dashu",
+ "forge-ir",
+ "lalrpop",
+ "lalrpop-util",
+ "logos",
+ "smallvec",
 ]
 
 [[package]]
@@ -855,6 +867,7 @@ dependencies = [
  "forge-abi-model",
  "forge-codegen",
  "forge-ir",
+ "forge-ir-llvm-parser",
  "forge-object-model",
  "forge-test-model",
  "object",
@@ -875,6 +888,7 @@ dependencies = [
  "dashu",
  "forge-compile-model",
  "forge-ir",
+ "forge-ir-llvm-parser",
  "log",
  "rayon",
  "smallvec",
@@ -886,6 +900,7 @@ version = "0.1.0"
 dependencies = [
  "forge-abi",
  "forge-codegen",
+ "forge-ir-llvm-parser",
  "forge-isa-runtime",
  "forge-opt",
  "forge-test-model",
@@ -899,6 +914,7 @@ version = "0.1.0"
 dependencies = [
  "code-forge",
  "forge-abi",
+ "forge-ir-llvm-parser",
  "forge-test-model",
  "object",
  "toml",
@@ -918,6 +934,7 @@ version = "0.1.0"
 dependencies = [
  "code-forge",
  "forge-abi",
+ "forge-ir-llvm-parser",
  "forge-object",
  "forge-rustc",
  "forge-test-model",

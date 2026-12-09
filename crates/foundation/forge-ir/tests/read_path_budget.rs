@@ -14,8 +14,8 @@
 //! - `display.rs`：2 处是入口（`Module::fmt` / `function_to_string`），其余 12 处在
 //!   `#[cfg(test)] mod tests` 的测试辅助函数里（每个测试各取一次，不影响生产路径）。
 //! - `verify.rs`：只剩 `verify()` 入口 1 处。
-//! - `semantics.rs`：9 处在类型驻留、构建和操作数转换的读写交错阶段；
-//!   写入后取快照，避免读取旧快照或逐字段重复查询。初值与 GEP 的预算单独登记。
+//! - 解析器（原 `text/parser/semantics*.rs`）已迁到 `forge-ir-llvm-parser`，
+//!   不再计入本 crate 的读路径预算。
 //! - `types.rs`：13 处是 `TypeContext` 的**一次性查询封装**（`ctx.size_bytes(ty)`
 //!   这类），每次调用恰好 1 次读锁；多查询调用方应改用 `&TypeStore`（见
 //!   `type_store_read_path.rs` 的 `one_shot_type_context_accessors_take_one_lock`）。
@@ -55,21 +55,6 @@ const BUDGETS: &[(&str, usize, &str)] = &[
         "crates/foundation/forge-ir/src/verify.rs",
         1,
         "只剩 verify() 入口",
-    ),
-    (
-        "crates/foundation/forge-ir/src/text/parser/semantics.rs",
-        9,
-        "类型查询、构建与操作数转换分阶段取快照；全局初值编码及常量 GEP 已拆出单列预算",
-    ),
-    (
-        "crates/foundation/forge-ir/src/text/parser/semantics/global_init.rs",
-        2,
-        "初值入口一个快照，bitcast 在驻留源类型后取一个快照；聚合递归复用快照",
-    ),
-    (
-        "crates/foundation/forge-ir/src/text/parser/semantics/const_gep.rs",
-        1,
-        "常量 GEP 在表达式和类型驻留完成后一次快照，全部索引复用布局",
     ),
     (
         "crates/foundation/forge-ir/src/ir/type_layout.rs",

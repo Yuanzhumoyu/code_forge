@@ -64,7 +64,7 @@ fn textual_alloca_preserves_zero_large_counts_and_explicit_alignment() {
         let source = format!(
             "define ptr @f() {{ entry: %p = alloca i8, i64 {count}, align 64\n ret ptr %p\n }}"
         );
-        let m = forge_ir::text::parser::parse_module(&source).unwrap();
+        let m = forge_ir_llvm_parser::parse_module(&source).unwrap();
         let f = m.get_function(FuncRef::new(0));
         let info = AllocaInfo::decode(
             &f.dfg
@@ -77,7 +77,7 @@ fn textual_alloca_preserves_zero_large_counts_and_explicit_alignment() {
         .unwrap();
         assert_eq!((info.count, info.align), (count, 64));
         let text = forge_ir::text::display::function_to_string(f);
-        let restored = forge_ir::text::parser::parse_module(&text).unwrap();
+        let restored = forge_ir_llvm_parser::parse_module(&text).unwrap();
         let got = restored.get_function(FuncRef::new(0));
         assert_eq!(
             AllocaInfo::decode(
@@ -108,7 +108,7 @@ fn textual_alloca_rejects_truncation_and_dynamic_counts() {
         let source =
             format!("define ptr @f(i32 %n) {{ entry: %p = alloca {operand}\n ret ptr %p\n }}");
         assert!(
-            forge_ir::text::parser::parse_module(&source).is_err(),
+            forge_ir_llvm_parser::parse_module(&source).is_err(),
             "{operand}"
         );
     }

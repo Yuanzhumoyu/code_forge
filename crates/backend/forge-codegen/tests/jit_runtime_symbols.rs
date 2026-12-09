@@ -36,7 +36,7 @@ fn compile(name: &str, runtime: Option<&Arc<RuntimeSymbols>>, reference: bool) -
     } else {
         format!("define void @{name}() {{ entry: ret void }}")
     };
-    let mut source = forge_ir::text::parse_module(&text).unwrap();
+    let mut source = forge_ir_llvm_parser::parse_module(&text).unwrap();
     for function in source.iter_functions_mut() {
         function.calling_convention = forge_ir::CallConvId::named(host_machine::CONVENTION);
     }

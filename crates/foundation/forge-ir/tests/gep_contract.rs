@@ -2,7 +2,7 @@
 use forge_ir::*;
 
 fn verify(source: &str) -> Result<(), Vec<forge_ir::verify::VerifyError>> {
-    let module = forge_ir::text::parse_module(source).unwrap();
+    let module = forge_ir_llvm_parser::parse_module(source).unwrap();
     Verifier::with_ctx(module.types.clone()).verify(module.iter_functions().next().unwrap())
 }
 

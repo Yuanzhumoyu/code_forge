@@ -1,5 +1,6 @@
 //! 字节期望独立写出；只比较两次解析会让编码器与打印器的同类错误互相掩盖。
-use forge_ir::{Module, text::parser::parse_module};
+use forge_ir::Module;
+use forge_ir_llvm_parser::parse_module;
 
 fn data<'a>(module: &'a Module, name: &str) -> &'a [u8] {
     module

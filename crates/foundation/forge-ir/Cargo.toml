@@ -6,33 +6,20 @@ version = "0.1.0"
 edition = "2024"
 description = "Forge IR: SSA-form intermediate representation types, builder, parser, and analysis"
 
-[features]
-default = ["text"]
-# 文本层：LLVM 文本 IR 的**解析器**（`text::parser`）与**打印机**（`text::display`）。
-#
-# 关闭后 forge-ir 只剩内存 IR（类型/函数/DFG/verifier/pass/分析），不再依赖
-# `logos`/`lalrpop-util`，build.rs 也不再生成 LALRPOP 表。核心与文本层的边界由
-# `tests/text_feature_gate.rs` 静态守卫钉住（核心文件不得出现 `crate::text::` 引用）。
-text = ["dep:logos", "dep:lalrpop-util"]
-
 [dependencies]
 smallvec = "1.16.4"
 thiserror = "2.0.20"
 dashu = "0.6.0"
 bitflags = "2.13.1"
-# 使用上游循环状态机生成器：转义和畸形长输入的状态跳转不能增长宿主调用栈。
-# 不依赖优化器消除尾调用，debug/release及任意目标使用同一套词法规则。
-logos = { version = "0.16.1", optional = true, features = ["state_machine_codegen"] }
-lalrpop-util = { version = "0.23.1", optional = true }
 xgx_intern = "0.6.4"
 ahash = "0.8.11"
 
 [build-dependencies]
-lalrpop = "0.23.1"
 # ops.toml（指令元数据单一事实源，v3 方案 S1）解析——只用 toml::Value，不引 serde derive。
 toml = "1.1.6"
 
 [dev-dependencies]
+forge-ir-llvm-parser = { path = "../forge-ir-llvm-parser" }
 criterion = "0.8.2"
 
 [[bench]]

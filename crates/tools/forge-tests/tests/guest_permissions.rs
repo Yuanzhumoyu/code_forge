@@ -52,7 +52,7 @@ fn image_permission_boundary_separates_interleaved_modules_and_relocated_objects
         let compile = |source: &str| {
             CompileSession::new(riscv64::TargetMachine::new())
                 .with_options(CompileOptions::off())
-                .compile_module(&text::parse_module(source).unwrap())
+                .compile_module(&forge_ir_llvm_parser::parse_module(source).unwrap())
                 .unwrap()
         };
         let provider = compile(PROVIDER);
@@ -94,7 +94,7 @@ fn verify<M: TargetMachine>(machine: fn() -> M, execute: Executor, syndrome: &st
         let compile = |source: &str| {
             CompileSession::new(machine())
                 .with_options(options.clone())
-                .compile_module(&text::parse_module(source).unwrap())
+                .compile_module(&forge_ir_llvm_parser::parse_module(source).unwrap())
                 .unwrap()
         };
         let caller = compile(CALLER);

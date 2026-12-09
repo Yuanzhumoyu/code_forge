@@ -27,7 +27,7 @@ fn context(machine: ExternalMachine, required: &[&str]) -> Arc<CompileContext<Ex
 }
 
 fn compile(source: &str, required: &[&str]) -> CompiledModule {
-    let mut module = forge_ir::text::parse_module(source).unwrap();
+    let mut module = forge_ir_llvm_parser::parse_module(source).unwrap();
     for function in module.iter_functions_mut() {
         function.calling_convention = CallConvId::named(CONVENTION);
     }

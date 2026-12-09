@@ -1,5 +1,6 @@
 //! Literal bit patterns are checked before code generation or ABI classification.
-use forge_ir::{ValueDef, text::parser::parse_function};
+use forge_ir::ValueDef;
+use forge_ir_llvm_parser::parse_function;
 
 #[test]
 fn nested_floating_bit_patterns_preserve_high_bits_and_payloads() {

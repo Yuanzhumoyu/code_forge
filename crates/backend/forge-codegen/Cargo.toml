@@ -33,6 +33,7 @@ libc = { version = "0.2", optional = true }
 windows-sys = { version = "0.61.2", optional = true, features = ["Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
+forge-ir-llvm-parser = { path = "../../foundation/forge-ir-llvm-parser" }
 # 测量报告的注册名可含 JSON 特殊字符，不手写转义。
 serde_json = "1"
 sha2 = "=0.10.9"

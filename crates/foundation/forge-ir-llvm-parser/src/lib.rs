@@ -27,7 +27,7 @@ lalrpop_mod!(
         clippy::unnecessary_cast
     )]
     pub grammar,
-    "/text/parser/grammar.rs"
+    "/grammar.rs"
 );
 mod semantics;
 
@@ -36,7 +36,7 @@ mod semantics;
 // ============================================================
 
 pub mod ast_items;
-use crate::error::IrError;
+use forge_ir::error::IrError;
 use lalrpop_util::lalrpop_mod;
 
 /// lalrpop 的解析错误类型（词法错误经 `User` 通道传回）。
@@ -65,12 +65,12 @@ pub(crate) fn error_offset(err: &ParseErr) -> usize {
 // ============================================================
 
 /// 解析 LLVM IR module（可含 target/define/declare 多个函数）。
-pub fn parse_module(source: &str) -> Result<crate::ir::function::Module, IrError> {
+pub fn parse_module(source: &str) -> Result<forge_ir::ir::function::Module, IrError> {
     semantics::parse_module(source)
 }
 
 /// 解析单个 LLVM IR 函数定义。
-pub fn parse_function(source: &str) -> Result<crate::ir::function::Function, IrError> {
+pub fn parse_function(source: &str) -> Result<forge_ir::ir::function::Function, IrError> {
     semantics::parse_function(source)
 }
 
@@ -118,7 +118,7 @@ pub(crate) fn format_parse_error(source: &str, err: &ParseErr) -> String {
         _ => match err {
             ParseError::UnrecognizedEof { .. } => msg.push_str("：输入在结构未结束时结束"),
             ParseError::User {
-                error: crate::text::parser::lexer::LexError::BadChar { .. },
+                error: crate::lexer::LexError::BadChar { .. },
             } => msg.push_str("：出现无法识别的字符"),
             ParseError::User { .. } => msg.push_str("：该写法不被文法接受"),
             _ => {}
@@ -390,8 +390,8 @@ mod semantics_tests {
         assert_eq!(insts, 1, "iadd in inst_order");
         assert!(
             matches!(
-                f.dfg.term_kind(crate::Block(0)),
-                Some(crate::ir::terminator::TermKind::Return)
+                f.dfg.term_kind(forge_ir::Block::new(0)),
+                Some(forge_ir::ir::terminator::TermKind::Return)
             ),
             "ret terminator"
         );
@@ -416,8 +416,18 @@ mod semantics_tests {
         )
         .expect("parse");
         // 2 个函数 + 跨函数 call
-        assert!(m.get_function(crate::entity::FuncRef(0)).name.as_str() == "add");
-        assert!(m.get_function(crate::entity::FuncRef(1)).name.as_str() == "main");
+        assert!(
+            m.get_function(forge_ir::entity::FuncRef::new(0))
+                .name
+                .as_str()
+                == "add"
+        );
+        assert!(
+            m.get_function(forge_ir::entity::FuncRef::new(1))
+                .name
+                .as_str()
+                == "main"
+        );
     }
 
     #[test]
@@ -455,7 +465,7 @@ mod semantics_tests {
         let names: Vec<String> = m.iter_functions().map(|f| f.name.to_string()).collect();
         assert_eq!(names, vec!["puts", "main", "foo"]);
         // declare 函数无 body（空壳）
-        let decl = m.get_function(crate::entity::FuncRef(0));
+        let decl = m.get_function(forge_ir::entity::FuncRef::new(0));
         assert!(decl.layout.block_order.is_empty(), "declare has no body");
     }
 
@@ -471,11 +481,11 @@ mod semantics_tests {
         // 关键：布局只有一份，在 types 存储里（v3 S3 前是"两个字段各写一次"，
         // 而 `set_data_layout` 整体替换存储 ⇒ 模块与既有函数会分叉）
         assert_eq!(
-            m.types.size_bytes(crate::TypeId::PTR),
+            m.types.size_bytes(forge_ir::TypeId::PTR),
             4,
             "TypeStore size_bytes must reflect parsed layout"
         );
-        assert_eq!(m.types.alignment(crate::TypeId::PTR), 4);
+        assert_eq!(m.types.alignment(forge_ir::TypeId::PTR), 4);
         // display 应输出该 datalayout（非默认 x86_64）
         let text = format!("{}", m);
         assert!(
@@ -496,10 +506,10 @@ mod semantics_tests {
         assert_eq!(m2.function_count(), 2, "declare + define round-trip");
     }
 
-    fn first_vconst_bytes(func: &crate::ir::function::Function) -> Vec<u8> {
+    fn first_vconst_bytes(func: &forge_ir::ir::function::Function) -> Vec<u8> {
         for (_, inst) in func.dfg.insts() {
-            if matches!(inst.opcode, crate::Opcode::Vconst)
-                && let Some(crate::Immediate::Const(cid)) = inst.immediates.first()
+            if matches!(inst.opcode, forge_ir::Opcode::Vconst)
+                && let Some(forge_ir::Immediate::Const(cid)) = inst.immediates.first()
             {
                 return func.constants.vector(*cid).unwrap_or(&[]).to_vec();
             }
@@ -518,8 +528,8 @@ mod semantics_tests {
             "lane data in text: {text}"
         );
         let m2 = parse_module(&text).expect("re-parse");
-        let f1 = m.get_function(crate::entity::FuncRef(0));
-        let f2 = m2.get_function(crate::entity::FuncRef(0));
+        let f1 = m.get_function(forge_ir::entity::FuncRef::new(0));
+        let f2 = m2.get_function(forge_ir::entity::FuncRef::new(0));
         let expect: Vec<u8> = [1.5f32, 2.5, -3.5, 4.25]
             .iter()
             .flat_map(|x| x.to_le_bytes())
@@ -536,8 +546,8 @@ mod semantics_tests {
         let text = format!("{}", m);
         assert!(text.contains("big"), "endian marker in text: {text}");
         let m2 = parse_module(&text).expect("re-parse");
-        let f1 = m.get_function(crate::entity::FuncRef(0));
-        let f2 = m2.get_function(crate::entity::FuncRef(0));
+        let f1 = m.get_function(forge_ir::entity::FuncRef::new(0));
+        let f2 = m2.get_function(forge_ir::entity::FuncRef::new(0));
         let expect: Vec<u8> = [1.5f64, 2.5].iter().flat_map(|x| x.to_be_bytes()).collect();
         assert_eq!(first_vconst_bytes(f1), expect, "source big-endian bytes");
         assert_eq!(

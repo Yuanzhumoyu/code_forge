@@ -1,7 +1,7 @@
 //! 解析中间表示（AST）—— grammar.lalrpop 的 action 产物，semantics 消费。
 
 use super::lexer::{ElemTy, float_fmt_from_text};
-use crate::ir::types::FloatFmt;
+use forge_ir::ir::types::FloatFmt;
 
 // ── 模块级 ──
 
@@ -61,7 +61,7 @@ pub enum MetadataVal {
     Int(i64),
     /// 超 i64 范围的大整数（第二十三轮 Big 化——lexer 保留精确值,
     /// DI 值域校验在 check_di_node 拒绝;display 输出原文）
-    IntBig(crate::util::big::Big),
+    IntBig(forge_ir::util::big::Big),
     UInt(u64),
     Float(f64),
     Str(String),
@@ -112,21 +112,21 @@ pub fn split_md_field_tuple_lit(s: &str) -> MetadataVal {
 
 /// Big → 数值转换 helper（第二十三轮 IntLit Big 化——grammar reducer 用;
 /// 超界 → 上限哨兵,各值域校验自然拒绝）
-pub fn big_as_i64(n: &crate::util::big::Big) -> i64 {
+pub fn big_as_i64(n: &forge_ir::util::big::Big) -> i64 {
     i64::try_from(n.clone()).unwrap_or(i64::MAX)
 }
-pub fn big_as_u32(n: &crate::util::big::Big) -> u32 {
+pub fn big_as_u32(n: &forge_ir::util::big::Big) -> u32 {
     u32::try_from(n.clone()).unwrap_or(u32::MAX)
 }
-pub fn big_as_u64(n: &crate::util::big::Big) -> u64 {
+pub fn big_as_u64(n: &forge_ir::util::big::Big) -> u64 {
     u64::try_from(n.clone()).unwrap_or(u64::MAX)
 }
 
 /// uselistorder 索引收集（第二十三轮消重——grammar 6 分支共用;
 /// rest 元素为 (Comma, IntLit) 的 lalrpop 展开）
 pub fn collect_uselistorder_idx<T>(
-    first: &crate::util::big::Big,
-    rest: Vec<(T, crate::util::big::Big)>,
+    first: &forge_ir::util::big::Big,
+    rest: Vec<(T, forge_ir::util::big::Big)>,
 ) -> Vec<i64> {
     let mut idx = vec![big_as_i64(first)];
     idx.extend(rest.into_iter().map(|(_, n)| big_as_i64(&n)));
@@ -216,7 +216,7 @@ pub enum GlobalInitVal {
     /// 聚合成员保留声明类型与完整操作数，到语义层再检查字段类型，不能丢值后补零。
     Typed(Box<ParsedOperand>),
     /// 全局字面量保留任意精度位模式，直到按声明类型编码；不经过宿主 i64。
-    Bits(crate::util::big::Big),
+    Bits(forge_ir::util::big::Big),
     Int(i64),
     UInt(u64),
     Float(f64),
@@ -748,7 +748,7 @@ pub enum Operand {
     Int(i64),
     UInt(u64),
     /// 超出宿主 64 位的字面量保留精度，编码时才按目标类型截断。
-    Wide(crate::util::big::Big),
+    Wide(forge_ir::util::big::Big),
     Float(f64),
     Bool(bool),
     Null,
@@ -769,7 +769,7 @@ pub enum Operand {
 
 impl Operand {
     /// 小常量沿用紧凑节点；宽常量不得先截成 i64 再扩回目标位宽。
-    pub fn integer(value: crate::util::big::Big) -> Self {
+    pub fn integer(value: forge_ir::util::big::Big) -> Self {
         if let Some(value) = value.try_to_i64() {
             Self::Int(value)
         } else if let Some(value) = value.try_to_u64() {
@@ -797,7 +797,7 @@ pub fn format_operand_callee(op: &Operand) -> String {
 pub enum VecLane {
     Int(i64),
     UInt(u64),
-    Wide(crate::util::big::Big),
+    Wide(forge_ir::util::big::Big),
     Float(f64),
 }
 
@@ -989,7 +989,7 @@ pub fn parse_vec_lanes(s: &str) -> Vec<VecLane> {
                 .or_else(|| value.strip_prefix("0x"))
             {
                 if let Ok(number) = dashu::Integer::from_str_radix(&rest.replace('_', ""), 16) {
-                    return VecLane::Wide(crate::util::big::Big::Signed(
+                    return VecLane::Wide(forge_ir::util::big::Big::Signed(
                         if value.starts_with('-') {
                             -number
                         } else {
@@ -1006,7 +1006,7 @@ pub fn parse_vec_lanes(s: &str) -> Vec<VecLane> {
                     Err(_) => {
                         // 宽 lane 不能先截成宿主整数；到语义层才按目标位宽编码。
                         match dashu::Integer::from_str_radix(value, 10) {
-                            Ok(value) => VecLane::Wide(crate::util::big::Big::Signed(value)),
+                            Ok(value) => VecLane::Wide(forge_ir::util::big::Big::Signed(value)),
                             Err(_) => VecLane::Int(0),
                         }
                     }

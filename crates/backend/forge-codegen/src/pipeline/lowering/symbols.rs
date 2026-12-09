@@ -47,7 +47,7 @@ mod tests {
     use super::*;
     #[test]
     fn tls_keeps_global_identity_and_context_resets_after_each_instruction() {
-        let module = forge_ir::text::parse_module(
+        let module = forge_ir_llvm_parser::parse_module(
             "@state = thread_local global i32 0\n\
              @ordinary = global i32 0\n\
              define ptr @address() { entry:\n\

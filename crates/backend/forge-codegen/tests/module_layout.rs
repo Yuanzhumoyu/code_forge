@@ -5,7 +5,7 @@ use forge_ir::{
 };
 
 fn module() -> Module {
-    forge_ir::text::parse_module("define void @entry() { entry: ret void }").unwrap()
+    forge_ir_llvm_parser::parse_module("define void @entry() { entry: ret void }").unwrap()
 }
 
 #[test]

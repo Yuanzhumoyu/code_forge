@@ -1,6 +1,6 @@
 //! 饱和转换必须与可能产生 poison 的转换保持独立，文本与缓存不能混淆两者。
-use forge_ir::text::parser::parse_module;
 use forge_ir::*;
+use forge_ir_llvm_parser::parse_module;
 
 #[test]
 fn saturating_conversion_roundtrips_and_rejects_wrong_types() {

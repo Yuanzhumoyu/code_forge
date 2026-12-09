@@ -7,7 +7,7 @@ use forge_ir::{Endianness as DataEndian, FuncRef};
 use std::sync::Arc;
 
 fn source(big: bool) -> forge_ir::Module {
-    let mut module = forge_ir::text::parse_module(
+    let mut module = forge_ir_llvm_parser::parse_module(
         "define win64 void @empty() { entry: ret void }
          define win64 void @second() { entry: ret void }",
     )

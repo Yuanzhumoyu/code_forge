@@ -214,8 +214,7 @@ fn final_runtime_encoder_or_execution_owner_controls_real_library_unload() {
         drop(registry);
         assert!(mapped(&dll));
         let source =
-            forge_codegen::ir::text::parse_module("define void @probe() { entry: ret void }")
-                .unwrap();
+            forge_ir_llvm_parser::parse_module("define void @probe() { entry: ret void }").unwrap();
         let artifact = backend
             .compile(&FunctionRequest {
                 input: CompileInput::Function {

@@ -11,6 +11,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-10) — IR 文本解析器拆分（S1.1）
+
+- **破坏性**：`forge_ir::text::parse_module`/`parse_function` 与 `text::parser` 模块移除；LLVM 文本解析移入新 crate `forge-ir-llvm-parser`（logos + lalrpop），消费者仅作 dev-dependency（测试框架 `forge-tests` 源码除外）。
+- `forge-ir` 不再依赖 `logos`/`lalrpop-util`，`build.rs` 不再生成 LALRPOP 表，`text` feature 删除；打印侧改为 `text::names::llvm_mnemonic` + 显式入口 `text::llvm::print`。
+- 冷 `cargo check -p forge-codegen --lib`（每次全新 target/build-dir、`CARGO_BUILD_JOBS=1`）中位 **364 s → 152 s（−58.2%）**（2026-12-10，基线 `05b25e77`，3 次采样）；`cargo tree -p forge-codegen --edges normal` 不再含 `lalrpop-util`/`forge-ir-llvm-parser`（`logos` 仅剩 `forge-isa-dsl`）。
+
 ### Changed (2026-12-08) — forge-ir 文本输出可直接喂 LLVM 工具
 
 - `forge_ir::text` 打印改为 LLVM canonical 语法：块标签定义写 `"b0":`（引用仍是 `%b0`）、浮点类型写 `half/float/double/fp128/bfloat`、二元/比较指令只写一次类型（`add i32 %a, %b`）、phi 浮点入边改用位精确 hex（`[ 0x3ff0000000000000, %b1 ]`）。

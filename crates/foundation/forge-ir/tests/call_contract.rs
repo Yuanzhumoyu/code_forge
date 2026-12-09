@@ -1,5 +1,6 @@
 //! 调用描述必须跨文本、二进制和指令克隆保真，包括 void 调用及常量实参属性。
-use forge_ir::{FuncRef, Module, Opcode, TypeId, text::parse_module};
+use forge_ir::{FuncRef, Module, Opcode, TypeId};
+use forge_ir_llvm_parser::parse_module;
 
 #[test]
 fn open_conventions_and_inreg_compose_on_every_function_boundary() {

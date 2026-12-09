@@ -1,29 +1,12 @@
-//! 构建脚本：① lalrpop 生成 IR 文本解析器；② 从 `ops.toml` 生成指令元数据。
+//! 构建脚本：从 `ops.toml` 生成指令元数据（解析器已移入独立 crate）。
 //!
-//! ② 是 v3 方案 S1 的落地：`ops.toml` 是**指令清单与派生属性的单一事实源**，
+//! 生成器是 v3 方案 S1 的落地：`ops.toml` 是**指令清单与派生属性的单一事实源**，
 //! 生成的 `$OUT_DIR/opcode_gen.rs` 被 `src/ir/opcode.rs` `include!`。
 //! 生成器 **fail-closed**：字段缺失/类型不对/名字或助记符重复/载荷未知
 //! 一律 `panic!` 中断构建（不静默跳过、不给默认名字）。
 
 fn main() {
-    // ① lalrpop：src/text/parser/grammar.lalrpop → grammar.rs
-    // （生成代码的 clippy 豁免见 mod.rs 的 lalrpop_mod!(#[allow(...)] ...) 宏参数。）
-    //
-    // v3 S7：整块文本层由 `features = ["text"]` 门控。lalrpop 是 **build-dependency，
-    // 不能设 optional**（build.rs 永远要编译），所以这里读 Cargo 注入的
-    // `CARGO_FEATURE_TEXT` 决定是否生成；关闭时不生成也没有消费者
-    // （`src/text` 整模块 `#[cfg(feature = "text")]`）。
-    if std::env::var_os("CARGO_FEATURE_TEXT").is_some() {
-        // **显式重跑依赖**：本文件末尾的指令元数据生成会打印
-        // `rerun-if-changed=ops.toml|build.rs`，一旦有任何 rerun 指令，Cargo 就**不再**
-        // 按"包内任何文件变动"的默认口径重跑本脚本；lalrpop 的 `process_root()`
-        // 不负责发这条指令 ⇒ 单改 `grammar.lalrpop` 时不重生成，编译会拿**旧**
-        // 生成物（实测：把 `FloatTy(u16)` 改成 `FloatTy(FloatFmt)` 后仍报
-        // `expected u16, found FloatFmt`）。这里补上，保证文法改动必定重生成。
-        println!("cargo:rerun-if-changed=src/text/parser/grammar.lalrpop");
-        lalrpop::process_root().unwrap();
-    }
-    // ② 指令元数据（核心也读：Opcode 枚举/派生表/名字查找）——**不随 feature 关**。
+    // 指令元数据（核心也读：Opcode 枚举/派生表/名字查找）。
     generate_opcode_table();
 }
 

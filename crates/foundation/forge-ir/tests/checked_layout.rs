@@ -185,7 +185,7 @@ fn text_rejects_huge_types_before_allocating_initializers_or_building_instructio
         "%Huge = type { [4294967296 x i8] }",
         "define void @f() { entry: %p = alloca [4294967296 x i8]\n ret void\n}",
     ] {
-        let error = forge_ir::text::parser::parse_module(text)
+        let error = forge_ir_llvm_parser::parse_module(text)
             .err()
             .expect("oversized text type");
         assert!(error.to_string().contains("array size"), "{error}");

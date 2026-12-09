@@ -8,7 +8,7 @@
 //! 只在向量/数组类型的分隔位置出现（参数/局部名总是 `%`/`@` 前缀），因此
 //! `x` 关键字 token 不会与用户标识符冲突。
 
-use crate::ir::types::FloatFmt;
+use forge_ir::ir::types::FloatFmt;
 use logos::Logos;
 
 #[derive(Logos, Debug, Clone, PartialEq)]
@@ -560,12 +560,12 @@ pub enum Token {
         let (neg, digits) = lex.slice().strip_prefix('-').map(|r| (true, r)).unwrap_or((false, lex.slice()));
         let v = dashu::Natural::from_str_radix(digits.trim_start_matches("0x"), 16).expect("hex token digits");
         if neg {
-            crate::util::big::Big::Signed(-dashu::Integer::from(v))
+            forge_ir::util::big::Big::Signed(-dashu::Integer::from(v))
         } else {
-            crate::util::big::Big::Unsigned(v)
+            forge_ir::util::big::Big::Unsigned(v)
         }
     })]
-    HexLit(crate::util::big::Big),
+    HexLit(forge_ir::util::big::Big),
     // 浮点十六进制字面量：`0xHBC00`（half）/`0xR3149`（bfloat）/`0xL...`
     // （fp128）/`0xM...`（x86_fp80）/`0xK...`/`0xJ...`（ppc_fp128）——
     // 前缀字母后为位模式 hex（第二十九轮:原宽松 0 丢位模式,
@@ -599,9 +599,9 @@ pub enum Token {
     // invalid-diexpression-large 的 u64::MAX vs 超限值自然区分）
     #[regex(r"-?[0-9]+", |lex| {
         let s = lex.slice();
-        crate::util::big::Big::Signed(s.parse::<dashu::Integer>().unwrap_or_default())
+        forge_ir::util::big::Big::Signed(s.parse::<dashu::Integer>().unwrap_or_default())
     })]
-    IntLit(crate::util::big::Big),
+    IntLit(forge_ir::util::big::Big),
     // metadata 裸 tuple 字面量（`operands: {!0, !3, !4}`——含 key 前缀整段
     // 合并,与非 metadata 语法及 `!named = !{...}` 定义不相交;
     // 单层嵌套 `!{}` 覆盖——generic-debug-node.ll;第二十一轮）
@@ -970,9 +970,9 @@ mod tests {
         assert_eq!(
             toks,
             vec![
-                Token::IntLit(crate::util::big::Big::from(42)),
-                Token::IntLit(crate::util::big::Big::from(-1)),
-                Token::HexLit(crate::util::big::Big::from(42u64)),
+                Token::IntLit(forge_ir::util::big::Big::from(42)),
+                Token::IntLit(forge_ir::util::big::Big::from(-1)),
+                Token::HexLit(forge_ir::util::big::Big::from(42u64)),
                 Token::FloatLit(1.5),
                 Token::FloatLit(-0.25),
                 Token::StrLit("hello".to_string()),

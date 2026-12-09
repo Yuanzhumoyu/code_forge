@@ -8,30 +8,30 @@ use std::collections::{HashMap, HashSet};
 
 use smallvec::SmallVec;
 
-use crate::CallConvId;
-use crate::DataLayout;
-use crate::Endianness;
-use crate::entity::map::SecondaryMap;
-use crate::entity::{Block, FuncRef, GlobalId, TypeId, Value};
-use crate::ir::builder::FunctionBuilder;
-use crate::ir::function::Function;
-use crate::ir::function::FunctionAttributes;
-use crate::ir::function::GlobalVariable;
-use crate::ir::function::Module;
-use crate::ir::immediate::Immediate;
-use crate::ir::inst_flags::InstFlags;
-use crate::ir::mem_flags::MemFlags;
-use crate::ir::opcode::AtomicRmwOp;
-use crate::ir::opcode::Opcode;
-use crate::ir::opcode::Ordering;
-use crate::ir::types::{FloatFmt, FunctionSignature, TypeContext, TypeEntry, TypeStore};
-use crate::util::big::Big;
-use crate::util::imm_str::ImmStr;
+use forge_ir::CallConvId;
+use forge_ir::DataLayout;
+use forge_ir::Endianness;
+use forge_ir::entity::map::SecondaryMap;
+use forge_ir::entity::{Block, FuncRef, GlobalId, TypeId, Value};
+use forge_ir::ir::builder::FunctionBuilder;
+use forge_ir::ir::function::Function;
+use forge_ir::ir::function::FunctionAttributes;
+use forge_ir::ir::function::GlobalVariable;
+use forge_ir::ir::function::Module;
+use forge_ir::ir::immediate::Immediate;
+use forge_ir::ir::inst_flags::InstFlags;
+use forge_ir::ir::mem_flags::MemFlags;
+use forge_ir::ir::opcode::AtomicRmwOp;
+use forge_ir::ir::opcode::Opcode;
+use forge_ir::ir::opcode::Ordering;
+use forge_ir::ir::types::{FloatFmt, FunctionSignature, TypeContext, TypeEntry, TypeStore};
+use forge_ir::util::big::Big;
+use forge_ir::util::imm_str::ImmStr;
 
 use super::ast_items::*;
 use super::lexer::TokenStream;
 use super::llvm_mapping;
-use crate::error::IrError;
+use forge_ir::error::IrError;
 
 mod const_gep;
 mod global_init;
@@ -44,7 +44,7 @@ pub fn parse_module(source: &str) -> Result<Module, IrError> {
 }
 
 /// 解析单个 LLVM IR 函数（module 的第一个 define）。
-pub fn parse_function(source: &str) -> Result<crate::ir::function::Function, IrError> {
+pub fn parse_function(source: &str) -> Result<forge_ir::ir::function::Function, IrError> {
     let ast = parse_to_ast(source)?;
     for item in &ast.items {
         if let ParsedItem::Function(f) = item {
@@ -214,8 +214,8 @@ fn check_uselistorder(
 }
 
 /// 终结符操作数中指定局部值的引用计数（第二十一轮 uselistorder use 计数）。
-fn count_term_uses(t: &crate::text::parser::ast_items::ParsedTerminator, name: &str) -> u32 {
-    use crate::text::parser::ast_items::ParsedTerminator;
+fn count_term_uses(t: &crate::ast_items::ParsedTerminator, name: &str) -> u32 {
+    use crate::ast_items::ParsedTerminator;
     let hit = |op: &ParsedOperand| -> u32 {
         match &op.op {
             Operand::Local(l) if l.trim_start_matches('%') == name => 1,
@@ -434,7 +434,7 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
     // id 分配策略：**先 reserve 全部显式数字 id（`!N = ...` 空占位），再 intern 命名
     // 节点**——命名 id 从数字区之后开始，永不与 `!N` 冲突（否则 `!t` 拿到 id 0 会被
     // `!0 = !{!t}` 的 insert_at 覆盖，造成自引用）。
-    let mut module_meta_store = crate::ir::metadata::MetadataStore::new();
+    let mut module_meta_store = forge_ir::ir::metadata::MetadataStore::new();
     // 数字区大小 = 显式 `!N = ...` 定义的最大 id + 1（命名节点 intern 从数字区后开始；
     // `!N` 数值引用必须 < 数字区——否则撞上命名节点 id）
     let max_num_meta_id = ast
@@ -450,8 +450,8 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
     for item in &ast.items {
         if let ParsedItem::Metadata(id, _) = item {
             module_meta_store.insert_at(
-                crate::ir::metadata::MetadataId(*id),
-                crate::ir::metadata::MetadataNode::Tuple(smallvec::smallvec![]),
+                forge_ir::ir::metadata::MetadataId(*id),
+                forge_ir::ir::metadata::MetadataNode::Tuple(smallvec::smallvec![]),
             );
         }
     }
@@ -469,7 +469,7 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
     for item in &ast.items {
         if let ParsedItem::Metadata(id, def) = item {
             let node = build_metadata_node(def, &mut module_meta_store, max_num_meta_id, false)?;
-            module_meta_store.insert_at(crate::ir::metadata::MetadataId(*id), node);
+            module_meta_store.insert_at(forge_ir::ir::metadata::MetadataId(*id), node);
         }
     }
     // 预处理：把函数/指令属性里的 `#N` 展开为组内具体属性名；
@@ -517,13 +517,13 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
                 }
             }
             ParsedItem::SourceFilename(s) => {
-                module.source_filename = Some(crate::ImmStr::from(s.as_str()));
+                module.source_filename = Some(forge_ir::ImmStr::from(s.as_str()));
             }
             ParsedItem::ModuleAsm(s) => {
-                module.module_asm.push(crate::ImmStr::from(s.as_str()));
+                module.module_asm.push(forge_ir::ImmStr::from(s.as_str()));
             }
             ParsedItem::ComdatDecl(c, kind) => {
-                use crate::ir::symbol::ComdatKind;
+                use forge_ir::ir::symbol::ComdatKind;
                 let kind = match kind.as_str() {
                     "any" => ComdatKind::Any,
                     "exactmatch" => ComdatKind::ExactMatch,
@@ -566,24 +566,22 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
                 )));
             }
             let linkage = match a.linkage.as_deref() {
-                Some("internal") => crate::ir::symbol::Linkage::Internal,
-                Some("private") => crate::ir::symbol::Linkage::Private,
-                Some("external") => crate::ir::symbol::Linkage::External,
-                Some("weak") => crate::ir::symbol::Linkage::WeakAny,
+                Some("internal") => forge_ir::ir::symbol::Linkage::Internal,
+                Some("private") => forge_ir::ir::symbol::Linkage::Private,
+                Some("external") => forge_ir::ir::symbol::Linkage::External,
+                Some("weak") => forge_ir::ir::symbol::Linkage::WeakAny,
                 Some(other) => {
                     return Err(IrError::Semantic(format!(
                         "unsupported alias linkage `{other}`"
                     )));
                 }
-                None => crate::ir::symbol::Linkage::External,
+                None => forge_ir::ir::symbol::Linkage::External,
             };
             // 前向引用类型校验（opaque-ptr-invalid-forward-ref ×2）：
             // aliasee 为 `ptr addrspace(N) @name`（N≠0）且 @name 后定义时,
             // 其实际类型地址空间必须为 N,否则拒绝
-            if let (
-                ParsedType::PtrAddrSpace(n),
-                crate::text::parser::ast_items::ConstExpr::GlobalAddr(target),
-            ) = (&a.aliasee.0, &a.aliasee.1)
+            if let (ParsedType::PtrAddrSpace(n), crate::ast_items::ConstExpr::GlobalAddr(target)) =
+                (&a.aliasee.0, &a.aliasee.1)
                 && *n != 0
             {
                 let def = ast.items.iter().find(|i| match i {
@@ -607,25 +605,25 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
                     _ => {}
                 }
             }
-            let ga = crate::ir::function::GlobalAlias {
-                name: crate::ImmStr::from(a.name.trim_start_matches('@')),
-                ty,
-                linkage,
-                dso_local: a.dso_local,
-                unnamed_addr: a.unnamed_addr,
-                // aliasee 文本在解析层渲染（v3 S7：核心实体不再持有解析层 AST）：
-                // TypeOp（`ptr @b`）带类型前缀；Void 占位 / 括号表达式自带类型。
-                aliasee_text: crate::ImmStr::from(if a.aliasee.0 == ParsedType::Void {
+            // aliasee 文本在解析层渲染（v3 S7：核心实体不再持有解析层 AST）：
+            // TypeOp（`ptr @b`）带类型前缀；Void 占位 / 括号表达式自带类型。
+            let aliasee_text = if a.aliasee.0 == ParsedType::Void {
+                a.aliasee.1.to_llvm_string()
+            } else {
+                format!(
+                    "{} {}",
+                    fmt_parsed_type(&a.aliasee.0),
                     a.aliasee.1.to_llvm_string()
-                } else {
-                    format!(
-                        "{} {}",
-                        fmt_parsed_type(&a.aliasee.0),
-                        a.aliasee.1.to_llvm_string()
-                    )
-                }),
-                metadata: Vec::new(),
+                )
             };
+            let mut ga = forge_ir::ir::function::GlobalAlias::new(
+                forge_ir::ImmStr::from(a.name.trim_start_matches('@')),
+                ty,
+                forge_ir::ImmStr::from(aliasee_text),
+            );
+            ga.linkage = linkage;
+            ga.dso_local = a.dso_local;
+            ga.unnamed_addr = a.unnamed_addr;
             module
                 .add_global_alias(ga)
                 .map_err(|e| IrError::Semantic(format!("alias {}: {e}", a.name)))?;
@@ -651,10 +649,10 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
                 gv.ifunc_params = g
                     .ifunc_params
                     .iter()
-                    .map(|s| crate::util::imm_str::ImmStr::from(s.clone()))
+                    .map(|s| forge_ir::util::imm_str::ImmStr::from(s.clone()))
                     .collect();
                 gv.ifunc_resolver = g.ifunc_resolver.as_ref().map(|r| {
-                    crate::util::imm_str::ImmStr::from(r.trim_start_matches('@').to_string())
+                    forge_ir::util::imm_str::ImmStr::from(r.trim_start_matches('@').to_string())
                 });
             }
             if let Some((data, expression)) = init {
@@ -663,7 +661,7 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
             }
             // 无符号向量文本只影响打印，不能被装载器误当作待链接初值。
             if let Some(GlobalInitVal::Vector(lanes)) = &g.init {
-                gv.init_expression = Some(crate::ir::function::GlobalInitExpression::Evaluated(
+                gv.init_expression = Some(forge_ir::ir::function::GlobalInitExpression::Evaluated(
                     vector_lanes_text(&g.ty, lanes).into(),
                 ));
             }
@@ -680,7 +678,7 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
             if let Some(link) = &g.linkage {
                 // externally_initialized 是全局修饰符，不是函数 linkage。
                 gv.symbol.linkage = if link == "externally_initialized" {
-                    crate::ir::symbol::Linkage::External
+                    forge_ir::ir::symbol::Linkage::External
                 } else {
                     parse_linkage(link)?
                 };
@@ -688,8 +686,8 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
             // dll storage（`dllimport`/`dllexport`）
             if let Some(dll) = &g.dll_storage {
                 gv.symbol.dll_storage_class = match dll.as_str() {
-                    "dllimport" => crate::ir::symbol::DllStorageClass::DllImport,
-                    "dllexport" => crate::ir::symbol::DllStorageClass::DllExport,
+                    "dllimport" => forge_ir::ir::symbol::DllStorageClass::DllImport,
+                    "dllexport" => forge_ir::ir::symbol::DllStorageClass::DllExport,
                     other => return Err(IrError::Semantic(format!("unknown dll storage {other}"))),
                 };
             }
@@ -707,7 +705,7 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
             }
             if let Some(name) = &g.tls_model {
                 gv.symbol.tls_model = Some(
-                    crate::TlsModel::from_name(name)
+                    forge_ir::TlsModel::from_name(name)
                         .ok_or_else(|| IrError::Semantic(format!("unknown TLS model {name}")))?,
                 );
             }
@@ -720,9 +718,9 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
                     )));
                 }
                 gv.symbol.visibility = match v.as_str() {
-                    "hidden" => crate::ir::symbol::Visibility::Hidden,
-                    "protected" => crate::ir::symbol::Visibility::Protected,
-                    _ => crate::ir::symbol::Visibility::Default,
+                    "hidden" => forge_ir::ir::symbol::Visibility::Hidden,
+                    "protected" => forge_ir::ir::symbol::Visibility::Protected,
+                    _ => forge_ir::ir::symbol::Visibility::Default,
                 };
             }
             if let Some(c) = &g.comdat {
@@ -749,7 +747,7 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
             for b in &f.blocks {
                 for inst in &b.insts {
                     if inst.opcode == "call"
-                        && let Some(crate::text::parser::ast_items::ParsedOperand {
+                        && let Some(crate::ast_items::ParsedOperand {
                             op: Operand::Global(n),
                             ..
                         }) = inst.args.first()
@@ -791,7 +789,7 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
                 } else {
                     placeholder
                         .extra_attrs
-                        .push(crate::ImmStr::from(attr.as_str()));
+                        .push(forge_ir::ImmStr::from(attr.as_str()));
                 }
             }
             let fr = module.add_function(placeholder);
@@ -947,7 +945,7 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
                 tls_models.get(global).map(|model| {
                     (
                         inst,
-                        crate::TlsAddress {
+                        forge_ir::TlsAddress {
                             global: *global,
                             model: *model,
                         },
@@ -972,10 +970,10 @@ fn build_module(ast: &mut ParsedModule) -> Result<Module, IrError> {
 /// 其余 kind（tbaa/range/align 等）LLVM 只要求节点存在、形状自由，保持宽松。
 /// 在 build_module 收尾统一校验（函数级 + 指令级 + 终结符级 metadata）。
 fn validate_metadata_shapes(module: &Module) -> Result<(), IrError> {
-    use crate::ir::metadata::{MetadataKind, MetadataNode};
+    use forge_ir::ir::metadata::{MetadataKind, MetadataNode};
     let store = &module.metadata_store;
     let check = |kind: &MetadataKind, node: &MetadataNode| -> Result<(), IrError> {
-        use crate::ir::metadata::MetadataValue;
+        use forge_ir::ir::metadata::MetadataValue;
         match kind {
             // !dbg 宽松：正向用例（drop-debug-info 等）引用非 DILocation 节点
             // （旧格式/升级链）；DI 负向拒绝在 parse 层，不受本校验影响
@@ -1009,11 +1007,11 @@ fn validate_metadata_shapes(module: &Module) -> Result<(), IrError> {
         }
     };
     for f in module.iter_functions() {
-        for am in &f.metadata {
+        for am in f.metadata() {
             check(&am.kind, metadata_node_of(store, am.node)?)?;
         }
         for (_, inst) in f.dfg.insts() {
-            for am in &inst.metadata {
+            for am in inst.metadata() {
                 check(&am.kind, metadata_node_of(store, am.node)?)?;
             }
         }
@@ -1029,9 +1027,9 @@ fn validate_metadata_shapes(module: &Module) -> Result<(), IrError> {
 /// 取 metadata 节点：越界 → 语义错误（`MetadataStore::get` 现在返回 `Option`，
 /// 不再 panic；挂着的引用必须点名报错而不是静默跳过）。
 fn metadata_node_of(
-    store: &crate::ir::metadata::MetadataStore,
-    id: crate::ir::metadata::MetadataId,
-) -> Result<&crate::ir::metadata::MetadataNode, IrError> {
+    store: &forge_ir::ir::metadata::MetadataStore,
+    id: forge_ir::ir::metadata::MetadataId,
+) -> Result<&forge_ir::ir::metadata::MetadataNode, IrError> {
     store.get(id).ok_or_else(|| {
         IrError::Semantic(format!(
             "metadata 引用 !{} 不存在（store 内无该节点）",
@@ -1042,7 +1040,7 @@ fn metadata_node_of(
 
 /// 递归求值为整数（全局地址占位 0；float 按位模式）。
 fn const_expr_value(_ctx: &TypeContext, e: &ConstExpr) -> Result<i128, IrError> {
-    use crate::text::parser::ast_items::ConstExpr;
+    use crate::ast_items::ConstExpr;
     Ok(match e {
         ConstExpr::GlobalAddr(_) => 0,
         ConstExpr::Int(n) => *n as i128,
@@ -1425,8 +1423,8 @@ fn intern_type_result(pt: &ParsedType, ctx: &TypeContext) -> Result<TypeId, IrEr
 // ── 函数构建 ──
 
 /// 函数和全局使用同一套文本拼写，未知 linkage 不能退化为 external。
-fn parse_linkage(text: &str) -> Result<crate::ir::symbol::Linkage, IrError> {
-    use crate::ir::symbol::Linkage;
+fn parse_linkage(text: &str) -> Result<forge_ir::ir::symbol::Linkage, IrError> {
+    use forge_ir::ir::symbol::Linkage;
     Ok(match text {
         "external" => Linkage::External,
         "private" => Linkage::Private,
@@ -1448,7 +1446,7 @@ fn build_function<'a>(
     func_refs: &HashMap<String, FuncRef>,
     global_refs: &HashMap<String, GlobalId>,
     ctx: &TypeContext,
-) -> Result<crate::ir::function::Function, IrError> {
+) -> Result<forge_ir::ir::function::Function, IrError> {
     // use-list 指令属于整个函数的尾部；允许块间出现会误接受非法 LLVM IR。
     if f.blocks
         .iter()
@@ -1613,7 +1611,7 @@ fn build_function<'a>(
                     return Err(IrError::Semantic(format!(
                         "'{name}' defined with type '{}' but expected '{}'",
                         ctx.fmt_type(ty),
-                        crate::text::parser::ast_items::fmt_parsed_type(sty),
+                        crate::ast_items::fmt_parsed_type(sty),
                     )));
                 }
                 check_uselistorder(name, idx, &|_| true, Some(idx.len() as u32))?;
@@ -1671,7 +1669,7 @@ fn build_function<'a>(
             // 会把它写进 `Instruction.loc`）。phi 不在此处发射（绑到块参数）⇒ 其位置
             // 暂缺；终结符走 `build_terminator`，位置同样暂缺（见计划 S7 余项）。
             fb.set_current_loc(pb.inst_line_cols.get(inst_idx).copied().flatten().map(
-                |(line, column)| crate::SourceLocation {
+                |(line, column)| forge_ir::SourceLocation {
                     file: None,
                     line: Some(line),
                     column: Some(column),
@@ -1724,7 +1722,7 @@ fn build_function<'a>(
         // `win64cc`/`fastcc` 等 LLVM 关键字 → 内置名/命名、其余标识符 → **使用者命名**
         // （开放集合，不再像旧实现那样把名字折成 `Custom(len ^ 0x8000_0000)` 这种
         //  "既还原不出来、也没人读"的占位值）。
-        fb.func.calling_convention = crate::CallConvId::from_text(cc)
+        fb.func.calling_convention = forge_ir::CallConvId::from_text(cc)
             .map_err(|e| IrError::Semantic(format!("invalid calling convention `{cc}`: {e}")))?;
     }
     for attr in &f.attrs {
@@ -1736,7 +1734,7 @@ fn build_function<'a>(
             "optnone" => FunctionAttributes::OPT_NONE,
             other => {
                 // 未知属性（uwtable/nosync 等开放集合）：原样保存，display 还原
-                fb.func.extra_attrs.push(crate::ImmStr::from(other));
+                fb.func.extra_attrs.push(forge_ir::ImmStr::from(other));
                 continue;
             }
         };
@@ -1801,7 +1799,7 @@ fn finalize_phis<'a>(
             let mut idxs = per_pred.remove(pred).unwrap();
             idxs.sort_by_key(|(i, _)| *i);
             let count = fb.func.dfg.edge_args_to(pred, target).len();
-            if count > 1 || fb.func.dfg.term_kind(pred) == Some(crate::TermKind::AsmBr) {
+            if count > 1 || fb.func.dfg.term_kind(pred) == Some(forge_ir::TermKind::AsmBr) {
                 // 每个参数的重复前驱项依次对应真实边，不能遗漏或广播不同边的值。
                 if count == 0
                     || idxs.len() != n_params * count
@@ -1834,7 +1832,8 @@ fn finalize_phis<'a>(
                 if w[0].0 == w[1].0 {
                     return Err(IrError::Semantic(format!(
                         "phi in %{} has duplicate incoming from block {}",
-                        pb.label, pred.0
+                        pb.label,
+                        pred.index()
                     )));
                 }
             }
@@ -2172,7 +2171,7 @@ fn build_inst<'a>(
                     }
                     return Ok(());
                 }
-                let agg_id: Option<crate::ConstId> = match &inst.args[0].op {
+                let agg_id: Option<forge_ir::ConstId> = match &inst.args[0].op {
                     Operand::Agg(elems) => Some(agg_const_from_operands(fb, agg_ty, elems, ctx)?),
                     _ => None, // zeroinitializer
                 };
@@ -2286,7 +2285,7 @@ fn build_inst<'a>(
             let ret_ty = to_type_result(ret_ty_pt, ctx)?;
             let ret_ty2 = ret_ty_pt.clone();
             // 实参属性（LLVM：`call i32 @f(i32 signext %a, ...)`）
-            let arg_attrs: Vec<crate::ir::function::ParamAttributes> = inst.arg_attrs[1..]
+            let arg_attrs: Vec<forge_ir::ir::function::ParamAttributes> = inst.arg_attrs[1..]
                 .iter()
                 .map(|a| parse_param_attrs(a, ctx))
                 .collect::<Result<_, _>>()?;
@@ -2297,7 +2296,7 @@ fn build_inst<'a>(
                 .args
                 .last()
                 .map(|a| {
-                    matches!(a.ty, crate::text::parser::ast_items::ParsedType::Void)
+                    matches!(a.ty, crate::ast_items::ParsedType::Void)
                         && matches!(a.op, Operand::Undef)
                 })
                 .unwrap_or(false);
@@ -2327,12 +2326,12 @@ fn build_inst<'a>(
                     vec![Immediate::Type(ret_ty)],
                     ret_ty,
                     if inst.flags.iter().any(|f| f == "tail") {
-                        crate::InstFlags::TAIL_CALL
+                        forge_ir::InstFlags::TAIL_CALL
                     } else {
-                        crate::InstFlags::NONE
+                        forge_ir::InstFlags::NONE
                     },
                 );
-                if let Some(crate::ValueDef::Inst(ci, _)) = fb.func.dfg.value_def(v).copied() {
+                if let Some(forge_ir::ValueDef::Inst(ci, _)) = fb.func.dfg.value_def(v).copied() {
                     let inst_data = fb.func.dfg.inst_mut(ci);
                     for f in &inst.flags {
                         if let Some(s) = f.strip_prefix("asm:") {
@@ -2385,7 +2384,7 @@ fn build_inst<'a>(
                         .filter(|(_, name, _)| name != "...")
                         .map(|(ty, _, _)| to_type_result(ty, ctx))
                         .collect::<Result<_, _>>()?;
-                    Ok::<_, IrError>(crate::ir::call::CallSignature { params, variadic })
+                    Ok::<_, IrError>(forge_ir::ir::call::CallSignature { params, variadic })
                 })
                 .transpose()?;
             let ret_attrs = inst
@@ -2396,7 +2395,7 @@ fn build_inst<'a>(
                 .transpose()?
                 .into_iter()
                 .collect();
-            let site = crate::ir::call::CallSite {
+            let site = forge_ir::ir::call::CallSite {
                 convention,
                 signature,
                 ret_attrs,
@@ -2568,9 +2567,9 @@ fn build_inst<'a>(
                 .map_err(|_| IrError::Semantic("alloca alignment exceeds u32".into()))?;
             let v = fb.alloca_aligned(ty, count, align);
             if inst.flags.iter().any(|f| f == "inalloca")
-                && let Some(crate::ValueDef::Inst(i, _)) = fb.func.dfg.value_def(v).copied()
+                && let Some(forge_ir::ValueDef::Inst(i, _)) = fb.func.dfg.value_def(v).copied()
             {
-                fb.func.dfg.inst_mut(i).flags |= crate::InstFlags::INALLOCA;
+                fb.func.dfg.inst_mut(i).flags |= forge_ir::InstFlags::INALLOCA;
             }
             if inst.align > 0 {
                 check_align_value(inst.align)?;
@@ -2597,7 +2596,7 @@ fn build_inst<'a>(
                     as_val = n;
                 }
             }
-            if let Some(crate::ValueDef::Inst(inst, _)) = fb.func.dfg.value_def(v).copied()
+            if let Some(forge_ir::ValueDef::Inst(inst, _)) = fb.func.dfg.value_def(v).copied()
                 && let Some(id) = fb.func.dfg.inst_mut_opt(inst)
             {
                 id.immediates[3] = Immediate::Uint(as_val);
@@ -2627,7 +2626,7 @@ fn build_inst<'a>(
                     "tls_addr requires an explicit TLS model".into(),
                 ));
             };
-            let model = crate::TlsModel::from_wire_tag(tag)
+            let model = forge_ir::TlsModel::from_wire_tag(tag)
                 .ok_or_else(|| IrError::Semantic("unknown TLS address model".into()))?;
             // TLS 指令不允许把未注册符号替换为编号 0，否则会误访问另一个对象。
             let global = global_refs
@@ -2656,7 +2655,7 @@ fn build_inst<'a>(
             let gid = global_refs.get(name).copied().unwrap_or({
                 // 宽松（第十四轮）：global 前向引用（incomplete-ir-declarations
                 // 等）——占位 GlobalId(0)
-                crate::GlobalId(0)
+                forge_ir::GlobalId::new(0)
             });
             let v = fb.global_addr(gid);
             if let Some(r) = inst.result.as_ref() {
@@ -2900,7 +2899,7 @@ fn build_inst<'a>(
         } else {
             Opcode::Fcmp
         };
-        crate::ir::comparison::result_type(ctx, opcode, *lhs, *rhs)?
+        forge_ir::ir::comparison::result_type(ctx, opcode, *lhs, *rhs)?
     } else if is_conv {
         inst.args
             .get(1)
@@ -3048,24 +3047,24 @@ fn check_align_value(align: u64) -> Result<(), IrError> {
 }
 
 fn attach_align(fb: &mut FunctionBuilder, v: Value, align: u64) {
-    if let Some(crate::ValueDef::Inst(inst, _)) = fb.func.dfg.value_def(v).copied()
+    if let Some(forge_ir::ValueDef::Inst(inst, _)) = fb.func.dfg.value_def(v).copied()
         && let Some(inst_data) = fb.func.dfg.inst_mut_opt(inst)
     {
         inst_data.immediates.push(Immediate::Uint(align));
     }
 }
 
-fn parse_atomic_scope(scope: Option<&str>) -> Result<crate::SynchronizationScope, IrError> {
+fn parse_atomic_scope(scope: Option<&str>) -> Result<forge_ir::SynchronizationScope, IrError> {
     match scope {
-        None | Some("") => Ok(crate::SynchronizationScope::CrossThread),
-        Some("singlethread") => Ok(crate::SynchronizationScope::SingleThread),
+        None | Some("") => Ok(forge_ir::SynchronizationScope::CrossThread),
+        Some("singlethread") => Ok(forge_ir::SynchronizationScope::SingleThread),
         Some(other) => Err(IrError::Semantic(format!(
             "unsupported atomic synchronization scope `{other}`"
         ))),
     }
 }
 
-fn parse_atomic_access(inst: &ParsedInst, natural: u32) -> Result<crate::AtomicAccess, IrError> {
+fn parse_atomic_access(inst: &ParsedInst, natural: u32) -> Result<forge_ir::AtomicAccess, IrError> {
     if inst.flags.len() != 2 || inst.flags[0] != "atomic" {
         return Err(IrError::Semantic(
             "expected atomic keyword and memory ordering".into(),
@@ -3078,7 +3077,7 @@ fn parse_atomic_access(inst: &ParsedInst, natural: u32) -> Result<crate::AtomicA
         u32::try_from(inst.align)
             .map_err(|_| IrError::Semantic("atomic alignment exceeds u32".into()))?
     };
-    Ok(crate::AtomicAccess {
+    Ok(forge_ir::AtomicAccess {
         ordering: parse_ordering(&inst.flags[1])?,
         scope: parse_atomic_scope(inst.cond.as_deref())?,
         align,
@@ -3161,10 +3160,10 @@ fn agg_const_from_operands(
     ty: TypeId,
     elems: &[ParsedOperand],
     ctx: &TypeContext,
-) -> Result<crate::ConstId, IrError> {
+) -> Result<forge_ir::ConstId, IrError> {
     // 取一次读锁（v3 S3 读路径纪律）：本函数只读类型，内部不再逐次取锁。
     let store = ctx.borrow();
-    use crate::ir::types::TypeEntry;
+    use forge_ir::ir::types::TypeEntry;
     let mut children = Vec::new();
     for (i, e) in elems.iter().enumerate() {
         let ety = store.aggregate_elem_type(ty, i as u32).ok_or_else(|| {
@@ -3236,10 +3235,10 @@ fn agg_const_from_operands(
 /// 与聚合类型不符，二次解析后宽度又变回 i32 ⇒ 往返不幂等（实测 unnamed.ll）。
 fn zero_agg_child(
     fb: &mut FunctionBuilder,
-    ety: crate::TypeId,
-    store: &crate::ir::types::TypeStore,
-) -> Result<crate::ConstId, IrError> {
-    use crate::ir::types::TypeEntry;
+    ety: forge_ir::TypeId,
+    store: &forge_ir::ir::types::TypeStore,
+) -> Result<forge_ir::ConstId, IrError> {
+    use forge_ir::ir::types::TypeEntry;
     match store.entry_opt(ety) {
         Some(TypeEntry::Int { bits }) => Ok(fb.func.constants.intern_int(0, *bits)),
         Some(TypeEntry::Float { .. }) => Ok(fb.func.constants.intern_float(0, 128)),
@@ -3314,11 +3313,11 @@ fn attach_inst_metadata<'a>(
     let Some(&v) = value_map.get(r.as_str()) else {
         return Ok(());
     };
-    if let Some(crate::ValueDef::Inst(ii, _)) = fb.func.dfg.value_def(v).copied() {
+    if let Some(forge_ir::ValueDef::Inst(ii, _)) = fb.func.dfg.value_def(v).copied() {
         for (name, r) in &inst.metadata_attach {
             // 命名引用已在 build_module 预处理期解析为 Num；残留 Named 说明未定义。
             let id = match r {
-                MetadataRef::Num(id) => crate::ir::metadata::MetadataId(*id),
+                MetadataRef::Num(id) => forge_ir::ir::metadata::MetadataId(*id),
                 MetadataRef::Named(n) => {
                     return Err(IrError::Semantic(format!("unresolved named metadata !{n}")));
                 }
@@ -3326,7 +3325,7 @@ fn attach_inst_metadata<'a>(
             fb.func
                 .dfg
                 .inst_mut(ii)
-                .attach_metadata(crate::ir::metadata::AttachedMetadata {
+                .attach_metadata(forge_ir::ir::metadata::AttachedMetadata {
                     kind: metadata_kind_of(name)?,
                     node: id,
                 });
@@ -3336,8 +3335,8 @@ fn attach_inst_metadata<'a>(
 }
 
 /// metadata 附加名 → MetadataKind（13 个 LLVM 标准名；未知严格报错）。
-fn metadata_kind_of(name: &str) -> Result<crate::ir::metadata::MetadataKind, IrError> {
-    use crate::ir::metadata::MetadataKind::*;
+fn metadata_kind_of(name: &str) -> Result<forge_ir::ir::metadata::MetadataKind, IrError> {
+    use forge_ir::ir::metadata::MetadataKind::*;
     Ok(match name {
         "dbg" => DebugLoc,
         "tbaa" => TBAA,
@@ -3353,30 +3352,30 @@ fn metadata_kind_of(name: &str) -> Result<crate::ir::metadata::MetadataKind, IrE
         "prof" => Prof,
         "fpmath" => FpMath,
         // LLVM 允许任意自定义 kind（`!foo` 等）；未知 kind 宽松放行（形状不校验）
-        other => crate::ir::metadata::MetadataKind::Custom(ctx_strings_intern(other)),
+        other => forge_ir::ir::metadata::MetadataKind::Custom(ctx_strings_intern(other)),
     })
 }
 
 /// 便捷：构造元数据 kind 的 ImmStr（未知 kind 走 Custom；短串内联零分配）。
-fn ctx_strings_intern(s: &str) -> crate::ImmStr {
-    crate::ImmStr::from(s)
+fn ctx_strings_intern(s: &str) -> forge_ir::ImmStr {
+    forge_ir::ImmStr::from(s)
 }
 
 /// 函数级 metadata 附加（`define ... !dbg !N` / `!dbg !t`）。
 fn attach_metadata(
     name: &str,
     r: &MetadataRef,
-    store: &crate::ir::metadata::MetadataStore,
-) -> Result<crate::ir::metadata::AttachedMetadata, IrError> {
+    store: &forge_ir::ir::metadata::MetadataStore,
+) -> Result<forge_ir::ir::metadata::AttachedMetadata, IrError> {
     let id = match r {
-        MetadataRef::Num(id) => crate::ir::metadata::MetadataId(*id),
+        MetadataRef::Num(id) => forge_ir::ir::metadata::MetadataId(*id),
         MetadataRef::Named(n) => store
             .lookup_named(n)
             .ok_or_else(|| IrError::Semantic(format!("undefined named metadata !{n}")))?,
     };
     // 引用的节点 id 必须已定义（严格校验）
     let _ = store.get(id);
-    Ok(crate::ir::metadata::AttachedMetadata {
+    Ok(forge_ir::ir::metadata::AttachedMetadata {
         kind: metadata_kind_of(name)?,
         node: id,
     })
@@ -3386,14 +3385,14 @@ fn attach_metadata(
 /// 命名引用（`!{!t}`）经 lookup_named 解析——要求命名定义先于引用（文本顺序）。
 fn build_metadata_node(
     def: &MetadataNodeDef,
-    store: &mut crate::ir::metadata::MetadataStore,
+    store: &mut forge_ir::ir::metadata::MetadataStore,
     max_num_meta_id: u32,
     distinct: bool,
-) -> Result<crate::ir::metadata::MetadataNode, IrError> {
-    use crate::ir::metadata::{MetadataNode, MetadataValue};
+) -> Result<forge_ir::ir::metadata::MetadataNode, IrError> {
+    use forge_ir::ir::metadata::{MetadataNode, MetadataValue};
     fn val(
         v: &MetadataVal,
-        store: &mut crate::ir::metadata::MetadataStore,
+        store: &mut forge_ir::ir::metadata::MetadataStore,
         max_num_meta_id: u32,
         distinct: bool,
     ) -> Result<MetadataValue, IrError> {
@@ -3402,12 +3401,12 @@ fn build_metadata_node(
             // 超 i64 大整数——IR 层保留原文(display 精确输出);
             // DI 值域校验在 check_di_node 拒绝
             MetadataVal::IntBig(b) => {
-                MetadataValue::IntBig(crate::util::imm_str::ImmStr::from(b.to_string()))
+                MetadataValue::IntBig(forge_ir::util::imm_str::ImmStr::from(b.to_string()))
             }
             MetadataVal::UInt(n) => MetadataValue::Uint(*n),
             MetadataVal::Float(f) => MetadataValue::Float(f.to_bits()),
             MetadataVal::Str(s) => {
-                MetadataValue::String(crate::util::imm_str::ImmStr::from(s.clone()))
+                MetadataValue::String(forge_ir::util::imm_str::ImmStr::from(s.clone()))
             }
             MetadataVal::Null => MetadataValue::Null,
             MetadataVal::Ref(id) => {
@@ -3417,7 +3416,7 @@ fn build_metadata_node(
                         "metadata reference !{id} refers to undefined node"
                     )));
                 }
-                MetadataValue::Node(crate::ir::metadata::MetadataId(*id))
+                MetadataValue::Node(forge_ir::ir::metadata::MetadataId(*id))
             }
             MetadataVal::NamedRef(name) => {
                 let id = store.lookup_named(name).ok_or_else(|| {
@@ -3433,7 +3432,7 @@ fn build_metadata_node(
             // DI 批量校验在 Named 分支提前做）
             MetadataVal::Field(k, v) => {
                 return Ok(MetadataValue::Field(
-                    crate::util::imm_str::ImmStr::from(k.clone()),
+                    forge_ir::util::imm_str::ImmStr::from(k.clone()),
                     Box::new(val(v, store, max_num_meta_id, distinct)?),
                 ));
             }
@@ -3457,7 +3456,7 @@ fn build_metadata_node(
             // DI 批量校验（第二十一轮）：必填字段/值域/重复/合法性/未知节点名
             check_di_node(name, vals, distinct)?;
             MetadataNode::Named {
-                name: crate::util::imm_str::ImmStr::from(name.clone()),
+                name: forge_ir::util::imm_str::ImmStr::from(name.clone()),
                 ops: vals
                     .iter()
                     .map(|v| val(v, store, max_num_meta_id, distinct))
@@ -3691,10 +3690,10 @@ fn check_di_node(name: &str, vals: &[MetadataVal], distinct: bool) -> Result<(),
                     }
                     MetadataVal::IntBig(b) => {
                         let ok = match b {
-                            crate::util::big::Big::Signed(i) => {
+                            forge_ir::util::big::Big::Signed(i) => {
                                 *i <= dashu::Integer::from(u64::MAX)
                             }
-                            crate::util::big::Big::Unsigned(u) => {
+                            forge_ir::util::big::Big::Unsigned(u) => {
                                 *u <= dashu::Natural::from(u64::MAX)
                             }
                             _ => true,
@@ -3911,8 +3910,8 @@ fn apply_signature_attrs(
 fn parse_param_attrs(
     attrs: &[String],
     ctx: &TypeContext,
-) -> Result<crate::ir::function::ParamAttributes, IrError> {
-    let mut pa = crate::ir::function::ParamAttributes::default();
+) -> Result<forge_ir::ir::function::ParamAttributes, IrError> {
+    let mut pa = forge_ir::ir::function::ParamAttributes::default();
     for a in attrs {
         match a.as_str() {
             "signext" => pa.signext = true,
@@ -3923,7 +3922,7 @@ fn parse_param_attrs(
             "writeonly" => pa.writeonly = true,
             "nocapture" => pa.nocapture = true,
             // 值约束不改变物理传参，但声明、定义及二进制往返均需保留。
-            "immarg" | "returned" => pa.extra.push(crate::ImmStr::from(a.as_str())),
+            "immarg" | "returned" => pa.extra.push(forge_ir::ImmStr::from(a.as_str())),
             "nonnull" => pa.nonnull = true,
             "inreg" => pa.inreg = true,
             "consecutive" => pa.consecutive = true,
@@ -3944,25 +3943,25 @@ fn parse_param_attrs(
                     pa.sret = Some(attr_ty_to_type(ty_s, ctx)?);
                 } else if other == "inalloca" || other.starts_with("byref") {
                     // inalloca/byref（含 byref(ty)）：LLVM 开放属性——宽松接受（display 原样还原）
-                    pa.extra.push(crate::ImmStr::from(other));
+                    pa.extra.push(forge_ir::ImmStr::from(other));
                 } else if other.starts_with("captures(") {
                     // captures(<mode>...)：LLVM 参数捕获属性——开放接受
-                    pa.extra.push(crate::ImmStr::from(other));
+                    pa.extra.push(forge_ir::ImmStr::from(other));
                 } else if other.starts_with("range(") {
                     // range(<ty> lo, hi)：LLVM 值级规则——类型必须整数、
                     // 空集 (lo==hi) 且 lo!=0 拒绝（range-attribute-invalid-*）
                     check_range_attr(other)?;
-                    pa.extra.push(crate::ImmStr::from(other));
+                    pa.extra.push(forge_ir::ImmStr::from(other));
                 } else if other.contains('(') {
                     // range(...)/nofpclass(...) 等带参开放参数属性——原样保存
-                    pa.extra.push(crate::ImmStr::from(other));
+                    pa.extra.push(forge_ir::ImmStr::from(other));
                 } else if other.contains(' ') || other.contains('"') {
                     // 字符串属性（`i64 "foo bar"`/`i64 "xyz"`——第十五轮）——原样保存
-                    pa.extra.push(crate::ImmStr::from(other));
+                    pa.extra.push(forge_ir::ImmStr::from(other));
                 } else if other.starts_with("dereferenceable") {
                     // dereferenceable(N)/dereferenceable_or_null(N)：数值开放
                     // 属性（第十一轮）——原样保存
-                    pa.extra.push(crate::ImmStr::from(other));
+                    pa.extra.push(forge_ir::ImmStr::from(other));
                 } else {
                     return Err(IrError::Semantic(format!(
                         "unknown parameter attribute {other}"
@@ -4027,8 +4026,8 @@ fn encode_lanes_to_bytes(
         // 显式 vconst 的端序属于常量本身，可能不同于模块目标端序。
         if store.is_int(elem) || store.is_ptr(elem) {
             let number = match lane {
-                VecLane::Int(n) => crate::util::big::Big::from(*n),
-                VecLane::UInt(n) => crate::util::big::Big::from(*n),
+                VecLane::Int(n) => forge_ir::util::big::Big::from(*n),
+                VecLane::UInt(n) => forge_ir::util::big::Big::from(*n),
                 VecLane::Wide(n) => n.clone(),
                 VecLane::Float(_) => {
                     return Err(IrError::Semantic(
@@ -4149,7 +4148,7 @@ fn operand_to_value<'a>(
             // 原样还原,reparse 幂等）
             fb.func.dfg.make_value(
                 ty,
-                crate::ir::dfg::ValueDef::UndefNamed(
+                forge_ir::ir::dfg::ValueDef::UndefNamed(
                     ctx.borrow_mut()
                         .strings
                         .intern(name.trim_start_matches('%')),
@@ -4180,7 +4179,7 @@ fn operand_to_value<'a>(
                 // 模块级全局变量地址
                 fb.global_addr(gid)
             } else {
-                fb.global_addr(crate::GlobalId(u32::MAX))
+                fb.global_addr(forge_ir::GlobalId::new(u32::MAX))
             }
         }
         Operand::Int(n) => fb.const_int(*n, ty),
@@ -4426,23 +4425,23 @@ fn attach_term_metadata(
     }
     for (name, r) in metas {
         let id = match r {
-            MetadataRef::Num(id) => crate::ir::metadata::MetadataId(*id),
+            MetadataRef::Num(id) => forge_ir::ir::metadata::MetadataId(*id),
             MetadataRef::Named(n) => {
                 return Err(IrError::Semantic(format!("unresolved named metadata !{n}")));
             }
         };
-        let am = crate::ir::metadata::AttachedMetadata {
+        let am = forge_ir::ir::metadata::AttachedMetadata {
             kind: metadata_kind_of(name)?,
             node: id,
         };
         match fb.func.dfg.attach_term_metadata(block, am) {
-            crate::ir::dfg::TermMetadataAttach::Attached => {}
-            crate::ir::dfg::TermMetadataAttach::NoTerminator => {
+            forge_ir::ir::dfg::TermMetadataAttach::Attached => {}
+            forge_ir::ir::dfg::TermMetadataAttach::NoTerminator => {
                 return Err(IrError::Semantic(
                     "block has no terminator to attach metadata to".to_string(),
                 ));
             }
-            crate::ir::dfg::TermMetadataAttach::Unreachable => {
+            forge_ir::ir::dfg::TermMetadataAttach::Unreachable => {
                 return Err(IrError::Semantic(
                     "unreachable cannot carry metadata".to_string(),
                 ));

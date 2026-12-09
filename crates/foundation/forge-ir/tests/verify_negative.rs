@@ -15,9 +15,9 @@ use forge_ir::ir::function::Function;
 use forge_ir::ir::immediate::Immediate;
 use forge_ir::ir::opcode::{FloatCC, IntCC, Opcode};
 use forge_ir::ir::types::{FunctionSignature, TypeContext};
-use forge_ir::text::parser::parse_module;
 use forge_ir::verify::{Verifier, VerifyError};
 use forge_ir::{CallConvId, InstFlags, TypeId};
+use forge_ir_llvm_parser::parse_module;
 
 fn verify_builder(
     sig_returns: &[forge_ir::TypeId],

@@ -26,9 +26,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use forge_ir::text::parser::parse_module;
 use forge_ir::verify::Verifier;
 use forge_ir::{IrCache, Module, check_binary_compat};
+use forge_ir_llvm_parser::parse_module;
 
 struct Args {
     files: Vec<PathBuf>,

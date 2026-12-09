@@ -87,7 +87,7 @@ __attribute__((section(".text.entry"))) U entry(void) {{
 }}
 "#
     );
-    (text::parse_module(&ir).unwrap(), c)
+    (forge_ir_llvm_parser::parse_module(&ir).unwrap(), c)
 }
 
 fn run<M: TargetMachine>(

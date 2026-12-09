@@ -16,11 +16,11 @@ use forge_ir::ir::metadata::{
     AttachedMetadata, MetadataId, MetadataKind, MetadataNode, MetadataValue,
 };
 use forge_ir::ir::symbol::ComdatKind;
-use forge_ir::text::parser::parse_module;
 use forge_ir::{
     GlobalVariable, IR_FORMAT_VERSION, ImmStr, IrError, Module, SectionId, TypeId,
     check_binary_compat,
 };
+use forge_ir_llvm_parser::parse_module;
 use std::fs;
 use std::path::Path;
 

@@ -121,7 +121,7 @@ fn clang_ilp32d_bidirectional_executes_in_rv32_system() {
                 outcomes.push(CaseResult::observe(name.clone(), || {
                     let source = format!("target triple = \"riscv32gc-unknown-none-elf\"\n{}", if receiver { case.receiver } else { case.sender })
                         .replace("define ", "define ilp32d ").replace("declare ", "declare ilp32d ").replace("call ", "call ilp32d ");
-                    let module = text::parse_module(&source).unwrap();
+                    let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
                     let c = if receiver {
                         format!("typedef unsigned long long U; typedef struct {{ double f; int i; }} Mixed; typedef struct {{ int a,b,c; }} Big; extern {ty} forge({args}); __attribute__((section(\".text.entry\"))) U entry(void) {{ {ty} r=forge({value}); return {check}; }}", ty=case.c_type,args=case.c_args,value=case.c_value,check=case.check)
                     } else {

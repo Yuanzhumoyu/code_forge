@@ -178,7 +178,7 @@ fn verify<M: TargetMachine + Clone>(
                     source = source.replace("define ", &format!("define {abi} "));
                     source = source.replace("declare ", &format!("declare {abi} "));
                     source = source.replace("call ", &format!("call {abi} "));
-                    let module = text::parse_module(&source).unwrap();
+                    let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
                     let external = module.find_function("native");
                     let api = if abi == "win64" { "#define API __attribute__((ms_abi))\n" } else { "#define API\n" };
                     let c = if receiver {

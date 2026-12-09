@@ -23,7 +23,7 @@ fn loader(machine: ExternalMachine) -> JitLoader<ExternalMachine> {
 
 fn compiled(target: Option<&TargetTriple>, features: &[&str]) -> forge_codegen::CompiledModule {
     let mut module =
-        forge_ir::text::parse_module("define i32 @answer() { entry: ret i32 42 }").unwrap();
+        forge_ir_llvm_parser::parse_module("define i32 @answer() { entry: ret i32 42 }").unwrap();
     module.target_triple = target.cloned();
     for function in module.iter_functions_mut() {
         function.calling_convention = CallConvId::named(CONVENTION);

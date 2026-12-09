@@ -143,7 +143,6 @@ fn tls_address_cannot_refer_to_an_ordinary_or_missing_global() {
     assert!(Module::from_binary(&module.to_binary()).is_err());
 }
 
-#[cfg(feature = "text")]
 #[test]
 fn explicit_and_llvm_implicit_tls_addresses_preserve_each_access_model() {
     for model in MODELS {
@@ -156,14 +155,14 @@ fn explicit_and_llvm_implicit_tls_addresses_preserve_each_access_model() {
                  define ptr @address() {{ entry: {address}\n }}",
                 model.llvm_name()
             );
-            let module = text::parser::parse_module(&source).unwrap();
+            let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
             let printed = module.to_string();
             assert!(
                 printed.contains(&format!("tls_addr ptr @state, {}", model.name())),
                 "{printed}"
             );
             for restored in [
-                text::parser::parse_module(&printed).unwrap(),
+                forge_ir_llvm_parser::parse_module(&printed).unwrap(),
                 Module::from_binary(&module.to_binary()).unwrap(),
             ] {
                 assert_eq!(
@@ -192,7 +191,6 @@ fn explicit_and_llvm_implicit_tls_addresses_preserve_each_access_model() {
     }
 }
 
-#[cfg(feature = "text")]
 #[test]
 fn textual_tls_rejects_missing_models_unknown_names_and_non_tls_symbols() {
     for address in [
@@ -208,7 +206,12 @@ fn textual_tls_rejects_missing_models_unknown_names_and_non_tls_symbols() {
             "@state = thread_local global i32 0\n@ordinary = global i32 0\n\
              define ptr @f() {{ entry: %p = {address}\n ret ptr %p\n }}"
         );
-        assert!(text::parser::parse_module(&source).is_err(), "{address}");
+        assert!(
+            forge_ir_llvm_parser::parse_module(&source).is_err(),
+            "{address}"
+        );
     }
-    assert!(text::parser::parse_module("@state = thread_local(unknown) global i32 0").is_err());
+    assert!(
+        forge_ir_llvm_parser::parse_module("@state = thread_local(unknown) global i32 0").is_err()
+    );
 }

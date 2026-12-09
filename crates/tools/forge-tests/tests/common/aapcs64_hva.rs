@@ -25,7 +25,7 @@ pub(super) fn cases(triple: &str, observe: HvaObserver) -> Vec<CaseResult> {
                     } else {
                         format!("declare aapcs64 {ty} @native({ty}, ptr, ptr) define aapcs64 void @forge(ptr %input, ptr %seen, ptr %reply, ptr %out) {{ entry: %a = load {ty}, ptr %input %r = call aapcs64 {ty} @native({ty} %a, ptr %seen, ptr %reply) store {ty} %r, ptr %out ret void }}")
                     };
-                    let mut module = text::parse_module(&source).unwrap();
+                    let mut module = forge_ir_llvm_parser::parse_module(&source).unwrap();
                     let external = module.find_function("native");
                     assert_eq!(external.is_some(), !receiver);
                     let shape_flag = format!("-DSHAPE={shape}");

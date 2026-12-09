@@ -9,7 +9,7 @@ fn compile(model: &str) -> forge_codegen::CompiledModule {
         "@state = thread_local hidden global i64 17\n\
          define aapcs64 ptr @address() {{ entry: %p = tls_addr ptr @state, {model}\n ret ptr %p\n }}"
     );
-    let module = forge_ir::text::parse_module(&source).unwrap();
+    let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
     let target =
         TargetConfig::new(BinaryFormat::Elf, Architecture::Aarch64, Endianness::Little).unwrap();
     CompileSession::new(arm64::TargetMachine::new())

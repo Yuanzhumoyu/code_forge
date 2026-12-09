@@ -9,7 +9,7 @@ fn unit(name: &str) -> crate::CompiledUnit {
 
 fn unit_with_layout(name: &str, layout: Option<forge_ir::DataLayout>) -> crate::CompiledUnit {
     let mut source =
-        forge_ir::text::parse_module(&format!("define i64 @{name}() {{ entry: ret i64 7 }}"))
+        forge_ir_llvm_parser::parse_module(&format!("define i64 @{name}() {{ entry: ret i64 7 }}"))
             .unwrap();
     // 非宿主布局也必须在编译请求中交付，不能事后只改签名目标破坏精确契约。
     if let Some(layout) = layout {

@@ -1,7 +1,7 @@
 //! 在真实 Win64 进程内分别验证 C 传值行为和调用点上的两个物理副本。
 #![cfg(all(target_os = "windows", target_arch = "x86_64"))]
 use code_forge::backend::{CompileOptions, CompileSession, x86};
-use code_forge::ir::{self, DataLayout, text};
+use code_forge::ir::{self, DataLayout};
 use code_forge::prelude::OptimizationLevel;
 use forge_test_model::{CaseResult, MatrixReport, Outcome};
 use std::{
@@ -165,7 +165,7 @@ fn prepare(d: &Path, head: usize, flag: &str, options: CompileOptions) -> Result
         "%A = type {{ [3 x i8] }}\n%B = type {{ [9 x i8] }}\ndeclare win64 i64 @native({prefix_tys}, %A, %B, i64)\ndefine win64 i64 @forge(ptr %a, ptr %b, i64 %tail) {{\nentry:\n %x = load %A, ptr %a\n %y = load %B, ptr %b\n %r = call win64 i64 @native({prefix_args}, %A %x, %B %y, i64 %tail)\n ret i64 %r\n}}\n"
     );
     fs::write(d.join("caller.ir"), &src).unwrap();
-    let mut module = text::parse_module(&src).map_err(|e| e.to_string())?;
+    let mut module = forge_ir_llvm_parser::parse_module(&src).map_err(|e| e.to_string())?;
     module.set_data_layout(DataLayout::parse(layout).map_err(|e| e.to_string())?);
     verify_caller_dataflow(&module, head)?;
     let compiled = CompileSession::for_module(x86::TargetMachine::new(), &module)

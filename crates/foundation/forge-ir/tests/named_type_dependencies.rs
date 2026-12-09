@@ -1,4 +1,5 @@
-use forge_ir::{Module, text::parse_module};
+use forge_ir::Module;
+use forge_ir_llvm_parser::parse_module;
 
 #[test]
 fn forward_aliases_and_structs_have_complete_target_layouts() {

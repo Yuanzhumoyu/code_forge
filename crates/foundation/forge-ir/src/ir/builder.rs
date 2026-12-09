@@ -127,7 +127,10 @@ macro_rules! overflow_binop {
 
 /// IR 构建器：按函数增量发射指令与块（方法面见各 opcode 的构建入口）。
 pub struct FunctionBuilder {
-    pub(crate) func: Function,
+    /// 正在构建的函数。**解析器 crate 需要直接读写函数实体**（属性、符号、
+    /// 边实参与终结符替换），因此与 Cranelift 的 `FunctionBuilder` 一样公开；
+    /// builder 的块/位置不变量仍由方法维护，调用方不要手动改 `cur_block` 等状态。
+    pub func: Function,
     ctx: TypeContext,
     cur_block: Block,
     block_open: bool,

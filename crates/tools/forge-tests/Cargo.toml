@@ -7,6 +7,8 @@ edition = "2024"
 description = "Forge Tests: generic integration test framework for ISA backends (coverage / exec / asm suites), 三架构发行后端"
 
 [dependencies]
+# 测试框架源码（jit_matrix）直接构造文本 IR；非发行 crate，普通依赖即可。
+forge-ir-llvm-parser = { path = "../../foundation/forge-ir-llvm-parser" }
 # 执行测试依赖 JitCompiler——显式启用 jit feature（默认构建即含）
 code-forge = { path = "../../..", features = ["jit"] }
 forge-test-model = { path = "../../foundation/forge-test-model" }

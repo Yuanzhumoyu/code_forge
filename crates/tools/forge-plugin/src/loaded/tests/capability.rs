@@ -173,7 +173,7 @@ fn executable_keeps_result_and_library_after_adapter_and_artifact_drop() {
     let lifetime = Arc::downgrade(&owner);
     let connection = connection(owner);
     let source =
-        forge_codegen::ir::text::parse_module("define sysv64 void @empty() { entry: ret void }")
+        forge_ir_llvm_parser::parse_module("define sysv64 void @empty() { entry: ret void }")
             .unwrap();
     let artifact = compile_request(
         &connection,

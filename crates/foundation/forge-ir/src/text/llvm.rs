@@ -23,19 +23,3 @@ pub mod print {
         function_to_string(func)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::print;
-
-    #[test]
-    fn explicit_entry_matches_display() {
-        let module = crate::text::parse_module("define i32 @f() { entry: ret i32 42 }").unwrap();
-        assert_eq!(print::module_to_string(&module), module.to_string());
-        let func = module.iter_functions().next().unwrap();
-        assert_eq!(
-            print::function(&func),
-            crate::text::display::function_to_string(&func)
-        );
-    }
-}

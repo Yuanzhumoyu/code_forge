@@ -33,7 +33,7 @@ ret_classify = [{{ inreg=true, when={{kind='float'}}, do={{direct={{pool='marked
 }
 
 fn source(base: &str) -> code_forge::ir::Module {
-    code_forge::ir::text::parse_module(&format!(
+    forge_ir_llvm_parser::parse_module(&format!(
         r#"
 @pointer = private constant ptr @marked_double
 define {CONVENTION} inreg double @marked_double(double inreg %value) {{

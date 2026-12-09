@@ -8,11 +8,11 @@
 //! 不再靠"读者自己比对两张表"。
 //!
 //! 本文件只剩与**解析**真正绑定的两类：条件名（[`int_cc`]/[`float_cc`]）与
-//! 向量精化（[`vector_op`]）。打印侧的名字拼装已移到 [`crate::text::names`]
+//! 向量精化（[`vector_op`]）。打印侧的名字拼装已移到 [`forge_ir::text::names`]
 //! （S1.1 P0：display 不再依赖解析器）。
 
-use crate::error::IrError;
-use crate::ir::opcode::{FloatCC, IntCC, Opcode};
+use forge_ir::error::IrError;
+use forge_ir::ir::opcode::{FloatCC, IntCC, Opcode};
 
 /// LLVM 指令名 → forge Opcode（标量基础；向量类型由 [`vector_op`] 精化）。
 ///

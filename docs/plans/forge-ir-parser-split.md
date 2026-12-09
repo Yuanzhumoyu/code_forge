@@ -157,6 +157,12 @@ forge_ir::text::parser::lexer           → forge_ir_llvm_parser::lexer
 8. **P6 验收**：按 §7 测量；跑受影响 crate 测试与 `cargo forge gate`。
    不达标 ⇒ 回滚 + no-go 记录。
 
+**执行记录（2026-12-10）**：P1–P5 已落地——新建 `forge-ir-llvm-parser`
+（logos+lalrpop，仅 dev-dependency，`forge-tests` 测试框架源码除外），
+`forge-ir` 删除 parser 与 `logos`/`lalrpop-util`/`lalrpop` 依赖及 `text`
+feature；72 个消费文件完成导入迁移；`text_feature_gate` 重写为拆分守卫。
+P6 冷构建中位改善 **58.2%**（见 §7 实测）。
+
 ### 后续阶段（不在本轮）
 
 - **S1.1b（默认方言切换）**：实现 Forge 方言打印机，`Display for Module/Function`
@@ -205,12 +211,23 @@ forge_ir::text::parser::lexer           → forge_ir_llvm_parser::lexer
 3. 报告必须带：日期、提交号、命令、3 次原始值、中位数与变化百分比。
 4. **只接受 ≥8% 的中位改善**；同时确认测试/门禁全绿，二者缺一不可。
 
+### 实测（2026-12-10）
+
+- 基线提交：`05b25e77`（S1.1 P0 之后、拆分之前）；拆分后：工作树（同一机器）。
+- 命令：`cargo check -p forge-codegen --lib`，`CARGO_INCREMENTAL=0
+  CARGO_BUILD_JOBS=1`，每次全新 `--target-dir` 与 `build.build-dir`。
+- 基线：**364 / 362 / 365 s**（中位 364 s）；拆分后：**154 / 152 / 152 s**
+  （中位 152 s）⇒ **改善 58.2%**，超过 8% 验收线。
+- 依赖图证据：拆分后 `cargo tree -p forge-codegen --edges normal` 无
+  `lalrpop-util`、无 `forge-ir-llvm-parser`；`logos` 仅剩 `forge-isa-dsl`
+  （ISA 规格词法器，与 IR 文本解析无关）。
+
 ## 8. 风险与回滚
 
 | 风险 | 应对 |
 | --- | --- |
 | parser 内部 `crate::` 路径大量且可能触及未公开项 | P2 逐个编译修复；优先在 `forge-ir` 增加公开重导出，不改语义 |
-| `forge-ir` 自身测试形成 dev 环 | Cargo 允许 dev-dependency 环；若工具链/CI 不接受，改为把 `benches/ir_parse.rs` 与相关测试迁到 `forge-ir-llvm-parser` |
+| `forge-ir` 自身测试形成 dev 环 | 集成测试/bench 的 dev 环可用；**单元测试不得引用解析器**（cfg(test) 会拿到第二份 `forge_ir`）——两个解析相关单元测试已迁到 `forge-ir-llvm-parser/tests/display_roundtrip.rs` |
 | feature 合并把 parser 重新拉进普通图 | §6 守卫 5 静态钉住；`cargo tree` 作行为证据 |
 | `lalrpop` 生成路径/`rerun-if-changed` 漏迁 | P1 同步迁移并在生成物变更时验证重生成（现 build.rs 的注释记录过该坑） |
 | 冷构建测量受并发/满盘污染 | §7 的安静环境与全新目录；记录 3 次原始值 |

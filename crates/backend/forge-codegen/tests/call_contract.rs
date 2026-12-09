@@ -4,7 +4,7 @@ use forge_codegen::{CompileOptions, CompileSession, x86};
 fn compile(source: &str) -> Result<forge_codegen::CompiledModule, forge_codegen::CompileError> {
     CompileSession::new(x86::TargetMachine::new())
         .with_options(CompileOptions::off())
-        .compile_module(&forge_ir::text::parse_module(source).unwrap())
+        .compile_module(&forge_ir_llvm_parser::parse_module(source).unwrap())
 }
 
 #[test]
@@ -19,7 +19,7 @@ fn direct_calls_reject_incompatible_source_contracts_before_lowering() {
         "declare void @f(i32, ...) define void @g() { entry: call void (i32) @f(i32 4) ret void }",
         "declare void @f(i32) define void @g() { entry: call fastcc void @f(i32 4) ret void }",
     ] {
-        let module = forge_ir::text::parse_module(source).unwrap();
+        let module = forge_ir_llvm_parser::parse_module(source).unwrap();
         for error in [
             compile(source)
                 .err()
@@ -43,7 +43,7 @@ fn explicit_indirect_function_type_is_checked_without_module_declarations() {
         "define void @f(ptr %fp) { entry: call void (i32) %fp(i64 3) ret void }",
         "define void @f(ptr %fp) { entry: call void (i32, ...) %fp() ret void }",
     ] {
-        let module = forge_ir::text::parse_module(source).unwrap();
+        let module = forge_ir_llvm_parser::parse_module(source).unwrap();
         let err = CompileSession::new(x86::TargetMachine::new())
             .with_options(CompileOptions::off())
             .compile(module.get_function(forge_ir::FuncRef::new(0)))
@@ -76,13 +76,13 @@ fn arbitrary_call_convention_is_resolved_from_the_request_registry() {
     .with_abi_registry(Arc::new(registry));
     let source = "declare custom_call_abi i32 @f(i32) define sysv64 i32 @g() { entry: %v = call custom_call_abi i32 @f(i32 42) ret i32 %v }";
     CompileSession::from_context(Arc::new(context))
-        .compile_module(&forge_ir::text::parse_module(source).unwrap())
+        .compile_module(&forge_ir_llvm_parser::parse_module(source).unwrap())
         .unwrap();
 }
 
 #[test]
 fn captured_declarations_are_immutable_and_missing_signatures_are_errors() {
-    let mut module = forge_ir::text::parse_module(
+    let mut module = forge_ir_llvm_parser::parse_module(
         "declare i32 @f(i32) define i32 @g() { entry: %v = call i32 @f(i32 7) ret i32 %v }",
     )
     .unwrap();

@@ -1,6 +1,6 @@
 //! 原子语义必须穿过解析、打印、二进制和验证；宿主宽度不决定访问宽度。
-use forge_ir::text::parser::parse_module;
 use forge_ir::*;
+use forge_ir_llvm_parser::parse_module;
 
 #[test]
 fn atomic_text_and_binary_preserve_order_scope_alignment_and_volatility() {

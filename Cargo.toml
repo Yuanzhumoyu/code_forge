@@ -2,6 +2,7 @@
 members = [
     ".",
     "crates/foundation/forge-ir",
+    "crates/foundation/forge-ir-llvm-parser",
     "crates/foundation/forge-compile-model",
     "crates/foundation/forge-object-model",
     "crates/foundation/forge-test-model",
@@ -60,6 +61,7 @@ object-file = ["dep:forge-object"]
 plugins = ["dep:forge-plugin"]
 
 [dev-dependencies]
+forge-ir-llvm-parser = { path = "crates/foundation/forge-ir-llvm-parser" }
 criterion = { version = "0.8.2", features = ["html_reports"] }
 
 [[bench]]

@@ -42,7 +42,8 @@ fn exported_compile_handle_encodes_until_release_without_name_lookup() {
     assert_eq!((status, bytes), (STATUS_OK, vec![]));
     assert_eq!(__forge_plugin_release(handle), TRANSPORT_OK);
     let source =
-        forge_ir::text::parse_module("define sysv64 void @empty() { entry: ret void }").unwrap();
+        forge_ir_llvm_parser::parse_module("define sysv64 void @empty() { entry: ret void }")
+            .unwrap();
     let frame = encode_request(
         &source,
         forge_ir::FuncRef::new(0),

@@ -119,7 +119,7 @@ fn verify<M: TargetMachine + 'static>(
                         "{}\ndeclare {llvm_conv} i64 @forge(ptr)\ndefine i64 @entry() section \".text.entry\" {{ %r = call {llvm_conv} i64 @forge(ptr @native) ret i64 %r }}",
                         writer("internal", llvm_conv, "native")))
                 };
-                let module = code_forge::ir::text::parse_module(&forge).unwrap();
+                let module = forge_ir_llvm_parser::parse_module(&forge).unwrap();
                 let (function, image) = llvm_c_abi::build(&format!("{name}-{}", case.replace('/', "-")), triple, ("native.ll", &native), &[], |target, layout| {
                     let mut module = module;
                     module.set_data_layout(layout);

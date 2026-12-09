@@ -88,7 +88,8 @@ fn aarch64_macho_pic_data_binds_the_external_provider() {
         .find(|s| s.starts_with("target datalayout = "))
         .unwrap();
     let module =
-        forge_ir::text::parse_module(&format!("{layout}\n{}", include_str!("data.ll"))).unwrap();
+        forge_ir_llvm_parser::parse_module(&format!("{layout}\n{}", include_str!("data.ll")))
+            .unwrap();
     let common = [
         "-arch",
         "arm64",

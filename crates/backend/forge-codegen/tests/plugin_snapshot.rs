@@ -62,7 +62,7 @@ variadic_stack_only = false
 }
 
 fn module() -> Module {
-    let mut source = forge_ir::text::parse_module(
+    let mut source = forge_ir_llvm_parser::parse_module(
         "define i64 @difference(i64 %a, i64 %b) { entry: %r = sub i64 %a, %b ret i64 %r }",
     )
     .unwrap();

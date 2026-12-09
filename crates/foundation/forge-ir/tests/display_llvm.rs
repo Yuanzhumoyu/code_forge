@@ -11,8 +11,8 @@ use forge_ir::ir::dfg::BlockData;
 use forge_ir::ir::function::{Function, Module};
 use forge_ir::ir::immediate::Immediate;
 use forge_ir::ir::types::{FunctionSignature, TypeContext};
-use forge_ir::text::parser::parse_module;
 use forge_ir::verify::{Verifier, VerifyError};
+use forge_ir_llvm_parser::parse_module;
 
 /// TypeId 是所属类型库的索引，驻留顺序不能充当跨模块等价证明。
 /// 逐层比较结构与布局，避免只打印命名结构的名字而漏掉字段变化。
@@ -1456,7 +1456,7 @@ define i32 @main() {
 fn parse_rejects_unknown_const_expr_op() {
     // 未知常量表达式操作名 → 语义错误
     assert!(
-        forge_ir::text::parser::parse_module(
+        forge_ir_llvm_parser::parse_module(
             "@h = global i32 0
 @g = global i32 frobnicate (ptr @h to i32)
 define i32 @main() {
@@ -1534,7 +1534,7 @@ fn parse_accepts_invoke_forward_reference() {
     // 第十一轮语义变更：invoke/call 到未声明函数（含前向 ifunc 等）——
     // LLVM 隐式声明允许，注册宽松占位（void() 签名）
     assert!(
-        forge_ir::text::parser::parse_module(
+        forge_ir_llvm_parser::parse_module(
             "define void @f() {
   %entry:
     invoke void @missing() to label %ok unwind label %pad
@@ -1602,7 +1602,7 @@ define void @f() personality ptr @__gxx_personality_v0 {
 fn parse_rejects_unknown_landingpad_clause() {
     // landingpad 未知子句 → 语义错误
     assert!(
-        forge_ir::text::parser::parse_module(
+        forge_ir_llvm_parser::parse_module(
             "define void @f() {
   %e:
     %l = landingpad { ptr, i32 } frobnicate
@@ -1832,7 +1832,7 @@ fn roundtrip_fconst_inline() {
 
 #[test]
 fn roundtrip_all_assembler_cases() {
-    use forge_ir::text::parser::parse_module;
+    use forge_ir_llvm_parser::parse_module;
     use std::panic::catch_unwind;
     // is_negative 判定与 llvm_assembler_compat.rs 保持一致（RUN 指令 + 文件名关键字）
     let is_neg = |name: &str, src: &str| -> bool {

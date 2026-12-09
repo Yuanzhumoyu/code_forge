@@ -8,7 +8,7 @@ use std::sync::Arc;
 mod host_machine;
 
 fn compile(source: &str, target: Option<&str>, features: &[&str]) -> forge_codegen::CompiledModule {
-    let mut module = forge_ir::text::parse_module(source).unwrap();
+    let mut module = forge_ir_llvm_parser::parse_module(source).unwrap();
     if let Some(target) = target {
         module.set_target_triple(target);
     }

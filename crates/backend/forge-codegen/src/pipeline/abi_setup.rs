@@ -246,9 +246,10 @@ mod tests {
         let mut ctx = LowerCtx::new();
         ctx.value_gpr_class =
             crate::machine::target::TargetMachine::reg_info(&tm).value_gpr_class();
-        let module =
-            forge_ir::text::parse_module("declare void @variadic(i32, ...) declare void @plain()")
-                .unwrap();
+        let module = forge_ir_llvm_parser::parse_module(
+            "declare void @variadic(i32, ...) declare void @plain()",
+        )
+        .unwrap();
         let sigs = std::sync::Arc::new(module.signature_table().unwrap());
         setup_conv(
             &mut ctx,

@@ -91,7 +91,7 @@ fn riscv64_object_layout() {
 /// 文本初值经过目标编译和装载后，直接按字节检查字段与 padding。
 /// 期望偏移独立写出，避免与解析器共用错误的布局公式。
 fn global_module() -> Module {
-    text::parser::parse_module(
+    forge_ir_llvm_parser::parse_module(
         r#"target datalayout = "e-p:64:64-i24:32-i64:64"
 @g = global <{[2 x i24], i8}> <{[2 x i24] [i24 66051, i24 263430], i8 7}>
 define i64 @check() {

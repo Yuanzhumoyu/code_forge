@@ -7,7 +7,7 @@ mod host_machine;
 #[test]
 fn every_compile_path_carries_the_backends_entry_alignment() {
     let mut ir =
-        forge_ir::text::parse_module("define i64 @answer() { entry: ret i64 42 }").unwrap();
+        forge_ir_llvm_parser::parse_module("define i64 @answer() { entry: ret i64 42 }").unwrap();
     ir.get_function_mut(forge_ir::FuncRef::new(0))
         .calling_convention = forge_ir::CallConvId::named(host_machine::CONVENTION);
     for alignment in [0, 1, 4, 13, 256] {

@@ -30,18 +30,18 @@ extern {
         TokenKw => Token::TokenKw,
         X => Token::X,
         IntTy => Token::IntTy(<u32>),
-        FloatTy => Token::FloatTy(<crate::ir::types::FloatFmt>),
+        FloatTy => Token::FloatTy(<forge_ir::ir::types::FloatFmt>),
         VecTy => Token::VecTy(<VecElem>),
         GlobalId => Token::GlobalId(<String>),
         GlobalDefId => Token::GlobalDefId(<String>),
         LocalId => Token::LocalId(<String>),
         Ident => Token::Ident(<String>),
         LabelStr => Token::LabelStr(<String>),
-        HexLit => Token::HexLit(<crate::util::big::Big>),
+        HexLit => Token::HexLit(<forge_ir::util::big::Big>),
         FloatHexLit => Token::FloatHexLit(<i64>),
         FloatLit => Token::FloatLit(<f64>),
         HexFloatLit => Token::HexFloatLit(<f64>),
-        IntLit => Token::IntLit(<crate::util::big::Big>),
+        IntLit => Token::IntLit(<forge_ir::util::big::Big>),
         MetadataFieldTupleLit => Token::MetadataFieldTupleLit(<String>),
         DbgValueKw => Token::DbgValueKw,
         DbgDeclareKw => Token::DbgDeclareKw,
@@ -306,7 +306,7 @@ ModuleItem: ParsedItem = {
     // uselistorder：`uselistorder <ty> <val>, { 1, 0 }` / `uselistorder_bb label %l, { 0, 1 }`
     // （LLVM use-list 顺序指令——解析后宽松丢弃；第十一轮）
     UselistorderKw <t: Type> <_v: Value> Comma LBrace <_first: IntLit> <_rest: (Comma IntLit)*> RBrace => {
-        let idx = crate::text::parser::ast_items::collect_uselistorder_idx(&_first, _rest);
+        let idx = crate::ast_items::collect_uselistorder_idx(&_first, _rest);
         
         let name = match _v {
             Operand::Global(g) => g,
@@ -316,7 +316,7 @@ ModuleItem: ParsedItem = {
         ParsedItem::UselistOrder(name, idx, t)
     },
     UselistorderBbKw <t: Type> <_v: Value> Comma LBrace <_first: IntLit> <_rest: (Comma IntLit)*> RBrace => {
-        let idx = crate::text::parser::ast_items::collect_uselistorder_idx(&_first, _rest);
+        let idx = crate::ast_items::collect_uselistorder_idx(&_first, _rest);
         
         let name = match _v {
             Operand::Global(g) => g,
@@ -356,7 +356,7 @@ MetadataVal: MetadataVal = {
         Ok(v) => MetadataVal::Int(v),
         Err(_) => MetadataVal::IntBig(n),
     },
-    <n: HexLit> => MetadataVal::UInt(crate::text::parser::ast_items::big_as_u64(&n)),
+    <n: HexLit> => MetadataVal::UInt(crate::ast_items::big_as_u64(&n)),
     <f: FloatLit> => MetadataVal::Float(f),
     <s: StrLit> => MetadataVal::Str(s),
     // LLVM metadata 字符串：`!"hello"`（带 Bang）
@@ -385,7 +385,7 @@ MetadataVal: MetadataVal = {
     // `key: {!0, !3, !4}` 裸 tuple 整段（lexer 合并 token——
     // generic-debug-node.ll；第二十一轮）
     <t: MetadataFieldTupleLit> => {
-        crate::text::parser::ast_items::split_md_field_tuple_lit(&t)
+        crate::ast_items::split_md_field_tuple_lit(&t)
     },
     // 类型化值（LLVM：`!{i32 1}` / `!{ptr null}`）——类型丢弃（内部值等价）
     <_ty: Type> <v: Value> => match v {
@@ -403,7 +403,7 @@ MetadataValPrim: MetadataVal = {
         Ok(v) => MetadataVal::Int(v),
         Err(_) => MetadataVal::IntBig(n),
     },
-    <n: HexLit> => MetadataVal::UInt(crate::text::parser::ast_items::big_as_u64(&n)),
+    <n: HexLit> => MetadataVal::UInt(crate::ast_items::big_as_u64(&n)),
     // Tuple 值（`operands: {!0, !3, !4}`——generic-debug-node.ll；裸 LBrace
     // grammar 分支与 Type 的匿名结构冲突,改 lexer 合并(裸 `{` 后跟 `!N`
     // 形态与非 metadata 语法不相交);第二十一轮
@@ -466,11 +466,11 @@ CommaAttach: (String, MetadataRef) = {
 // 收不到 IntTy，必须整 token 拆出类型与 ZeroInit init。
 TypeAndInit: (ParsedType, Option<GlobalInitVal>) = {
     <t: Type> => (t, None),
-    <lit: ZeroInitLit> => (crate::text::parser::ast_items::split_scalar_ty(&lit), Some(GlobalInitVal::ZeroInit)),
-    <lit: VecZeroInitLit> => (crate::text::parser::ast_items::split_vec_const_lit(&lit).0, Some(GlobalInitVal::ZeroInit)),
+    <lit: ZeroInitLit> => (crate::ast_items::split_scalar_ty(&lit), Some(GlobalInitVal::ZeroInit)),
+    <lit: VecZeroInitLit> => (crate::ast_items::split_vec_const_lit(&lit).0, Some(GlobalInitVal::ZeroInit)),
     // 向量字面量同上：`<4 x i32> <i32 3, …>` 也是单 token（VecConstLit）
     <lit: VecConstLit> => {
-        let (ty, lanes) = crate::text::parser::ast_items::split_vec_const_lit(&lit);
+        let (ty, lanes) = crate::ast_items::split_vec_const_lit(&lit);
         (ty, Some(GlobalInitVal::Vector(lanes)))
     },
 };
@@ -499,7 +499,7 @@ GlobalDef: ParsedGlobal = {
         is_ifunc: true,
         ifunc_params: params
             .iter()
-            .map(|(ty, _, _)| crate::text::parser::ast_items::fmt_parsed_type(ty))
+            .map(|(ty, _, _)| crate::ast_items::fmt_parsed_type(ty))
             .collect(),
         ifunc_resolver: match &_r.op {
             Operand::Global(g) => Some(g.clone()),
@@ -526,7 +526,7 @@ GlobalDef: ParsedGlobal = {
         is_ifunc: true,
         ifunc_params: params
             .iter()
-            .map(|(ty, _, _)| crate::text::parser::ast_items::fmt_parsed_type(ty))
+            .map(|(ty, _, _)| crate::ast_items::fmt_parsed_type(ty))
             .collect(),
         ifunc_resolver: Some(_r),
     },
@@ -620,7 +620,7 @@ GlobalDef: ParsedGlobal = {
 
 // 地址空间值（数字或符号化字符串——符号化宽松 0）
 AddrSpaceVal: i64 = {
-    <n: IntLit> => crate::text::parser::ast_items::big_as_i64(&n),
+    <n: IntLit> => crate::ast_items::big_as_i64(&n),
     <_s: StrLit> => 0,
     // 标识符形态（LLVM：addrspace(D)——平台符号化地址空间）
     <_i: Ident> => 0,
@@ -628,7 +628,7 @@ AddrSpaceVal: i64 = {
 
 // 全局地址空间前缀：`addrspace(N)`
 GlobalAddrSpace: u32 = {
-    AddrspaceKw LParen <n: IntLit> RParen => crate::text::parser::ast_items::big_as_u32(&n),
+    AddrspaceKw LParen <n: IntLit> RParen => crate::ast_items::big_as_u32(&n),
     // 符号化地址空间（LLVM：addrspace("G")——AArch64 等按名寻址）——宽松 0
     AddrspaceKw LParen <_s: StrLit> RParen => 0,
 };
@@ -660,7 +660,7 @@ GlobalTail: (u64, Option<String>, Option<String>, Vec<(String, MetadataRef)>) = 
 
 // 全局尾部单项（以 Comma 开头完整匹配）
 GlobalTailOpt: (String, u64, Option<String>, Option<String>, Option<(String, MetadataRef)>) = {
-    Comma Align <n: IntLit> => ("align".to_string(), crate::text::parser::ast_items::big_as_u64(&n), None, None, None),
+    Comma Align <n: IntLit> => ("align".to_string(), crate::ast_items::big_as_u64(&n), None, None, None),
     Comma Section <s: StrLit> => ("section".to_string(), 0u64, Some(s), None, None),
     Comma ComdatKw LParen <c: ComdatName> RParen => ("comdat".to_string(), 0u64, None, Some(c), None),
     // 无括号 comdat（`constant [7 x i8] c"...", comdat, align 1`——第十五轮）
@@ -745,7 +745,7 @@ GlobalInit: GlobalInitVal = {
     <fh: FloatHexLit> => GlobalInitVal::Int(fh),
     Null => GlobalInitVal::Null,
     <c: CString> => GlobalInitVal::Str(
-        crate::text::parser::ast_items::decode_c_string(&c),
+        crate::ast_items::decode_c_string(&c),
     ),
     <_z: ZeroInitLit> => GlobalInitVal::ZeroInit,
     <_z: VecZeroInitLit> => GlobalInitVal::ZeroInit,
@@ -788,11 +788,11 @@ ConvCastOp: String = {
 // 常量表达式（3.3）：`<name> (<ty> <value> to <ty>)`（ptrtoint/inttoptr/bitcast/
 // addrspacecast 是 lexer 专用 token；getelementptr 走 Ident）与
 // `getelementptr (<indexed_ty>, <ty> <ptr>, <ty> <idx>, ...)`。
-GlobalConstExpr: crate::text::parser::ast_items::ConstExpr = {
+GlobalConstExpr: crate::ast_items::ConstExpr = {
     // 二元折叠表达式：`add nuw nsw (i64 <l>, i64 <r>)`（flags 可选；
     // 操作数带类型前缀或嵌套表达式——ExprOperand 双形态）
     <op: BinaryOp> <flags: InstFlagSeq> LParen <l: ExprOperand> Comma <r: ExprOperand> RParen => {
-        crate::text::parser::ast_items::ConstExpr::Binary {
+        crate::ast_items::ConstExpr::Binary {
             op,
             flags,
             lhs: Box::new(l.1),
@@ -801,10 +801,10 @@ GlobalConstExpr: crate::text::parser::ast_items::ConstExpr = {
     },
     // `splat (i1 true)`（LLVM 18+ splat 常量表达式——宽松折叠为 0）
     <_op: Ident> LParen <_e: ExprOperand> RParen => {
-        crate::text::parser::ast_items::ConstExpr::Unsupported("splat".to_string())
+        crate::ast_items::ConstExpr::Unsupported("splat".to_string())
     },
     <op: BinaryOp> LParen <l: ExprOperand> Comma <r: ExprOperand> RParen => {
-        crate::text::parser::ast_items::ConstExpr::Binary {
+        crate::ast_items::ConstExpr::Binary {
             op,
             flags: vec![],
             lhs: Box::new(l.1),
@@ -813,19 +813,19 @@ GlobalConstExpr: crate::text::parser::ast_items::ConstExpr = {
     },
     // ptrauth 的参数形状由语义层统一校验；实际认证需要目标提供者。
     // 全局初值保留未实现语义，不能把合法但不可求值的表达式折成零。
-    PtrauthKw LParen <_op: ExprOperand> Comma <_k: ExprOperand> RParen => crate::text::parser::ast_items::ConstExpr::Ptrauth(vec![_op, _k]),
-    PtrauthKw LParen <_op: ExprOperand> Comma <_k: ExprOperand> Comma <_d: ExprOperand> RParen => crate::text::parser::ast_items::ConstExpr::Ptrauth(vec![_op, _k, _d]),
-    PtrauthKw LParen <_op: ExprOperand> Comma <_k: ExprOperand> Comma <_d: ExprOperand> Comma <_a: ExprOperand> RParen => crate::text::parser::ast_items::ConstExpr::Ptrauth(vec![_op, _k, _d, _a]),
+    PtrauthKw LParen <_op: ExprOperand> Comma <_k: ExprOperand> RParen => crate::ast_items::ConstExpr::Ptrauth(vec![_op, _k]),
+    PtrauthKw LParen <_op: ExprOperand> Comma <_k: ExprOperand> Comma <_d: ExprOperand> RParen => crate::ast_items::ConstExpr::Ptrauth(vec![_op, _k, _d]),
+    PtrauthKw LParen <_op: ExprOperand> Comma <_k: ExprOperand> Comma <_d: ExprOperand> Comma <_a: ExprOperand> RParen => crate::ast_items::ConstExpr::Ptrauth(vec![_op, _k, _d, _a]),
     // blockaddress（`ptr blockaddress(@f, %label)`——宽松 0；第十六轮 pr119818）
-    BlockaddressKw LParen <_f: GlobalId> Comma <_l: LocalId> RParen => crate::text::parser::ast_items::ConstExpr::Int(0),
+    BlockaddressKw LParen <_f: GlobalId> Comma <_l: LocalId> RParen => crate::ast_items::ConstExpr::Int(0),
     // splat（LLVM 18+：`splat (i32 7)`——向量广播常量）。**保留表达式**而不是折成
     // 空向量（折成 `<1 x i32> zeroinitializer` 会同时丢值与类型，实测
     // constant-splat.ll 往返漂移）；字节级广播求值仍未实现（`const_expr_bytes` 宽松值）
     SplatKw LParen <op: ExprOperand> RParen => {
-        crate::text::parser::ast_items::ConstExpr::Splat(op.0, Box::new(op.1))
+        crate::ast_items::ConstExpr::Splat(op.0, Box::new(op.1))
     },
     Ptrtoint LParen <op: ExprOperand> To <to_ty: ValueType> RParen => {
-        crate::text::parser::ast_items::ConstExpr::PtrToInt {
+        crate::ast_items::ConstExpr::PtrToInt {
             op_ty: op.0,
             op: Box::new(op.1),
             to_ty,
@@ -833,7 +833,7 @@ GlobalConstExpr: crate::text::parser::ast_items::ConstExpr = {
     },
     // ptrtoaddr（LLVM 新常量表达式：`ptrtoaddr (ptr @x to i64)`）——宽松同 ptrtoint
     PtrtoaddrKw LParen <op: ExprOperand> To <to_ty: ValueType> RParen => {
-        crate::text::parser::ast_items::ConstExpr::PtrToInt {
+        crate::ast_items::ConstExpr::PtrToInt {
             op_ty: op.0,
             op: Box::new(op.1),
             to_ty,
@@ -842,7 +842,7 @@ GlobalConstExpr: crate::text::parser::ast_items::ConstExpr = {
     // 转换折叠表达式：`trunc (i64 42 to i32)` / `zext (...) to i64` /
     // `sext (...) to ...`（Trunc/Zext/Sext 是 lexer 专用 token）
     <op: ConvCastOp> LParen <src: ExprOperand> To <to_ty: ValueType> RParen => {
-        crate::text::parser::ast_items::ConstExpr::Cast {
+        crate::ast_items::ConstExpr::Cast {
             op,
             src_ty: src.0,
             src: Box::new(src.1),
@@ -850,28 +850,28 @@ GlobalConstExpr: crate::text::parser::ast_items::ConstExpr = {
         }
     },
     Inttoptr LParen <op: ExprOperand> To <to_ty: ValueType> RParen => {
-        crate::text::parser::ast_items::ConstExpr::IntToPtr {
+        crate::ast_items::ConstExpr::IntToPtr {
             op_ty: op.0,
             op: Box::new(op.1),
             to_ty,
         }
     },
     Bitcast LParen <op: ExprOperand> To <to_ty: ValueType> RParen => {
-        crate::text::parser::ast_items::ConstExpr::Bitcast {
+        crate::ast_items::ConstExpr::Bitcast {
             op_ty: op.0,
             op: Box::new(op.1),
             to_ty,
         }
     },
     AddrspaceCastKw LParen <op: ExprOperand> To <to_ty: ValueType> RParen => {
-        crate::text::parser::ast_items::ConstExpr::AddrSpaceCast {
+        crate::ast_items::ConstExpr::AddrSpaceCast {
             op_ty: op.0,
             op: Box::new(op.1),
             to_ty,
         }
     },
     GetElementPtr LParen <indexed_ty: Type> Comma <op: ExprOperand> <rest: (Comma <ExprOperand>)*> RParen => {
-        crate::text::parser::ast_items::ConstExpr::GetElementPtr {
+        crate::ast_items::ConstExpr::GetElementPtr {
             indexed_ty,
             op_ty: op.0,
             ptr: Box::new(op.1),
@@ -881,7 +881,7 @@ GlobalConstExpr: crate::text::parser::ast_items::ConstExpr = {
     // `getelementptr inbounds (...)` / `getelementptr nuw inrange(-8, 16) (...)`
     //（M3 标志类：flags 解析后丢弃——与现有 Inbounds 变体行为一致）
     GetElementPtr <_flags: GepFlagSeq> LParen <indexed_ty: Type> Comma <op: ExprOperand> <rest: (Comma <ExprOperand>)*> RParen => {
-        crate::text::parser::ast_items::ConstExpr::GetElementPtr {
+        crate::ast_items::ConstExpr::GetElementPtr {
             indexed_ty,
             op_ty: op.0,
             ptr: Box::new(op.1),
@@ -892,46 +892,46 @@ GlobalConstExpr: crate::text::parser::ast_items::ConstExpr = {
 
 // 表达式操作数：`<ty> <value>`（叶子）或嵌套表达式（`bitcast (ptr @h to ptr)`，
 // 自身带括号、无类型前缀——op_ty 用 Void 占位，display 按 op 类型判定输出）。
-ExprOperand: (crate::text::parser::ast_items::ParsedType, crate::text::parser::ast_items::ConstExpr) = {
+ExprOperand: (crate::ast_items::ParsedType, crate::ast_items::ConstExpr) = {
     <ty: ValueType> <v: ExprValue> => (ty, v),
     <e: GlobalConstExpr> => (
-        crate::text::parser::ast_items::ParsedType::Void,
+        crate::ast_items::ParsedType::Void,
         e,
     ),
     // 向量常量（lexer 合并单 token）：`<2 x i64> <i64 1, i64 1>`（GEP 向量索引）
     <lit: VecConstLit> => {
-        let (ty, lanes) = crate::text::parser::ast_items::split_vec_const_lit(&lit);
-        let expr = crate::text::parser::ast_items::ConstExpr::Vector(ty.clone(), lanes);
+        let (ty, lanes) = crate::ast_items::split_vec_const_lit(&lit);
+        let expr = crate::ast_items::ConstExpr::Vector(ty.clone(), lanes);
         (ty, expr)
     },
     // 向量 zeroinitializer（lexer 合并单 token）：`<2 x ptr> zeroinitializer`
     <lit: VecZeroInitLit> => {
-        let ty = crate::text::parser::ast_items::split_vec_const_lit(&lit).0;
-        let expr = crate::text::parser::ast_items::ConstExpr::Vector(ty.clone(), vec![]);
+        let ty = crate::ast_items::split_vec_const_lit(&lit).0;
+        let expr = crate::ast_items::ConstExpr::Vector(ty.clone(), vec![]);
         (ty, expr)
     },
 };
 
-ExprValue: crate::text::parser::ast_items::ConstExpr = {
-    <g: GlobalId> => crate::text::parser::ast_items::ConstExpr::GlobalAddr(
+ExprValue: crate::ast_items::ConstExpr = {
+    <g: GlobalId> => crate::ast_items::ConstExpr::GlobalAddr(
         g.trim_start_matches('@').to_string(),
     ),
-    <n: IntLit> => crate::text::parser::ast_items::ConstExpr::Int(crate::text::parser::ast_items::big_as_i64(&n)),
-    <n: HexLit> => crate::text::parser::ast_items::ConstExpr::UInt(crate::text::parser::ast_items::big_as_u64(&n)),
+    <n: IntLit> => crate::ast_items::ConstExpr::Int(crate::ast_items::big_as_i64(&n)),
+    <n: HexLit> => crate::ast_items::ConstExpr::UInt(crate::ast_items::big_as_u64(&n)),
     // 浮点十六进制位模式（`f0x01e3`）——保留位模式供常量表达式求值
-    <n: FloatHexLit> => crate::text::parser::ast_items::ConstExpr::UInt(n as u64),
-    <f: FloatLit> => crate::text::parser::ast_items::ConstExpr::Float(f),
-    True => crate::text::parser::ast_items::ConstExpr::Int(1),
-    False => crate::text::parser::ast_items::ConstExpr::Int(0),
-    Null => crate::text::parser::ast_items::ConstExpr::Null,
-    Undef => crate::text::parser::ast_items::ConstExpr::Undef,
-    Poison => crate::text::parser::ast_items::ConstExpr::Poison,
+    <n: FloatHexLit> => crate::ast_items::ConstExpr::UInt(n as u64),
+    <f: FloatLit> => crate::ast_items::ConstExpr::Float(f),
+    True => crate::ast_items::ConstExpr::Int(1),
+    False => crate::ast_items::ConstExpr::Int(0),
+    Null => crate::ast_items::ConstExpr::Null,
+    Undef => crate::ast_items::ConstExpr::Undef,
+    Poison => crate::ast_items::ConstExpr::Poison,
     // 嵌套表达式：`bitcast (ptr @h to ptr)` 作为操作数（括号包裹）
     LParen <e: GlobalConstExpr> RParen => e,
     // 向量常量（常量表达式位置）：`<2 x i32> <i32 3, i32 4>`
     <lit: VecConstLit> => {
-        let (ty, lanes) = crate::text::parser::ast_items::split_vec_const_lit(&lit);
-        crate::text::parser::ast_items::ConstExpr::Vector(ty, lanes)
+        let (ty, lanes) = crate::ast_items::split_vec_const_lit(&lit);
+        crate::ast_items::ConstExpr::Vector(ty, lanes)
     },
     // 嵌套二元折叠表达式（带类型前缀的 ExprOperand 值位置）：
     // `i64 add (i64 <l>, i64 <r>)`——`<ty: ValueType> <v: ExprValue>` 中
@@ -958,7 +958,7 @@ GlobalAggElem: GlobalInitVal = {
 
 
 AlignOpt: u32 = {
-    Comma Align <n: IntLit> => crate::text::parser::ast_items::big_as_u32(&n),
+    Comma Align <n: IntLit> => crate::ast_items::big_as_u32(&n),
 };
 
 TargetSpec: (String, String) = {
@@ -1316,8 +1316,8 @@ FuncRetAttr: String = {
     InregKw => "inreg".to_string(),
     ConsecutiveKw => "consecutive".to_string(),
     Align <n: IntLit> => format!("align {n}"),
-    ByvalKw LParen <t: Type> RParen => format!("byval({})", crate::text::parser::ast_items::fmt_parsed_type(&t)),
-    SretKw LParen <t: Type> RParen => format!("sret({})", crate::text::parser::ast_items::fmt_parsed_type(&t)),
+    ByvalKw LParen <t: Type> RParen => format!("byval({})", crate::ast_items::fmt_parsed_type(&t)),
+    SretKw LParen <t: Type> RParen => format!("sret({})", crate::ast_items::fmt_parsed_type(&t)),
     // captures(<mode>, <mode>...)：LLVM 参数捕获属性（none/address/provenance
     // ——开放值列表）
     CapturesKw LParen <v: CapturesVal> <rest: (Comma CapturesVal)*> RParen => {
@@ -1328,7 +1328,7 @@ FuncRetAttr: String = {
         format!("captures({})", parts.join(", "))
     },
     // byref 必须带类型参数（LLVM：`ptr byref(i32)`——裸 byref 拒绝，见 §7）
-    ByrefKw LParen <t: Type> RParen => format!("byref({})", crate::text::parser::ast_items::fmt_parsed_type(&t)),
+    ByrefKw LParen <t: Type> RParen => format!("byref({})", crate::ast_items::fmt_parsed_type(&t)),
     // dereferenceable(N)/dereferenceable_or_null(N)（第十一轮专用 token——
     // Ident 开放形态与命名调用约定 `Ident <ret: Type>` 的 LParen 闭包冲突）
     DereferenceableKw LParen <n: IntLit> RParen => format!("dereferenceable({n})"),
@@ -1429,8 +1429,8 @@ ParamAttr: String = {
     Align LParen <n: IntLit> RParen => format!("align {n}"),
     // 类型参数属性（LLVM：`byval(%struct.S)` / `sret(%struct.S)`）——
     // 类型经 fmt_parsed_type 序列化为文本，semantics 解析回 TypeId。
-    ByvalKw LParen <t: Type> RParen => format!("byval({})", crate::text::parser::ast_items::fmt_parsed_type(&t)),
-    SretKw LParen <t: Type> RParen => format!("sret({})", crate::text::parser::ast_items::fmt_parsed_type(&t)),
+    ByvalKw LParen <t: Type> RParen => format!("byval({})", crate::ast_items::fmt_parsed_type(&t)),
+    SretKw LParen <t: Type> RParen => format!("sret({})", crate::ast_items::fmt_parsed_type(&t)),
     // captures(<mode>, <mode>...)：LLVM 参数捕获属性（none/address/provenance
     // ——开放值列表）
     CapturesKw LParen <v: CapturesVal> <rest: (Comma CapturesVal)*> RParen => {
@@ -1441,7 +1441,7 @@ ParamAttr: String = {
         format!("captures({})", parts.join(", "))
     },
     // byref 必须带类型参数（LLVM：`ptr byref(i32)`——裸 byref 拒绝，见 §7）
-    ByrefKw LParen <t: Type> RParen => format!("byref({})", crate::text::parser::ast_items::fmt_parsed_type(&t)),
+    ByrefKw LParen <t: Type> RParen => format!("byref({})", crate::ast_items::fmt_parsed_type(&t)),
     // dereferenceable(N)/dereferenceable_or_null(N)（第十一轮专用 token——
     // Ident 开放形态与命名调用约定 `Ident <ret: Type>` 的 LParen 闭包冲突）
     DereferenceableKw LParen <n: IntLit> RParen => format!("dereferenceable({n})"),
@@ -1460,7 +1460,7 @@ ParamList: Vec<(ParsedType, String, Vec<String>)> = {
 // uselistorder 语句（终结符后允许；LLVM use-list 特例）——(值名, 索引) 收集
 UselistorderStmt: (String, Vec<i64>, ParsedType) = {
     UselistorderKw <t: Type> <_v: Value> Comma LBrace <_first: IntLit> <_rest: (Comma IntLit)*> RBrace => {
-        let idx = crate::text::parser::ast_items::collect_uselistorder_idx(&_first, _rest);
+        let idx = crate::ast_items::collect_uselistorder_idx(&_first, _rest);
         
         let name = match _v {
             Operand::Global(g) => g,
@@ -1470,12 +1470,12 @@ UselistorderStmt: (String, Vec<i64>, ParsedType) = {
         (name, idx, t)
     },
     UselistorderKw LabelTy <_v: LocalId> Comma LBrace <_first: IntLit> <_rest: (Comma IntLit)*> RBrace => {
-        let idx = crate::text::parser::ast_items::collect_uselistorder_idx(&_first, _rest);
+        let idx = crate::ast_items::collect_uselistorder_idx(&_first, _rest);
         
         (_v, idx, ParsedType::Void)
     },
     UselistorderBbKw <t: Type> <_v: Value> Comma LBrace <_first: IntLit> <_rest: (Comma IntLit)*> RBrace => {
-        let idx = crate::text::parser::ast_items::collect_uselistorder_idx(&_first, _rest);
+        let idx = crate::ast_items::collect_uselistorder_idx(&_first, _rest);
         
         let name = match _v {
             Operand::Global(g) => g,
@@ -1485,7 +1485,7 @@ UselistorderStmt: (String, Vec<i64>, ParsedType) = {
         (name, idx, t)
     },
     UselistorderBbKw LabelTy <_v: LocalId> Comma LBrace <_first: IntLit> <_rest: (Comma IntLit)*> RBrace => {
-        let idx = crate::text::parser::ast_items::collect_uselistorder_idx(&_first, _rest);
+        let idx = crate::ast_items::collect_uselistorder_idx(&_first, _rest);
         
         (_v, idx, ParsedType::Void)
     },
@@ -1499,7 +1499,7 @@ Body: Vec<ParsedBlock> = {
 
 Block: ParsedBlock = {
     <label: BlockLabel> Colon <insts: (<SpannedInst>)*> <term: Terminator> <tail: (UselistorderStmt)*> => {
-        let (insts, inst_spans) = crate::text::parser::ast_items::split_spanned_insts(insts);
+        let (insts, inst_spans) = crate::ast_items::split_spanned_insts(insts);
         ParsedBlock {
             label: label.0,
             label_is_num: label.1,
@@ -1513,7 +1513,7 @@ Block: ParsedBlock = {
     },
     // LLVM 合法语法：入口块可省略 label（`define void @f() { %a = ... }`）
     <insts: (<SpannedInst>)*> <term: Terminator> <tail: (UselistorderStmt)*> => {
-        let (insts, inst_spans) = crate::text::parser::ast_items::split_spanned_insts(insts);
+        let (insts, inst_spans) = crate::ast_items::split_spanned_insts(insts);
         ParsedBlock {
             label: "entry".to_string(),
             uselistorders: tail,
@@ -1541,7 +1541,7 @@ BlockLabel: (String, bool) = {
         let raw = n.trim_start_matches('%');
         if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
             (
-                String::from_utf8_lossy(&crate::text::parser::ast_items::decode_c_string(
+                String::from_utf8_lossy(&crate::ast_items::decode_c_string(
                     &raw[1..raw.len() - 1].to_string(),
                 ))
                 .into_owned(),
@@ -1575,15 +1575,15 @@ InstBody: ParsedInst = {
     // #dbg_* debug record 参数形态校验（第二十一轮——终结符后无位置自动
     // 拒绝 dbg-record-invalid-0;未知类型 lexer 拒绝 invalid-4;第 2/4 参
     // 必须 !ref 拒绝 invalid-2/6;参数计数拒绝 invalid-7/8）
-    DbgValueKw LParen <_a: DbgArg> Comma <_b: MdRef> Comma <_c: DbgArg> Comma <_d: MdRef> RParen => crate::text::parser::ast_items::dbg_record_inst(),
-    DbgDeclareKw LParen <_a: DbgArg> Comma <_b: MdRef> Comma <_c: DbgArg> Comma <_d: MdRef> RParen => crate::text::parser::ast_items::dbg_record_inst(),
-    DbgDeclareValueKw LParen <_a: DbgArg> Comma <_b: MdRef> Comma <_c: DbgArg> Comma <_d: MdRef> RParen => crate::text::parser::ast_items::dbg_record_inst(),
-    DbgLabelKw LParen <_a: DbgArg> Comma <_b: MdRef> Comma <_c: DbgArg> Comma <_d: MdRef> RParen => crate::text::parser::ast_items::dbg_record_inst(),
+    DbgValueKw LParen <_a: DbgArg> Comma <_b: MdRef> Comma <_c: DbgArg> Comma <_d: MdRef> RParen => crate::ast_items::dbg_record_inst(),
+    DbgDeclareKw LParen <_a: DbgArg> Comma <_b: MdRef> Comma <_c: DbgArg> Comma <_d: MdRef> RParen => crate::ast_items::dbg_record_inst(),
+    DbgDeclareValueKw LParen <_a: DbgArg> Comma <_b: MdRef> Comma <_c: DbgArg> Comma <_d: MdRef> RParen => crate::ast_items::dbg_record_inst(),
+    DbgLabelKw LParen <_a: DbgArg> Comma <_b: MdRef> Comma <_c: DbgArg> Comma <_d: MdRef> RParen => crate::ast_items::dbg_record_inst(),
     // dbg_assign:7 参（value, !value_md, !expr, !id, addr, !expr, !loc——
     // metadata-use-uselistorder.ll 的完整形态）
-    DbgAssignKw LParen <_a: DbgArg> Comma <_b: MdRef> Comma <_c: DbgArg> Comma <_d: MdRef> Comma <_e: DbgArg> Comma <_f: DbgArg> Comma <_g: MdRef> RParen => crate::text::parser::ast_items::dbg_record_inst(),
+    DbgAssignKw LParen <_a: DbgArg> Comma <_b: MdRef> Comma <_c: DbgArg> Comma <_d: MdRef> Comma <_e: DbgArg> Comma <_f: DbgArg> Comma <_g: MdRef> RParen => crate::ast_items::dbg_record_inst(),
     // dbg_kill:2 参（value, !loc）
-    DbgKillKw LParen <_a: DbgArg> Comma <_b: MdRef> RParen => crate::text::parser::ast_items::dbg_record_inst(),
+    DbgKillKw LParen <_a: DbgArg> Comma <_b: MdRef> RParen => crate::ast_items::dbg_record_inst(),
     // fneg（LLVM 浮点取负：`fneg fast <3 x float> %vec`）
     FnegKw <flags: InstFlagSeq> <t: Type> <v: Value> <metas: CommaAttach*> => ParsedInst {
         endian: false,
@@ -1751,10 +1751,10 @@ InstBody: ParsedInst = {
         args: {
             let mut v = vec![
                 ParsedOperand { ty: aggty, op: aggv },
-                ParsedOperand { ty: ParsedType::Int(32), op: Operand::Int(crate::text::parser::ast_items::big_as_i64(&idx)) },
+                ParsedOperand { ty: ParsedType::Int(32), op: Operand::Int(crate::ast_items::big_as_i64(&idx)) },
             ];
             for (_, n) in rest {
-                v.push(ParsedOperand { ty: ParsedType::Int(32), op: Operand::Int(crate::text::parser::ast_items::big_as_i64(&n)) });
+                v.push(ParsedOperand { ty: ParsedType::Int(32), op: Operand::Int(crate::ast_items::big_as_i64(&n)) });
             }
             v
         },
@@ -1795,7 +1795,7 @@ InstBody: ParsedInst = {
         args: vec![
             ParsedOperand { ty: aggty, op: aggv },
             elem,
-            ParsedOperand { ty: ParsedType::Int(32), op: Operand::Int(crate::text::parser::ast_items::big_as_i64(&idx)) },
+            ParsedOperand { ty: ParsedType::Int(32), op: Operand::Int(crate::ast_items::big_as_i64(&idx)) },
         ],
     },
     // 原子指令（LLVM 语法）：
@@ -1807,7 +1807,7 @@ InstBody: ParsedInst = {
     AtomicRmwKw Volatile <_e: ElementwiseKw?> <op: AtomicOp> <ptr: TypeOp> Comma <val: TypeOp> <_sync: SyncScope?> <ord: Ident> <_align: (Comma Align IntLit)?> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: true,
-        align: _align.map(|(_, _, n)| crate::text::parser::ast_items::big_as_u64(&n)).unwrap_or(0),
+        align: _align.map(|(_, _, n)| crate::ast_items::big_as_u64(&n)).unwrap_or(0),
         flags: if _e.is_some() { vec![op, ord, "elementwise".into()] } else { vec![op, ord] },
         result: None,
         opcode: "atomicrmw".to_string(),
@@ -1822,7 +1822,7 @@ InstBody: ParsedInst = {
 AtomicRmwKw <_e: ElementwiseKw?> <op: AtomicOp> <ptr: TypeOp> Comma <val: TypeOp> <_sync: SyncScope?> <ord: Ident> <_align: (Comma Align IntLit)?> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: false,
-        align: _align.map(|(_, _, n)| crate::text::parser::ast_items::big_as_u64(&n)).unwrap_or(0),
+        align: _align.map(|(_, _, n)| crate::ast_items::big_as_u64(&n)).unwrap_or(0),
         flags: if _e.is_some() { vec![op, ord, "elementwise".into()] } else { vec![op, ord] },
         result: None,
         opcode: "atomicrmw".to_string(),
@@ -1837,7 +1837,7 @@ AtomicRmwKw <_e: ElementwiseKw?> <op: AtomicOp> <ptr: TypeOp> Comma <val: TypeOp
     CmpxchgKw Weak Volatile <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScope?> <succ: Ident> <fail: Ident> <_align: (Comma Align IntLit)?> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: true,
-        align: _align.map(|(_, _, n)| crate::text::parser::ast_items::big_as_u64(&n)).unwrap_or(0),
+        align: _align.map(|(_, _, n)| crate::ast_items::big_as_u64(&n)).unwrap_or(0),
         flags: vec!["weak".to_string(), succ, fail],
         result: None,
         opcode: "cmpxchg".to_string(),
@@ -1852,7 +1852,7 @@ AtomicRmwKw <_e: ElementwiseKw?> <op: AtomicOp> <ptr: TypeOp> Comma <val: TypeOp
 CmpxchgKw Weak <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScope?> <succ: Ident> <fail: Ident> <_align: (Comma Align IntLit)?> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: false,
-        align: _align.map(|(_, _, n)| crate::text::parser::ast_items::big_as_u64(&n)).unwrap_or(0),
+        align: _align.map(|(_, _, n)| crate::ast_items::big_as_u64(&n)).unwrap_or(0),
         flags: vec!["weak".to_string(), succ, fail],
         result: None,
         opcode: "cmpxchg".to_string(),
@@ -1867,7 +1867,7 @@ CmpxchgKw Weak <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: Syn
     CmpxchgKw Volatile <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScope?> <succ: Ident> <fail: Ident> <_align: (Comma Align IntLit)?> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: true,
-        align: _align.map(|(_, _, n)| crate::text::parser::ast_items::big_as_u64(&n)).unwrap_or(0),
+        align: _align.map(|(_, _, n)| crate::ast_items::big_as_u64(&n)).unwrap_or(0),
         flags: vec![succ, fail],
         result: None,
         opcode: "cmpxchg".to_string(),
@@ -1882,7 +1882,7 @@ CmpxchgKw Weak <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: Syn
 CmpxchgKw <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScope?> <succ: Ident> <fail: Ident> <_align: (Comma Align IntLit)?> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: false,
-        align: _align.map(|(_, _, n)| crate::text::parser::ast_items::big_as_u64(&n)).unwrap_or(0),
+        align: _align.map(|(_, _, n)| crate::ast_items::big_as_u64(&n)).unwrap_or(0),
         flags: vec![succ, fail],
         result: None,
         opcode: "cmpxchg".to_string(),
@@ -2089,7 +2089,7 @@ CmpxchgKw <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScop
     Load <_a: Ident> <_e: ElementwiseKw?> <val: Type> Comma <addr: TypeOp> <_sync: SyncScope?> <ord: Ident> Comma Align <n: IntLit> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: false,
-        align: crate::text::parser::ast_items::big_as_u64(&n),
+        align: crate::ast_items::big_as_u64(&n),
         result: None,
         opcode: "atomic_load".to_string(),
         cond: _sync,
@@ -2125,7 +2125,7 @@ CmpxchgKw <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScop
     Load <_a: Ident> Volatile <_e: ElementwiseKw?> <val: Type> Comma <addr: TypeOp> <_sync: SyncScope?> <ord: Ident> Comma Align <n: IntLit> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: true,
-        align: crate::text::parser::ast_items::big_as_u64(&n),
+        align: crate::ast_items::big_as_u64(&n),
         result: None,
         opcode: "atomic_load".to_string(),
         cond: _sync,
@@ -2161,7 +2161,7 @@ CmpxchgKw <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScop
     Load <val: Type> Comma <addr: TypeOp> Comma Align <n: IntLit> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: false,
-        align: crate::text::parser::ast_items::big_as_u64(&n),
+        align: crate::ast_items::big_as_u64(&n),
         result: None,
         opcode: "load".to_string(),
         cond: None,
@@ -2197,7 +2197,7 @@ CmpxchgKw <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScop
     Load Volatile <val: Type> Comma <addr: TypeOp> Comma Align <n: IntLit> <metas: MetadataAttach*> => ParsedInst {
         endian: false,
         volatile: true,
-        align: crate::text::parser::ast_items::big_as_u64(&n),
+        align: crate::ast_items::big_as_u64(&n),
         result: None,
         opcode: "load".to_string(),
         cond: None,
@@ -2233,7 +2233,7 @@ CmpxchgKw <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScop
     Store <_a: Ident> <val: TypeOp> Comma <addr: TypeOp> <_sync: SyncScope?> <ord: Ident> Comma Align <n: IntLit> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: false,
-        align: crate::text::parser::ast_items::big_as_u64(&n),
+        align: crate::ast_items::big_as_u64(&n),
         result: None,
         opcode: "atomic_store".to_string(),
         cond: _sync,
@@ -2263,7 +2263,7 @@ CmpxchgKw <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScop
     Store <_a: Ident> Volatile <val: TypeOp> Comma <addr: TypeOp> <_sync: SyncScope?> <ord: Ident> Comma Align <n: IntLit> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: true,
-        align: crate::text::parser::ast_items::big_as_u64(&n),
+        align: crate::ast_items::big_as_u64(&n),
         result: None,
         opcode: "atomic_store".to_string(),
         cond: _sync,
@@ -2285,7 +2285,7 @@ CmpxchgKw <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScop
         cond: None,
         phi_incomings: vec![],
         args: vec![
-            ParsedOperand { ty: crate::text::parser::ast_items::ParsedType::Named(nty), op: nv },
+            ParsedOperand { ty: crate::ast_items::ParsedType::Named(nty), op: nv },
             addr,
         ],
         arg_attrs: vec![],
@@ -2312,7 +2312,7 @@ CmpxchgKw <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScop
     Store <val: TypeOp> Comma <addr: TypeOp> Comma Align <n: IntLit> <metas: CommaAttach*> => ParsedInst {
         endian: false,
         volatile: false,
-        align: crate::text::parser::ast_items::big_as_u64(&n),
+        align: crate::ast_items::big_as_u64(&n),
         result: None,
         opcode: "store".to_string(),
         cond: None,
@@ -2342,7 +2342,7 @@ CmpxchgKw <ptr: TypeOp> Comma <cmp: TypeOp> Comma <new: TypeOp> <_sync: SyncScop
     Store Volatile <val: TypeOp> Comma <addr: TypeOp> Comma Align <n: IntLit> <metas: MetadataAttach*> => ParsedInst {
         endian: false,
         volatile: true,
-        align: crate::text::parser::ast_items::big_as_u64(&n),
+        align: crate::ast_items::big_as_u64(&n),
         result: None,
         opcode: "store".to_string(),
         cond: None,
@@ -2641,14 +2641,14 @@ AllocaOpt: (String, Option<ParsedOperand>, u64) = {
     // 静态数量直接从 Big checked 转换，不能经过通用 TypeOp 的 i64 饱和路径。
     // 非常量数量不属于静态 Alloca 契约，语法层即拒绝。
     Comma <ty: Type> <n: AllocaCount> => ("count".to_string(), Some(ParsedOperand { ty, op: Operand::UInt(n) }), 0u64),
-    Comma Align <a: IntLit> => ("align".to_string(), None, crate::text::parser::ast_items::big_as_u64(&a)),
-    Comma AddrspaceKw LParen <n: IntLit> RParen => ("addrspace".to_string(), None, crate::text::parser::ast_items::big_as_u64(&n)),
+    Comma Align <a: IntLit> => ("align".to_string(), None, crate::ast_items::big_as_u64(&a)),
+    Comma AddrspaceKw LParen <n: IntLit> RParen => ("addrspace".to_string(), None, crate::ast_items::big_as_u64(&n)),
     // 符号化地址空间（alloca i32, addrspace("A")）——宽松 0
     Comma AddrspaceKw LParen <_s: StrLit> RParen => ("addrspace".to_string(), None, 0u64),
 };
 
-TlsAccessModel: crate::TlsModel = {
-    <name: Ident> =>? crate::TlsModel::from_name(&name)
+TlsAccessModel: forge_ir::TlsModel = {
+    <name: Ident> =>? forge_ir::TlsModel::from_name(&name)
         .ok_or(lalrpop_util::ParseError::User { error: LexError::Rejected }),
 };
 
@@ -2670,16 +2670,16 @@ PhiIncomingList: Vec<PhiIncoming> = {
 PhiIncoming: PhiIncoming = {
     LBracket <v: PhiValue> Comma <l: LocalId> RBracket => PhiIncoming {
         val: v,
-        pred: crate::text::parser::ast_items::LabelRef::named(l.trim_start_matches('%').to_string()),
+        pred: crate::ast_items::LabelRef::named(l.trim_start_matches('%').to_string()),
     },
 };
 
 // phi 入边值：`%name` 或裸字面量（类型由 phi 头类型决定；这里 ty 仅占位）
 PhiValue: ParsedOperand = {
     <l: LocalId> => ParsedOperand { ty: ParsedType::Int(32), op: Operand::Local(l) },
-    <n: IntLit> => ParsedOperand { ty: ParsedType::Int(32), op: Operand::Int(crate::text::parser::ast_items::big_as_i64(&n)) },
-    <n: HexLit> => ParsedOperand { ty: ParsedType::Int(32), op: Operand::UInt(crate::text::parser::ast_items::big_as_u64(&n)) },
-    <f: FloatLit> => ParsedOperand { ty: ParsedType::Float(crate::ir::types::FloatFmt::F32), op: Operand::Float(f) },
+    <n: IntLit> => ParsedOperand { ty: ParsedType::Int(32), op: Operand::Int(crate::ast_items::big_as_i64(&n)) },
+    <n: HexLit> => ParsedOperand { ty: ParsedType::Int(32), op: Operand::UInt(crate::ast_items::big_as_u64(&n)) },
+    <f: FloatLit> => ParsedOperand { ty: ParsedType::Float(forge_ir::ir::types::FloatFmt::F32), op: Operand::Float(f) },
     Undef => ParsedOperand { ty: ParsedType::Int(32), op: Operand::Undef },
     Poison => ParsedOperand { ty: ParsedType::Int(32), op: Operand::Poison },
     Null => ParsedOperand { ty: ParsedType::Ptr, op: Operand::Null },
@@ -2779,7 +2779,7 @@ CallArgList: (Vec<ParsedOperand>, Vec<Vec<String>>) = {
             attrs.push(a);
         }
         ops.push(ParsedOperand {
-            ty: crate::text::parser::ast_items::ParsedType::Void,
+            ty: crate::ast_items::ParsedType::Void,
             op: Operand::Undef,
         });
         attrs.push(vec![]);
@@ -2832,8 +2832,8 @@ CallReturnAttr: String = {
     InregKw => "inreg".to_string(),
     ConsecutiveKw => "consecutive".to_string(),
     Align <n: IntLit> => format!("align {n}"),
-    ByvalKw LParen <t: Type> RParen => format!("byval({})", crate::text::parser::ast_items::fmt_parsed_type(&t)),
-    SretKw LParen <t: Type> RParen => format!("sret({})", crate::text::parser::ast_items::fmt_parsed_type(&t)),
+    ByvalKw LParen <t: Type> RParen => format!("byval({})", crate::ast_items::fmt_parsed_type(&t)),
+    SretKw LParen <t: Type> RParen => format!("sret({})", crate::ast_items::fmt_parsed_type(&t)),
 };
 
 CallAttrs: Vec<String> = {
@@ -2852,7 +2852,7 @@ CallArg: (ParsedOperand, Vec<String>) = {
     <ty: ValueType> ElementtypeFnKw <v: Value> => (ParsedOperand { ty, op: v }, vec![]),
     // 命名类型参数（`call %ty @f(%ty %arg)`——%ty 是 type 定义；第十二轮）
     <ty: LocalId> <v: Value> => (
-        ParsedOperand { ty: crate::text::parser::ast_items::ParsedType::Named(ty), op: v },
+        ParsedOperand { ty: crate::ast_items::ParsedType::Named(ty), op: v },
         vec![],
     ),
     // metadata 类型参数（调试 intrinsic）：`metadata i32 0`（类型化值）/
@@ -2912,16 +2912,16 @@ TypeOp: ParsedOperand = {
     },
     // 向量常量字面量（lexer 单 token）：`<4 x float> <1.5, 2.5, -3.5, 4.25>`
     <lit: VecConstLit> => {
-        let (ty, lanes) = crate::text::parser::ast_items::split_vec_const_lit(&lit);
+        let (ty, lanes) = crate::ast_items::split_vec_const_lit(&lit);
         ParsedOperand { ty: ty, op: Operand::VecConst(lanes) }
     },
     // `zeroinitializer` 关键字（lexer 单 token，标量/向量）
     <lit: ZeroInitLit> => ParsedOperand {
-        ty: crate::text::parser::ast_items::split_scalar_ty(&lit),
+        ty: crate::ast_items::split_scalar_ty(&lit),
         op: Operand::ZeroInit,
     },
     <lit: VecZeroInitLit> => ParsedOperand {
-        ty: crate::text::parser::ast_items::split_vec_const_lit(&lit).0,
+        ty: crate::ast_items::split_vec_const_lit(&lit).0,
         op: Operand::ZeroInit,
     },
 
@@ -2929,19 +2929,19 @@ TypeOp: ParsedOperand = {
     // `metadata i32 0`（类型化值——op 取内层值）/ `metadata !10` /
     // `metadata !{}` / `metadata !name`（引用——宽松 Undef）
     MetadataKw <op: TypeOp> => ParsedOperand {
-        ty: crate::text::parser::ast_items::ParsedType::Metadata,
+        ty: crate::ast_items::ParsedType::Metadata,
         op: op.op,
     },
     MetadataKw <_n: MetadataIdKw> => ParsedOperand {
-        ty: crate::text::parser::ast_items::ParsedType::Metadata,
+        ty: crate::ast_items::ParsedType::Metadata,
         op: Operand::Undef,
     },
     MetadataKw <_n: MetadataNameKw> => ParsedOperand {
-        ty: crate::text::parser::ast_items::ParsedType::Metadata,
+        ty: crate::ast_items::ParsedType::Metadata,
         op: Operand::Undef,
     },
     MetadataKw <_n: MetadataNodeDef> => ParsedOperand {
-        ty: crate::text::parser::ast_items::ParsedType::Metadata,
+        ty: crate::ast_items::ParsedType::Metadata,
         op: Operand::Undef,
     },
 };
@@ -2973,15 +2973,15 @@ GepFlag: String = {
 
 // 带可选块参数的标签引用：label %t / label %t(i32 %v, i64 %w)
 // 标签引用：`%N`（纯数字）→ 数字块 id 引用；`%"2"`/`%-3`/`%name` → 字符串标签名。
-LabelRef: crate::text::parser::ast_items::LabelRef = {
+LabelRef: crate::ast_items::LabelRef = {
     LabelTy <t: LocalId> => {
         // `%"2"` 带引号字符串标签 → 去引号解码（lexer 产出含引号的 LocalId）；
         // `%2`/`%name` → 数字 id 引用或字符串名
         let raw = t.trim_start_matches('%');
         if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
-            crate::text::parser::ast_items::LabelRef {
+            crate::ast_items::LabelRef {
                 name: String::from_utf8_lossy(
-                    &crate::text::parser::ast_items::decode_c_string(
+                    &crate::ast_items::decode_c_string(
                         &raw[1..raw.len() - 1].to_string(),
                     ),
                 )
@@ -2989,12 +2989,12 @@ LabelRef: crate::text::parser::ast_items::LabelRef = {
                 is_num: false,
             }
         } else {
-            crate::text::parser::ast_items::LabelRef::named(raw.to_string())
+            crate::ast_items::LabelRef::named(raw.to_string())
         }
     },
     // 字符串标签引用（LLVM：`br label %"2"` 的引号形态已由 LocalId 处理；
     // 本分支兜底裸引号串）
-    LabelTy <t: StrLit> => crate::text::parser::ast_items::LabelRef {
+    LabelTy <t: StrLit> => crate::ast_items::LabelRef {
         name: t,
         is_num: false,
     },
@@ -3031,7 +3031,7 @@ Terminator: ParsedTerminator = {
     // ret 命名类型值（`ret %ty %copy`——%ty 是 type 定义；第十二轮）
     Ret <ty: LocalId> <v: Value> <metas: CommaAttach*> => ParsedTerminator::Return(
         vec![ParsedOperand {
-            ty: crate::text::parser::ast_items::ParsedType::Named(ty),
+            ty: crate::ast_items::ParsedType::Named(ty),
             op: v,
         }],
         metas,
@@ -3052,8 +3052,8 @@ Terminator: ParsedTerminator = {
             callee: format_operand_callee(&callee),
             ret_ty: ret,
             args: args.0,
-            normal: crate::text::parser::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
-            unwind: crate::text::parser::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
+            normal: crate::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
+            unwind: crate::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
             metas,
         }
     },
@@ -3064,8 +3064,8 @@ Terminator: ParsedTerminator = {
             callee: format_operand_callee(&callee),
             ret_ty: ret,
             args: args.0,
-            normal: crate::text::parser::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
-            unwind: crate::text::parser::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
+            normal: crate::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
+            unwind: crate::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
             metas,
         }
     },
@@ -3078,8 +3078,8 @@ Terminator: ParsedTerminator = {
             callee: format_operand_callee(&callee),
             ret_ty: ret,
             args: args.0,
-            normal: crate::text::parser::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
-            unwind: crate::text::parser::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
+            normal: crate::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
+            unwind: crate::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
             metas,
         }
     },
@@ -3089,8 +3089,8 @@ Terminator: ParsedTerminator = {
             callee: format_operand_callee(&callee),
             ret_ty: ret,
             args: args.0,
-            normal: crate::text::parser::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
-            unwind: crate::text::parser::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
+            normal: crate::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
+            unwind: crate::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
             metas,
         }
     },
@@ -3100,8 +3100,8 @@ Terminator: ParsedTerminator = {
             callee: format_operand_callee(&callee),
             ret_ty: ret,
             args: args.0,
-            normal: crate::text::parser::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
-            unwind: crate::text::parser::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
+            normal: crate::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
+            unwind: crate::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
             metas,
         }
     },
@@ -3111,8 +3111,8 @@ Terminator: ParsedTerminator = {
             callee: format_operand_callee(&callee),
             ret_ty: ret,
             args: args.0,
-            normal: crate::text::parser::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
-            unwind: crate::text::parser::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
+            normal: crate::ast_items::LabelRef::named(norm.trim_start_matches('%').to_string()),
+            unwind: crate::ast_items::LabelRef::named(unw.trim_start_matches('%').to_string()),
             metas,
         }
     },
@@ -3131,9 +3131,9 @@ AsmLabels: Vec<(String, LabelRef)> = {
     }
 };
 
-SwitchCase: (i64, crate::text::parser::ast_items::LabelRef) = {
+SwitchCase: (i64, crate::ast_items::LabelRef) = {
     <_ty: ValueType> <n: IntLit> Comma <t: LabelRef> => {
-        (crate::text::parser::ast_items::big_as_i64(&n), t)
+        (crate::ast_items::big_as_i64(&n), t)
     },
 };
 
@@ -3154,7 +3154,7 @@ pub Type: ParsedType = {
     Target LParen <args: TargetArgList> RParen =>? {
         if args.0 == "type" && args.1 {
             Err(lalrpop_util::ParseError::User {
-                error: crate::text::parser::lexer::LexError::Rejected,
+                error: crate::lexer::LexError::Rejected,
             })
         } else {
             Ok(ParsedType::Opaque)
@@ -3191,11 +3191,11 @@ ValueType: ParsedType = {
     <t: VecTy> => ParsedType::Vec(t.len, Box::new(t.elem.into())),
     <t: VscaleTy> => ParsedType::VecScalable(t.len, Box::new(t.elem.into())),
     // ptr addrspace(N)
-    PtrTy AddrspaceKw LParen <n: IntLit> RParen => ParsedType::PtrAddrSpace(crate::text::parser::ast_items::big_as_u32(&n)),
+    PtrTy AddrspaceKw LParen <n: IntLit> RParen => ParsedType::PtrAddrSpace(crate::ast_items::big_as_u32(&n)),
     // 符号化地址空间（LLVM：ptr addrspace("G")）——宽松 0
     PtrTy AddrspaceKw LParen <_s: StrLit> RParen => ParsedType::PtrAddrSpace(0),
     LBracket <n: IntLit> X <t: Type> RBracket => {
-        ParsedType::Array(crate::text::parser::ast_items::big_as_u64(&n), Box::new(t))
+        ParsedType::Array(crate::ast_items::big_as_u64(&n), Box::new(t))
     },
     LBrace RBrace => ParsedType::Struct(vec![]),
     LBrace <tys: StructList> RBrace => ParsedType::Struct(tys),
@@ -3257,7 +3257,7 @@ AggListElem: ParsedOperand = {
     <t: TypeOp> => t,
     // 命名类型聚合元素（`{ %1 { i32 4 }, ... }`——%1 是 type 定义；第十四轮）
     <nty: LocalId> <nv: Value> => ParsedOperand {
-        ty: crate::text::parser::ast_items::ParsedType::Named(nty),
+        ty: crate::ast_items::ParsedType::Named(nty),
         op: nv,
     },
     // 嵌套聚合（非空——`{{}}` 与"空 struct 类型 + 值"的 TypeOp 在 LALR(1)

@@ -20,5 +20,6 @@ forge-abi = { path = "../../foundation/forge-abi" }
 object_file = { package = "object", version = "0.41.0" }
 
 [dev-dependencies]
+forge-ir-llvm-parser = { path = "../../foundation/forge-ir-llvm-parser" }
 forge-test-model = { path = "../../foundation/forge-test-model" }
 toml = "1.2"

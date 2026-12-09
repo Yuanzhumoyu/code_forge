@@ -13,7 +13,7 @@ fn compiled(source: &str) -> CompiledModule {
         "target datalayout = \"{endian}-p:{}:{align}\"\n{source}",
         usize::BITS
     );
-    let module = forge_ir::text::parse_module(&source).unwrap();
+    let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
     let module = forge_ir::Module::from_binary(&module.to_binary()).unwrap();
     CompileSession::new(x86::TargetMachine::new())
         .compile_module(&module)
@@ -104,7 +104,7 @@ fn unresolved_data_reference_rolls_back_all_symbols_and_allows_retry() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn function_pointer_initializer_executes_after_the_source_is_dropped() {
-    let mut module = forge_ir::text::parse_module(
+    let mut module = forge_ir_llvm_parser::parse_module(
         r#"
 @callback = constant ptr @answer
 define i64 @answer() { entry: ret i64 42 }

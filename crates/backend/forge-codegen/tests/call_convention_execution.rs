@@ -98,7 +98,7 @@ entry:
 }}
 "#
             );
-            let module = forge_ir::text::parse_module(&source).unwrap();
+            let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
             let compiled = CompileSession::new(x86::TargetMachine::new())
                 .with_options(options)
                 .compile_module(&module)

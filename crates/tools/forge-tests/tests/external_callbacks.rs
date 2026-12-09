@@ -296,7 +296,7 @@ fn foreign_callback<M: TargetMachine>(machine: fn() -> M, profile: LlvmProfile) 
         ("-O0", CompileOptions::off()),
         ("-O2", CompileOptions::speed(OptimizationLevel::O2)),
     ] {
-        let module = text::parse_module(source).unwrap();
+        let module = forge_ir_llvm_parser::parse_module(source).unwrap();
         let import = module.find_function("callback_address").unwrap();
         let entry = module.find_function("entry").unwrap();
         let compiled = CompileSession::new(machine())

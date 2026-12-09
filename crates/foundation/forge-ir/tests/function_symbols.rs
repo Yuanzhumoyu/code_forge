@@ -1,5 +1,6 @@
 //! 符号属性必须跨文本和二进制往返保留，链接器才能实施模块作用域。
-use forge_ir::{CallConvId, FuncRef, Module, ir::symbol::Linkage, text::parse_module};
+use forge_ir::{CallConvId, FuncRef, Module, ir::symbol::Linkage};
+use forge_ir_llvm_parser::parse_module;
 
 #[test]
 fn function_linkage_survives_text_and_binary_roundtrip() {

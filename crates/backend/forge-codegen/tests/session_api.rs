@@ -16,7 +16,7 @@ use forge_ir::{CallConvId, ConvName, FuncRef, TypeId};
 
 #[test]
 fn cloned_modules_preserve_full_link_metadata_and_independent_code() {
-    let module = forge_ir::text::parse_module(
+    let module = forge_ir_llvm_parser::parse_module(
         "@data = private global i64 7 declare i64 @helper(i64) define private i64 @entry(i64 %x) { %v = call i64 @helper(i64 %x) ret i64 %v }",
     ).unwrap();
     let original = CompileSession::new(TargetMachine::new())
@@ -166,7 +166,7 @@ fn add_function_honours_the_session_signature_table() {
         .with_calling_convention(CallConvId::builtin(ConvName::SysV64));
 
     let declarations =
-        forge_ir::text::parse_module("declare sysv64 i64 @callee(i64, ...)").unwrap();
+        forge_ir_llvm_parser::parse_module("declare sysv64 i64 @callee(i64, ...)").unwrap();
     let with_table = CompileSession::new(TargetMachine::new())
         .with_module_sigs(declarations.signature_table().unwrap())
         .add_function("caller", &sig_caller, caller_with_float_arg)

@@ -20,7 +20,7 @@ fn options(model: RelocationModel, format: BinaryFormat) -> CompileOptions {
 }
 
 fn source() -> forge_ir::Module {
-    forge_ir::text::parse_module(
+    forge_ir_llvm_parser::parse_module(
         "@value = external global i64 define win64 ptr @address() { entry: ret ptr @value }",
     )
     .unwrap()
@@ -79,7 +79,7 @@ fn requested_mode_selects_real_elf_got_or_static_address() {
 fn aarch64_pic_preserves_slot_and_page_base_through_plugin_and_object() {
     use forge_codegen::{AddressBase, RelocationTarget, arm64};
     use object::{Object, ObjectSection};
-    let module = forge_ir::text::parse_module(
+    let module = forge_ir_llvm_parser::parse_module(
         "@value = external global i64 define aapcs64 ptr @address() { entry: ret ptr @value }",
     )
     .unwrap();
@@ -285,7 +285,7 @@ fn elf_pic_jit_loads_slot_contents_and_keeps_each_module_private_identity() {
     let mut jit = JitLoader::from_context(context.clone());
     let mut transaction = jit.link_session();
     for (name, value) in [("first", 17), ("second", 39)] {
-        let module = forge_ir::text::parse_module(&format!(
+        let module = forge_ir_llvm_parser::parse_module(&format!(
             "@value = internal global i64 {value} define win64 i64 @{name}() {{ entry: %v = load i64, ptr @value ret i64 %v }}"
         )).unwrap();
         transaction

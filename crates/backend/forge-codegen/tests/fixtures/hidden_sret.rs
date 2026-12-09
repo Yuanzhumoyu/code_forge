@@ -94,5 +94,5 @@ entry:
 "#
         ));
     }
-    ir::text::parse_module(&source).unwrap()
+    forge_ir_llvm_parser::parse_module(&source).unwrap()
 }

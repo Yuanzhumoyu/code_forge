@@ -497,7 +497,7 @@ fn external_module_dispatch_preserves_the_complete_compiled_artifact() {
         requirements: &[],
         kind: CaseKind::Module(
             |module, providers| {
-                *module = text::parse_module(
+                *module = forge_ir_llvm_parser::parse_module(
                     r#"
 target datalayout = "e-p:64:64-i24:32"
 @odd = private global i24 66051, align 16
@@ -511,7 +511,7 @@ define i64 @main() { entry: %p = load ptr, ptr @reference
                 )
                 .unwrap();
                 providers.push(
-                    text::parse_module(
+                    forge_ir_llvm_parser::parse_module(
                         "@imported = global i8 9\n\
                          define i64 @outside() { entry: ret i64 42 }",
                     )

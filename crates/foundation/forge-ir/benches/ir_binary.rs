@@ -14,7 +14,7 @@
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use forge_ir::IrCache;
 use forge_ir::Module;
-use forge_ir::text::parser::parse_module;
+use forge_ir_llvm_parser::parse_module;
 
 /// 中等规模模块：覆盖 globals（含常量表达式/聚合）、元数据、命名类型、两个函数
 /// （含分支与块参数）——二进制层各段都会出现在字节流里。

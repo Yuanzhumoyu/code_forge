@@ -1,6 +1,6 @@
 //! 比较的逻辑结果是 i1 或同形状 i1 向量，与目标指针和计算寄存器宽度无关。
-use forge_ir::text::parser::parse_module;
 use forge_ir::*;
+use forge_ir_llvm_parser::parse_module;
 
 fn verify_roundtrip(source: &str) -> Module {
     let module = parse_module(source).unwrap();

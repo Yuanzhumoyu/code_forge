@@ -2,8 +2,8 @@
 //! 不能通过连续 append 或宿主整数宽度重新推导；所有 padding 确定性填零。
 //! 符号字段同时生成结构重定位；打印文本不参与下游链接求值。
 use super::*;
-use crate::ir::function::GlobalInitExpression;
-use crate::util::big::Big;
+use forge_ir::ir::function::GlobalInitExpression;
+use forge_ir::util::big::Big;
 mod relocations;
 
 /// 指针认证的输入约束属于表达式语义，与是否具备执行它的目标提供者无关。
@@ -102,7 +102,9 @@ fn link_text(
 ) -> Result<String, IrError> {
     if !needs_linking(value) {
         let bytes = encode_value(ctx, store, ty, value)?;
-        return Ok(crate::text::display::global_init::format(store, ty, &bytes));
+        return Ok(forge_ir::text::display::global_init::format(
+            store, ty, &bytes,
+        ));
     }
     match value {
         GlobalInitVal::Expr(e) => Ok(e.to_llvm_string()),
@@ -140,7 +142,7 @@ fn link_text(
             }
             let mut texts = Vec::new();
             for (field, value) in fields.into_iter().zip(values) {
-                let prefix = crate::text::display::fmt_llvm_type(store, field);
+                let prefix = forge_ir::text::display::fmt_llvm_type(store, field);
                 texts.push(format!("{prefix} {}", link_text(ctx, store, field, value)?));
             }
             let inner = texts.join(", ");
@@ -259,7 +261,7 @@ fn float(store: &TypeStore, ty: TypeId, value: f64) -> Result<Vec<u8>, IrError> 
                 sign
             } else {
                 Big::from_f64(value)
-                    .and_then(|number| number.to_float_bits(crate::util::big::FloatFormat::F128))
+                    .and_then(|number| number.to_float_bits(forge_ir::util::big::FloatFormat::F128))
                     .ok_or_else(|| error("cannot encode binary128"))?
             };
             return integer(store, ty, &Big::from(bits));

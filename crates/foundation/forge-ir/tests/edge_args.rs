@@ -147,7 +147,7 @@ fn repeated_target_text_preserves_each_value() {
             f.switch(entry, p[0], merge, [p[0]], &[(1, merge, &[p[1]])]);
         }
         let text = forge_ir::text::display::function_to_string(&f);
-        let module = forge_ir::text::parser::parse_module(&text).unwrap();
+        let module = forge_ir_llvm_parser::parse_module(&text).unwrap();
         let decoded = module.get_function(module.find_function("edge_text").unwrap());
         let source = decoded.entry();
         let target = decoded.dfg.block_successors(source)[0];

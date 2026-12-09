@@ -547,7 +547,7 @@ define win64 i64 @agg_mid({i64, i64, i64} %s) {
     ret i64 %v
 }
 "#;
-    let module = forge_ir::text::parse_module(src).expect("parse");
+    let module = forge_ir_llvm_parser::parse_module(src).expect("parse");
     jit.compile_module(&module).expect("compile module");
     let f: JitFn<'_, extern "win64" fn(*const u64) -> i64> =
         unsafe { jit.bind_raw("agg_mid") }.expect("get_fn");
@@ -570,7 +570,7 @@ define i64 @caller() {
     ret i64 %r
 }
 "#;
-    let module_caller = forge_ir::text::parse_module(src_caller).expect("parse");
+    let module_caller = forge_ir_llvm_parser::parse_module(src_caller).expect("parse");
     let mut jit_caller = JitLoader::new(x86::TargetMachine::new());
     jit_caller
         .compile_module(&module_caller)
@@ -606,7 +606,7 @@ define i64 @main() {
     ret i64 %r
 }
 "#;
-    let mut module = forge_ir::text::parse_module(src).expect("parse");
+    let mut module = forge_ir_llvm_parser::parse_module(src).expect("parse");
     // 两个函数都显式设成 sysv64（本机默认 `c` 别名 = win64）
     let cc = CallConvId::Builtin(ConvName::SysV64);
     for f in module.iter_functions_mut() {
@@ -653,7 +653,7 @@ define i64 @agg_second({i64, i64, i64} %s) {
     ret i64 %v
 }
 "#;
-    let mut module = forge_ir::text::parse_module(src).expect("parse");
+    let mut module = forge_ir_llvm_parser::parse_module(src).expect("parse");
     let cc = CallConvId::Builtin(ConvName::SysV64);
     for f in module.iter_functions_mut() {
         f.calling_convention = cc.clone();
@@ -695,7 +695,7 @@ define {i64, i64, i64} @agg_make() {
     ret {i64, i64, i64} {i64 11, i64 22, i64 33}
 }
 "#;
-    let module = forge_ir::text::parse_module(src).expect("parse");
+    let module = forge_ir_llvm_parser::parse_module(src).expect("parse");
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     jit.compile_module(&module)
         .expect("compile module sret ret");
@@ -724,7 +724,7 @@ define i64 @main() {
     ret i64 0
 }
 "#;
-    let m = forge_ir::text::parse_module(src_probe).expect("parse");
+    let m = forge_ir_llvm_parser::parse_module(src_probe).expect("parse");
     let mut jit = JitLoader::new(x86::TargetMachine::new());
     jit.compile_module(&m).expect("compile probe");
     let f: JitFn<'_, extern "C" fn() -> i64> = jit.bind("main").expect("get_fn probe");
@@ -743,7 +743,7 @@ define i64 @main() {
     ret i64 %v
 }
 "#;
-    let module_caller = forge_ir::text::parse_module(src_caller).expect("parse");
+    let module_caller = forge_ir_llvm_parser::parse_module(src_caller).expect("parse");
     let mut jit_caller = JitLoader::new(x86::TargetMachine::new());
     jit_caller
         .compile_module(&module_caller)

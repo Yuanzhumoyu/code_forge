@@ -33,7 +33,7 @@ unequal:
     ret i64 %result
 }}"#
     );
-    text::parser::parse_module(&source)
+    forge_ir_llvm_parser::parse_module(&source)
         .unwrap()
         .iter_functions()
         .next()
@@ -56,7 +56,7 @@ fn floating_function(single: bool) -> Function {
             "%ix = add i64 %x, 0\n    %iy = add i64 %y, 0",
         )
     };
-    text::parser::parse_module(&format!(
+    forge_ir_llvm_parser::parse_module(&format!(
         r#"define i64 @compare_float(i64 %x, i64 %y) {{
 entry:
     {inputs}

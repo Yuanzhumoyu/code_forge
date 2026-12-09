@@ -1,6 +1,6 @@
 //! 在已有 AST 仍可用时生成结构表达式；下游永远不扫描打印文本找符号。
 use super::*;
-use crate::{
+use forge_ir::{
     DataBinaryOp as Op, DataExpression as Expr, DataExpressionKind as Kind, DataRelocation,
 };
 

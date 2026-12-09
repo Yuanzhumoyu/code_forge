@@ -15,7 +15,7 @@
 
 use forge_ir::ir::function::Function;
 use forge_ir::ir::opcode::Opcode;
-use forge_ir::text::parser::parse_module;
+use forge_ir_llvm_parser::parse_module;
 
 /// `(行, 列)`；任一维缺失即视为无位置。
 type Loc = Option<(u32, u32)>;

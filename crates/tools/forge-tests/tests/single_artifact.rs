@@ -21,7 +21,7 @@ mod artifact_observer;
 use artifact_observer::observe;
 
 fn compile<M: TargetMachine>(machine: M, source: &str) -> CompiledArtifact {
-    let module = text::parser::parse_module(source).unwrap();
+    let module = forge_ir_llvm_parser::parse_module(source).unwrap();
     CompileSession::new(machine)
         .with_options(CompileOptions::off())
         .compile_module(&module)
@@ -390,9 +390,10 @@ fn guest_startup_rejects_foreign_parameter_conventions_before_execution() {
             .clone();
         binding.pools.get_mut("int").unwrap().swap(0, 1);
         registry.insert_binding(binding).unwrap();
-        let module =
-            text::parser::parse_module("define i64 @identity(i64 %x) { entry: ret i64 %x }")
-                .unwrap();
+        let module = forge_ir_llvm_parser::parse_module(
+            "define i64 @identity(i64 %x) { entry: ret i64 %x }",
+        )
+        .unwrap();
         let context = Arc::new(code_forge::backend::CompileContext::new_with_abi(
             Arc::new(machine),
             CompileOptions::off(),

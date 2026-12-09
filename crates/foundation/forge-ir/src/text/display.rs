@@ -25,7 +25,7 @@ use crate::util::imm_str::ImmStr;
 use std::collections::HashSet;
 use std::fmt;
 
-pub(crate) mod global_init;
+pub mod global_init;
 
 // ============================================================
 // 值/块名称消歧
@@ -2456,7 +2456,8 @@ fn size_bytes_or_zero(store: &TypeStore, ty: TypeId) -> u32 {
     }
 }
 
-pub(crate) fn fmt_llvm_type(store: &TypeStore, ty: TypeId) -> String {
+/// LLVM 文本类型拼写；解析器 crate 在全局初始化格式化时复用。
+pub fn fmt_llvm_type(store: &TypeStore, ty: TypeId) -> String {
     // 越界 `TypeId` 打印占位符（display 是诊断路径：打印坏 IR 时不许 panic）
     let Some(entry) = store.entry_opt(ty) else {
         return format!("<bad-type:{}>", ty.index());
@@ -3153,32 +3154,6 @@ mod tests {
             "block name shown, got: {}",
             text
         );
-    }
-
-    /// 三段浮点格式的文本往返：`bf16` 与任意 `f<exp>_<mant>`（`f5_2` = 1+5+2 = 8 位）
-    /// 打印 → 解析 → 打印 必须稳定，且总位宽来自**格式本身**（不是"16 位就是 half"）。
-    #[test]
-    fn float_fmt_text_roundtrip_bf16_and_custom() {
-        use crate::entity::FuncRef;
-        use crate::text::parser::parse_module;
-
-        let src = "define bf16 @ret_bf16(bf16 %x) {\nentry:\n  ret bf16 %x\n}\n\
-                   define f5_2 @ret_custom(f5_2 %x) {\nentry:\n  ret f5_2 %x\n}\n";
-        let m = parse_module(src).expect("parse bf16/f5_2");
-        let text1 = format!("{}", m);
-        assert!(text1.contains("bf16"), "bf16 打印缺失: {text1}");
-        assert!(text1.contains("f5_2"), "f5_2 打印缺失: {text1}");
-
-        // 打印 → 解析 → 打印：文本幂等（任何格式名都可回读）
-        let m2 = parse_module(&text1).expect("re-parse");
-        let text2 = format!("{}", m2);
-        assert_eq!(text1, text2, "打印→解析→打印 必须稳定");
-
-        // 类型事实：bf16 = 1+8+7 = 16 位、f5_2 = 1+5+2 = 8 位
-        let bf16_ret = m2.get_function(FuncRef(0)).return_types();
-        let custom_ret = m2.get_function(FuncRef(1)).return_types();
-        assert_eq!(m2.types.scalar_bits(bf16_ret[0]), Some(16), "bf16 总位宽");
-        assert_eq!(m2.types.scalar_bits(custom_ret[0]), Some(8), "f5_2 总位宽");
     }
 }
 

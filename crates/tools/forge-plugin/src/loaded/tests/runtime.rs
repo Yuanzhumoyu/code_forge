@@ -103,7 +103,7 @@ fn linked_plugin_results_read_own_runtime_after_connection_drop() {
     jit.register_external("runtime_data", 1).unwrap();
     let mut link = jit.link_session();
     for name in ["first", "second"] {
-        let source = forge_codegen::ir::text::parse_module(&format!(
+        let source = forge_ir_llvm_parser::parse_module(&format!(
             "@runtime_data = external global i64 define sysv64 i64 @{name}() {{ entry: %v = load i64, ptr @runtime_data ret i64 %v }}",
         )).unwrap();
         let artifact = compile_request(

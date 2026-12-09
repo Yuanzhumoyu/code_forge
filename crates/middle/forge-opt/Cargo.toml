@@ -16,3 +16,6 @@ rayon = { version = "1", optional = true }
 
 [features]
 parallel = ["dep:rayon"]
+
+[dev-dependencies]
+forge-ir-llvm-parser = { path = "../../foundation/forge-ir-llvm-parser" }

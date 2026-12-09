@@ -157,7 +157,7 @@ fn malformed_shapes_are_rejected() {
 #[test]
 fn llvm_text_retains_poison_and_changed_result_length() {
     let source = "define <2 x float> @shuffle(<4 x float> %a, <4 x float> %b) {\nentry:\n %s = shufflevector <4 x float> %a, <4 x float> %b, <2 x i32> <i32 7, i32 poison>\n ret <2 x float> %s\n}";
-    let module = text::parser::parse_module(source).unwrap();
+    let module = forge_ir_llvm_parser::parse_module(source).unwrap();
     let f = module.get_function(FuncRef::new(0));
     let (_, inst) = f
         .dfg
@@ -175,7 +175,7 @@ fn llvm_text_retains_poison_and_changed_result_length() {
         printed.contains("<2 x i32> <i32 7, i32 poison>"),
         "{printed}"
     );
-    let reparsed = text::parser::parse_module(&printed).unwrap();
+    let reparsed = forge_ir_llvm_parser::parse_module(&printed).unwrap();
     let function = reparsed.get_function(FuncRef::new(0));
     let (_, instruction) = function
         .dfg
@@ -207,6 +207,9 @@ fn llvm_text_does_not_drop_invalid_mask_entries() {
         let source = format!(
             "define <2 x float> @shuffle(<4 x float> %a, <4 x float> %b) {{\nentry:\n %s = shufflevector <4 x float> %a, <4 x float> %b, <2 x i32> <{mask}>\n ret <2 x float> %s\n}}"
         );
-        assert!(text::parser::parse_module(&source).is_err(), "{mask}");
+        assert!(
+            forge_ir_llvm_parser::parse_module(&source).is_err(),
+            "{mask}"
+        );
     }
 }

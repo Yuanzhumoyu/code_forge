@@ -50,7 +50,7 @@ fn compile(
     name: &str,
 ) -> CompiledModule {
     // 分支产生局部标签；全局地址的绝对重定位留给链接器，数值很小也不会解引用。
-    let mut source = forge_ir::text::parse_module(&format!(
+    let mut source = forge_ir_llvm_parser::parse_module(&format!(
         "@opaque = external global i8
          define ptr @{name}(i64 %x) {{
          entry: %c = icmp eq i64 %x, 0 br i1 %c, label %yes, label %no
@@ -175,7 +175,7 @@ fn artifact_encoder_failure_rolls_back_the_transaction() {
         fail: true,
     });
     let weak: Weak<dyn RelocPatcher> = Arc::downgrade(&patcher);
-    let mut source = forge_ir::text::parse_module(
+    let mut source = forge_ir_llvm_parser::parse_module(
         "@opaque = external global i8 define ptr @bad() { entry: ret ptr @opaque }",
     )
     .unwrap();
@@ -222,7 +222,7 @@ fn every_function_entry_owns_the_same_instance_capability_and_contract() {
         Arc::new(host_machine::ExternalMachine::new().with_patcher(&patcher, Arc::default()));
     let abi = Arc::new(host_machine::abi_registry());
     let mut source =
-        forge_ir::text::parse_module("define i64 @answer() { entry: ret i64 7 }").unwrap();
+        forge_ir_llvm_parser::parse_module("define i64 @answer() { entry: ret i64 7 }").unwrap();
     source
         .get_function_mut(forge_ir::FuncRef::new(0))
         .calling_convention = forge_ir::CallConvId::named(host_machine::CONVENTION);

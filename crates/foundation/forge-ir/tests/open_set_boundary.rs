@@ -25,7 +25,7 @@
 //! （`src/` 里不得重现代码表、公开面不得出现 `String` 字段）。
 
 use forge_ir::ir::data_layout::{DataLayout, TargetTriple};
-use forge_ir::text::parser::parse_module;
+use forge_ir_llvm_parser::parse_module;
 
 /// 读 `src/**/*.rs`，返回 (相对路径, 去掉 `#[cfg(test)]` 尾部的主体)。
 fn src_bodies() -> Vec<(String, String)> {

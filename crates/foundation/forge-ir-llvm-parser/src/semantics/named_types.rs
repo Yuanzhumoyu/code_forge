@@ -62,7 +62,9 @@ pub(super) fn define(items: &[ParsedItem], ctx: &TypeContext) -> Result<(), IrEr
             ParsedType::Struct(fields) | ParsedType::StructPacked(fields) => {
                 let fields = fields
                     .iter()
-                    .map(|field| to_type_result(field, ctx).map(crate::ir::types::TypeField::new))
+                    .map(|field| {
+                        to_type_result(field, ctx).map(forge_ir::ir::types::TypeField::new)
+                    })
                     .collect::<Result<_, _>>()?;
                 ctx.borrow_mut().struct_named(
                     name,

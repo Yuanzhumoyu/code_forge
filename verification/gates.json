@@ -5496,7 +5496,7 @@
     },
     {
       "id": "text_feature_gate",
-      "description": "文本层可关：核心不依赖 `ir_parser`/`display`",
+      "description": "解析器拆分：parser 在独立 crate，forge-ir 普通依赖不含 logos/lalrpop",
       "groups": [
         "all",
         "quick",
