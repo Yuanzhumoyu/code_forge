@@ -58,7 +58,7 @@ fn llvm_text_print_parse_roundtrips_through_files() {
     let parser = forge_ir_llvm::LlvmParser;
     let printer = forge_ir_llvm_text::LlvmPrint;
     let src = "define i32 @f(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n";
-    let m: forge_ir::Module = parser.from_str(src).unwrap();
+    let m: forge_ir::Module = parser.parse_str(src).unwrap();
 
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("forge-llvm-text-{}", std::process::id()));

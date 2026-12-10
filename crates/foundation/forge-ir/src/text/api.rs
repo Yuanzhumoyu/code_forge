@@ -54,7 +54,7 @@ pub trait Parse<T: TextTarget>: 'static {
     fn read<R: io::BufRead>(&self, src: R) -> Result<T, Self::Error>;
 
     /// 便捷包装：`&str` 只是内存里的字节流。
-    fn from_str(&self, src: &str) -> Result<T, Self::Error> {
+    fn parse_str(&self, src: &str) -> Result<T, Self::Error> {
         self.read(io::Cursor::new(src.as_bytes()))
     }
 }

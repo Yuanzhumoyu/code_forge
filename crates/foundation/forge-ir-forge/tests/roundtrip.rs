@@ -115,12 +115,12 @@ fn forge_text_print_parse_covers_module_and_function() {
     let parser = forge_ir_forge::ForgeParser;
     let printer = forge_ir_forge_text::ForgePrint;
     let src = "fn @f(i32 %x) -> i32 {\nentry:\n  ret %x\n}\n";
-    let m: forge_ir::Module = parser.from_str(src).unwrap();
+    let m: forge_ir::Module = parser.parse_str(src).unwrap();
 
     let text = m.to_text(&printer).unwrap();
     assert!(text.contains("fn @f(i32 %x) -> i32"));
 
-    let f: forge_ir::Function = parser.from_str(src).unwrap();
+    let f: forge_ir::Function = parser.parse_str(src).unwrap();
     assert_eq!(f.name.as_str(), "f");
     let mut fbuf = Vec::new();
     f.write_with(&printer, &mut fbuf).unwrap();
