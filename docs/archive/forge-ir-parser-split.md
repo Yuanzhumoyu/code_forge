@@ -1,6 +1,10 @@
 # forge-ir 文本解析器拆分（S1.1）设计
 
-> [progress] 2026-12-09 · 对应 [性能优化计划](perf-optimization-plan.md) §7。
+> ⚠️ **ARCHIVED（2026-12-10）**：S1.1 已完成并归档。现行实现 = `forge-ir-llvm-text` /
+> `forge-ir-llvm` / `forge-ir-forge-text` / `forge-ir-forge` + `forge_ir::text::{Print, Parse}`；
+> 现行文档入口 = [llvm-ir-text.md](../reference/llvm-ir-text.md) 与各 crate 源码。
+> 本文保留设计过程与测量证据，**以代码与测试为准**。
+> [archive] 2026-12-09 · 对应 [性能优化计划](perf-optimization-plan.md) §7。
 > **目标**：把 `logos`/`lalrpop` 移出 `forge-codegen` 的**普通依赖图**，让冷
 > `cargo check -p forge-codegen --lib` 的中位墙钟改善 **≥8%**；允许破坏性 API
 > 迁移（无兼容层）。

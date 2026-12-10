@@ -1,13 +1,16 @@
 # Forge IR 文本方言 语法与教程
 
-> [progress] 2026-12-09 · **目标方言（S1.1b/c 实现）**。Forge IR 与 LLVM IR
+> ⚠️ **ARCHIVED（2026-12-10）**：Forge 方言的打印/解析已落地为
+> `forge-ir-forge-text`（`ForgePrint`）与 `forge-ir-forge`（`ForgeParser`）。
+> 本文保留语法设计与教程，**现行行为以代码与测试为准**（部分构造仍在补齐）。
+> [archive] 2026-12-09 · **目标方言（S1.1b/c 实现）**。Forge IR 与 LLVM IR
 > 共享同一份内存表示；本文定义的文本方言面向**人**（调试、测试、手写 IR），
-> LLVM 严格方言面向**工具**（clang/llc/语料）。最终默认 `Display` 切换为本方言，
-> 严格 LLVM 输出走 `forge-ir-llvm-text::llvm`。
+> LLVM 严格方言面向**工具**（clang/llc/语料）。`Module`/`Function` 不再实现 `Display`，
+> 打印统一经 `Print`（`ForgePrint` / `LlvmPrint`）显式调用。
 >
 > 相关：[LLVM 严格方言](../reference/llvm-ir-text.md)、
 > [S1.1 解析器拆分设计](forge-ir-parser-split.md)、
-> [性能优化计划](perf-optimization-plan.md)。
+> [性能优化计划](../plans/perf-optimization-plan.md)。
 
 ## 1. 设计原则
 
@@ -558,6 +561,6 @@ opcode 未登记时，语法要求 `%r: <ty> = ...` 形式（冒号类型），�
 
 - [LLVM IR 文本方言（严格）](../reference/llvm-ir-text.md)
 - [S1.1 解析器拆分设计](forge-ir-parser-split.md)
-- [性能优化计划](perf-optimization-plan.md)
+- [性能优化计划](../plans/perf-optimization-plan.md)
 - 指令元数据单一事实源：`crates/foundation/forge-ir/ops.toml`
 - 现有打印器：`crates/foundation/forge-ir/src/text/display.rs`

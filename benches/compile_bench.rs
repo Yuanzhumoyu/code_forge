@@ -412,7 +412,7 @@ fn bench_ir_build_big_loop(c: &mut Criterion) {
 fn bench_ir_parse_simple_add(c: &mut Criterion) {
     c.bench_function("ir_parse_simple_add", |b| {
         b.iter(|| {
-            let f = forge_ir::text::parser::parse_function(black_box(IR_SIMPLE_ADD))
+            let f = forge_ir_llvm::parse_function(black_box(IR_SIMPLE_ADD))
                 .unwrap_or_else(|e| panic!("ir_parse_simple_add: {e}"));
             black_box(f);
         });
@@ -422,7 +422,7 @@ fn bench_ir_parse_simple_add(c: &mut Criterion) {
 fn bench_ir_parse_mul_add(c: &mut Criterion) {
     c.bench_function("ir_parse_mul_add", |b| {
         b.iter(|| {
-            let f = forge_ir::text::parser::parse_function(black_box(IR_MUL_ADD))
+            let f = forge_ir_llvm::parse_function(black_box(IR_MUL_ADD))
                 .unwrap_or_else(|e| panic!("ir_parse_mul_add: {e}"));
             black_box(f);
         });
@@ -432,7 +432,7 @@ fn bench_ir_parse_mul_add(c: &mut Criterion) {
 fn bench_ir_parse_dot_product(c: &mut Criterion) {
     c.bench_function("ir_parse_dot_product", |b| {
         b.iter(|| {
-            let f = forge_ir::text::parser::parse_function(black_box(IR_DOT_PRODUCT))
+            let f = forge_ir_llvm::parse_function(black_box(IR_DOT_PRODUCT))
                 .unwrap_or_else(|e| panic!("ir_parse_dot_product: {e}"));
             black_box(f);
         });
@@ -442,7 +442,7 @@ fn bench_ir_parse_dot_product(c: &mut Criterion) {
 fn bench_ir_parse_loop_sum(c: &mut Criterion) {
     c.bench_function("ir_parse_loop_sum", |b| {
         b.iter(|| {
-            let f = forge_ir::text::parser::parse_function(black_box(IR_LOOP_SUM))
+            let f = forge_ir_llvm::parse_function(black_box(IR_LOOP_SUM))
                 .unwrap_or_else(|e| panic!("ir_parse_loop_sum: {e}"));
             black_box(f);
         });
@@ -452,7 +452,7 @@ fn bench_ir_parse_loop_sum(c: &mut Criterion) {
 fn bench_ir_parse_complex(c: &mut Criterion) {
     c.bench_function("ir_parse_complex", |b| {
         b.iter(|| {
-            let f = forge_ir::text::parser::parse_function(black_box(IR_COMPLEX_TEXT))
+            let f = forge_ir_llvm::parse_function(black_box(IR_COMPLEX_TEXT))
                 .unwrap_or_else(|e| panic!("ir_parse_complex: {e}"));
             black_box(f);
         });
@@ -464,7 +464,7 @@ fn bench_ir_parse_multi_func(c: &mut Criterion) {
     c.bench_function("ir_parse_multi_func", |b| {
         b.iter(|| {
             for src in srcs {
-                let f = forge_ir::text::parser::parse_function(black_box(src))
+                let f = forge_ir_llvm::parse_function(black_box(src))
                     .unwrap_or_else(|e| panic!("ir_parse_multi_func: {e}"));
                 black_box(f);
             }
@@ -486,7 +486,7 @@ fn bench_ir_parse_big_text(c: &mut Criterion) {
     let src = ir_text_many_ops(IR_BIG_TEXT_N);
     c.bench_function("ir_parse_big_text_256", |b| {
         b.iter(|| {
-            let f = forge_ir::text::parser::parse_function(black_box(&src))
+            let f = forge_ir_llvm::parse_function(black_box(&src))
                 .unwrap_or_else(|e| panic!("ir_parse_big_text_256: {e}"));
             black_box(f);
         });
@@ -892,11 +892,9 @@ fn compile_fn(func: &Function) -> CompiledFunction {
             let mut options = CompileOptions::new();
             let mut diagnostics = DiagnosticOptions::new();
             let mut custom = false;
-            if let Ok(path) = std::env::var("FORGE_CODEGEN_EVENTS") {
-                if !path.is_empty() {
-                    diagnostics = diagnostics.with_event_path(Some(path.into()));
-                    custom = true;
-                }
+            if let Ok(path) = std::env::var("FORGE_CODEGEN_EVENTS") && !path.is_empty() {
+                diagnostics = diagnostics.with_event_path(Some(path));
+                custom = true;
             }
             // `FORGE_TRACE_TIMING=1`：阶段计时以 `[codegen …]` 行输出，适合在基准里
             // 取无事件写盘干扰的分项（计时在打印之前完成）。
@@ -1332,7 +1330,8 @@ fn bench_comparison(c: &mut Criterion) {
     if let Ok(directory) = std::env::var("FORGE_DUMP_CASE_IR") {
         std::fs::create_dir_all(&directory).unwrap();
         for (name, func) in &cases {
-            let text = forge_ir::text::function_to_string(func);
+            let text = forge_ir::text::TextExt::to_text(func, &forge_ir_forge_text::ForgePrint)
+                .expect("print");
             std::fs::write(
                 std::path::Path::new(&directory).join(format!("{name}.ll")),
                 text,
@@ -1560,7 +1559,7 @@ mod tests {
             ("IR_LOOP_SUM", super::IR_LOOP_SUM),
             ("IR_COMPLEX_TEXT", super::IR_COMPLEX_TEXT),
         ] {
-            let f = forge_ir::text::parser::parse_function(src)
+            let f = forge_ir_llvm::parse_function(src)
                 .unwrap_or_else(|e| panic!("{name} failed to parse: {e}"));
             assert!(
                 super::count_ir_insts(&f) >= 2,
@@ -1573,7 +1572,7 @@ mod tests {
     #[test]
     fn ir_text_many_ops_generated_scales() {
         let src = super::ir_text_many_ops(super::IR_BIG_TEXT_N);
-        let f = forge_ir::text::parser::parse_function(&src)
+        let f = forge_ir_llvm::parse_function(&src)
             .unwrap_or_else(|e| panic!("big text failed to parse: {e}"));
         assert!(
             super::count_ir_insts(&f) >= super::IR_BIG_TEXT_N,

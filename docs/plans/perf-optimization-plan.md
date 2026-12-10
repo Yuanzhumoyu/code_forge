@@ -47,7 +47,7 @@ API 以第 12 节为准。
 | --- | --- | --- | --- |
 | **S0** | 性能与编译器对比基座 | **已完成 2026-12-07** | [perf/README.md](../../perf/README.md)、[comparison-methodology.md](../performance/comparison-methodology.md)、[COMPARISONS.md](../performance/COMPARISONS.md) |
 | **S1** | 热点优化轮（codegen/regalloc/缓存/观测开销） | **进行中** | 本文件 §6 |
-| **S1.1** | 拆 IR 文本解析器（把 lalrpop/logos 移出主依赖图） | **未开工** | 本文件 §7 |
+| **S1.1** | 拆 IR 文本解析器（把 lalrpop/logos 移出主依赖图） | **完成（2026-12-10，−58.2%）** | 本文件 §7 |
 | **S2** | 待作者定义（候选方向见 §8） | **未定义** | 本文件 §8 |
 | **S3** | 内核级跨编译器对比（forge/llvm/gcc/cranelift） | **进行中**（作者工作区未提交） | [perf/README.md](../../perf/README.md) §S3、`perf/kernels/`、`perf/harness/` |
 
@@ -142,10 +142,13 @@ GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
   程序化构建 1.9 µs）。
 - **verify 成本**：观察项（`verify_many_ops` 约 24 µs）。
 
-## 7. S1.1 — 拆 IR 文本解析器（设计已出，未开工）
+## 7. S1.1 — 拆 IR 文本解析器（已完成并归档，2026-12-10）
 
-> **设计文档**：[forge-ir-parser-split.md](forge-ir-parser-split.md)（目标结构、
-> 消费者迁移清单、守卫与冷构建测量协议）。
+> **设计文档（已归档）**：[forge-ir-parser-split.md](../archive/forge-ir-parser-split.md)；
+> **结果**：冷 `cargo check -p forge-codegen --lib` 中位 **364 s → 152 s（−58.2%）**；
+> 普通依赖图不再含 `lalrpop-util`；打印/解析已拆为四个文本 crate
+> （`forge-ir-llvm-text` / `forge-ir-llvm` / `forge-ir-forge-text` / `forge-ir-forge`），
+> 无默认 `Display`。
 
 **动机**：`lalrpop`/`logos` 只服务文本层；它们留在 `forge-codegen` 的普通依赖图里，
 会让冷 `cargo check` 与任何下游构建付出解析器成本。
@@ -262,8 +265,8 @@ GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
 
 ## 12. 待作者确认
 
-1. S1/S2 的正式定义与验收阈值（目前只有 S1.1 的 ≥8% 有记录）。
-2. 当前优先级：S1.1 parser 拆分 vs S3 内核 harness 收口。
+1. S1/S2 的正式定义与验收阈值（S1.1 的 ≥8% 已实测达成）。
+2. 当前优先级：S2.1 regalloc（需安静机器做 A/B）vs S1.2 生成物分段。
 3. 「允许破坏性」的边界：公开 API / IR 文本格式 / 二进制格式是否都可改
    （文本 IR canonical 化已是一次破坏性变更）。
 4. 是否把与主流编译器（rustc+LLVM / GCC / Cranelift）的**差距**设为 S2 的
