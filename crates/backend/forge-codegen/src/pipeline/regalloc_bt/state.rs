@@ -1,5 +1,6 @@
 //! 从 `regalloc_bt.rs` 拆出（v25 M4：逐字搬移，不改行为）。
 
+use super::dense::DenseMap;
 use crate::IrError;
 use crate::machine::inst::{MachineInst, OperandConstraint};
 use crate::pipeline::alloc_config::RegAllocConfig;
@@ -13,13 +14,13 @@ pub(super) struct BtState<'a> {
     pub(super) config: &'a RegAllocConfig,
     /// 每个用到的类只建一次静态候选顺序；活跃所有者、破坏集及调用入口回避表不缓存。
     pub(super) free_candidates: HashMap<RegClass, Arc<Vec<PReg>>>,
-    /// XReg → LiveInterval (for liveness queries)
-    pub(super) intervals: HashMap<XReg, liverange::LiveInterval>,
+    /// XReg → LiveInterval (for liveness queries)；按稠密临时索引直接下标。
+    pub(super) intervals: DenseMap<liverange::LiveInterval>,
 
     /// XReg → 分配的 PReg
-    pub(super) assignments: HashMap<XReg, PReg>,
+    pub(super) assignments: DenseMap<PReg>,
     /// XReg → spill 槽
-    pub(super) spill_slots: HashMap<XReg, SpillSlot>,
+    pub(super) spill_slots: DenseMap<SpillSlot>,
     /// 每条指令同时 spill 数的最大值
     pub(super) max_concurrent_spills: usize,
 
@@ -27,8 +28,8 @@ pub(super) struct BtState<'a> {
     /// 资源号与编码号都允许稀疏，不能拿它们直接扩容数组。
     pub(super) reg_owner: HashMap<u32, smallvec::SmallVec<[(PReg, XReg); 2]>>,
 
-    /// 当前活跃的 XReg 及其 PReg（插入/移除 O(1)）
-    pub(super) active: HashMap<XReg, PReg>,
+    /// 当前活跃的 XReg 及其 PReg（稠密下标，插入/移除 O(1)）
+    pub(super) active: DenseMap<PReg>,
     /// `active` 的历史最大值（寄存器压力峰值；v27 M6-91 事件化）。
     pub(super) peak_active: usize,
 
@@ -61,6 +62,14 @@ impl<'a> BtState<'a> {
         config: &'a RegAllocConfig,
         intervals: HashMap<XReg, liverange::LiveInterval>,
     ) -> Self {
+        // 稠密区间表：按 `XReg::index()` 排序后登记，分配器内部的稠密下标因此确定。
+        let mut ordered: Vec<(XReg, liverange::LiveInterval)> = intervals.into_iter().collect();
+        ordered.sort_by_key(|(v, _)| v.index());
+        let mut intervals = DenseMap::new();
+        for (vreg, interval) in ordered {
+            intervals.insert(vreg, interval);
+        }
+
         // 区间起点表（预约用）：按起点升序 + vreg 号做确定性 tie-breaker。
         let mut starts: Vec<(ProgPoint, XReg)> = intervals
             .iter()
@@ -72,11 +81,11 @@ impl<'a> BtState<'a> {
             config,
             free_candidates: HashMap::new(),
             intervals,
-            assignments: HashMap::new(),
-            spill_slots: HashMap::new(),
+            assignments: DenseMap::new(),
+            spill_slots: DenseMap::new(),
             max_concurrent_spills: 0,
             reg_owner: HashMap::new(),
-            active: HashMap::new(),
+            active: DenseMap::new(),
             peak_active: 0,
             next_spill_offset: 0,
             current_point: ProgPoint::new(0, 0),
@@ -676,11 +685,13 @@ impl<'a> BtState<'a> {
         // 对于真正的跨块 holes，数据流扩展（Stage 2）将区间扩展到 block_end，
         // XReg 在整个块范围内保持活跃。
         let mut freed: Vec<(PReg, XReg)> = Vec::new();
+        let intervals = &self.intervals;
+        let config = self.config;
         self.active.retain(|vreg, preg| {
-            if let Some(interval) = self.intervals.get(vreg)
+            if let Some(interval) = intervals.get(vreg)
                 && interval.end_point() <= current_point
             {
-                if self.config.diagnostics.enabled(crate::Trace::Expire) {
+                if config.diagnostics.enabled(crate::Trace::Expire) {
                     eprintln!(
                         "[expire] v{} end={:?} cur={:?} preg={:?}",
                         vreg.index(),
@@ -727,12 +738,12 @@ impl<'a> BtState<'a> {
             .max()
             .unwrap_or(0);
         let mut assignments: Vec<Option<PReg>> = vec![None; n_vregs];
-        for (&v, &p) in &self.assignments {
-            assignments[v.index() as usize] = Some(p);
+        for (v, p) in self.assignments.iter() {
+            assignments[v.index() as usize] = Some(*p);
         }
         let mut spill_slots: Vec<Option<SpillSlot>> = vec![None; n_vregs];
-        for (&v, &s) in &self.spill_slots {
-            spill_slots[v.index() as usize] = Some(s);
+        for (v, s) in self.spill_slots.iter() {
+            spill_slots[v.index() as usize] = Some(*s);
         }
 
         // **逐指令溢出编辑**（v23 M5 的 `SpillEdit`）：决策在这里做出、发射侧只按序执行。

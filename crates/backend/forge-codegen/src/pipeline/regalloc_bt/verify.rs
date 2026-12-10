@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 use forge_ir::{IrError, PReg, RegStorage, RegTopology, XReg};
 
+use super::dense::DenseMap;
 use super::liverange;
 use crate::pipeline::alloc_result::SpillSlot;
 
@@ -33,15 +34,15 @@ struct AssignedSegment {
 /// - 有 spill 槽的 vreg 跳过（它没有物理寄存器）；
 /// - 物理冲突读取后端拓扑：别名可以异号，同号也可以属于独立文件。
 pub(super) fn verify_no_overlap(
-    assignments: &HashMap<XReg, PReg>,
-    spill_slots: &HashMap<XReg, SpillSlot>,
-    intervals: &HashMap<XReg, liverange::LiveInterval>,
+    assignments: &DenseMap<PReg>,
+    spill_slots: &DenseMap<SpillSlot>,
+    intervals: &DenseMap<liverange::LiveInterval>,
     diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
     topology: &RegTopology,
 ) -> Result<(), IrError> {
     // 拓扑在分组时读取一次；资源内的写入和值范围保留完整事实，不按寄存器号或类猜别名。
     let mut by_reg: HashMap<u32, Vec<AssignedSegment>> = HashMap::new();
-    for (vreg, preg) in assignments {
+    for (vreg, preg) in assignments.iter() {
         if spill_slots.contains_key(vreg) {
             continue;
         }
@@ -193,9 +194,9 @@ mod tests {
         intervals.insert(b, iv(b, 5, 15));
 
         let err = verify_no_overlap(
-            &assignments,
-            &HashMap::new(),
-            &intervals,
+            &DenseMap::from_pairs(assignments),
+            &DenseMap::<SpillSlot>::new(),
+            &DenseMap::from_pairs(intervals),
             &Default::default(),
             &crate::pipeline::alloc_config::test_topology(),
         )
@@ -217,9 +218,9 @@ mod tests {
         intervals.insert(b, iv(b, 5, 15));
 
         verify_no_overlap(
-            &assignments,
-            &HashMap::new(),
-            &intervals,
+            &DenseMap::from_pairs(assignments),
+            &DenseMap::<SpillSlot>::new(),
+            &DenseMap::from_pairs(intervals),
             &Default::default(),
             &crate::pipeline::alloc_config::test_topology(),
         )
@@ -243,9 +244,9 @@ mod tests {
         let assignments = HashMap::from([(a, preg), (b, preg), (empty, preg)]);
         let intervals = HashMap::from([(a, first), (b, iv(b, 2, 4)), (empty, iv(empty, 1, 1))]);
         verify_no_overlap(
-            &assignments,
-            &HashMap::new(),
-            &intervals,
+            &DenseMap::from_pairs(assignments),
+            &DenseMap::<SpillSlot>::new(),
+            &DenseMap::from_pairs(intervals),
             &Default::default(),
             &topology,
         )
@@ -271,9 +272,9 @@ mod tests {
         let assignments = HashMap::from([(a, low), (b, high)]);
         let topology = RegTopology::new(views).unwrap();
         verify_no_overlap(
-            &assignments,
-            &HashMap::new(),
-            &intervals,
+            &DenseMap::from_pairs(assignments.clone()),
+            &DenseMap::<SpillSlot>::new(),
+            &DenseMap::from_pairs(intervals.clone()),
             &Default::default(),
             &topology,
         )
@@ -281,9 +282,9 @@ mod tests {
         let aliases = HashMap::from([(a, low), (b, alias)]);
         assert!(
             verify_no_overlap(
-                &aliases,
-                &HashMap::new(),
-                &intervals,
+                &DenseMap::from_pairs(aliases),
+                &DenseMap::<SpillSlot>::new(),
+                &DenseMap::from_pairs(intervals.clone()),
                 &Default::default(),
                 &topology
             )
@@ -294,9 +295,9 @@ mod tests {
         let topology = RegTopology::new(widening).unwrap();
         assert!(
             verify_no_overlap(
-                &assignments,
-                &HashMap::new(),
-                &intervals,
+                &DenseMap::from_pairs(assignments),
+                &DenseMap::<SpillSlot>::new(),
+                &DenseMap::from_pairs(intervals),
                 &Default::default(),
                 &topology
             )
@@ -361,9 +362,9 @@ mod tests {
                 }
             }
             let actual = verify_no_overlap(
-                &assignments,
-                &HashMap::new(),
-                &intervals,
+                &DenseMap::from_pairs(assignments),
+                &DenseMap::<SpillSlot>::new(),
+                &DenseMap::from_pairs(intervals),
                 &Default::default(),
                 &topology,
             );

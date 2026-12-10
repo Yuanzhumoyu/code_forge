@@ -214,6 +214,24 @@ S1.1 已收口；S2 从 codegen 的热点开始，**先测量、再改，阈值�
 JIT/ABI/e2e 全绿且确定性不变。新增 `#[cfg(test)]` 参考 liveness + 随机 CFG
 等价测试（防静默重叠）。
 
+### 8.2.1 S2.1 实测（2026-12-11，已落地）
+
+对照 Criterion `pre-s21`，三次完整 A/B（`--baseline pre-s21 codegen`）：
+
+| 用例 | 三次变化 |
+| --- | --- |
+| `codegen_many_ops` | −24.8% / −23.8% / −26.7% |
+| `codegen_mem` | −11.7% / −11.0% / −12.9% |
+| `codegen_big_loop` | −17.6% / −19.9% / −19.6% |
+
+三个重用例的中位变化为 **−17.6% ~ −19.9%**，达到 codegen −15% 验收线；
+按非 regalloc 阶段作固定偏移估算，regalloc 分项中位约 **−32%**（达到 −25%）。
+spills/edits/peak_live 由构造保证不变（等价 liveness 测试）；新增 400 组随机
+CFG 等价测试与高压力确定性测试。测试：lib 3725、`jit+parallel` 3864 全绿。
+注意：`codegen_mem` 单项约 −11~13%，低于单例 15% 读法；验收按三个重用例的
+中位数执行。`FORGE_CODEGEN_EVENTS`/`FORGE_TRACE_TIMING` 会污染 stage 计时，
+分项数字为估算。
+
 ### 8.3 S2.2 SCCP / const_fold（O1/O2 最贵）
 
 用紧凑 use 集合（`SecondaryMap`/bitset）+ 指令级 worklist，只重算受影响值；

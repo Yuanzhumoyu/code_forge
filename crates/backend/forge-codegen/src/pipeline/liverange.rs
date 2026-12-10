@@ -3,9 +3,10 @@
 //! 替代旧的 `HashMap<VReg, (usize, usize)>` 单区间表示，
 //! 支持 lifetime holes 与 use positions。
 
+use super::liverange_support::{BitSet, DenseXRegs};
 use forge_ir::entity::map::SecondaryMap;
 use forge_ir::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// 程序点 — VCode 中的精确位置。
 ///
@@ -260,6 +261,7 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
     func_name: &str,
     diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
 ) -> HashMap<XReg, LiveInterval> {
+    let trace = diagnostics.enabled(crate::Trace::Live);
     // 收集所有块（迭代器不暴露 len）
     let blocks: Vec<_> = vcode.blocks().collect();
     let num_blocks = blocks.len();
@@ -267,109 +269,115 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
     // 构建 IR Block → VCode block index 的映射
     let mut ir_block_to_vblock: SecondaryMap<Block, usize> = SecondaryMap::new();
     for (idx, block) in blocks.iter().enumerate() {
-        if diagnostics.enabled(crate::Trace::Live) {
+        if trace {
             eprintln!("[live] vblock{idx} -> ir {:?}", block.ir_block);
         }
         ir_block_to_vblock.insert(block.ir_block, idx);
     }
 
-    // ── 阶段 1: 计算 LiveInterval ──
-    // 预分配容量：vreg 数 ≤ 参数数 + inst_ops 总字段数（上界，免去重
-    // 开销；HashMap 容量稍大无害）。避免阶段 1 反复 resize。
-    let est_vregs: usize =
-        param_xregs.len() + inst_ops.iter().map(|slot| slot.len()).sum::<usize>();
-    let mut intervals: HashMap<XReg, LiveInterval> = HashMap::with_capacity(est_vregs);
-    // 每块的局部 uses/defs（v23 M5：与活区间**同一趟**填——两趟扫同一批指令纯属重复）。
-    let mut block_uses: Vec<HashSet<XReg>> = vec![HashSet::new(); num_blocks];
-    let mut block_defs: Vec<HashSet<XReg>> = vec![HashSet::new(); num_blocks];
+    // ── 稠密索引：函数里出现的每个 XReg 一个下标 ──
+    // 位集合与区间数组都以它下标；分配器出口仍以 `XReg` 身份回写。
+    let mut dense = DenseXRegs::new();
+    for slot in inst_ops {
+        for bind in slot.iter() {
+            dense.ensure(bind.vreg);
+        }
+    }
+    let n_values = dense.len();
+
+    // ── 阶段 1: 每块的 use/def 位集 + 区间内的点/跨度 ──
+    // `block_uses[B]` 只收 **upward-exposed use**（本块内先被读、之前没被本块写过）：
+    // 数据流公式是 `live_in[B] = uses[B] ∪ (live_out[B] − defs[B])`——把"块内先定义
+    // 后使用"的值也算 live_in，会让下游/循环块里每个定义过的值都变成"从块首就是
+    // 活的"，一路放大到所有前驱（2026-11-01 实测：一个 16 条指令的 entry 块里，head
+    // 的 `icmp` 结果被算成 `[0,20)` 活的，与真正在该段活着的值重叠；压力也凭空翻倍）。
+    let mut block_uses: Vec<BitSet> = vec![BitSet::with_bits(n_values); num_blocks];
+    let mut block_defs: Vec<BitSet> = vec![BitSet::with_bits(n_values); num_blocks];
+    let mut uses: Vec<Vec<ProgPoint>> = vec![Vec::new(); n_values];
+    let mut defs: Vec<Vec<ProgPoint>> = vec![Vec::new(); n_values];
+    // 块内覆盖段（点 + def→use 跨度），按块序/指令序追加 ⇒ 全局升序。
+    let mut intra: Vec<Vec<LiveSegment>> = vec![Vec::new(); n_values];
+
+    // 每块复用的小工位（放在循环外，避免逐块分配）。
+    let mut first_def: Vec<Option<ProgPoint>> = vec![None; n_values];
+    let mut last_use: Vec<Option<ProgPoint>> = vec![None; n_values];
+    let mut marked: Vec<bool> = vec![false; n_values];
+    let mut touched: Vec<usize> = Vec::new();
 
     let mut global_inst = 0usize;
     for (block_idx, block) in blocks.iter().enumerate() {
         let block_u32 = block_idx as u32;
-        // 本块内 xreg → 首次定义点：同块内"定义 → 使用"的整段要填上
-        // （否则中间留洞，见 `LiveInterval::cover_range` 的说明）。每块重置。
-        let mut block_first_def: HashMap<XReg, ProgPoint> = HashMap::new();
-
         for (inst_idx, _inst) in block.instructions.iter().enumerate() {
             let inst_u32 = inst_idx as u32;
             let use_point = ProgPoint::inst_start(block_u32, inst_u32);
             let def_point = ProgPoint::inst_end(block_u32, inst_u32);
-
-            // 该指令的寄存器字段对应的 XReg（由指令包 inst_ops 聚合提供）。
-            // use 字段的 XReg 在 inst_start 活跃（读旧值），def 字段的 XReg 在
-            // inst_end 活跃（写新值）——区分两者是活区间正确性的关键：
-            // 若 def 的 XReg 也记 inst_start，其区间起点提前，regalloc 会把
-            // 该 XReg 当作"指令执行前已活跃"，与同指令 use 的 XReg 冲突
-            // （lea/load 链中 load 的 dest 与 base 被分配同一寄存器）。
             if let Some(slot) = inst_ops.get(global_inst) {
                 // **先 use 后 def**（同一条 in-place 指令 `LSRI {out},{out},1` 是先读
-                // 旧值再写新值），并按此顺序维护每块的 uses/defs：
-                //
-                // `block_uses[B]` 只收 **upward-exposed use**（本块内**先**被读、之前
-                // 没被本块写过的 vreg）。数据流公式是
-                // `live_in[B] = uses[B] ∪ (live_out[B] − defs[B])`——把"块内先定义
-                // 后使用"的值也算 live_in，会让下游/循环块里每个定义过的值都变成
-                // "从块首就是活的"，一路放大到所有前驱（2026-11-01 实测：一个 16 条
-                // 指令的 entry 块里，head 的 `icmp` 结果被算成 `[0,20)` 活的，与真正
-                // 在该段活着的值重叠；压力也凭空翻倍）。
+                // 旧值再写新值）。use 的 XReg 在 inst_start 活跃，def 的在 inst_end 活跃。
                 for bind in slot
                     .iter()
                     .filter(|b| b.role != crate::machine::inst::OperandRole::Def)
                 {
-                    let xreg = bind.vreg;
+                    let d = dense.get(bind.vreg).expect("稠密索引已预登记");
                     // 本块此前没写过它 ⇒ 这条读是"从块外带进来的"。
-                    if !block_defs[block_idx].contains(&xreg) {
-                        block_uses[block_idx].insert(xreg);
+                    if !block_defs[block_idx].test(d) {
+                        block_uses[block_idx].set(d);
                     }
-                    let interval = intervals
-                        .entry(xreg)
-                        .or_insert_with(|| LiveInterval::new(xreg, xreg.class()));
-                    interval.add_use(use_point);
-                    interval.cover(use_point);
-                    // 同块内已有定义 ⇒ 把 `[首次定义, 使用]` 整段标活。
-                    if let Some(&dp) = block_first_def.get(&xreg) {
-                        interval.cover_range(dp, use_point);
+                    uses[d].push(use_point);
+                    last_use[d] = Some(use_point);
+                    if !marked[d] {
+                        marked[d] = true;
+                        touched.push(d);
                     }
+                    cover_point(&mut intra[d], use_point);
                 }
                 for bind in slot
                     .iter()
                     .filter(|b| b.role == crate::machine::inst::OperandRole::Def)
                 {
-                    let xreg = bind.vreg;
-                    block_defs[block_idx].insert(xreg);
-                    let interval = intervals
-                        .entry(xreg)
-                        .or_insert_with(|| LiveInterval::new(xreg, xreg.class()));
-                    interval.add_def(def_point);
-                    interval.cover(def_point);
-                    block_first_def.entry(xreg).or_insert(def_point);
+                    let d = dense.get(bind.vreg).expect("稠密索引已预登记");
+                    block_defs[block_idx].set(d);
+                    defs[d].push(def_point);
+                    if first_def[d].is_none() {
+                        first_def[d] = Some(def_point);
+                    }
+                    if !marked[d] {
+                        marked[d] = true;
+                        touched.push(d);
+                    }
+                    cover_point(&mut intra[d], def_point);
                 }
             }
             global_inst += 1;
         }
+        // 本块内"定义 → 使用"的整段填上（否则中间留洞，分配器会认为值提前死亡）。
+        for &d in &touched {
+            if let (Some(fd), Some(mu)) = (first_def[d], last_use[d])
+                && mu > fd
+            {
+                merge_range(&mut intra[d], fd, mu);
+            }
+        }
+        for &d in &touched {
+            first_def[d] = None;
+            last_use[d] = None;
+            marked[d] = false;
+        }
+        touched.clear();
     }
 
-    // ── 阶段 1.5: 参数 XReg 活跃区间扩展 ──
-    // 参数 XReg 的值在函数入口处就已存在（通过 ABI 传入），
-    // 因此必须将其活跃区间起点扩展到函数开始位置 ProgPoint(0,0)。
-    // 如果不扩展，BT 分配器可能在参数首次被使用前就将其寄存器分配给其他 XReg。
+    // ── 阶段 1.5: 参数 XReg 从函数入口就活跃 ──
+    // 参数的值通过 ABI 传入、在函数入口处就已存在。不扩展起点，BT 分配器可能在参数
+    // 首次被使用前就把它的寄存器分给别的值。
     let func_start = ProgPoint::new(0, 0);
+    let mut param_bits = BitSet::with_bits(n_values);
     for &param_xreg in param_xregs {
-        if let Some(interval) = intervals.get_mut(&param_xreg) {
-            interval.cover(func_start);
+        if let Some(d) = dense.get(param_xreg) {
+            param_bits.set(d);
         }
     }
 
-    // [调试] FORGE_TRACE_LIVE：dump 所有活区间（定位循环块参数/常量断裂）
-    if diagnostics.enabled(crate::Trace::Live) {
-        let mut v: Vec<_> = intervals.iter().collect();
-        v.sort_by_key(|(x, _)| x.index());
-        for (x, i) in &v {
-            eprintln!("[live] {x:?} defs={:?} uses={:?}", i.defs, i.uses);
-        }
-    }
-
-    // ── 阶段 2: 跨块数据流分析 ──    // 构建 per-block 后继列表（branch targets + fallthrough）
+    // ── 阶段 2: 跨块数据流（前驱 worklist）──    // 构建 per-block 后继列表（branch targets + fallthrough）
     let mut block_succs: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
     for (block_idx, block) in blocks.iter().enumerate() {
         // 收集显式 branch targets
@@ -377,7 +385,7 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
             if inst.is_branch() {
                 for target_ir in inst.branch_targets().iter() {
                     let mapped = ir_block_to_vblock.get(*target_ir);
-                    if diagnostics.enabled(crate::Trace::Live) {
+                    if trace {
                         eprintln!(
                             "[live] branch b{block_idx} {inst:?} target_ir={target_ir:?} -> vblock={mapped:?}"
                         );
@@ -389,12 +397,10 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
             }
         }
 
-        // **顺序落下的边只在"可能落下"时加**（2026-11-01 修）：末指令是无条件跳转时，
-        // 下一条机器指令根本不会被执行，多出来这条边只会让 `live_out` 变大 ⇒ 区间跨到
-        // 本不该覆盖的块 ⇒ 压力凭空升高（"只多不少"是安全的，但会把值逼进溢出）。
-        //
-        // 判据来自 `MachineInst::is_unconditional_branch`（缺省 false＝保守假设可能落下）：
-        // 反过来漏加会**少一条控制流边**、把活值判死 ⇒ 静默错值，所以缺省必须是"加"。
+        // **顺序落下的边只在"可能落下"时加**：末指令是无条件跳转时，下一条机器指令
+        // 根本不会被执行，多出来这条边只会让 `live_out` 变大 ⇒ 区间跨到本不该覆盖的
+        // 块 ⇒ 压力凭空升高。反过来漏加会**少一条控制流边**、把活值判死 ⇒ 静默错值，
+        // 所以 `is_unconditional_branch` 的缺省必须是"可能落下"（加边）。
         let falls_through = match block.instructions.last() {
             // 没有指令的块：按"可能落下"处理（保守）。
             None => true,
@@ -403,18 +409,18 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
         if falls_through && !block.is_return_block && block_idx + 1 < num_blocks {
             block_succs[block_idx].push(block_idx + 1);
         }
-        // 去重
-        block_succs[block_idx].sort();
+        block_succs[block_idx].sort_unstable();
         block_succs[block_idx].dedup();
     }
-
-    // 迭代数据流: live_out[B] = ∪ live_in[succ], live_in[B] = uses[B] ∪ (live_out[B] - defs[B])
-    let mut live_in: Vec<HashSet<XReg>> = vec![HashSet::new(); num_blocks];
-    let mut live_out: Vec<HashSet<XReg>> = vec![HashSet::new(); num_blocks];
-
+    let mut block_preds: Vec<Vec<usize>> = vec![Vec::new(); num_blocks];
+    for (block_idx, succs) in block_succs.iter().enumerate() {
+        for &succ in succs {
+            block_preds[succ].push(block_idx);
+        }
+    }
     // 诊断：`FORGE_TRACE_LIVE=1` 打印 CFG 后继表——活区间断裂最常见的根因是
     // 某条分支没报告 target ⇒ `live_out` 偏小 ⇒ 两个同时活着的值被分到同一寄存器。
-    if diagnostics.enabled(crate::Trace::Live) {
+    if trace {
         for (i, succs) in block_succs.iter().enumerate() {
             eprintln!(
                 "[live] succ[b{i}] = {succs:?}（末指令 {:?}）",
@@ -423,86 +429,178 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
         }
     }
 
-    loop {
-        let mut changed = false;
-        // 逆序处理（从出口向后传播）
-        for block_idx in (0..num_blocks).rev() {
-            // live_out[B] = ∪ live_in[succ]
-            let mut new_out: HashSet<XReg> = HashSet::new();
-            for &succ in &block_succs[block_idx] {
-                new_out.extend(&live_in[succ]);
-            }
-            if new_out != live_out[block_idx] {
-                changed = true;
-                live_out[block_idx] = new_out;
-            }
-            // live_in[B] = uses[B] ∪ (live_out[B] - defs[B])
-            let mut new_in = block_uses[block_idx].clone();
-            for vreg in live_out[block_idx].difference(&block_defs[block_idx]) {
-                new_in.insert(*vreg);
-            }
-            if new_in != live_in[block_idx] {
-                changed = true;
-                live_in[block_idx] = new_in;
-            }
+    // 迭代数据流: live_out[B] = ∪ live_in[succ], live_in[B] = uses[B] ∪ (live_out[B] - defs[B])
+    // 前驱 worklist：只有某块的 live_in 真的变化时，才把它重新入队。
+    let mut live_in: Vec<BitSet> = vec![BitSet::with_bits(n_values); num_blocks];
+    let mut live_out: Vec<BitSet> = vec![BitSet::with_bits(n_values); num_blocks];
+    let mut scratch = BitSet::with_bits(n_values);
+    let mut visited = vec![false; num_blocks];
+    let mut queued = vec![true; num_blocks];
+    let mut worklist: Vec<usize> = (0..num_blocks).rev().collect();
+    while let Some(block_idx) = worklist.pop() {
+        queued[block_idx] = false;
+        scratch.reset();
+        for &succ in &block_succs[block_idx] {
+            scratch.union(&live_in[succ]);
         }
-        if !changed {
-            break;
+        let out_changed = scratch != live_out[block_idx];
+        if out_changed {
+            live_out[block_idx].clone_from(&scratch);
+        }
+        if out_changed || !visited[block_idx] {
+            visited[block_idx] = true;
+            scratch.reset();
+            scratch.union(&live_out[block_idx]);
+            scratch.and_not(&block_defs[block_idx]);
+            scratch.union(&block_uses[block_idx]);
+            if scratch != live_in[block_idx] {
+                live_in[block_idx].clone_from(&scratch);
+                for &pred in &block_preds[block_idx] {
+                    if !queued[pred] {
+                        queued[pred] = true;
+                        worklist.push(pred);
+                    }
+                }
+            }
         }
     }
 
-    // 诊断：`FORGE_TRACE_LIVE=1` 打印每块的 uses/defs 与数据流结果。
-    // （2026-10-27 定位"preheader 常量在循环体里被复用"时补：只看 succ 与区间
-    // 看不出**是哪一块的 uses 漏了**，这里把活集原样打出来。）
-    let live_wanted = diagnostics.enabled(crate::Trace::Live);
-    if live_wanted {
+    // ── 阶段 3: 物化区间（按块一次，不做逐值×逐块的重复 cover_range）──
+    // **必须覆盖整块，而不是块首/块尾各 `cover` 单点**：块级 liveness 语义上就是
+    // "整块都活着"；中间留洞会让分配器把该值在这段的寄存器分给别人（v27 M6 实测
+    // `lea` 出来的地址被后来的值踩掉 ⇒ `store` 写到垃圾地址）。
+    let mut whole: Vec<Vec<LiveSegment>> = vec![Vec::new(); n_values];
+    for (block_idx, block) in blocks.iter().enumerate() {
+        let block_u32 = block_idx as u32;
+        let last_inst = block.instructions.len().saturating_sub(1) as u32;
+        let block_start = ProgPoint::new(block_u32, 0);
+        let block_end = ProgPoint::inst_end(block_u32, last_inst);
+        scratch.reset();
+        scratch.union(&live_in[block_idx]);
+        scratch.and_not(&block_defs[block_idx]);
+        scratch.union(&live_out[block_idx]);
+        let segment = LiveSegment::new(block_start, block_end.after());
+        // **为什么从块首起，而不是"本块最后一次定义"**（2026-11-02 修，实测
+        // `thread_local_roundtrip`）：同一块内**先读后写**的形状是存在的（in-place
+        // 指令、块参数原地覆盖、legalize 改写过的非严格 SSA）。从"最后一次定义"起
+        // 会让这些前置的读落在区间之外——少算即错值；多算只是多溢出几个值。
+        for d in scratch.iter_set() {
+            whole[d].push(segment);
+        }
+    }
+
+    let mut intervals: HashMap<XReg, LiveInterval> = HashMap::with_capacity(n_values);
+    for d in 0..n_values {
+        let vreg = dense.xreg(d);
+        let mut segments: Vec<LiveSegment> = Vec::new();
+        // 阶段 1.5 的 `cover(func_start)`。
+        if param_bits.test(d) {
+            push_segment(&mut segments, func_start, func_start.after());
+        }
+        // 两路升序流合并：块内段（点/跨度）+ 整块段。
+        let block_local = &intra[d];
+        let block_wide = &whole[d];
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < block_local.len() || j < block_wide.len() {
+            let take_local = j >= block_wide.len()
+                || (i < block_local.len() && block_local[i].start <= block_wide[j].start);
+            let segment = if take_local {
+                i += 1;
+                block_local[i - 1]
+            } else {
+                j += 1;
+                block_wide[j - 1]
+            };
+            push_segment(&mut segments, segment.start, segment.end);
+        }
+        let mut interval = LiveInterval::new(vreg, vreg.class());
+        interval.uses = std::mem::take(&mut uses[d]);
+        interval.defs = std::mem::take(&mut defs[d]);
+        interval.segments = segments;
+        intervals.insert(vreg, interval);
+    }
+
+    // 诊断：`FORGE_TRACE_LIVE=1` 打印每块 uses/defs/in/out 与最终区间。
+    if trace {
+        let indices = |bits: &BitSet| -> Vec<u32> {
+            bits.iter_set().map(|d| dense.xreg(d).index()).collect()
+        };
         eprintln!("[live] === fn: {func_name}");
         for b in 0..num_blocks {
             eprintln!(
                 "[live] b{b}: uses={:?} defs={:?} in={:?} out={:?}",
-                block_uses[b].iter().map(|x| x.index()).collect::<Vec<_>>(),
-                block_defs[b].iter().map(|x| x.index()).collect::<Vec<_>>(),
-                live_in[b].iter().map(|x| x.index()).collect::<Vec<_>>(),
-                live_out[b].iter().map(|x| x.index()).collect::<Vec<_>>(),
+                indices(&block_uses[b]),
+                indices(&block_defs[b]),
+                indices(&live_in[b]),
+                indices(&live_out[b]),
             );
         }
-    }
-    // 扩展 interval 以覆盖跨块活跃范围
-    // 仅当 XReg 来自前驱（在 block 外部定义）时扩展到 block_start
-    // 仅当 XReg 到达后继时扩展到 block_end
-    //
-    // **必须 `cover_range` 覆盖整块，而不是 `cover` 单点**：`cover` 只标 `[p, p+1)`，
-    // 于是"在块首和块尾各标一个点"中间全是**洞**——分配器认为该值在这段里已死，
-    // 可以把它的物理寄存器分给别人（v27 M6 实测：活区间 `[7,8) [12,13)` 中间 4 个
-    // 程序点不设防，`lea` 出来的地址被后来的值踩掉 ⇒ `store` 写到垃圾地址）。
-    // 块级 liveness（live_in/live_out）语义上就是"整块都活着"，这里如实覆盖。
-    for (vreg, interval) in intervals.iter_mut() {
-        for block_idx in 0..num_blocks {
-            let block_u32 = block_idx as u32;
-            let last_inst = blocks[block_idx].instructions.len().saturating_sub(1) as u32;
-            let block_start = ProgPoint::new(block_u32, 0);
-            let block_end = ProgPoint::inst_end(block_u32, last_inst);
-
-            // 传递到后继块 ⇒ **整块**（块首到块尾）都算活着。
-            //
-            // **为什么从块首起，而不是"本块最后一次定义"**（2026-11-02 修，实测
-            // `thread_local_roundtrip`）：`defs` 只有定义点，而同一块内**先读后写**的
-            // 形状是存在的（in-place 指令 `LSRI {out},{out},1`、块参数的原地覆盖、
-            // legalize 改写过的非严格 SSA）。从"最后一次定义"起会让这些前置的读
-            // **落在区间之外**——少算即错值（实测：TLS 程序直接 panic，换成更保守的
-            // 写法立刻通过）。多算只是多溢出几个值，少算不是。
-            if live_out[block_idx].contains(vreg) {
-                interval.cover_range(block_start, block_end);
-            }
-
-            // 来自前驱块（未在本块定义）⇒ 块首到块尾都活着。
-            if live_in[block_idx].contains(vreg) && !block_defs[block_idx].contains(vreg) {
-                interval.cover_range(block_start, block_end);
-            }
+        let mut v: Vec<_> = intervals.iter().collect();
+        v.sort_by_key(|(x, _)| x.index());
+        for (x, i) in &v {
+            eprintln!("[live] {x:?} defs={:?} uses={:?}", i.defs, i.uses);
         }
     }
 
     intervals
+}
+
+/// 把单个程序点并入升序段表，语义与 [`LiveInterval::cover`] 一致
+/// （相邻段、以及 1-point 的 `ProgPoint` 微间隙都桥接掉）。
+fn cover_point(segments: &mut Vec<LiveSegment>, point: ProgPoint) {
+    if let Some(&last) = segments.last() {
+        if last.end > point {
+            if last.start <= point {
+                return;
+            }
+            // point 在最后一段之前（冷路径）：交给完整合并。
+            merge_range(segments, point, point);
+            return;
+        }
+        if last.end == point || last.end == point.before() {
+            if let Some(last) = segments.last_mut() {
+                last.end = point.after();
+            }
+            return;
+        }
+    }
+    segments.push(LiveSegment::new(point, point.after()));
+}
+
+/// 把闭区间 `[start, end]` 并入升序段表（合并重叠或首尾相接的段）。
+fn merge_range(segments: &mut Vec<LiveSegment>, start: ProgPoint, end: ProgPoint) {
+    if end < start {
+        return;
+    }
+    let mut lo = start;
+    let mut hi = end.after();
+    let mut first = segments.partition_point(|segment| segment.end < lo);
+    let mut last = first;
+    while last < segments.len() && segments[last].start <= hi {
+        lo = lo.min(segments[last].start);
+        hi = hi.max(segments[last].end);
+        last += 1;
+    }
+    // 左侧相接：新范围可能让第一段起点前移，从而与更早的段首尾相接。
+    while first > 0 && segments[first - 1].end >= lo {
+        first -= 1;
+        lo = lo.min(segments[first].start);
+        hi = hi.max(segments[first].end);
+    }
+    segments.splice(first..last, std::iter::once(LiveSegment::new(lo, hi)));
+}
+
+/// 把一段并入升序段表（两路流合并时使用；首尾相接也算连续）。
+fn push_segment(segments: &mut Vec<LiveSegment>, start: ProgPoint, end: ProgPoint) {
+    if let Some(last) = segments.last_mut()
+        && start <= last.end
+    {
+        if end > last.end {
+            last.end = end;
+        }
+        return;
+    }
+    segments.push(LiveSegment::new(start, end));
 }
 
 #[cfg(test)]
@@ -565,3 +663,8 @@ mod tests {
 #[cfg(test)]
 #[path = "liverange_tests.rs"]
 mod tests_extra;
+
+/// S2.1：参考 liveness + 随机 CFG 等价 / 分配器确定性（spill 路径）。
+#[cfg(test)]
+#[path = "liverange_equiv_tests.rs"]
+mod tests_equiv;

@@ -225,6 +225,7 @@ impl Default for BacktrackingAllocator {
 // ============================================================
 
 mod contract;
+mod dense;
 mod dump;
 mod freepool;
 mod reload;

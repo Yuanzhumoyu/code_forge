@@ -28,6 +28,7 @@ pub(crate) mod integer_caps;
 pub mod legalize;
 pub(crate) mod link_contracts;
 pub mod liverange;
+mod liverange_support;
 pub mod lowering;
 /// 请求选项与模块任务并行度。
 pub mod options;
