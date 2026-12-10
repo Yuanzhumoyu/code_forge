@@ -142,6 +142,25 @@ GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
   程序化构建 1.9 µs）。
 - **verify 成本**：观察项（`verify_many_ops` 约 24 µs）。
 
+### 6.5 S1.2 生成物分段（已完成，2026-12-11）
+
+将发行 ISA 的 `forge_gen_<isa>_<hash>.rs` 拆为：`common` / `encode` / `decode` /
+`asm` / `machine` / `lowering` + 按 op 族一个 `lowering_<Op>` 片段 + `spec_tests`；
+主文件只保留 `include!(concat!(env!("OUT_DIR"), ...))`。测试夹具与外部宿主
+仍走单文件 `pregenerate_host`（避免为小谱付出大量片段写盘）。
+
+- x86 lowering（C 段）非空白 token：359,989 → **307,369（−14.6%）**；pretty 文本
+  −49.1%（含模块缩进去除）。总生成物 token −2.1%。
+- 冷 `cargo check -p forge-codegen --lib`（全新 target/build-dir、jobs=1、离线、
+  交错三对）：165.109 → **155.665 s，中位 −5.72%**；`--timings` 中
+  forge-codegen 检查单元 **37.7 → 27.6 s（−26.8%）**（冷总时间约 125 s 是依赖编译，
+  不受此改动影响）。
+- 正确性：golden 三个 ISA 字节不变；`forge-codegen --lib --all-features` 3870 全绿；
+  `forge-isa-dsl` 全绿；`asm_encoding` 对拍通过；quick 门禁 91/91。
+- 低风险去重：占位寄存器合并为 `__register_placeholder_any(classes)`（删 1131 个
+  逐调用闭包）、共享 `__missing_rule`；未做整表化/解释器。
+- 注意：旧的 `$OUT_DIR` 可能残留未被引用的 `.segment.rs`，冷构建无影响；未加清理。
+
 ## 7. S1.1 — 拆 IR 文本解析器（已完成并归档，2026-12-10）
 
 > **设计文档（已归档）**：[forge-ir-parser-split.md](../archive/forge-ir-parser-split.md)；

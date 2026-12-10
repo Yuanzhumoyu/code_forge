@@ -236,6 +236,35 @@ fn write_generated_file(
     write_if_changed(&dir.join(name), body.as_bytes()).map(|_| ())
 }
 
+/// 写出一个分段片段（S1.2）；相同内容不触碰文件。
+///
+/// 片段文件**不加** `#[allow(warnings, clippy::all)]` 门闩——它们由主件的
+/// `pub mod` 用 `include!` 拼进同一模块，模块级 lint 豁免对其内容生效；而
+/// 门闩若直接包多个顶层项会变成非法语法（属性只能作用在单个项上）。
+fn write_fragment_file(
+    dir: &std::path::Path,
+    name: &str,
+    path: &str,
+    ts: &proc_macro2::TokenStream,
+) -> Result<(), String> {
+    let header = format!(
+        "// 由 forge-dsl 的 `isa_from_file!` 生成的分段片段（S1.2）——请勿手工编辑。\n// 源谱：{path}；由同目录主文件 `include!` 拼回同一模块。\n"
+    );
+    let syntax_tree = match syn::parse2::<syn::File>(ts.clone()) {
+        Ok(t) => t,
+        Err(e) => {
+            let dump = std::env::temp_dir().join("forge_gen_fragment_parse_fail.rs");
+            let _ = std::fs::write(&dump, ts.to_string());
+            panic!(
+                "生成物片段语法错误：谱 `{path}`：{e}\n（原文已写到 {}，可直接 rustc 它定位）",
+                dump.display()
+            );
+        }
+    };
+    let body = format!("{header}{}", prettyplease::unparse(&syntax_tree));
+    write_if_changed(&dir.join(name), body.as_bytes()).map(|_| ())
+}
+
 /// 按内容更新构建产物，返回是否写入。ISA 生成物与清单注册表共用同一原子写入契约。
 ///
 /// 读取失败不能当作缓存未命中；仅文件不存在时允许创建。先比较完整字节，再在同一
@@ -370,7 +399,8 @@ pub fn pregenerate_host(sources: &[&str]) -> Result<usize, String> {
         for args in calls_in_file(&file)? {
             count += 1;
             if generated.insert(generated_file_name(&args.path, &args.opts)) {
-                pregenerate(&args, &dir)?;
+                // 声明目录里的谱是测试夹具：小，不值得分段。
+                pregenerate_inline(&args, &dir)?;
             }
         }
     }
@@ -453,14 +483,41 @@ fn collect_calls(ast: &syn::File, out: &mut Vec<proc_macro2::TokenStream>) {
 }
 
 /// 为单个调用点生成并落盘（只由 build script 调用）。返回落盘文件名。
+///
+/// **S1.2 分段**：发行后端（`isa/manifest.toml` 驱动的那几条）按部件/op 族落成
+/// 多文件，主件用 `include!` 拼回同一模块。生成物内容与单文件完全相同。
 pub fn pregenerate(args: &MacroArgs, dir: &std::path::Path) -> Result<String, String> {
+    pregenerate_impl(args, dir, true)
+}
+
+/// 单文件落盘：测试夹具/外部宿主用。小谱分段只增加文件 I/O，没有冷检查收益。
+pub fn pregenerate_inline(args: &MacroArgs, dir: &std::path::Path) -> Result<String, String> {
+    pregenerate_impl(args, dir, false)
+}
+
+fn pregenerate_impl(
+    args: &MacroArgs,
+    dir: &std::path::Path,
+    segmented: bool,
+) -> Result<String, String> {
     // 所有预生成入口共享完整依赖登记，包含谱的递归 include 分片。
     for source in crate::spec_source_files(&args.path)? {
         println!("cargo:rerun-if-changed={}", source.display());
     }
-    let ts = crate::expand_file(&args.path, &args.opts)?;
     let name = generated_file_name(&args.path, &args.opts);
-    write_generated_file(dir, &name, &args.path, &ts)?;
+    if !segmented {
+        let ts = crate::expand_file(&args.path, &args.opts)?;
+        write_generated_file(dir, &name, &args.path, &ts)?;
+        return Ok(name);
+    }
+    let stem = name.strip_suffix(".rs").unwrap_or(&name);
+    // 片段必须先于主件落盘——主件的 `include!` 指向它们，rust-analyzer 与本轮
+    // rustc 都要能直接打开。
+    let expansion = crate::expand_file_segmented(&args.path, &args.opts, stem)?;
+    for (suffix, ts) in &expansion.fragments {
+        write_fragment_file(dir, &format!("{stem}.{suffix}.rs"), &args.path, ts)?;
+    }
+    write_generated_file(dir, &name, &args.path, &expansion.main)?;
     Ok(name)
 }
 

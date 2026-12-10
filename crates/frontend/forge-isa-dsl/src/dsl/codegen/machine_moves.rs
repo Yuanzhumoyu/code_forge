@@ -57,6 +57,18 @@ pub(super) fn helpers() -> TokenStream {
                 .ok_or_else(|| crate::IrError::Unsupported(format!(
                     "no declared placeholder accepted by register slot {classes:?}")))
         }
+
+        /// 类过滤即接受条件的快路径（v28 S1.2）：**不要**为它再生成闭包。
+        /// 与 `__register_placeholder(classes, |_| true)` 逐位等价——生成器只用后者
+        /// 处理寄存器编码表（`registers`）这类严格于类过滤的槽。
+        fn __register_placeholder_any(classes: &[forge_ir::RegClass])
+            -> Result<Reg, crate::IrError> {
+            __machine_register_views().iter()
+                .filter(|(p, _)| classes.contains(&p.class))
+                .find_map(|(p, _)| <Reg as TryFrom<RegRef>>::try_from(RegRef::new(p.class, p.num)).ok())
+                .ok_or_else(|| crate::IrError::Unsupported(format!(
+                    "no declared placeholder accepted by register slot {classes:?}")))
+        }
     }
 }
 

@@ -205,6 +205,32 @@ pub fn generate_with_parts(
     default_abi_target: Option<&str>,
     runtime_symbols: Option<&str>,
 ) -> Result<TokenStream, String> {
+    Ok(generate_segments(
+        model,
+        spec_tests,
+        parts,
+        host_abi,
+        default_abi_target,
+        runtime_symbols,
+    )?
+    .into_iter()
+    .map(|(_, ts)| ts)
+    .collect())
+}
+
+/// 分段生成（S1.2）：按顶层块切成可独立落盘/`include!` 的片段。
+///
+/// 顺序即内联拼接顺序（`generate_with_parts` 只是丢掉名字后拼接），因此
+/// 语义与历史单文件完全一致。空段不产出（调用方也不会 include 空文件）。
+/// 片段名只由段类别（及 lowering 的 op 名）决定，跨轮稳定。
+pub(crate) fn generate_segments(
+    model: &IsaModel,
+    spec_tests: bool,
+    parts: crate::Parts,
+    host_abi: Option<&str>,
+    default_abi_target: Option<&str>,
+    runtime_symbols: Option<&str>,
+) -> Result<Vec<(String, TokenStream)>, String> {
     // 只有 `prefix_scan`（x86 风格前缀链）走 `vlen.rs` 的定长切片路径；
     // `fixed` 与 `mixed` 都按位域编解码（`mixed` 逐指令取字长）。
     let prefix_scan = model.is_prefix_scan();
@@ -317,14 +343,25 @@ pub fn generate_with_parts(
         quote! {}
     };
     // 迭代 5：TargetMachine 集成层（MachineInst/Encoder/Decoder/ABI/
-    // FrameLowering/Lowering/TargetMachine 组装）。
-    let integration = if parts.tm {
-        integration::gen_integration(&infos, model, host_abi, default_abi_target, runtime_symbols)?
+    // FrameLowering/Lowering/TargetMachine 组装）。S1.2 起机器层与 lowering 分开，
+    // lowering 再按 op 拆成独立片段。
+    let (machine_ts, lowering_main, lowering_fragments) = if parts.tm {
+        let parts = integration::gen_integration_parts(
+            &infos,
+            model,
+            host_abi,
+            default_abi_target,
+            runtime_symbols,
+        )?;
+        (parts.machine, parts.lowering.main, parts.lowering.fragments)
     } else {
-        quote! {}
+        (quote! {}, quote! {}, Vec::new())
     };
-    Ok(quote! {
-        // ── ISA-DSL 生成模块（迭代 2/3/3b：自包含 encode/decode/asm）──
+    // ── 分段（S1.2）──
+    // `Inst`/寄存器表/内存支撑/条件映射是任何部件的公共前提；`reg_enum` 在无
+    // `tm` 时也必须单独发射（它是 `Inst` 字段类型）。
+    let mut segments: Vec<(String, TokenStream)> = Vec::new();
+    let common = quote! {
         #reg_tables
         #register_encoding
         #mem_support
@@ -335,17 +372,34 @@ pub fn generate_with_parts(
         #logic_imm_helpers
         #bitset_helpers
         #imm_name_helpers
+        #reg_enum
+    };
+    segments.push(("common".to_string(), common));
+    let asm_ts = quote! {
         #pseudo_helpers
-        #encode_fn
-        #decode_fn
         #disasm_fn
         #asm_fn
-        #reg_enum
-        // ── TargetMachine 集成层（迭代 5）──
-        #integration
-        // ── 生成期自测（v18 S6，`cfg(test)`）──
-        #spec_tests_ts
-    })
+    };
+    for (name, ts) in [
+        ("encode", encode_fn),
+        ("decode", decode_fn),
+        ("asm", asm_ts),
+        ("machine", machine_ts),
+        ("lowering", lowering_main),
+    ] {
+        if !ts.is_empty() {
+            segments.push((name.to_string(), ts));
+        }
+    }
+    for (name, ts) in lowering_fragments {
+        if !ts.is_empty() {
+            segments.push((name, ts));
+        }
+    }
+    if !spec_tests_ts.is_empty() {
+        segments.push(("spec_tests".to_string(), spec_tests_ts));
+    }
+    Ok(segments)
 }
 
 /// 有 mem 操作数时生成 `MemRef` 结构 + 反汇编渲染 `__render_mem`（自包含）。

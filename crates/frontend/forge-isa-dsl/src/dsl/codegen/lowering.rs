@@ -48,8 +48,21 @@ fn ordered_choice(
     quote! { match () { #arms _ => { #fallback } } }
 }
 
-/// 入口：`pub(crate)` 由 `integration::gen_integration()` 调用。
-pub(crate) fn gen_lowering(infos: &[InstInfo], model: &IsaModel) -> Result<TokenStream, String> {
+/// lowering 的分段产物（S1.2）：`main` 是共享结构（属性源、`select_rule` 分派、
+/// `TargetLowering` impl、终结符与树型匹配），`fragments` 是每条 op 的
+/// `impl Lowering { __select_<op> / __lower_<op> }`。落盘时前者留在主文件、
+/// 后者按 op 族写进独立片段并用 `include!` 拼回同一模块。
+pub(crate) struct LoweringParts {
+    pub main: TokenStream,
+    pub fragments: Vec<(String, TokenStream)>,
+}
+
+/// 分段入口（S1.2）：主件 + 每条 op 一个可独立 `include!` 的片段。
+/// 由 `integration::gen_integration_parts()` 调用。
+pub(crate) fn gen_lowering_parts(
+    infos: &[InstInfo],
+    model: &IsaModel,
+) -> Result<LoweringParts, String> {
     // 引用名 → 候选指令：每条指令登记自己的 `name`，并（若有）登记它的 `ref`。
     // **多条指令共用一个 `ref`** 就是多态引用（原先 `别名清单（更早的机制）` 的语义）。
     // 同引用名多形状（如 add reg,reg 与 add reg,imm）→ 由 gen_lowering_insts
@@ -58,8 +71,10 @@ pub(crate) fn gen_lowering(infos: &[InstInfo], model: &IsaModel) -> Result<Token
     // 占位符表（v28 M1）：谱内数据 + 内置旧名；下面所有模板生成共用这一份。
     let ph = super::placeholder::PlaceholderTable::from_model(model)?;
 
-    let mut arms: Vec<TokenStream> = Vec::new();
-    let mut selectors: Vec<TokenStream> = Vec::new();
+    // 每条 op 的 lowering 进独立片段；主件只保留分派。
+    let mut lower_dispatch: Vec<TokenStream> = Vec::new();
+    let mut select_dispatch: Vec<TokenStream> = Vec::new();
+    let mut fragments: Vec<(String, TokenStream)> = Vec::new();
     // 谓词属性源（v18 S8b-1 / S8d）：`__AC` 缓存 + 每属性一个助手，**与 op 无关**，
     // 只发射一次、放在 `match op` 之前。历史实现把它塞进每个 op 臂（x86 100 份
     // 相同文本 = 243 KB 生成物的纯重复）；S8d 起属性**按需**算（旧实现每次
@@ -75,6 +90,33 @@ pub(crate) fn gen_lowering(infos: &[InstInfo], model: &IsaModel) -> Result<Token
     // 按 op 分组，组内按裁决序（priority 降 / 谓词叶子数降 / 声明序升）——
     // 见 `IsaModel::lowering_by_op`，与 validate 的死规则判定同读一份顺序。
     let by_op = model.lowering_by_op();
+    // 操作数符号预绑定（**保持历史语义**）：整个 `lower_inst` 调用按全谱最大
+    // `{N}` 计算一次 `rd/rd2/rs1..rsN`，再作为参数交给每条 op 的片段。这样
+    // 即使某条 op 用不到这些绑定，`ctx.alloc_xreg` 的调用次数/顺序也与拆分前
+    // 完全一致——虚拟寄存器编号不因分段而漂移。
+    let max_op_idx: usize = model
+        .lowering
+        .iter()
+        .flat_map(|r| &r.insts)
+        .flat_map(|t| {
+            t.split(['{', '}'])
+                .skip(1)
+                .step_by(2)
+                .filter_map(|tok| tok.parse::<usize>().ok())
+        })
+        .max()
+        .unwrap_or(0);
+    let op_binds: TokenStream = (0..=max_op_idx)
+        .map(|i| {
+            let rsn = format_ident!("rs{}", i + 1);
+            quote! {
+                let #rsn = args.get(#i).copied().unwrap_or_else(|| ctx.alloc_xreg(__DEFAULT_GPR_CLASS));
+            }
+        })
+        .collect();
+    let bind_params: Vec<syn::Ident> = (0..=max_op_idx)
+        .map(|i| format_ident!("rs{}", i + 1))
+        .collect();
     for (op_name, rules) in by_op {
         let op_ident = format_ident!("{op_name}");
         // 每条 op 的兜底也带上属性快照（v27 M6-108：只有 op 名不够，Iadd 这类
@@ -260,24 +302,50 @@ pub(crate) fn gen_lowering(infos: &[InstInfo], model: &IsaModel) -> Result<Token
             choices.push((guard, quote! { Ok(#rule_index) }));
         }
         let select = ordered_choice(choices, quote! { Err(__feature_error) });
-        selectors.push(quote! { crate::prelude::Opcode::#op_ident { .. } => { #select } });
-        arms.push(quote! {
-            crate::prelude::Opcode::#op_ident { .. } => {
-                let mut __pack = crate::prelude::InstPacket::new();
-                match Self::select_rule(&mut __ac, ctx) {
-                    Ok(rule) => match rule {
-                        #(#rule_bodies,)*
-                        _ => unreachable!("lowering rule identity"),
-                    },
-                    Err(__feature_error) => {
-                        let __a = __ac.missing_rule_attrs(ctx);
-                        Err(crate::prelude::IrError::capability(
-                            "SPEC_LOWERING_RULE_MISSING",
-                            format!("DSL lowering: {} no matching rule（attrs:{__a}）{__feature_error}", #op_name),
-                        ))
+        let select_fn = format_ident!("__select_{op_name}");
+        let lower_fn = format_ident!("__lower_{op_name}");
+        fragments.push((
+            format!("lowering_{op_name}"),
+            quote! {
+                impl Lowering {
+                    fn #select_fn(
+                        __ac: &mut __AC<'_>,
+                        ctx: &crate::prelude::LowerCtx,
+                    ) -> Result<usize, &'static str> {
+                        let mut __feature_error = "";
+                        #select
+                    }
+
+                    fn #lower_fn(
+                        __ac: &mut __AC<'_>,
+                        args: &[crate::prelude::XReg],
+                        results: &[crate::prelude::XReg],
+                        ctx: &mut crate::prelude::LowerCtx,
+                        rd: crate::prelude::XReg,
+                        rd2: crate::prelude::XReg,
+                        #(#bind_params: crate::prelude::XReg,)*
+                    ) -> Result<crate::prelude::InstPacket<Inst>, crate::prelude::IrError> {
+                        let mut __pack = crate::prelude::InstPacket::new();
+                        match Self::#select_fn(__ac, ctx) {
+                            Ok(rule) => match rule {
+                                #(#rule_bodies,)*
+                                _ => unreachable!("lowering rule identity"),
+                            },
+                            Err(__feature_error) => {
+                                Err(Self::__missing_rule(__ac, ctx, #op_name, __feature_error))
+                            }
+                        }
                     }
                 }
-            }
+            },
+        ));
+        select_dispatch.push(quote! {
+            crate::prelude::Opcode::#op_ident { .. } => Self::#select_fn(__ac, ctx),
+        });
+        lower_dispatch.push(quote! {
+            crate::prelude::Opcode::#op_ident { .. } => Self::#lower_fn(
+                &mut __ac, args, results, ctx, rd, rd2, #(#bind_params),*
+            ),
         });
     }
 
@@ -612,34 +680,12 @@ pub(crate) fn gen_lowering(infos: &[InstInfo], model: &IsaModel) -> Result<Token
         }
     };
 
-    // 操作数符号预绑定：收集所有模板用到的 `{N}` 最大编号，生成
-    // `let rs1..=rsN = args.get(..)…`（任意多操作数指令；不再硬编码 3 个）。
-    let max_op_idx: usize = model
-        .lowering
-        .iter()
-        .flat_map(|r| &r.insts)
-        .flat_map(|t| {
-            t.split(['{', '}'])
-                .skip(1)
-                .step_by(2)
-                .filter_map(|tok| tok.parse::<usize>().ok())
-        })
-        .max()
-        .unwrap_or(0);
-    let op_binds: TokenStream = (0..=max_op_idx)
-        .map(|i| {
-            let rsn = format_ident!("rs{}", i + 1);
-            quote! {
-                let #rsn = args.get(#i).copied().unwrap_or_else(|| ctx.alloc_xreg(__DEFAULT_GPR_CLASS));
-            }
-        })
-        .collect();
-
+    // 操作数符号预绑定见 `lower_inst`（分派前一次算好，作为参数传给各片段）。
     // 树型匹配（S6）：静态 PatternSpec 表 + patterns()/lower_pattern() 方法。
     // 无 树型匹配 → (空, 空)，impl 里不 splice 任何东西（trait 缺省兜底）。
     let (pattern_statics, pattern_methods) = gen_patterns(infos, &name_to_vn, model)?;
 
-    Ok(quote! {
+    let main = quote! {
         /// 谓词属性 `elem` 的数值映射（标量类型；向量元素在 Phase 6 扩展）。
         fn elem_id_of(t: crate::prelude::TypeId) -> i64 {
             match t {
@@ -664,13 +710,27 @@ pub(crate) fn gen_lowering(infos: &[InstInfo], model: &IsaModel) -> Result<Token
                 __ac: &mut __AC<'_>,
                 ctx: &crate::prelude::LowerCtx,
             ) -> Result<usize, &'static str> {
-                let mut __feature_error = "";
                 // 查询和发射各自持有一份调用缓存；裁决与失败诊断共用它，
                 // 不在同一次 lower_inst 中重复计算类型或原子属性。
+                // 每条 op 的裁决在独立片段里（S1.2：`__select_<op>`）。
                 match __ac.op {
-                    #(#selectors,)*
+                    #(#select_dispatch)*
                     _ => Err(""),
                 }
+            }
+
+            /// 无匹配规则的统一诊断（所有 `__lower_<op>` 片段共用，S1.2 去重）。
+            fn __missing_rule(
+                __ac: &mut __AC<'_>,
+                ctx: &crate::prelude::LowerCtx,
+                op_name: &'static str,
+                feature_error: &str,
+            ) -> crate::prelude::IrError {
+                let __a = __ac.missing_rule_attrs(ctx);
+                crate::prelude::IrError::capability(
+                    "SPEC_LOWERING_RULE_MISSING",
+                    format!("DSL lowering: {} no matching rule（attrs:{__a}）{feature_error}", op_name),
+                )
             }
         }
 
@@ -695,14 +755,17 @@ pub(crate) fn gen_lowering(infos: &[InstInfo], model: &IsaModel) -> Result<Token
                 results: &[crate::prelude::XReg],
                 ctx: &mut crate::prelude::LowerCtx,
             ) -> Result<crate::prelude::InstPacket<Self::Inst>, crate::prelude::IrError> {
+                // 操作数预绑定在分派前算一次（保持历史语义：即使某条 op 用不到，
+                // `alloc_xreg` 的调用顺序也不变）。
                 let rd = results.first().copied().unwrap_or_else(|| ctx.alloc_xreg(__DEFAULT_GPR_CLASS));
                 let rd2 = results.get(1).copied().unwrap_or_else(|| ctx.alloc_xreg(__DEFAULT_GPR_CLASS));
                 #op_binds
                 // 谓词属性源（S8d）：整个 `lower_inst` 调用共用一份；
                 // 被谓词引用到的属性才会被算（每次调用每属性最多算一次）。
                 let mut __ac = __AC::new(op, args, results);
+                // 每条 op 的发射序列在独立片段里（S1.2：`__lower_<op>`）。
                 match op {
-                    #(#arms,)*
+                    #(#lower_dispatch)*
                     // 兜底必须**点名** op + 关键属性（旧文本只有 "DSL lowering"，盲猜过两轮）：
                     // 没规则 = 谱能力缺口，报错里给 Opcode 的 Debug 名与谓词属性快照。
                     _ => {
@@ -719,7 +782,9 @@ pub(crate) fn gen_lowering(infos: &[InstInfo], model: &IsaModel) -> Result<Token
 
             #pattern_methods
         }
-    })
+    };
+
+    Ok(LoweringParts { main, fragments })
 }
 
 // ─────────────────────── 树型匹配（S6）───────────────────────

@@ -398,15 +398,22 @@ pub fn gen_reg_enum_only(model: &IsaModel) -> Result<TokenStream, String> {
     })
 }
 
-/// 生成集成层组件（Reg 枚举 + MachineInst + Encoder + Decoder + Disasm +
-/// Assembler + ABI + FrameLowering + Lowering + TargetMachine）。
-pub fn gen_integration(
+/// 集成层的两段产物（S1.2）：`machine` 是 Reg/MachineInst/Encoder/Decoder/
+/// Disasm/Assembler/ABI/FrameLowering/IsaInfo/RegInfo/TargetMachine/重定位；
+/// `lowering` 是 `TargetLowering` 实现（主件 + 每条 op 的独立片段）。
+pub(crate) struct IntegrationParts {
+    pub machine: TokenStream,
+    pub lowering: super::lowering::LoweringParts,
+}
+
+/// 生成集成层组件，按 S1.2 的落盘粒度分段。
+pub(crate) fn gen_integration_parts(
     infos: &[InstInfo],
     model: &IsaModel,
     host_abi: Option<&str>,
     default_abi_target: Option<&str>,
     runtime_symbols: Option<&str>,
-) -> Result<TokenStream, String> {
+) -> Result<IntegrationParts, String> {
     let reg_enum = super::machine::gen_reg_enum(model)?;
     let machine_inst = super::machine::gen_machine_inst(infos, model)?;
     let encoder = super::machine::gen_encoder(infos, model)?;
@@ -415,7 +422,7 @@ pub fn gen_integration(
     let assembler = super::machine::gen_assembler(model);
     let abi = super::frame::gen_abi(model)?;
     let frame_lowering = super::frame::gen_frame_lowering(infos, model)?;
-    let lowering = super::lowering::gen_lowering(infos, model)?;
+    let lowering = super::lowering::gen_lowering_parts(infos, model)?;
     let isa_info = gen_isa_info(model, infos)?;
     let reg_info = gen_reg_info(model)?;
     // v21 W8：定宽 ISA 的重定位补丁器由谱面生成（变长 ISA 返回空 token）。
@@ -428,7 +435,7 @@ pub fn gen_integration(
         runtime_symbols,
     )?;
     let supported_ops = gen_supported_ops(model);
-    Ok(quote! {
+    let machine = quote! {
         // ── TargetMachine 集成层（迭代 5/6）──
         use forge_ir::PhysReg;
         #reg_enum
@@ -439,13 +446,13 @@ pub fn gen_integration(
         #assembler
         #abi
         #frame_lowering
-        #lowering
         #isa_info
         #reg_info
         #target_machine
         #supported_ops
         #reloc_patcher
-    })
+    };
+    Ok(IntegrationParts { machine, lowering })
 }
 
 // ─────────────────────── 能力集（P1-16）───────────────────────

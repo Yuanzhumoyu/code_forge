@@ -66,9 +66,18 @@ fn sym_ctor(slot: &OperandSlot) -> TokenStream {
         return field_ctor_expr(slot, quote! { 0u32 });
     }
     let classes = slot.classes().unwrap_or_default();
-    let accepts = super::register_encoding::accepts_expr(slot, quote! { reg });
     // 符号字段尚无物理身份；从槽的真实可编码集合取占位，不能假定存在编号 0。
-    quote! { __register_placeholder(&[#(#classes),*], |reg| #accepts)? }
+    //
+    // **类过滤已经是唯一的接受条件**（`__register_placeholder` 自己按 `classes`
+    // 过滤）：此时再发一个 `|reg| classes.contains(class(reg))` 闭包是纯重复——
+    // 它在生成物里出现上千次（x86 lowering 1131 处），是 C 段最大的一块重复文本。
+    // 只有**寄存器编码表**（`registers`）会让接受条件严格于类过滤，才发闭包。
+    if slot.registers.is_some() {
+        let accepts = super::register_encoding::accepts_expr(slot, quote! { reg });
+        quote! { __register_placeholder(&[#(#classes),*], |reg| #accepts)? }
+    } else {
+        quote! { __register_placeholder_any(&[#(#classes),*])? }
+    }
 }
 
 /// 生成期没有真实槽（校验/临时收集/token 分类）时给一个占位 ctor。

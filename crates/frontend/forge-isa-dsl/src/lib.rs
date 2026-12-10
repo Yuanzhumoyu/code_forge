@@ -179,6 +179,30 @@ pub fn expand_file(path: &str, opts: &ExpandOptions) -> Result<proc_macro2::Toke
     Ok(ts)
 }
 
+/// 分段展开结果（S1.2）：主件 + 以 `<stem>.<片段名>.rs` 落盘的片段。
+pub struct SegmentedExpansion {
+    /// 主文件正文：`pub mod …` 包装 + 对每个片段的 `include!`。
+    pub main: proc_macro2::TokenStream,
+    /// 片段：`(片段名, token)`。片段名参与文件名（`<stem>.<片段名>.rs`）。
+    pub fragments: Vec<(String, proc_macro2::TokenStream)>,
+}
+
+/// 分段展开入口（build script 的 [`pregenerate`](gen_file::pregenerate) 用）。
+///
+/// 与 [`expand_file`] 生成同一份程序：主件把各片段 `include!` 回同一模块。
+/// `stem` 是主文件名去掉 `.rs` 的部分（决定片段的文件名前缀）。
+pub fn expand_file_segmented(
+    path: &str,
+    opts: &ExpandOptions,
+    stem: &str,
+) -> Result<SegmentedExpansion, String> {
+    let (_, resolved) = read_isa_file(path)?;
+    let spec = loader::LoadedSpec::load(&resolved)?;
+    let mod_name = resolve_mod_name(path, opts);
+    let (main, fragments) = expand_loaded_segmented(&spec, &mod_name, opts, stem)?;
+    Ok(SegmentedExpansion { main, fragments })
+}
+
 /// 模块名解析：`name = "…"` 覆盖，缺省 = 文件 stem。
 ///
 /// `pub(crate)`：`gen_file` 的落盘文件名要用同一个解析结果。
@@ -306,12 +330,96 @@ fn expand_source(
     expand_loaded(&spec, mod_name, &opts)
 }
 
+/// 展开所需的中间件（不含最终模块包装）：内联路径与分段落盘共用。
+struct ExpansionPieces {
+    deps: Vec<syn::LitStr>,
+    host_factory: proc_macro2::TokenStream,
+    default_target_factory: proc_macro2::TokenStream,
+    runtime_factory: proc_macro2::TokenStream,
+    helpers: proc_macro2::TokenStream,
+    /// (片段名, token) —— 顺序即内联拼接顺序。
+    segments: Vec<(String, proc_macro2::TokenStream)>,
+}
+
 /// 展开**已加载**的谱（`include` 已合并、诊断带来源文件）。
 fn expand_loaded(
     spec: &loader::LoadedSpec,
     mod_name: &syn::Ident,
     opts: &ExpandOptions,
 ) -> Result<proc_macro2::TokenStream, String> {
+    let p = build_expansion(spec, opts)?;
+    let ExpansionPieces {
+        deps,
+        host_factory,
+        default_target_factory,
+        runtime_factory,
+        helpers,
+        segments,
+    } = p;
+    let inner: proc_macro2::TokenStream = segments.into_iter().map(|(_, ts)| ts).collect();
+    Ok(quote::quote! {
+        pub mod #mod_name {
+            #(const _: &[u8] = include_bytes!(#deps);)*
+            #host_factory
+            #default_target_factory
+            #runtime_factory
+            #helpers
+            #inner
+        }
+    })
+}
+
+/// 分段展开（S1.2）：主件只包装模块并 `include!` 各片段；片段按段名落盘为
+/// `<主文件名 stem>.<段名>.rs`。语义与 [`expand_loaded`] 的内联结果一致。
+fn expand_loaded_segmented(
+    spec: &loader::LoadedSpec,
+    mod_name: &syn::Ident,
+    opts: &ExpandOptions,
+    stem: &str,
+) -> Result<
+    (
+        proc_macro2::TokenStream,
+        Vec<(String, proc_macro2::TokenStream)>,
+    ),
+    String,
+> {
+    let p = build_expansion(spec, opts)?;
+    let ExpansionPieces {
+        deps,
+        host_factory,
+        default_target_factory,
+        runtime_factory,
+        helpers,
+        segments,
+    } = p;
+    let includes: Vec<proc_macro2::TokenStream> = segments
+        .iter()
+        .map(|(suffix, _)| {
+            let lit = syn::LitStr::new(
+                &format!("/{stem}.{suffix}.rs"),
+                proc_macro2::Span::call_site(),
+            );
+            quote::quote! { include!(concat!(env!("OUT_DIR"), #lit)); }
+        })
+        .collect();
+    let main = quote::quote! {
+        pub mod #mod_name {
+            #(const _: &[u8] = include_bytes!(#deps);)*
+            #host_factory
+            #default_target_factory
+            #runtime_factory
+            #helpers
+            #(#includes)*
+        }
+    };
+    Ok((main, segments))
+}
+
+/// 生成器的公共前半段：校验、工厂、模型、分段与路径改写。
+fn build_expansion(
+    spec: &loader::LoadedSpec,
+    opts: &ExpandOptions,
+) -> Result<ExpansionPieces, String> {
     let spec_tests = opts.spec_tests;
     let parts = opts.parts;
     // 生成期自测要用 encode/decode/asm——部件受限时明确报错，
@@ -364,7 +472,7 @@ fn expand_loaded(
     };
     let model =
         dsl::parse_and_validate_opts(&spec.text, &vopts).map_err(|e| render_error_for(spec, &e))?;
-    let inner = dsl::codegen::generate_with_parts(
+    let segments = dsl::codegen::generate_segments(
         &model,
         spec_tests,
         parts,
@@ -374,7 +482,11 @@ fn expand_loaded(
     )
     .map_err(|e| anchor_msg_for(spec, &e))?;
     // 短名折叠（S8c，纯等价）→ **固定根改写**（v19 V1b：一律指运行时 crate）。
-    let inner = rewrite_path_roots(fold_short_forms(inner));
+    // 逐段处理与整件处理等价：折叠/改写只依赖当前 token 流内的路径与调用形状。
+    let segments = segments
+        .into_iter()
+        .map(|(name, ts)| (name, rewrite_path_roots(fold_short_forms(ts))))
+        .collect();
     let helpers = rewrite_path_roots(short_form_helpers());
     // `include_bytes!` 是 stable 上唯一能让 rustc 登记编译依赖的方式：
     // **每个来源文件**都要登记（多文件谱里改 include 也必须触发重编译）。
@@ -388,15 +500,13 @@ fn expand_loaded(
             )
         })
         .collect();
-    Ok(quote::quote! {
-        pub mod #mod_name {
-            #(const _: &[u8] = include_bytes!(#deps);)*
-            #host_factory
-            #default_target_factory
-            #runtime_factory
-            #helpers
-            #inner
-        }
+    Ok(ExpansionPieces {
+        deps,
+        host_factory,
+        default_target_factory,
+        runtime_factory,
+        helpers,
+        segments,
     })
 }
 
