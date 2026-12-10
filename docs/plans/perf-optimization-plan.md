@@ -176,16 +176,64 @@ GCC 15.2.0；cranelift 与 qemu 记 `unavailable`。
 **验收**：冷 `cargo check -p forge-codegen` 改善 **≥8%** 才落地。
 测量口径需固定：清 `forge-codegen` 的增量产物、同工具链、同机、重复多次取中位数。
 
-## 8. S2 — 待定义
+## 8. S2 — 代码生成热点（按 S1.1 后的实测排序）
 
-原始会话中该阶段的正式定义已丢失。以下是**候选方向**（需作者确认后写死）：
+S1.1 已收口；S2 从 codegen 的热点开始，**先测量、再改，阈值不达即 no-go**。
 
-- 编译时延：缩小与 rustc+LLVM 在同一 `.rs` 上的差距（整程序 `stdlib` 口径）；
-- 静态质量：`.text`/指令数向 GCC/LLVM 靠拢；
-- 管线预算：为 optimize/legalize 的 pass 组合设时间预算与棘轮；
-- 运行时间：以 S3 内核为回归网，确保优化不劣化生成代码。
+### 8.1 基线（2026-12-10，Criterion `pre-s21`）
 
-与 S3 的先后关系、验收阈值（以及是否采用"与主流编译器差距"作为目标）均待定。
+命令：`cargo bench -p code-forge --bench compile_bench -- --save-baseline pre-s21 codegen`
+（同机、release；中位数）：
+
+| 用例 | 中位 |
+| --- | ---: |
+| `codegen_simple_add` | 140.25 µs |
+| `codegen_many_ops` | 464.73 µs |
+| `codegen_mem` | 377.14 µs |
+| `codegen_big_loop` | 522.86 µs |
+| `codegen_complex` | 239.54 µs |
+| `comparison/codegen/loop` | 278.68 µs |
+
+历史分项显示 **regalloc 占 codegen 55–70%**；A/B 以同机 Criterion 基线
+`pre-s21` 为对照，验收时重复 ≥3 次取中位。
+
+### 8.2 S2.1 regalloc（最大热点）
+
+现状问题：每块 `HashSet<XReg>` liveness、每轮克隆 `live_in`、每值每块
+`cover_range`、分配器状态为多个 `HashMap`。
+
+改造方向（保持 Belady `next_use_after` 与确定性 tie-break 不变）：
+
+1. 每函数把 `XReg` 映射到稠密临时索引；
+2. 块 use/def/live_in/live_out 改 bitset；前驱 worklist 取代全块固定点；
+3. 一次从块 liveness 物化区间，避免重复 `cover_range`；
+4. `active`/`assignments`/`spill_slots` 改稠密数组（输出保留 `XReg` 身份）。
+
+验收：`codegen_mem`/`codegen_big_loop`/`codegen_many_ops` 的 regalloc 分项
+**−25%**、codegen 总中位 **−15%**；spills/edits 增幅 ≤2%、peak_live ≤5%；
+JIT/ABI/e2e 全绿且确定性不变。新增 `#[cfg(test)]` 参考 liveness + 随机 CFG
+等价测试（防静默重叠）。
+
+### 8.3 S2.2 SCCP / const_fold（O1/O2 最贵）
+
+用紧凑 use 集合（`SecondaryMap`/bitset）+ 指令级 worklist，只重算受影响值；
+避免每次评估克隆 `ConstValue`。
+
+验收：SCCP **−30%**、O2 管线 **−10%**、O3 **−8%**；const_fold 若 profile 后
+仍占 O1 的 >10% 再做，目标 −15%，否则 no-go。
+
+### 8.4 S2.3 小函数序言/尾声
+
+当前保存全量 Windows x64 callee-saved。给分配器加 leaf 信号：leaf 优先
+caller-saved；分配后只保存实际用到的 callee-saved；`SavedRegisters` 与 ABI
+保存分离。
+
+验收：`simple_add` codegen 时间/字节 **−10%**，`code_size` 不增，ABI/JIT 全绿。
+
+### 8.5 暂不动
+
+`ir_parse` 已接近线性；legalize/wide_split 仅占 7–12%。只有真实负载 profile
+显示占比上升才投入。
 
 ## 9. S3 — 内核级跨编译器对比（进行中）
 
