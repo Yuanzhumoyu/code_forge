@@ -78,6 +78,25 @@ impl ConstValue {
         })
     }
 
+    /// [`Self::encode`] 的按值版本：调用方已经把 `ConstValue` 从 lattice 里
+    /// 移出、不再需要它时，避免再多克隆一次 `Big`（SCCP 写回路径）。
+    pub(crate) fn into_encode(self, pool: &mut ConstantPool) -> Option<(Opcode, ConstId)> {
+        Some(match self {
+            Self::Int(value, _) => (Opcode::Iconst, pool.intern_big(value)),
+            Self::Float(value, ty) => {
+                let fmt = ty.try_float_format()?;
+                (
+                    Opcode::Fconst,
+                    pool.intern_float(value.to_float_bits(fmt)?, fmt.total_bits() as u16),
+                )
+            }
+            Self::Bool(value) => (
+                Opcode::Iconst,
+                pool.intern_big(Big::from_i64(i64::from(value))),
+            ),
+        })
+    }
+
     /// If this value is an integer, return its value and type.
     pub fn as_int(&self) -> Option<(&Big, TypeId)> {
         match self {

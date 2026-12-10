@@ -288,12 +288,11 @@ pub(crate) fn inst_text(
             } else {
                 ""
             };
-            let forward = inst
-                .call
-                .as_ref()
-                .is_some_and(|c| c.forward_varargs)
-                .then_some(", ...")
-                .unwrap_or("");
+            let forward = if inst.call.as_ref().is_some_and(|c| c.forward_varargs) {
+                ", ..."
+            } else {
+                ""
+            };
             format!(
                 "{}{tail}{mnemonic} {callee}({}{forward})",
                 results(inst),

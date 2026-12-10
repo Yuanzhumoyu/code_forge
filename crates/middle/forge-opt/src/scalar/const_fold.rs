@@ -1190,32 +1190,6 @@ fn fold_bitcast(operands: &[ConstValue], to_ty: TypeId) -> Result<Option<ConstVa
     }
 }
 // ============================================================
-// Use-def 分析辅助
-// ============================================================
-
-/// 收集所有使用指定 Value 的指令的位置（(block_idx, inst_idx)）。
-fn collect_uses(func: &Function) -> SecondaryMap<Value, Vec<(usize, usize)>> {
-    let mut uses: SecondaryMap<Value, Vec<(usize, usize)>> = SecondaryMap::new();
-
-    for bi in 0..func.dfg.block_count() {
-        let block = &func.dfg.block(Block::new(bi as u32));
-        for &inst_id in &block.inst_order {
-            let inst = &func.dfg.inst_data(inst_id);
-            for operand in &inst.operands {
-                uses.get_mut_or_default(*operand)
-                    .push((bi, inst_id.index() as usize));
-            }
-        }
-        // 终结符中的值使用（规范序遍历，唯一事实源）
-        func.dfg.for_each_term_value(Block::new(bi as u32), |_, v| {
-            uses.get_mut_or_default(v).push((bi, usize::MAX));
-        });
-    }
-
-    uses
-}
-
-// ============================================================
 // ConstFoldPass
 // ============================================================
 
@@ -1257,7 +1231,6 @@ pub fn fold_function(func: &mut Function) -> Result<PassResult, IrError> {
     // (旧实现每轮重建 known/uses/worklist，并对 worklist 每个 value 做全函数
     // 线性扫描 find_def_inst，导致 O(n²)/O(n³) 的固定开销。这里只扫一遍，
     // 之后增量更新 known，worklist 单遍即可完成传播。)
-    let mut def_map: SecondaryMap<Value, Inst> = SecondaryMap::new();
     let mut known: SecondaryMap<Value, ConstValue> = SecondaryMap::new();
     let mut worklist: Vec<Value> = Vec::new();
 
@@ -1267,7 +1240,6 @@ pub fn fold_function(func: &mut Function) -> Result<PassResult, IrError> {
             let Some(v) = inst.results.first().copied() else {
                 continue;
             };
-            def_map.insert(v, inst_id);
 
             match &inst.opcode {
                 Opcode::Iconst | Opcode::Fconst | Opcode::Vconst => {
@@ -1285,83 +1257,95 @@ pub fn fold_function(func: &mut Function) -> Result<PassResult, IrError> {
         }
     }
 
-    // 使用关系（一次构建；折叠不修改 operands，因此无需重建）
-    let uses = collect_uses(func);
-
     // ---- Worklist 循环（单遍，增量传播）----
-    let mut processed: std::collections::HashSet<Value> = std::collections::HashSet::new();
+    // `processed` 用按 Value 稠密索引的位表取代 `HashSet<Value>`：函数内值编号
+    // 本来就是 0..value_count 的密集下标，没有哈希的必要。
+    let mut processed = vec![false; func.dfg.value_count()];
 
     while let Some(value) = worklist.pop() {
-        if processed.contains(&value) {
+        let vi = value.index() as usize;
+        if processed[vi] {
             continue;
         }
 
-        // 通过 def_map O(1) 定位定义指令（旧实现为全函数线性扫描）
-        let def_inst_id = match def_map.get(value) {
-            Some(&id) => id,
-            None => continue,
+        // 通过 value_def O(1) 定位定义指令（预留的 def_map 已删除）。
+        let def_inst_id = match func.dfg.value_def(value) {
+            Some(forge_ir::ir::dfg::ValueDef::Inst(id, _)) => *id,
+            _ => continue,
         };
-        let inst_info = &func.dfg.inst_data(def_inst_id);
 
-        // 收集 operands 的常量值（SmallVec：多数指令 1-3 个操作数，避免堆分配）
-        let const_operands: smallvec::SmallVec<[ConstValue; 4]> = inst_info
-            .operands
-            .iter()
-            .filter_map(|v| known.get(*v).cloned())
-            .collect();
+        // 先在零克隆的情况下判断操作数是否全为已知常量。旧实现无条件构造
+        // `const_operands`（每个已知操作数深拷贝一次 Big）再比较长度，未收敛
+        // 的指令会被反复拷贝。
+        let operands_known = {
+            let inst_info = &func.dfg.inst_data(def_inst_id);
+            inst_info.operands.iter().all(|v| known.contains_key(*v))
+        };
 
-        // 如果不是所有 operands 都是常量，跳过且不标记 processed：
-        // 该值可能在后续折叠中变成可折叠（operand 传播后），
-        // 需要保留再次处理的机会。仅在所有 operands 已知时才标记，
-        // 保证 worklist 单遍收敛（否则 UntilFixedPoint 要跑数十轮）。
-        // backlog #3：`extractvalue` 的聚合源可以是**值**（嵌套聚合链 ✗）——这种指令的操作数
-        // 不是常量 ✗，但只要能沿定义链上溯到**常量聚合** ✗，仍可一次折到底 ✗。
-        let extract_path: Option<(forge_ir::ConstId, Vec<usize>)> =
-            if matches!(inst_info.opcode, Opcode::ExtractValue) {
-                match inst_info.immediates.first() {
-                    Some(Immediate::Uint(i)) => {
-                        let idx = *i as usize;
-                        match inst_info.immediates.get(1) {
-                            Some(Immediate::Const(id))
-                                if id.tag() == forge_ir::ConstId::TAG_AGG =>
-                            {
-                                Some((*id, vec![idx]))
-                            }
-                            _ => inst_info
-                                .operands
-                                .first()
-                                .copied()
-                                .and_then(|src| resolve_agg_chain(func, src, idx)),
+        // backlog #3：`extractvalue` 的聚合源可以是**值**（嵌套聚合链）——这种
+        // 指令的操作数不是常量，但只要能沿定义链上溯到**常量聚合**，仍可一次
+        // 折到底。只有 ExtractValue 需要做这项链上溯。
+        let is_extract = matches!(func.dfg.inst_data(def_inst_id).opcode, Opcode::ExtractValue);
+        let extract_path: Option<(forge_ir::ConstId, Vec<usize>)> = if is_extract {
+            let inst_info = &func.dfg.inst_data(def_inst_id);
+            match inst_info.immediates.first() {
+                Some(Immediate::Uint(i)) => {
+                    let idx = *i as usize;
+                    match inst_info.immediates.get(1) {
+                        Some(Immediate::Const(id)) if id.tag() == forge_ir::ConstId::TAG_AGG => {
+                            Some((*id, vec![idx]))
                         }
+                        _ => inst_info
+                            .operands
+                            .first()
+                            .copied()
+                            .and_then(|src| resolve_agg_chain(func, src, idx)),
                     }
-                    _ => None,
                 }
-            } else {
-                None
-            };
+                _ => None,
+            }
+        } else {
+            None
+        };
 
-        if extract_path.is_none() && const_operands.len() != inst_info.operands.len() {
+        // 如果不是所有 operands 都是常量（且不是可解聚合链的 extractvalue），
+        // 跳过且不标记 processed：该值仍可能在操作数折叠后可折叠。
+        if extract_path.is_none() && !operands_known {
             continue;
         }
-        processed.insert(value);
+        processed[vi] = true;
 
         // 获取此指令结果值的类型
         let result_ty = func.dfg.value_type(value).unwrap_or(TypeId::VOID);
 
+        // 只有真正走 `fold_opcode` 的路径才需要具化常量操作数切片。
+        let const_operands: smallvec::SmallVec<[ConstValue; 4]> = if is_extract {
+            smallvec::SmallVec::new()
+        } else {
+            func.dfg
+                .inst_data(def_inst_id)
+                .operands
+                .iter()
+                .filter_map(|v| known.get(*v).cloned())
+                .collect()
+        };
+
         // 尝试折叠（ExtractValue 聚合字面量走专用路径——需要常量池）
-        if let Some(folded) = if matches!(inst_info.opcode, Opcode::ExtractValue) {
+        let folded = if is_extract {
             match &extract_path {
                 Some((agg, path)) => fold_extract_value(&func.constants, *agg, path, result_ty)?,
                 None => None,
             }
         } else {
+            let inst_info = &func.dfg.inst_data(def_inst_id);
             fold_opcode(
                 &inst_info.opcode,
                 &const_operands,
                 &inst_info.immediates,
                 result_ty,
             )?
-        } {
+        };
+        if let Some(folded) = folded {
             // 替换指令为 Iconst/Fconst (插入常量池)
             let Some((new_opcode, new_const_id)) = folded.encode(&mut func.constants) else {
                 continue;
@@ -1391,20 +1375,17 @@ pub fn fold_function(func: &mut Function) -> Result<PassResult, IrError> {
             known.insert(value, folded);
             result.instructions_removed += 1;
 
-            // 将所有使用者加入 worklist
-            if let Some(users) = uses.get(value) {
-                for &(_user_bi, ui) in users {
-                    if ui == usize::MAX {
-                        // Terminator 使用者 — 不需要加入 worklist
-                        // （由 fold_branches 处理）
-                        continue;
-                    }
-                    let user_inst = &func.dfg.inst_data(Inst::new(ui as u32));
-                    if let Some(uv) = user_inst.results.first().copied()
-                        && !known.contains_key(uv)
-                    {
-                        worklist.push(uv);
-                    }
+            // 将所有使用者加入 worklist。直接遍历 IR 维护的 use-list，
+            // 不再预先为每个值分配 `Vec<(block, inst)>`（终结符使用由
+            // `fold_branches` 统一处理，这里跳过）。
+            for u in func.use_lists.uses(value) {
+                if forge_ir::is_terminator_opcode(&func.dfg.inst_data(u.user).opcode) {
+                    continue;
+                }
+                if let Some(uv) = func.dfg.inst_data(u.user).results.first().copied()
+                    && !known.contains_key(uv)
+                {
+                    worklist.push(uv);
                 }
             }
         }
