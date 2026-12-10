@@ -264,17 +264,11 @@ fn frame_epilogue_bytes() {
     fl.emit_epilogue(0, &rm, &mut sink).expect("epilogue");
     let bytes = sink.bytes();
     // mov64rr rsp, rbp(48 89 ec: reg=src: rbp=5、rm=dst: rsp=4 → 0xEC) +
-    // **sub rsp, 保存区字节数**（长度来自共享槽布局，包含对齐填充，
-    // 运行时值；空 AllocResult ⇒ 0）+
+    // **sub rsp, 保存区字节数**（长度来自共享槽布局，包含对齐填充，运行时值；
+    // 空保存集 ⇒ 0，此时不发射任何调整——imm=0 的 sub 没有语义）+
     // （有要恢复的寄存器时）逆序 pop + pop rbp(5d) + ret(c3)
     assert_eq!(&bytes[0..3], &[0x48, 0x89, 0xEC], "mov64rr rsp, rbp");
-    assert_eq!(
-        &bytes[3..10],
-        &[0x48, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00],
-        "sub rsp, 0（空保存区）"
-    );
-    assert_eq!(bytes[bytes.len() - 2], 0x5D, "pop rbp");
-    assert_eq!(bytes[bytes.len() - 1], 0xC3, "ret");
+    assert_eq!(&bytes[3..], &[0x5D, 0xC3], "空保存区：直接 pop rbp; ret");
 }
 
 #[test]

@@ -247,6 +247,7 @@ fn external_files_reach_the_allocator_without_builtin_registration() {
         },
         fp_reg: ri.fp_reg().map(|r| PReg::new(r.to_index(), r.class())),
         callee_saved: vec![],
+        is_leaf: false,
         scratch_regs: Arc::new(ri.scratch_regs()),
         protected_regs: Default::default(),
         param_xregs: vec![],

@@ -143,6 +143,38 @@ pub(crate) fn frame_layout_info<M: TargetMachine + ?Sized>(
     })
 }
 
+/// 分配后按**实际用到**的 callee-saved 子集重建 ABI 保存槽表。
+///
+/// 帧坐标（`callee_saved_bytes`/`stack_slot_shift`）仍由约定整张表决定，因此
+/// 调用方必须保持帧字节不变：fp-outside 下序言用等量的 SP 调整补足
+/// `callee_saved_bytes - saved_registers.bytes()` 的差额。固定保存区不在本函数
+/// 范围内——`fixed_saved_registers` 与 ABI 保存义务保持分离。
+pub(crate) fn saved_registers_for_used<M: TargetMachine + ?Sized>(
+    machine: &M,
+    plan: &AbiPlan,
+    fixed_saved_depth: u32,
+    topology: &forge_ir::RegTopology,
+    used: impl Fn(forge_ir::PReg) -> bool,
+) -> Result<SavedRegisters, IrError> {
+    let fl = machine.abi().frame_layout();
+    let prefix = if fl.kind == FrameLayoutKind::Inside {
+        fixed_saved_depth
+    } else {
+        0
+    };
+    SavedRegisters::layout(
+        plan.callee_saved
+            .regs
+            .iter()
+            .map(|r| r.preg())
+            .filter(|reg| used(*reg)),
+        topology,
+        prefix,
+        frame_base(fl, plan.stack.align, fixed_saved_depth)?,
+        |reg| machine.frame_lowering().saved_register_alignment(reg),
+    )
+}
+
 impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
     // ── Stage 7: Frame Layout ──
 
@@ -237,6 +269,38 @@ mod tests {
         assert_eq!(info.callee_saved_bytes, saved_bytes);
         assert_eq!(info.stack_slot_shift, saved_bytes);
         assert_eq!(info.fixed_saved_registers.bytes(), 8);
+    }
+
+    /// S2.3：分配后只保留实际用到的 callee-saved；未用集合不必保存，
+    /// 帧坐标仍由整张表给出（序言补差额）。
+    #[test]
+    fn used_saved_registers_keep_only_the_selected_subset() {
+        let tm = crate::arch::x86::TargetMachine::new();
+        let reg = forge_abi::builtin::registry().expect("内置注册表");
+        let sig = forge_abi::Signature::new(vec![], Some(forge_abi::TyView::int(8, 8)));
+        let plan = crate::pipeline::abi_target::plan_for_signature(
+            &tm,
+            &reg,
+            "win64",
+            &sig,
+            forge_abi::TyView::ptr(8),
+        )
+        .expect("win64 plan");
+        let full = frame_layout_info(&tm, Some(&plan)).unwrap();
+        let topology = tm.reg_info().register_topology();
+        let depth = full.fixed_saved_registers.depth();
+
+        let empty = saved_registers_for_used(&tm, &plan, depth, &topology, |_| false).unwrap();
+        assert!(empty.slots().is_empty());
+        assert_eq!(empty.bytes(), 0);
+
+        let first = plan.callee_saved.regs[0].preg();
+        let one =
+            saved_registers_for_used(&tm, &plan, depth, &topology, |reg| reg == first).unwrap();
+        assert_eq!(one.slots().len(), 1);
+        assert_eq!(one.slots()[0].reg, first);
+        assert_eq!(one.bytes(), u32::from(first.class.bytes()));
+        assert!(one.bytes() < full.saved_registers.bytes());
     }
 
     /// **fp-inside**（arm64）不需要扣：保存区在帧内顶部，`callee_saved_bytes = 0`。

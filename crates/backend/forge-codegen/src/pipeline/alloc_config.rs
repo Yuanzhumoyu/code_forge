@@ -33,6 +33,17 @@ pub struct RegAllocConfig {
     /// 不在分配器里按整数／浮点类别再构造另一份保存表。
     pub callee_saved: Vec<(RegClass, u32)>,
 
+    /// 本函数是否为**叶子**（函数体内没有 `call`）。
+    ///
+    /// 叶子没有跨调用的存活约束：优先分配 caller-saved 视图，分配后的帧布局再
+    /// 只保存实际用到的 callee-saved（见 `frame_layout::saved_registers_for_used`）。
+    /// 非叶子保持既有的 callee-saved 优先——跨调用值落在不会被调用破坏的寄存器里。
+    ///
+    /// 只有 fp-outside（x86）置真：那里的 ABI 保存区在帧外，省略未用槽后由序言
+    /// 补足 `callee_saved_bytes - saved_registers.bytes()` 的差额；fp-inside 的
+    /// 保存区在帧内，仍按约定整张表布局。
+    pub is_leaf: bool,
+
     /// scratch 寄存器池（spill reload 时借用）
     pub scratch_regs: Arc<Vec<PReg>>,
     /// 指令开始前已装入、后续仍需读取的固定物理值；溢出暂存也必须避开。
@@ -70,9 +81,10 @@ pub struct RegAllocConfig {
     pub ranked_candidates: Arc<RankedCandidateCache>,
 }
 
-/// 候选顺序缓存：键含约定相关的 callee-saved 集合。
+/// 候选顺序缓存：键含约定相关的 callee-saved 集合与叶子偏好（同一张机器表在
+/// 两种偏好下顺序不同，不能共用）。
 pub type RankedCandidateCache =
-    std::sync::Mutex<HashMap<(RegClass, Vec<(RegClass, u32)>), Arc<Vec<PReg>>>>;
+    std::sync::Mutex<HashMap<(RegClass, bool, Vec<(RegClass, u32)>), Arc<Vec<PReg>>>>;
 
 /// 单个寄存器类的配置。
 #[derive(Clone, Debug)]
@@ -156,6 +168,7 @@ impl RegAllocConfig {
             sp_reg: Some(PReg::new(sp_reg, RegClass::GPR64)),
             fp_reg: fp_reg.map(|num| PReg::new(num, RegClass::GPR64)),
             callee_saved: Vec::new(),
+            is_leaf: false,
             // 空池：真正的后端由 TargetRegInfo::scratch_regs() 填（这里有值就是写死类，
             // 会撞「宿主生产代码不得出现写死寄存器类」守卫）。测试若要走溢出编辑，在测试
             // 模块里自己塞一个（见 egalloc_bt.rs 的 make_config）。

@@ -261,6 +261,21 @@ caller-saved；分配后只保存实际用到的 callee-saved；`SavedRegisters`
 
 验收：`simple_add` codegen 时间/字节 **−10%**，`code_size` 不增，ABI/JIT 全绿。
 
+### 8.4.1 S2.3 实测（2026-12-11，已落地）
+
+- `codegen_simple_add`：134,976 → **96,815 ns（−28.3%）**，Criterion −29.6%；
+- `code_size/simple_add`：编译字节 **301 B → 42 B（−86.0%）**，时间 −29.9%；
+  两项均达验收（时间 −10%、code_size 不增）。
+- 实现：仅 fp-outside（x86）识别 leaf（VCode 无 call）并让 caller-saved 优先；
+  分配后按实际 `assignments`/`InstClobber`（含别名与固定破坏）过滤
+  `SavedRegisters`；序/尾声用同一 `frame_alloc`/`frame_set` 角色补/减差额，
+  空保存集不再发 `sub rsp, 0`。arm64/riscv 刻意不动。
+- 已知边界：栈帧字节未缩小（只省保存/恢复指令；缩帧需分配后重排偏移）；
+  CFI 差额只做静态核对，未跑真实 unwind e2e；x86 golden 已按新序尾声更新。
+- 测试调整：参数分配断言改为"同时活跃不得共用寄存器"；移除会误命中的
+  3 字节窗口反向守卫（32B 槽退化由既有 VEX.256 断言覆盖）；空保存集序尾声
+  期望更新。
+
 ### 8.5 暂不动
 
 `ir_parse` 已接近线性；legalize/wide_split 仅占 7–12%。只有真实负载 profile

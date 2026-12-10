@@ -72,6 +72,30 @@ fn ranked_candidates_recheck_dynamic_constraints_and_saved_subviews() {
     }
 }
 
+/// S2.3：叶子偏好 caller-saved，非叶子保持 callee-saved 优先；缓存键区分两种偏好。
+#[test]
+fn leaf_functions_prefer_caller_saved_candidates() {
+    let (mut leaf, [leaf_low, leaf_high, _, _]) = config(32);
+    leaf.callee_saved = vec![(leaf_low.class, leaf_low.num)];
+    leaf.is_leaf = true;
+    let mut state = BtState::new(&leaf, HashMap::new());
+    assert_eq!(
+        state.pop_free(leaf_low.class),
+        Some(leaf_high),
+        "叶子应先用未保存的视图"
+    );
+
+    let (mut other, [low, high, _, _]) = config(32);
+    other.callee_saved = vec![(low.class, low.num)];
+    let mut state = BtState::new(&other, HashMap::new());
+    assert_eq!(
+        state.pop_free(low.class),
+        Some(low),
+        "非叶子保持保存视图优先"
+    );
+    let _ = high;
+}
+
 #[test]
 fn narrow_write_extension_blocks_a_disjoint_live_value() {
     for bits in [8, 16, 32] {

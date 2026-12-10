@@ -721,6 +721,37 @@ fn gen_push_mechanism(
             pre.push(set);
         }
         pre.push(saved);
+        // S2.3：分配后 `saved_registers` 只保留实际用到的 callee-saved。帧坐标
+        // （局部槽基准、spill 的 FP 口径）仍按约定整张表计算，所以这里补足
+        // `callee_saved_bytes - saved_registers.bytes()` 的差额；差额为零时不发指令。
+        // 保存区本身仍紧接 FP（尾声只恢复这片子集），差额位于保存区与局部帧之间。
+        let reserved = if frame.alloc_neg {
+            quote! { -( __rm.callee_saved_bytes - i64::from(__rm.saved_registers.bytes()) ) }
+        } else {
+            quote! { __rm.callee_saved_bytes - i64::from(__rm.saved_registers.bytes()) }
+        };
+        let reserve = sp_adjust_stmt(
+            infos,
+            model,
+            frame,
+            Role::FrameAlloc,
+            &reserved,
+            false,
+            false,
+        )?
+        .unwrap_or_else(|| {
+            // 没有 frame_alloc 的谱：整表保存时 `fixed::sequence` 会 fail-closed；
+            // 过滤后保存集为空时它不会再报错，这里必须自己保持同一张网。
+            quote! {
+                return Err(crate::IrError::capability("SPEC_FRAME_OP_MISSING",
+                    "saved-register gap needs a frame_alloc instruction"));
+            }
+        });
+        pre.push(quote! {
+            if __rm.callee_saved_bytes > i64::from(__rm.saved_registers.bytes()) {
+                #reserve
+            }
+        });
         if let Some(alloc) = sp_adjust_stmt(
             infos,
             model,
@@ -744,7 +775,14 @@ fn gen_push_mechanism(
             if let Some(alloc) =
                 sp_adjust_stmt(infos, model, frame, Role::FrameAlloc, &bytes, false, false)?
             {
-                pre.push(alloc);
+                // 保存集为空时 `sp_adjust_stmt` 仍会发一条 imm=0 的调整（它把
+                // "没发过任何指令" 当作需要发一条 0）；S2.3 的过滤会把保存集
+                // 缩到空，这里显式跳过。
+                pre.push(quote! {
+                    if __rm.saved_registers.bytes() > 0 {
+                        #alloc
+                    }
+                });
             }
         } else if let Some(free) = sp_adjust_stmt(
             infos,
@@ -756,6 +794,19 @@ fn gen_push_mechanism(
             true,
         )? {
             pre.push(free);
+            // 没有 frame_set 时尾声无法用 FP 直接跳到保存区，只能逐段加回：
+            // 序言补过的 `callee_saved_bytes - saved_registers.bytes()` 差额也要还。
+            let release =
+                quote! { __rm.callee_saved_bytes - i64::from(__rm.saved_registers.bytes()) };
+            if let Some(release) =
+                sp_adjust_stmt(infos, model, frame, Role::FrameFree, &release, false, false)?
+            {
+                pre.push(quote! {
+                    if __rm.callee_saved_bytes > i64::from(__rm.saved_registers.bytes()) {
+                        #release
+                    }
+                });
+            }
         }
         pre.push(saved);
         pre.push(fixed);

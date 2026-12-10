@@ -205,7 +205,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
     pub(super) fn run_regalloc<M2: TargetMachine<Inst = I>>(
         &mut self,
         allocator: &BacktrackingAllocator,
-        _machine: &M2,
+        machine: &M2,
     ) -> Result<AllocResult, IrError> {
         // 类表/拓扑/spill/scratch/SP/FP 是**机器**事实：生成器每次调用都会重建。
         // 复用请求（或 MachineCompiler 跨函数）缓存；逐函数只克隆 `Arc`，不做
@@ -234,6 +234,16 @@ impl<I: MachineInst + 'static> CompileState<I> {
             None => Vec::new(),
         };
 
+        // S2.3：叶子 = 函数体内没有调用。只有 fp-outside 才把"优先 caller-saved"
+        // 与"只保存实际用到的 callee-saved"配对——fp-inside 仍按整张表保存，
+        // 提前翻转偏好只会增加其它 ISA 的溢出/字节变化。
+        let is_leaf = machine.abi().frame_layout().kind
+            == crate::machine::abi::FrameLayoutKind::Outside
+            && !self
+                .vcode
+                .blocks()
+                .any(|block| block.instructions.iter().any(|inst| inst.is_call()));
+
         let reg_info = NewRegAllocConfig {
             topology: std::sync::Arc::clone(&static_config.topology),
             diagnostics: self.diagnostics.clone(),
@@ -241,6 +251,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
             sp_reg: static_config.sp_reg,
             fp_reg: static_config.fp_reg,
             callee_saved,
+            is_leaf,
             protected_regs: self.protected_regs.clone(),
             scratch_regs: std::sync::Arc::clone(&static_config.scratch_regs),
             ranked_candidates: std::sync::Arc::clone(&static_config.ranked_candidates),
@@ -407,6 +418,40 @@ impl<I: MachineInst + 'static> CompileState<I> {
         )?;
 
         let mut alloc_result = alloc_result;
+        // **S2.3**：分配后只保存实际用到的 callee-saved。赋过值的物理视图（描述
+        // 类可能与保存视图不同宽）或规则级破坏集命中的保存义务才需要保存。
+        // fp-outside 的帧坐标仍按整张约定表计算（局部槽/溢出槽偏移在 lowering
+        // 期已固定），所以只缩小 `saved_registers`，`callee_saved_bytes` 保持不变，
+        // 由序言补足差额（见生成器的序言发射）。
+        if machine.abi().frame_layout().kind == crate::machine::abi::FrameLayoutKind::Outside {
+            let plan = self.ctx.conv.layout().ok_or_else(|| {
+                crate::pipeline::frame_bounds::invalid(
+                    "saved-register filtering requires an ABI plan",
+                )
+            })?;
+            let topology = static_config.topology.as_ref();
+            let filtered = {
+                let assignments = &alloc_result.assignments;
+                let clobbers = &self.inst_clobbers;
+                crate::pipeline::frame_layout::saved_registers_for_used(
+                    machine,
+                    plan,
+                    self.fixed_saved_registers.depth(),
+                    topology,
+                    |preg| {
+                        assignments
+                            .iter()
+                            .flatten()
+                            .any(|assigned| topology.conflicts(*assigned, preg))
+                            || clobbers
+                                .iter()
+                                .flatten()
+                                .any(|clobber| topology.affects(*clobber, preg))
+                    },
+                )?
+            };
+            self.saved_registers = filtered;
+        }
         // 分配器不重新推导保存义务；所有帧机制共用分配前建立的槽布局。
         alloc_result.saved_registers = self.saved_registers.clone();
         alloc_result.fixed_saved_registers = self.fixed_saved_registers.clone();

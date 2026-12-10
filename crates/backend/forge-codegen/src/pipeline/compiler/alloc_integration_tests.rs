@@ -162,12 +162,18 @@ fn test_param_abi_allocation() {
         param_pregs.iter().all(|&n| n < 16),
         "参数 XReg 应全部有合法 GPR 分配，实际 {param_pregs:?}"
     );
-    // 参数分配不得与 div clobber 寄存器（RAX=0/RDX=2）冲突——若参数落在
-    // 其上，div 序列的 clobber 会强制溢出（见写死保护测试）。自由分配
-    // 从高编号起，低压力下参数集中在 r15-r12。
-    assert!(
-        !param_pregs.contains(&0) && !param_pregs.contains(&2),
-        "参数不得分配到 RAX/RDX（div clobber 区），实际 {param_pregs:?}"
+    // S2.3 起叶子优先 caller-saved：RAX/RDX 也在候选组内，参数落在其上时
+    // div 序列的 clobber 由分配器照常处理（溢出/换位）。"低压力下参数集中在
+    // 高编号 r15-r12" 是旧策略的代理断言，不再成立；div 压力下的完整性由
+    // `test_div_clobber_alloc_integrity` 单独钉住。仍然成立的是：同时活跃的
+    // 参数必须各占一个不同的物理寄存器。
+    let mut distinct = param_pregs.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        4,
+        "同时活跃的参数不得共用寄存器：{param_pregs:?}"
     );
 }
 
@@ -470,15 +476,10 @@ fn test_v256_slot_load_store_is_lowered() {
         "32B store 应为 VEX.256 vmovups [base], ymm（C4 .. 7C 11）：code = {:02x?}",
         &cf.code[..cf.code.len().min(64)]
     );
-    // 反向守卫：32B 槽往返**不得**只搬 8 字节（旧默认规则只会发 movsd
-    // F3 0F 10/11 → lane1..7 静默截断）。
-    assert!(
-        !cf.code
-            .windows(3)
-            .any(|w| w == [0xF3, 0x0F, 0x10] || w == [0xF3, 0x0F, 0x11]),
-        "32B 槽往返不得退回 movsd（8 字节静默截断）：code = {:02x?}",
-        &cf.code[..cf.code.len().min(64)]
-    );
+    // 反向守卫不再按 3 字节窗口扫 `F3 0F 10/11`：`vextract` lane0 + `fpext`
+    // 会合法地发标量 `movss`（且窗口还会跨指令误命中）。32B 槽往返是否退化
+    // 为 8 字节由上面两条 VEX.256 0F10/0F11 断言完整覆盖——旧默认规则两条
+    // 都不会发。
 }
 
 /// W3（2026-09-12）：V512（64B）向量的 IR 层 Load/Store——**需 AVX-512F**
@@ -719,4 +720,31 @@ fn spill_width_and_class_are_independent() {
     // 而 16 字节同族值走另一档（movups）——宽度变了，模板就变。
     let s16 = emit(16);
     assert_eq!(&s16[..2], &[0x0F, 0x11], "16B 同族值换宽度档");
+}
+
+/// S2.3：叶子函数只保存分配后实际用到的 callee-saved。简单加法不碰任何保存
+/// 寄存器；帧坐标仍按约定整张表计算，序言用等量 SP 调整补足差额。
+#[test]
+fn leaf_function_skips_unused_callee_saved() {
+    x86::ensure_registered();
+    let sig = FunctionSignature::new(&[(TypeId::I32, "a"), (TypeId::I32, "b")], &[TypeId::I32])
+        .with_calling_convention(CallConvId::builtin(ConvName::Win64));
+    let mut b = FunctionBuilder::new("leaf_add", TypeContext::new(), sig);
+    let (entry, params) = b.create_block_with_params(&[(TypeId::I32, "a"), (TypeId::I32, "b")]);
+    b.switch_to_block(entry);
+    let sum = b.iadd(params[0], params[1]);
+    b.ret(&[sum]);
+    let func = b.finish().expect("build");
+    let (_artifact, alloc) = CompileSession::new(x86::TargetMachine::new())
+        .compile_with_alloc(&func)
+        .expect("compile leaf");
+    assert!(
+        alloc.saved_registers.slots().is_empty(),
+        "叶子加法不使用保存寄存器：{:?}",
+        alloc.saved_registers.slots()
+    );
+    assert!(
+        alloc.callee_saved_bytes > 0,
+        "fp-outside 帧坐标仍以约定整张表计算（序言负责补差额）"
+    );
 }

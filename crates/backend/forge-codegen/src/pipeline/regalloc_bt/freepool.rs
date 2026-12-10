@@ -34,7 +34,7 @@ impl BtState<'_> {
             // 后两者相同即可跨函数复用，缓存由请求持有（跨派生请求共享）。
             let mut callee_saved = config.callee_saved.clone();
             callee_saved.sort_unstable();
-            let key = (class, callee_saved);
+            let key = (class, config.is_leaf, callee_saved);
             let ranked = {
                 let mut cache = config
                     .ranked_candidates
@@ -57,7 +57,14 @@ impl BtState<'_> {
                                 .callee_saved
                                 .iter()
                                 .any(|&(c, n)| config.topology.preserves(PReg::new(n, c), *p));
-                            Reverse((saved, p.num))
+                            // 叶子优先 caller-saved（`saved == false` 排在前），其它保持
+                            // callee-saved 优先；组内仍是高编码号优先。
+                            let keep_saved_late = if config.is_leaf {
+                                u8::from(saved)
+                            } else {
+                                u8::from(!saved)
+                            };
+                            (keep_saved_late, Reverse(p.num))
                         });
                         let ranked = Arc::new(ranked);
                         cache.insert(key, Arc::clone(&ranked));

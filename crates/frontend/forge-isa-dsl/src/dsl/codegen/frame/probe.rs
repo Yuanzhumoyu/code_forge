@@ -457,8 +457,14 @@ pub(super) fn generate(
     Ok(Some(quote! {
         // 探测基准是尚未执行任何序言动作的 SP；外置槽及其前缀也会下降 SP。
         let __total_depth = if #outside {
+            // 外置 ABI 保存区以约定整张表（`callee_saved_bytes`）为准；分配后实际
+            // 保存子集可能更小，序言用等量 SP 调整补足差额——探测必须按真实深度。
+            let __external = u32::try_from(__rm.callee_saved_bytes)
+                .map_err(|_| crate::IrError::Emit(
+                    "stack probe external saves exceed address range".into()))?
+                .max(__rm.saved_registers.depth());
             __frame_size.checked_add(__rm.fixed_saved_registers.depth())
-                .and_then(|n| n.checked_add(__rm.saved_registers.depth()))
+                .and_then(|n| n.checked_add(__external))
                 .ok_or_else(|| crate::IrError::Emit("stack probe depth overflow".into()))?
         } else { __frame_size };
         if __total_depth > #depth_max {
