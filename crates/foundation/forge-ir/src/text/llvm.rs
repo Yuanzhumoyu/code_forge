@@ -14,7 +14,7 @@ pub mod print {
 
     /// 整个模块 → LLVM 文本（与 `Display for Module` 同一实现）。
     pub fn module_to_string(module: &Module) -> String {
-        module.to_string()
+        crate::text::display::LlvmModuleDisplay(module).to_string()
     }
 
     /// 兼容别名：函数打印。

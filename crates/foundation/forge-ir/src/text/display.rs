@@ -112,7 +112,20 @@ impl NameResolver {
 // Module Display
 // ============================================================
 
-impl fmt::Display for Module {
+/// LLVM 文本的显式包装器。
+///
+/// 历史上这就是 `Display for Module` 的实现；S1.1b 起默认 `Display` 切到
+/// Forge 方言，需要严格 LLVM 文本的调用方统一走 `text::llvm::print`。
+pub struct LlvmModuleDisplay<'a>(pub &'a Module);
+
+impl std::ops::Deref for LlvmModuleDisplay<'_> {
+    type Target = Module;
+    fn deref(&self) -> &Module {
+        self.0
+    }
+}
+
+impl fmt::Display for LlvmModuleDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // **整个模块只取一次读锁**（v3 S3 读路径纪律）：下游全部按 `&TypeStore`
         // 显式传参，既不重复取锁，也不可能在这里 intern（写锁 → 自锁死）。
@@ -251,7 +264,7 @@ impl fmt::Display for Module {
             }
             // 全局尾 metadata（`!absolute_symbol !0` 等）
             for am in &gv.metadata {
-                let mref = fmt_meta_ref(Some(self), am.node);
+                let mref = fmt_meta_ref(Some(self.0), am.node);
                 write!(f, ", !{} {mref}", am.kind.name())?;
             }
             writeln!(f)?;
@@ -277,7 +290,7 @@ impl fmt::Display for Module {
             )?;
             write!(f, ", {aliasee_txt}")?;
             for am in &a.metadata {
-                let mref = fmt_meta_ref(Some(self), am.node);
+                let mref = fmt_meta_ref(Some(self.0), am.node);
                 write!(f, ", !{} {mref}", am.kind.name())?;
             }
             writeln!(f)?;
@@ -318,7 +331,7 @@ impl fmt::Display for Module {
                 )?;
             }
         }
-        let referenced = collect_referenced_metadata(self);
+        let referenced = collect_referenced_metadata(self.0);
         for (id, node) in self.metadata_store.iter() {
             if !self.metadata_store.names_of(id).is_empty() {
                 continue; // ① 已输出
@@ -347,12 +360,17 @@ impl fmt::Display for Module {
                 FunctionDisplay {
                     func,
                     store: &store,
-                    module: Some(self),
+                    module: Some(self.0),
                 }
             )?;
             writeln!(f)?;
         }
         Ok(())
+    }
+}
+impl fmt::Display for Module {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&crate::text::forge::print::module_to_string(self))
     }
 }
 

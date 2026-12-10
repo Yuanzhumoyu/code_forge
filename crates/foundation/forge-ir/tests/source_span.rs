@@ -172,8 +172,8 @@ fn per_block_spans_and_phi_terminator_gap() {
 #[test]
 fn locations_do_not_leak_into_the_text_layer() {
     let src = "define i32 @f(i32 %a, i32 %b) {\nentry:\n  %x = add i32 %a, %b\n    %y = mul i32 %x, %x\n  ret i32 %y\n}\n";
-    let t1 = format!("{}", parse_module(src).expect("parse"));
-    let t2 = format!("{}", parse_module(&t1).expect("reparse"));
+    let t1 = forge_ir::text::llvm::print::module_to_string(&parse_module(src).expect("parse"));
+    let t2 = forge_ir::text::llvm::print::module_to_string(&parse_module(&t1).expect("reparse"));
     assert_eq!(t1, t2, "带位置的模块打印后必须仍可幂等重解析");
     assert!(
         !t1.contains("line ") && !t1.contains(":3:3"),

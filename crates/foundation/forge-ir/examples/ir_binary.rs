@@ -212,7 +212,7 @@ fn run_one(path: &Path, args: &Args, cache: Option<&IrCache>) -> Result<Stats, B
         }
     }
     // 3. 文本一致（文本是用户可见语义的规范形）
-    let before = module.to_string();
+    let before = forge_ir::text::llvm::print::module_to_string(&module);
     let after = back.to_string();
     if before != after {
         let first = before

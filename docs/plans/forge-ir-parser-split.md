@@ -11,9 +11,9 @@
 >    （互操作/语料/对比），`text::forge` 为 Forge 自有的人体工学语法。
 > 2. **默认 `Display` 用 Forge 方言**；LLVM 严格输出走显式
 >    `text::llvm::*` API。为避免半套状态，本轮（S1.1）先只拆 LLVM parser 并
->    固定 `text::llvm::print` 入口，**Display 的切换与 Forge 解析器同批**
->    （S1.1c）——S1.1b 先落地显式 `text::forge::print`；若在解析器之前切换，
->    所有"打印→解析→打印"往返测试将失去可解析文本。
+>    固定 `text::llvm::print` 入口；**默认 `Display` 已于 2026-12-10 切到
+>    Forge**（`Display for Module` 与 `text::function_to_string`），严格 LLVM
+>    文本统一走 `text::llvm::print`。
 > 3. **Forge 方言的解析器复用 logos/lalrpop**，放**独立 crate**（只作
 >    dev-dependency，S1.1c 落地），与 LLVM 解析器一样不进入普通依赖图。
 >

@@ -12,4 +12,4 @@ pub mod forge;
 pub mod llvm;
 pub mod names;
 
-pub use display::function_to_string;
+pub use forge::print::function_to_string;

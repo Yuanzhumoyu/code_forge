@@ -48,7 +48,7 @@ pub(crate) fn run<M: TargetMachine>(
         eprintln!(
             "[forge] 合法化前 IR：fn {}\n{}",
             func.name,
-            forge_ir::text::display::function_to_string(func)
+            forge_ir::text::function_to_string(func)
         );
         dump_non_pointer_mem_ops("合法化前", func);
     }
@@ -199,7 +199,7 @@ pub(crate) fn run<M: TargetMachine>(
             eprintln!(
                 "[forge] 合法化后 IR：fn {}\n{}",
                 f.name,
-                forge_ir::text::display::function_to_string(f)
+                forge_ir::text::function_to_string(f)
             );
         }
         if diagnostics.enabled(crate::Trace::Aggregate) {
@@ -240,7 +240,7 @@ pub(crate) fn run<M: TargetMachine>(
                         "[forge] 合法化后 IR 校验失败：fn {}（{} 条）\n{}\n[forge] 违例明细：{:#?}",
                         f.name,
                         errors.len(),
-                        forge_ir::text::display::function_to_string(f),
+                        forge_ir::text::function_to_string(f),
                         errors
                     );
                     dump_non_pointer_mem_ops("合法化后", f);

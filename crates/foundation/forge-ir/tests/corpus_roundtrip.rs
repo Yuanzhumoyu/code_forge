@@ -76,10 +76,10 @@ fn positive_corpus_print_is_idempotent() {
             continue; // 正向未收敛用例由 llvm_assembler_compat.rs 统计
         };
         checked += 1;
-        let t1 = format!("{m1}");
+        let t1 = forge_ir::text::llvm::print::module_to_string(&m1);
         match parse_module(&t1) {
             Ok(m2) => {
-                let t2 = format!("{m2}");
+                let t2 = forge_ir::text::llvm::print::module_to_string(&m2);
                 if t1 == t2 {
                     idempotent += 1;
                 } else {
@@ -132,9 +132,9 @@ mod fidelity {
     use forge_ir_llvm_parser::parse_module;
 
     fn print(src: &str) -> String {
-        parse_module(src)
-            .unwrap_or_else(|e| panic!("parse 失败: {e}"))
-            .to_string()
+        forge_ir::text::llvm::print::module_to_string(
+            &parse_module(src).unwrap_or_else(|e| panic!("parse 失败: {e}")),
+        )
     }
 
     /// 非字节位宽整数（i5）：打印出**值**而不是字节堆，且往返收敛。
@@ -238,7 +238,7 @@ mod fidelity {
         let (_, g) = m.iter_globals().next().expect("global");
         assert_eq!(g.init.as_deref(), Some(&want[..]), "lane 必须广播该值");
         // 打印-回读后字节不变（表达式原样往返 + 广播一致）
-        let t1 = m.to_string();
+        let t1 = forge_ir::text::llvm::print::module_to_string(&m);
         assert!(t1.contains("splat (i32 7)"), "表达式应原样打印：{t1}");
         let m2 = parse_module(&t1).expect("reparse");
         let (_, g2) = m2.iter_globals().next().expect("global");
@@ -327,7 +327,7 @@ define void @f(ptr %p) {\n\
             Some(&[1u8, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0][..]),
             "lane 值必须按元素宽度 LE 进字节（不是全 0）"
         );
-        let t1 = m.to_string();
+        let t1 = forge_ir::text::llvm::print::module_to_string(&m);
         assert!(
             t1.contains("<i32 1, i32 2, i32 3, i32 4>"),
             "lane 值必须原样打印（实测：{t1}）"
@@ -378,7 +378,7 @@ define void @f(ptr %p) {\n\
                 Some(&[84u8, 34][..]),
                 "转义收尾引号必须保真（源：{src}）"
             );
-            let t1 = m.to_string();
+            let t1 = forge_ir::text::llvm::print::module_to_string(&m);
             assert!(
                 t1.contains("c\"T\\\"\""),
                 "应打印成 c-string 形态（实测：{t1}）"

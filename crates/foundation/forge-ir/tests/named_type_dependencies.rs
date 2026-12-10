@@ -17,7 +17,7 @@ declare void @take(ptr byval(%array))
         );
         let module = parse_module(&source).unwrap();
         let restored = Module::from_binary(&module.to_binary()).unwrap();
-        let printed = module.to_string();
+        let printed = forge_ir::text::llvm::print::module_to_string(&module);
         let reparsed = parse_module(&printed).unwrap();
         for candidate in [&module, &restored, &reparsed] {
             let global = candidate
@@ -34,7 +34,10 @@ declare void @take(ptr byval(%array))
                 3 * (3 + bits / 8)
             );
         }
-        assert_eq!(reparsed.to_string(), printed);
+        assert_eq!(
+            forge_ir::text::llvm::print::module_to_string(&reparsed),
+            printed
+        );
     }
 }
 

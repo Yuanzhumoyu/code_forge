@@ -170,7 +170,7 @@ fn llvm_text_retains_poison_and_changed_result_length() {
         vec![ShuffleLane::Index(7), ShuffleLane::Poison]
     );
     assert_eq!(f.types.borrow().vector_len(f.return_types()[0]), Some(2));
-    let printed = module.to_string();
+    let printed = forge_ir::text::llvm::print::module_to_string(&module);
     assert!(
         printed.contains("<2 x i32> <i32 7, i32 poison>"),
         "{printed}"
@@ -193,7 +193,10 @@ fn llvm_text_retains_poison_and_changed_result_length() {
         Some(2)
     );
     // 规范文本改变行列位置；保留语义并检查再次打印稳定，二进制往返另有逐字节回归。
-    assert_eq!(reparsed.to_string(), printed);
+    assert_eq!(
+        forge_ir::text::llvm::print::module_to_string(&reparsed),
+        printed
+    );
 }
 
 #[test]

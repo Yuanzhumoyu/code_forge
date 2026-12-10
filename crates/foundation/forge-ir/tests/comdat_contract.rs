@@ -23,7 +23,7 @@ fn all_comdat_selection_kinds_survive_text_and_binary_roundtrip() {
                 .comdat,
             Some(ComdatId(0))
         );
-        let text = module.to_string();
+        let text = forge_ir::text::llvm::print::module_to_string(&module);
         let roundtrip = forge_ir_llvm_parser::parse_module(&text).unwrap();
         assert_eq!(roundtrip.get_comdat(ComdatId(0)).kind, kind);
         let bytes = module.to_binary();

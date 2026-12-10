@@ -9,9 +9,12 @@ fn verify_roundtrip(source: &str) -> Module {
             .verify(function)
             .unwrap();
     }
-    let printed = module.to_string();
+    let printed = forge_ir::text::llvm::print::module_to_string(&module);
     let loaded = parse_module(&printed).unwrap();
-    assert_eq!(loaded.to_string(), printed);
+    assert_eq!(
+        forge_ir::text::llvm::print::module_to_string(&loaded),
+        printed
+    );
     let binary = Module::from_binary(&module.to_binary()).unwrap();
     for function in binary.iter_functions() {
         Verifier::with_ctx(function.types.clone())

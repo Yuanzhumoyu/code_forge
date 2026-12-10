@@ -156,7 +156,7 @@ fn explicit_and_llvm_implicit_tls_addresses_preserve_each_access_model() {
                 model.llvm_name()
             );
             let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
-            let printed = module.to_string();
+            let printed = forge_ir::text::llvm::print::module_to_string(&module);
             assert!(
                 printed.contains(&format!("tls_addr ptr @state, {}", model.name())),
                 "{printed}"
@@ -185,7 +185,10 @@ fn explicit_and_llvm_implicit_tls_addresses_preserve_each_access_model() {
                         .model,
                     model
                 );
-                assert_eq!(restored.to_string(), printed);
+                assert_eq!(
+                    forge_ir::text::llvm::print::module_to_string(&restored),
+                    printed
+                );
             }
         }
     }

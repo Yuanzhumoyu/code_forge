@@ -55,7 +55,7 @@ fn rich_module() -> (Module, TypeContext) {
 fn module_display_takes_one_read_lock() {
     let (m, ctx) = rich_module();
     ctx.debug_reset_read_count();
-    let text = format!("{m}");
+    let text = forge_ir::text::llvm::print::module_to_string(&m);
     let reads = ctx.debug_read_count();
     assert!(
         text.contains("rich"),
@@ -87,7 +87,7 @@ fn repeated_display_keeps_the_budget() {
     let (m, ctx) = rich_module();
     ctx.debug_reset_read_count();
     for _ in 0..3 {
-        let _ = format!("{m}");
+        let _ = forge_ir::text::llvm::print::module_to_string(&m);
     }
     assert_eq!(
         ctx.debug_read_count(),
@@ -332,7 +332,7 @@ fn write_path_never_clones_in_real_workload() {
     ctx.debug_reset_read_count();
 
     // 1) 打印（入口取一次快照）+ 校验 + 再 intern 新类型（同一 ctx 上混合读写）
-    let _ = format!("{m}");
+    let _ = forge_ir::text::llvm::print::module_to_string(&m);
     assert!(verifier.verify(&func).is_ok(), "IR 应合法");
     let _ = ctx.vector_ty(ctx.i32_ty(), 8);
     let _ = ctx.int_ty(24);
@@ -341,7 +341,7 @@ fn write_path_never_clones_in_real_workload() {
         "define i32 @f(i32 %a) {\nentry:\n  %x = add i32 %a, 1\n  ret i32 %x\n}\n",
     )
     .expect("parse");
-    let _ = format!("{parsed}");
+    let _ = forge_ir::text::llvm::print::module_to_string(&parsed);
 
     assert_eq!(
         ctx.debug_cow_clone_count(),

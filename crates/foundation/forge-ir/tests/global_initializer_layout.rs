@@ -12,7 +12,7 @@ fn data<'a>(module: &'a Module, name: &str) -> &'a [u8] {
 }
 
 fn roundtrip(module: Module) {
-    let text = module.to_string();
+    let text = forge_ir::text::llvm::print::module_to_string(&module);
     let loaded = parse_module(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
     for (_, global) in module.iter_globals() {
         assert_eq!(
@@ -31,7 +31,7 @@ fn roundtrip(module: Module) {
             global.name
         );
     }
-    assert_eq!(loaded.to_string(), text);
+    assert_eq!(forge_ir::text::llvm::print::module_to_string(&loaded), text);
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn nested_symbolic_initializers_preserve_link_time_state_through_text_and_binary
 "#
             );
             let module = parse_module(&source).unwrap();
-            let text = module.to_string();
+            let text = forge_ir::text::llvm::print::module_to_string(&module);
             let reparsed = parse_module(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
             let binary = Module::from_binary(&module.to_binary()).unwrap();
             for candidate in [&module, &reparsed, &binary] {
@@ -74,8 +74,11 @@ fn nested_symbolic_initializers_preserve_link_time_state_through_text_and_binary
                 let expected = if endian == "e" { 0 } else { bits / 8 - 1 };
                 assert_eq!(literal.init.as_ref().unwrap()[expected], 42);
             }
-            assert_eq!(reparsed.to_string(), text);
-            assert_eq!(binary.to_string(), text);
+            assert_eq!(
+                forge_ir::text::llvm::print::module_to_string(&reparsed),
+                text
+            );
+            assert_eq!(forge_ir::text::llvm::print::module_to_string(&binary), text);
         }
     }
 }
@@ -330,10 +333,13 @@ entry:
             };
             let expected = vec![([first, vec![255; bits / 8]].concat(), order)];
             assert_eq!(vectors(&module), expected);
-            let text = module.to_string();
+            let text = forge_ir::text::llvm::print::module_to_string(&module);
             let reparsed = parse_module(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
             assert_eq!(vectors(&reparsed), expected, "{text}");
-            assert_eq!(reparsed.to_string(), text);
+            assert_eq!(
+                forge_ir::text::llvm::print::module_to_string(&reparsed),
+                text
+            );
         }
     }
 }
@@ -346,7 +352,7 @@ fn malformed_global_bytes_print_a_diagnostic_without_panicking() {
             forge_ir::GlobalVariable::mutable("g", forge_ir::TypeId::I32).with_init(vec![7]),
         )
         .unwrap();
-    let printed = module.to_string();
+    let printed = forge_ir::text::llvm::print::module_to_string(&module);
     assert!(printed.contains("<invalid-initializer:"), "{printed}");
     assert!(parse_module(&printed).is_err());
 }

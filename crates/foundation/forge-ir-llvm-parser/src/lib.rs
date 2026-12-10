@@ -487,7 +487,7 @@ mod semantics_tests {
         );
         assert_eq!(m.types.alignment(forge_ir::TypeId::PTR), 4);
         // display 应输出该 datalayout（非默认 x86_64）
-        let text = format!("{}", m);
+        let text = forge_ir::text::llvm::print::module_to_string(&m);
         assert!(
             text.contains("target datalayout"),
             "datalayout round-trips to text, got: {text}"
@@ -500,7 +500,7 @@ mod semantics_tests {
         let src = "declare i32 @puts(ptr %s)\n\
                    define i32 @main() {\n  %entry:\n    ret i32 0\n}\n";
         let m = parse_module(src).expect("parse");
-        let text = format!("{}", m);
+        let text = forge_ir::text::llvm::print::module_to_string(&m);
         assert!(text.contains("declare"), "declare preserved: {text}");
         let m2 = parse_module(&text).expect("re-parse");
         assert_eq!(m2.function_count(), 2, "declare + define round-trip");
@@ -522,7 +522,7 @@ mod semantics_tests {
         // 修复历史缺陷：vconst 数据曾静默丢失（parse 后变零向量）
         let src = "define <4 x f32> @v() {\n  %entry:\n    %v = vconst <4 x f32> [1.5, 2.5, -3.5, 4.25]\n    ret <4 x f32> %v\n}\n";
         let m = parse_module(src).expect("parse");
-        let text = format!("{}", m);
+        let text = forge_ir::text::llvm::print::module_to_string(&m);
         assert!(
             text.contains("<1.5, 2.5, -3.5, 4.25>"),
             "lane data in text: {text}"
@@ -543,7 +543,7 @@ mod semantics_tests {
         // 大端向量常量：display 输出 `big` 标记，round-trip 保留字节序
         let src = "define <2 x f64> @v() {\n  %entry:\n    %v = vconst <2 x f64> [1.5, 2.5] big\n    ret <2 x f64> %v\n}\n";
         let m = parse_module(src).expect("parse");
-        let text = format!("{}", m);
+        let text = forge_ir::text::llvm::print::module_to_string(&m);
         assert!(text.contains("big"), "endian marker in text: {text}");
         let m2 = parse_module(&text).expect("re-parse");
         let f1 = m.get_function(forge_ir::entity::FuncRef::new(0));
@@ -569,7 +569,7 @@ mod semantics_tests {
                    define i32 @main() {\n  %entry:\n    %p = load i32, ptr @g\n    ret i32 %p\n}\n";
         let m = parse_module(src).expect("parse");
         assert_eq!(m.global_count(), 4, "4 globals");
-        let text = format!("{}", m);
+        let text = forge_ir::text::llvm::print::module_to_string(&m);
         for frag in [
             "@g = global i32 42",
             "@c = constant float 1.5",

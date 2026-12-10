@@ -98,7 +98,7 @@ fn type_eq(a: &TypeContext, at: forge_ir::TypeId, b: &TypeContext, bt: forge_ir:
 /// parse₁ → display → parse₂，断言两次 forge IR 结构等价。
 fn assert_roundtrip(src: &str) {
     let m1 = parse_module(src).unwrap_or_else(|e| panic!("parse1 failed for:\n{src}\n{e}"));
-    let text = m1.to_string();
+    let text = forge_ir::text::llvm::print::module_to_string(&m1);
     let m2 = parse_module(&text).unwrap_or_else(|e| panic!("reparse failed for:\n{text}\n{e}"));
     assert_modules_eq(&m1, &m2, &text);
 }
@@ -349,7 +349,7 @@ fn named_metadata_prints_every_alias() {
 !\\23pragma = !{!0, !1}
 ";
     let m1 = parse_module(src).expect("parse");
-    let text = m1.to_string();
+    let text = forge_ir::text::llvm::print::module_to_string(&m1);
     assert!(
         text.contains("!foo = !{!0, !1}"),
         "别名 !foo 必须打印：\n{text}"
@@ -360,7 +360,11 @@ fn named_metadata_prints_every_alias() {
     );
     // 幂等：再解析再打印必须逐字节相同（名字顺序确定）
     let m2 = parse_module(&text).expect("reparse");
-    assert_eq!(text, m2.to_string(), "命名 metadata 打印不幂等");
+    assert_eq!(
+        text,
+        forge_ir::text::llvm::print::module_to_string(&m2),
+        "命名 metadata 打印不幂等"
+    );
 }
 
 #[test]
@@ -820,7 +824,7 @@ define i32 @f() {
     ret i32 1
 }";
     let m1 = parse_module(src).unwrap();
-    let text = m1.to_string();
+    let text = forge_ir::text::llvm::print::module_to_string(&m1);
     let m2 = parse_module(&text).expect("reparse must succeed");
     assert_modules_eq(&m1, &m2, &text);
     // 内容断言：转义字符 round-trip 后不变（防宽松 lexer 掩盖编码不对称）
@@ -1727,7 +1731,7 @@ fn display_strict_llvm_format() {
 }",
     )
     .unwrap();
-    let text = m.to_string();
+    let text = forge_ir::text::llvm::print::module_to_string(&m);
     assert!(
         text.contains("define i32 @add(i32 %a, i32 %b)"),
         "define header: {text}"
@@ -1752,7 +1756,7 @@ fn display_constant_inline_format() {
 }",
     )
     .unwrap();
-    let text = m.to_string();
+    let text = forge_ir::text::llvm::print::module_to_string(&m);
     // iconst 内联为操作数常量，无独立 iconst 指令行
     assert!(text.contains("add i32 40, 2"), "inline const: {text}");
     assert!(!text.contains("iconst"), "no iconst instruction: {text}");
@@ -1870,7 +1874,7 @@ fn roundtrip_all_assembler_cases() {
         let src = src.split(";---").next().unwrap_or(&src).to_string();
         match parse_module(&src) {
             Ok(m1) => {
-                let text = m1.to_string();
+                let text = forge_ir::text::llvm::print::module_to_string(&m1);
                 match parse_module(&text) {
                     Ok(m2) => {
                         if let Err(e) = catch_unwind(|| assert_modules_eq(&m1, &m2, &text)) {

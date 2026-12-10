@@ -13,12 +13,12 @@ fn float_fmt_text_roundtrip_bf16_and_custom() {
     let src = "define bf16 @ret_bf16(bf16 %x) {\nentry:\n  ret bf16 %x\n}\n\
                define f5_2 @ret_custom(f5_2 %x) {\nentry:\n  ret f5_2 %x\n}\n";
     let m = parse_module(src).expect("parse bf16/f5_2");
-    let text1 = format!("{}", m);
+    let text1 = forge_ir::text::llvm::print::module_to_string(&m);
     assert!(text1.contains("bf16"), "bf16 打印缺失: {text1}");
     assert!(text1.contains("f5_2"), "f5_2 打印缺失: {text1}");
 
     let m2 = parse_module(&text1).expect("re-parse");
-    let text2 = format!("{}", m2);
+    let text2 = forge_ir::text::llvm::print::module_to_string(&m2);
     assert_eq!(text1, text2, "打印→解析→打印 必须稳定");
 
     let bf16_ret = m2.get_function(FuncRef::new(0)).return_types();
@@ -27,14 +27,17 @@ fn float_fmt_text_roundtrip_bf16_and_custom() {
     assert_eq!(m2.types.scalar_bits(custom_ret[0]), Some(8), "f5_2 总位宽");
 }
 
-/// 显式 LLVM 打印入口与 `Display` 输出一致。
+/// 显式 LLVM 打印入口与 LLVM 包装器一致（`Display` 已切到 Forge）。
 #[test]
-fn explicit_llvm_print_entry_matches_display() {
+fn explicit_llvm_print_entry_matches_llvm_wrapper() {
     use forge_ir::text::llvm::print;
     use forge_ir_llvm_parser::parse_module;
 
     let module = parse_module("define i32 @f() { entry: ret i32 42 }").unwrap();
-    assert_eq!(print::module_to_string(&module), module.to_string());
+    assert_eq!(
+        print::module_to_string(&module),
+        forge_ir::text::display::LlvmModuleDisplay(&module).to_string()
+    );
     let func = module.iter_functions().next().unwrap();
     assert_eq!(
         print::function(&func),

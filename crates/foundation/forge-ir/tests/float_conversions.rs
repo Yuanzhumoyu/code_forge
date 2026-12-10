@@ -15,8 +15,11 @@ entry:
 "#
             );
             let module = parse_module(&source).unwrap();
-            let printed = module.to_string();
-            assert_eq!(parse_module(&printed).unwrap().to_string(), printed);
+            let printed = forge_ir::text::llvm::print::module_to_string(&module);
+            assert_eq!(
+                forge_ir::text::llvm::print::module_to_string(&parse_module(&printed).unwrap()),
+                printed
+            );
             let binary = module.to_binary();
             let decoded = Module::from_binary(&binary).unwrap();
             for f in decoded.iter_functions() {

@@ -65,7 +65,7 @@ fn bench_parse_display_roundtrip(c: &mut Criterion) {
     c.bench_function("parse_display_roundtrip", |b| {
         b.iter(|| {
             let m = parse_module(MEDIUM_MODULE).expect("parse");
-            let text = m.to_string();
+            let text = forge_ir::text::llvm::print::module_to_string(&m);
             let m2 = parse_module(&text).expect("reparse");
             std::hint::black_box(m2);
         });

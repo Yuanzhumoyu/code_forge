@@ -105,7 +105,9 @@ fn bare_symbol_initializers_compose_with_linkage_address_space_and_comments() {
 "#;
     let module = forge_ir_llvm_parser::parse_module(source).unwrap();
     assert_eq!(module.global_count(), 6);
-    let reparsed = forge_ir_llvm_parser::parse_module(&module.to_string()).unwrap();
+    let reparsed =
+        forge_ir_llvm_parser::parse_module(&forge_ir::text::llvm::print::module_to_string(&module))
+            .unwrap();
     for name in ["a", "b", "c"] {
         let original = module
             .get_global(module.find_global(name).unwrap())
@@ -310,7 +312,7 @@ fn parsed_nested_gep_and_symbol_difference_survive_binary_without_text_evaluatio
 "#
             );
             let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
-            let text = module.to_string();
+            let text = forge_ir::text::llvm::print::module_to_string(&module);
             let reparsed =
                 forge_ir_llvm_parser::parse_module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
             let binary = Module::from_binary(&module.to_binary()).unwrap();

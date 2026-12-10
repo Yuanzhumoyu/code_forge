@@ -75,7 +75,7 @@ fn target_names_are_open_data_roundtripping_unknown_arches() {
     let src = "target triple = \"loongarch64-acme-none-elf\"\nsource_filename = \"odd name.c\"\nmodule asm \"nop\"\n\
                define i32 @f() {\n  %e:\n    ret i32 0\n}\n";
     let m = parse_module(src).expect("parse");
-    let text = format!("{}", m);
+    let text = forge_ir::text::llvm::print::module_to_string(&m);
     assert!(
         text.contains("target triple = \"loongarch64-acme-none-elf\""),
         "未知架构名应原样输出：\n{text}"

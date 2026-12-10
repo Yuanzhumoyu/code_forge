@@ -11,6 +11,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-10) — 默认 IR 文本切到 Forge 方言（S1.1b/c）
+
+- **破坏性**：`Display for Module` 与 `text::function_to_string` 现在输出 Forge 方言文本；严格 LLVM 文本改由 `text::llvm::print::{module_to_string, function, function_to_string}` 显式请求（`LlvmModuleDisplay` 包装器保留原实现）。
+- 迁移仓库内 50+ 处依赖 LLVM 文本的测试/bench/示例到 `text::llvm::print`；forge-codegen 的 `FORGE_TRACE_IR` 诊断改用 Forge `function_to_string`。
+- Forge 打印器同步补齐：命名类型定义、函数 visibility/dll、metadata 附件与定义段。
+
 ### Added (2026-12-10) — Forge 打印器补齐 metadata
 
 - `text::forge::print` 现在输出指令/终结符/全局/函数的 metadata 附件（`, !kind !N`）与模块级 metadata 定义段（命名节点 + 被引用的数字节点），复用 `text::display` 的同源格式化；Forge 方言的 metadata 语法即 LLVM 语法。

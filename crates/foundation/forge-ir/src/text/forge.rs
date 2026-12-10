@@ -64,6 +64,26 @@ pub mod print {
             ));
             out.push('\n');
         }
+        for (name, tid) in store.named_structs() {
+            if let Some(crate::ir::types::TypeEntry::Struct {
+                fields, is_packed, ..
+            }) = store.entry_opt(tid)
+            {
+                let inner = fields
+                    .iter()
+                    .map(|f| fmt_type(&store, f.ty))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if *is_packed {
+                    let _ = writeln!(out, "type %{name} = <{{{inner}}}>");
+                } else {
+                    let _ = writeln!(out, "type %{name} = {{{inner}}}");
+                }
+            }
+        }
+        if !store.named_structs().is_empty() {
+            out.push('\n');
+        }
         for func in module.iter_functions() {
             out.push_str(&function_text(func, &store, Some(module)));
             out.push('\n');

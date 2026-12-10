@@ -17,7 +17,7 @@ fn function_linkage_survives_text_and_binary_roundtrip() {
         for prefix in ["", "dso_local ", "fastcc ", "dso_local fastcc "] {
             let source = format!("define {spelling} {prefix}i32 @helper() {{ entry: ret i32 7 }}");
             let module = parse_module(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
-            let text = module.to_string();
+            let text = forge_ir::text::llvm::print::module_to_string(&module);
             for back in [
                 parse_module(&text).unwrap_or_else(|e| panic!("{text}: {e}")),
                 Module::from_binary(&module.to_binary()).unwrap(),
@@ -50,7 +50,7 @@ define linkonce_odr i32 @inside() comdat $group { entry: ret i32 3 }
     )
     .unwrap();
     for back in [
-        parse_module(&module.to_string()).unwrap(),
+        parse_module(&forge_ir::text::llvm::print::module_to_string(&module)).unwrap(),
         Module::from_binary(&module.to_binary()).unwrap(),
     ] {
         assert_eq!(
@@ -75,7 +75,7 @@ declare signext i8 @outside(i8 zeroext, ptr byval(%Pair) align 16, ptr sret(%Pai
     )
     .unwrap();
     for back in [
-        parse_module(&module.to_string()).unwrap(),
+        parse_module(&forge_ir::text::llvm::print::module_to_string(&module)).unwrap(),
         Module::from_binary(&module.to_binary()).unwrap(),
         module,
     ] {

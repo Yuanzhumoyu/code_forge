@@ -47,7 +47,7 @@ entry:
                     assert!(atoms[..4].iter().all(|a| a.2.is_volatile()));
                     let binary = module.to_binary();
                     let decoded = Module::from_binary(&binary).unwrap();
-                    let text = format!("{decoded}");
+                    let text = forge_ir::text::llvm::print::module_to_string(&decoded);
                     assert!(text.contains("load atomic volatile"));
                     assert!(text.contains("store atomic volatile"));
                     let reparsed = parse_module(&text).unwrap();
@@ -60,7 +60,10 @@ entry:
                         })
                         .collect();
                     assert_eq!(after, atoms);
-                    assert_eq!(format!("{reparsed}"), text);
+                    assert_eq!(
+                        forge_ir::text::llvm::print::module_to_string(&reparsed),
+                        text
+                    );
                 }
             }
         }

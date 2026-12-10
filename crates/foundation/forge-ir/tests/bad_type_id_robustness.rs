@@ -108,7 +108,7 @@ fn display_tolerates_bad_value_type() {
     func.signature = sr;
     m.add_function(func);
 
-    let text = format!("{m}");
+    let text = forge_ir::text::llvm::print::module_to_string(&m);
     assert!(
         text.contains("bad_sig_display"),
         "函数名应在输出里（实际输出：{text}）"
