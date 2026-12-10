@@ -44,3 +44,29 @@ fn explicit_llvm_print_entry_matches_llvm_wrapper() {
         forge_ir::text::display::function_to_string(&func)
     );
 }
+
+/// Format 模板入口：String/Cursor/File 都是 io::Write/io::BufRead。
+#[test]
+fn llvm_text_format_roundtrips_through_files() {
+    use forge_ir::text::{Format, PrintCtx};
+
+    let fmt = forge_ir_llvm_parser::LlvmText;
+    let src = "define i32 @f(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n";
+    let m: forge_ir::Module = fmt.from_str(src).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("forge-llvm-text-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m.ll");
+    {
+        let file = std::fs::File::create(&path).unwrap();
+        let mut out = std::io::BufWriter::new(file);
+        fmt.write(&m, PrintCtx::default(), &mut out).unwrap();
+    }
+    let file = std::fs::File::open(&path).unwrap();
+    let m2: forge_ir::Module = fmt.read(std::io::BufReader::new(file)).unwrap();
+    assert_eq!(
+        forge_ir::text::llvm::print::module_to_string(&m),
+        forge_ir::text::llvm::print::module_to_string(&m2)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

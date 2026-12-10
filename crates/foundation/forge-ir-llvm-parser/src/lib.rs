@@ -590,3 +590,48 @@ mod semantics_tests {
         }
     }
 }
+
+/// 严格 LLVM 文本模板：打印委托 forge-ir 的 LLVM 打印器，解析走本 crate。
+pub struct LlvmText;
+
+impl forge_ir::text::Format<forge_ir::Module> for LlvmText {
+    type Error = forge_ir::text::TextError;
+
+    fn write<W: std::io::Write>(
+        &self,
+        module: &forge_ir::Module,
+        _ctx: forge_ir::text::PrintCtx<'_>,
+        out: &mut W,
+    ) -> Result<(), Self::Error> {
+        let text = forge_ir::text::llvm::print::module_to_string(module);
+        out.write_all(text.as_bytes())?;
+        Ok(())
+    }
+
+    fn read<R: std::io::BufRead>(&self, mut src: R) -> Result<forge_ir::Module, Self::Error> {
+        let mut text = String::new();
+        src.read_to_string(&mut text)?;
+        parse_module(&text).map_err(|e| forge_ir::text::TextError::Parse(e.to_string()))
+    }
+}
+
+impl forge_ir::text::Format<forge_ir::Function> for LlvmText {
+    type Error = forge_ir::text::TextError;
+
+    fn write<W: std::io::Write>(
+        &self,
+        func: &forge_ir::Function,
+        _ctx: forge_ir::text::PrintCtx<'_>,
+        out: &mut W,
+    ) -> Result<(), Self::Error> {
+        let text = forge_ir::text::llvm::print::function(func);
+        out.write_all(text.as_bytes())?;
+        Ok(())
+    }
+
+    fn read<R: std::io::BufRead>(&self, mut src: R) -> Result<forge_ir::Function, Self::Error> {
+        let mut text = String::new();
+        src.read_to_string(&mut text)?;
+        parse_function(&text).map_err(|e| forge_ir::text::TextError::Parse(e.to_string()))
+    }
+}

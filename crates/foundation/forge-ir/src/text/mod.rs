@@ -7,6 +7,8 @@
 //! 解析器（logos + lalrpop）已移入 `forge-ir-llvm-parser`，只作 dev-dependency；
 //! 本 crate 的普通依赖图不再含 `logos`/`lalrpop`。
 
+pub mod api;
+pub use api::{Format, PrintCtx, TextError, TextTarget};
 pub mod display;
 pub mod forge;
 pub mod llvm;

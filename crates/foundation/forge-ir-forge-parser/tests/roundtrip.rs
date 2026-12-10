@@ -105,3 +105,25 @@ fn variadic_decl_roundtrips() {
 fn alloca_alignment_roundtrips() {
     roundtrip("define void @a() {\nentry:\n  %p = alloca i32, align 8\n  ret void\n}");
 }
+
+/// Format 模板入口：Module / Function 都由同一个 ForgeText 模板处理。
+#[test]
+fn forge_text_format_covers_module_and_function() {
+    use forge_ir::text::{Format, PrintCtx};
+
+    let fmt = forge_ir_forge_parser::ForgeText;
+    let src = "fn @f(i32 %x) -> i32 {\nentry:\n  ret %x\n}\n";
+    let m: forge_ir::Module = fmt.from_str(src).unwrap();
+
+    let mut buf = Vec::new();
+    fmt.write(&m, PrintCtx::default(), &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.contains("fn @f(i32 %x) -> i32"));
+
+    let f: forge_ir::Function = fmt.from_str(src).unwrap();
+    assert_eq!(f.name.as_str(), "f");
+    let mut fbuf = Vec::new();
+    fmt.write(&f, PrintCtx { module: Some(&m) }, &mut fbuf)
+        .unwrap();
+    assert!(String::from_utf8(fbuf).unwrap().contains("fn @f"));
+}
