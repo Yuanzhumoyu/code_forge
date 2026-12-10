@@ -1601,6 +1601,58 @@ fn fmt_inst_metadata(
     Ok(())
 }
 
+/// 一组 metadata 附件的文本形态（`, !kind !N`）；供 Forge 打印器复用。
+pub(crate) fn attached_metadata_text(
+    list: &[crate::ir::metadata::AttachedMetadata],
+    module: Option<&Module>,
+) -> String {
+    let mut out = String::new();
+    for am in list {
+        out.push_str(&format!(
+            ", !{} {}",
+            am.kind.name(),
+            fmt_meta_ref(module, am.node)
+        ));
+    }
+    out
+}
+
+/// 指令尾 metadata 的文本形态；供 Forge 打印器复用。
+pub(crate) fn inst_metadata_text(instruction: &Instruction, module: Option<&Module>) -> String {
+    attached_metadata_text(instruction.metadata(), module)
+}
+
+/// 模块级 metadata 定义段（命名节点 + 被引用的数字节点），与 LLVM 打印器同源；
+/// 供 Forge 打印器复用（Forge 方言的 metadata 语法就是 LLVM 语法）。
+pub(crate) fn metadata_defs_text(module: &Module) -> String {
+    let mut out = String::new();
+    for (id, node) in module.metadata_store.iter() {
+        for name in module.metadata_store.names_of(id) {
+            out.push_str(&format!(
+                "!{name} = {}\n",
+                fmt_metadata_node(&module.metadata_store, node)
+            ));
+        }
+    }
+    let referenced = collect_referenced_metadata(module);
+    for (id, node) in module.metadata_store.iter() {
+        if !module.metadata_store.names_of(id).is_empty() {
+            continue;
+        }
+        if matches!(node, crate::ir::metadata::MetadataNode::Placeholder)
+            && !referenced.contains(&id.0)
+        {
+            continue;
+        }
+        out.push_str(&format!(
+            "!{} = {}\n",
+            id.0,
+            fmt_metadata_node(&module.metadata_store, node)
+        ));
+    }
+    out
+}
+
 /// metadata 节点引用：命名节点输出 `!name`（name_of 反查），否则 `!N`。
 fn fmt_meta_ref(module: Option<&Module>, id: crate::ir::metadata::MetadataId) -> String {
     match module.and_then(|m| m.metadata_store.name_of(id)) {
@@ -2280,7 +2332,7 @@ fn fmt_agg_const(
 /// 命名节点内容、以及函数/全局/别名/指令上的挂载（`AttachedMetadata.node`）。
 ///
 /// 用途见 `Display for Module` 里 metadata 段的注释：无人引用的空占位节点不打印。
-fn collect_referenced_metadata(module: &Module) -> std::collections::HashSet<u32> {
+pub(crate) fn collect_referenced_metadata(module: &Module) -> std::collections::HashSet<u32> {
     use crate::ir::metadata::{MetadataNode, MetadataValue};
     use std::collections::HashSet;
 
@@ -2381,7 +2433,7 @@ fn fmt_vconst_lane(
 }
 
 /// metadata 节点序列化：`!{...}` / `!named(...)`。
-fn fmt_metadata_node(
+pub(crate) fn fmt_metadata_node(
     store: &crate::ir::metadata::MetadataStore,
     node: &crate::ir::metadata::MetadataNode,
 ) -> String {

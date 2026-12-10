@@ -15,7 +15,7 @@ use crate::ir::function::{Function, Module};
 use crate::ir::immediate::Immediate;
 use crate::ir::opcode::Opcode;
 use crate::ir::types::{FunctionSignature, TypeStore};
-use crate::{Block, ConstId, TermKind, TypeId, Value};
+use crate::{Block, ConstId, Endianness, TermKind, TypeId, Value};
 use std::fmt::Write as _;
 
 /// 显式打印入口。
@@ -47,7 +47,8 @@ pub mod print {
             } else {
                 "global"
             };
-            let _ = write!(out, "{kw} @{}: {ty}", global.name);
+            let prefix = global_prefix(global);
+            let _ = write!(out, "{prefix}{kw} @{}: {ty}", global.name);
             if let Some(init) = &global.init {
                 let text = crate::text::display::global_init::format(&store, global.ty, init);
                 let prefix = format!("{ty} ");
@@ -57,12 +58,17 @@ pub mod print {
             if global.alignment != 0 {
                 let _ = write!(out, ", align({})", global.alignment);
             }
+            out.push_str(&crate::text::display::attached_metadata_text(
+                global.metadata(),
+                Some(module),
+            ));
             out.push('\n');
         }
         for func in module.iter_functions() {
             out.push_str(&function_text(func, &store, Some(module)));
             out.push('\n');
         }
+        out.push_str(&crate::text::display::metadata_defs_text(module));
         out
     }
 
@@ -80,12 +86,18 @@ fn fmt_type(store: &TypeStore, ty: TypeId) -> String {
 /// 值/块命名：值 `%v<idx>`、块 `b<idx>`；入口块参数优先用签名里的名字。
 fn build_names(
     func: &Function,
+    store: &TypeStore,
     sig: &FunctionSignature,
 ) -> (SecondaryMap<Value, String>, SecondaryMap<Block, String>) {
     let mut values = SecondaryMap::new();
     let mut blocks = SecondaryMap::new();
     for &b in &func.layout.block_order {
-        blocks.insert(b, format!("b{}", b.index()));
+        let name = func
+            .block_names
+            .get(b)
+            .map(|s| store.lookup_str(*s).to_string())
+            .unwrap_or_else(|| format!("b{}", b.index()));
+        blocks.insert(b, name);
     }
     if let Some(&entry) = func.layout.block_order.first() {
         for (i, &v) in func.dfg.block_param_values(entry).iter().enumerate() {
@@ -100,13 +112,23 @@ fn build_names(
     for &b in &func.layout.block_order {
         for &v in func.dfg.block_param_values(b) {
             if values.get(v).is_none() {
-                values.insert(v, format!("v{}", v.index()));
+                let name = func
+                    .value_names
+                    .get(v)
+                    .map(|s| store.lookup_str(*s).to_string())
+                    .unwrap_or_else(|| format!("v{}", v.index()));
+                values.insert(v, name);
             }
         }
         for inst in func.dfg.block_inst_iter(b) {
             for &v in &inst.results {
                 if values.get(v).is_none() {
-                    values.insert(v, format!("v{}", v.index()));
+                    let name = func
+                        .value_names
+                        .get(v)
+                        .map(|s| store.lookup_str(*s).to_string())
+                        .unwrap_or_else(|| format!("v{}", v.index()));
+                    values.insert(v, name);
                 }
             }
         }
@@ -114,9 +136,167 @@ fn build_names(
     (values, blocks)
 }
 
+fn linkage_text(func: &Function) -> &'static str {
+    use crate::ir::symbol::Linkage;
+    match func.symbol.linkage {
+        Linkage::External => "",
+        Linkage::Private => "private ",
+        Linkage::Internal => "internal ",
+        Linkage::WeakAny => "weak ",
+        Linkage::WeakODR => "weak_odr ",
+        Linkage::LinkOnceAny => "linkonce ",
+        Linkage::LinkOnceODR => "linkonce_odr ",
+        Linkage::Appending => "appending ",
+        Linkage::AvailableExternally => "available_externally ",
+        Linkage::Common => "common ",
+        Linkage::ExternalWeak => "extern_weak ",
+    }
+}
+
+fn mem_flags_text(flags: crate::ir::mem_flags::MemFlags) -> String {
+    use crate::ir::mem_flags::MemFlags as M;
+    let mut names: Vec<&str> = Vec::new();
+    for (flag, name) in [
+        (M::VOLATILE, "volatile"),
+        (M::NON_TEMPORAL, "nt"),
+        (M::INVARIANT, "inv"),
+        (M::NO_ALIAS, "noalias"),
+        (M::NOTRAP, "notrap"),
+        (M::LITTLE_ENDIAN, "le"),
+        (M::BIG_ENDIAN, "be"),
+        (M::UNALIGNED, "unaligned"),
+        (M::READ_ONLY, "readonly"),
+        (M::WRITE_ONLY, "writeonly"),
+        (M::HEAP, "heap"),
+        (M::TLS, "tls"),
+    ] {
+        if flags.contains(flag) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(" mem({})", names.join(", "))
+    }
+}
+
+fn global_prefix(gv: &crate::ir::function::GlobalVariable) -> String {
+    use crate::ir::symbol::{DllStorageClass, Linkage, Visibility};
+    let mut out = String::new();
+    let link = match gv.symbol.linkage {
+        Linkage::External => "",
+        Linkage::Private => "private ",
+        Linkage::Internal => "internal ",
+        Linkage::WeakAny => "weak ",
+        Linkage::WeakODR => "weak_odr ",
+        Linkage::LinkOnceAny => "linkonce ",
+        Linkage::LinkOnceODR => "linkonce_odr ",
+        Linkage::Appending => "appending ",
+        Linkage::AvailableExternally => "available_externally ",
+        Linkage::Common => "common ",
+        Linkage::ExternalWeak => "extern_weak ",
+    };
+    out.push_str(link);
+    if gv.symbol.dso_local {
+        out.push_str("dso_local ");
+    }
+    match gv.symbol.visibility {
+        Visibility::Hidden => out.push_str("hidden "),
+        Visibility::Protected => out.push_str("protected "),
+        Visibility::Default => {}
+    }
+    match gv.symbol.dll_storage_class {
+        DllStorageClass::DllImport => out.push_str("dllimport "),
+        DllStorageClass::DllExport => out.push_str("dllexport "),
+        DllStorageClass::Default => {}
+    }
+    if gv.symbol.unnamed_addr {
+        out.push_str("unnamed_addr ");
+    }
+    if let Some(model) = gv.symbol.tls_model {
+        out.push_str(&format!("thread_local({}) ", model.name()));
+    }
+    if gv.addr_space != 0 {
+        out.push_str(&format!("addrspace({}) ", gv.addr_space));
+    }
+    out
+}
+
+fn param_attrs_text(store: &TypeStore, pa: &crate::ir::function::ParamAttributes) -> String {
+    let mut out = String::new();
+    for (on, name) in [
+        (pa.zeroext, "zeroext"),
+        (pa.signext, "signext"),
+        (pa.noalias, "noalias"),
+        (pa.readonly, "readonly"),
+        (pa.writeonly, "writeonly"),
+        (pa.inreg, "inreg"),
+        (pa.consecutive, "consecutive"),
+        (pa.nocapture, "nocapture"),
+        (pa.nonnull, "nonnull"),
+        (pa.noundef, "noundef"),
+    ] {
+        if on {
+            out.push_str(name);
+            out.push(' ');
+        }
+    }
+    if let Some(ty) = pa.byval {
+        out.push_str(&format!("byval({}) ", fmt_type(store, ty)));
+    }
+    if let Some(ty) = pa.sret {
+        out.push_str(&format!("sret({}) ", fmt_type(store, ty)));
+    }
+    if pa.align != 0 {
+        out.push_str(&format!("align({}) ", pa.align));
+    }
+    for extra in &pa.extra {
+        out.push_str(extra);
+        out.push(' ');
+    }
+    out.trim_end().to_string()
+}
+
+fn function_attrs_text(func: &Function) -> String {
+    use crate::ir::function::FunctionAttributes as FA;
+    let mut names: Vec<&str> = Vec::new();
+    for (flag, name) in [
+        (FA::INLINE_ALWAYS, "alwaysinline"),
+        (FA::INLINE_NEVER, "noinline"),
+        (FA::CONST, "readnone"),
+        (FA::PURE, "readonly"),
+        (FA::NO_RECURSE, "norecurse"),
+        (FA::NO_UNWIND, "nounwind"),
+        (FA::WILL_RETURN, "willreturn"),
+        (FA::NO_RETURN, "noreturn"),
+        (FA::READ_ONLY, "readonly"),
+        (FA::WRITE_ONLY, "writeonly"),
+        (FA::COLD, "cold"),
+        (FA::HOT, "hot"),
+        (FA::OPT_NONE, "optnone"),
+        (FA::OPT_SIZE, "optsize"),
+        (FA::NO_RED_ZONE, "noredzone"),
+        (FA::SPECULATABLE, "speculatable"),
+        (FA::NO_FRAME, "naked"),
+    ] {
+        if func.attributes.contains(flag) {
+            names.push(name);
+        }
+    }
+    let extras: Vec<String> = func.extra_attrs.iter().map(|s| s.to_string()).collect();
+    let mut parts: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+    parts.extend(extras);
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" attrs({})", parts.join(", "))
+    }
+}
+
 fn function_text(func: &Function, store: &TypeStore, module: Option<&Module>) -> String {
     let sig = store.get_signature(func.signature);
-    let (values, blocks) = build_names(func, sig);
+    let (values, blocks) = build_names(func, store, sig);
     let mut out = String::new();
     let is_decl = func.layout.block_order.is_empty();
 
@@ -138,15 +318,40 @@ fn function_text(func: &Function, store: &TypeStore, module: Option<&Module>) ->
             } else {
                 name.to_string()
             };
-            format!("{} %{name}", fmt_type(store, *ty))
+            let attrs = func
+                .param_attrs
+                .get(i)
+                .map(|pa| param_attrs_text(store, pa))
+                .unwrap_or_default();
+            let attrs = if attrs.is_empty() {
+                String::new()
+            } else {
+                format!(" {attrs}")
+            };
+            format!("{} %{name}{attrs}", fmt_type(store, *ty))
         })
         .collect();
+    let mut params = params;
+    if sig.variadic {
+        params.push("...".to_string());
+    }
     let kw = if is_decl { "decl" } else { "fn" };
     let _ = write!(out, "{kw} @{}({}) -> {ret}", func.name, params.join(", "));
     let conv = func.calling_convention.to_text();
     if !conv.is_empty() {
         let _ = write!(out, " cc({conv})");
     }
+    out.push_str(&function_attrs_text(func));
+    if let Some(p) = func.personality {
+        let name = module
+            .map(|m| m.get_function(p).name.to_string())
+            .unwrap_or_else(|| format!("f{}", p.index()));
+        let _ = write!(out, " personality @{name}");
+    }
+    out.push_str(&crate::text::display::attached_metadata_text(
+        func.metadata(),
+        module,
+    ));
     if is_decl {
         out.push('\n');
         return out;
@@ -177,11 +382,19 @@ fn function_text(func: &Function, store: &TypeStore, module: Option<&Module>) ->
         for inst in func.dfg.block_inst_iter(b) {
             let line = inst_text(func, store, module, inst, &values, &blocks);
             if !line.is_empty() {
-                let _ = writeln!(out, "  {line}");
+                let meta = crate::text::display::inst_metadata_text(inst, module);
+                let _ = writeln!(out, "  {line}{meta}");
             }
         }
         if let Some(line) = term_text(func, store, module, b, &values, &blocks) {
-            let _ = writeln!(out, "  {line}");
+            let meta = func
+                .dfg
+                .block_terminator(b)
+                .map(|inst| {
+                    crate::text::display::inst_metadata_text(func.dfg.inst_data(inst), module)
+                })
+                .unwrap_or_default();
+            let _ = writeln!(out, "  {line}{meta}");
         }
     }
     out.push_str("}\n");
@@ -268,7 +481,9 @@ fn inst_text(
         }
     };
     match inst.opcode {
-        Opcode::Iconst | Opcode::Fconst => {
+        // 常量在操作数位置内联，不单独成行（与 LLVM 文本一致，避免往返翻倍）。
+        Opcode::Iconst | Opcode::Fconst => String::new(),
+        Opcode::Vconst => {
             let Some(&ty) = inst
                 .results
                 .first()
@@ -280,10 +495,48 @@ fn inst_text(
             let Some(Immediate::Const(cid)) = inst.immediates.first() else {
                 return String::new();
             };
-            match const_text(func, store, *cid, ty) {
-                Some(text) => format!("{}{text}", results(inst)),
-                None => String::new(),
+            let (elem, len) = match store.entry_opt(ty) {
+                Some(crate::ir::types::TypeEntry::Vector { elem, len }) => (*elem, *len),
+                _ => return String::new(),
+            };
+            let bits = match store.entry_opt(elem) {
+                Some(crate::ir::types::TypeEntry::Float { fmt }) => u32::from(fmt.total_bits()),
+                Some(crate::ir::types::TypeEntry::Int { bits }) => *bits,
+                _ => return String::new(),
+            };
+            let width = usize::try_from(bits.div_ceil(8)).unwrap_or(0);
+            let Some(data) = func.constants.vector(*cid) else {
+                return String::new();
+            };
+            let endian = func
+                .constants
+                .vector_endian(*cid)
+                .unwrap_or(Endianness::Little);
+            let mut lanes = Vec::new();
+            for i in 0..len as usize {
+                let start = i * width;
+                let Some(chunk) = data.get(start..start + width) else {
+                    return String::new();
+                };
+                let mut buf = [0u8; 16];
+                buf[..width].copy_from_slice(chunk);
+                let v = match endian {
+                    Endianness::Little => u128::from_le_bytes(buf),
+                    Endianness::Big => u128::from_be_bytes(buf),
+                };
+                lanes.push(format!("0x{v:X}"));
             }
+            let big = if endian == Endianness::Big {
+                " big"
+            } else {
+                ""
+            };
+            format!(
+                "{}vconst {} [{}]{big}",
+                results(inst),
+                fmt_type(store, ty),
+                lanes.join(", ")
+            )
         }
         Opcode::Load | Opcode::Fload => {
             let ty = inst
@@ -299,14 +552,34 @@ fn inst_text(
             )
         }
         Opcode::Store | Opcode::Fstore => {
-            format!("{mnemonic} {}", ops(&inst.operands).join(", "))
+            format!(
+                "{mnemonic} {}{}",
+                ops(&inst.operands).join(", "),
+                mem_flags_text(inst.mem_flags)
+            )
         }
         Opcode::Alloca => {
             let ty = match inst.immediates.first() {
                 Some(Immediate::Type(t)) => fmt_type(store, *t),
                 _ => "i8".to_string(),
             };
-            format!("{}alloca {ty}", results(inst))
+            let mut tail = String::new();
+            if let Some(Immediate::Uint(count)) = inst.immediates.get(1)
+                && *count != 1
+            {
+                tail.push_str(&format!(", count {count}"));
+            }
+            if let Some(Immediate::Uint(align)) = inst.immediates.get(2)
+                && *align != 0
+            {
+                tail.push_str(&format!(", align({align})"));
+            }
+            if let Some(Immediate::Uint(space)) = inst.immediates.get(3)
+                && *space != 0
+            {
+                tail.push_str(&format!(", addrspace({space})"));
+            }
+            format!("{}alloca {ty}{tail}", results(inst))
         }
         Opcode::GetElementPtr => {
             let srcty = match inst.immediates.first() {
@@ -344,8 +617,21 @@ fn inst_text(
                 Some(Immediate::String(s)) => format!("@{}", s),
                 _ => "@?".to_string(),
             };
+            let tail = if inst.call.as_ref().is_some_and(|c| c.must_tail) {
+                "musttail "
+            } else if inst.flags.contains(crate::InstFlags::TAIL_CALL) {
+                "tail "
+            } else {
+                ""
+            };
+            let forward = inst
+                .call
+                .as_ref()
+                .is_some_and(|c| c.forward_varargs)
+                .then_some(", ...")
+                .unwrap_or("");
             format!(
-                "{}{mnemonic} {callee}({})",
+                "{}{tail}{mnemonic} {callee}({}{forward})",
                 results(inst),
                 ops(&inst.operands).join(", ")
             )

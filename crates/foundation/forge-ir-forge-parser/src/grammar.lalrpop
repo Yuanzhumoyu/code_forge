@@ -1,0 +1,442 @@
+// forge-text v1 语法（lalrpop）。行结构由 Newline 保留；语句助记符是专用
+// token，块标签是 Ident，因此两者在 LALR(1) 下可按首 token 区分。
+
+use crate::ast::*;
+use crate::lexer::Token;
+
+grammar;
+
+extern {
+    type Location = usize;
+    type Error = crate::lexer::LexError;
+    enum crate::lexer::Token {
+        Newline => Token::Newline,
+        ForgeText => Token::ForgeText,
+        Target => Token::Target,
+        Triple => Token::Triple,
+        Layout => Token::Layout,
+        Source => Token::Source,
+        ModuleAsm => Token::ModuleAsm,
+        GlobalKw => Token::GlobalKw,
+        ConstantKw => Token::ConstantKw,
+        ExternKw => Token::ExternKw,
+        Fn => Token::Fn,
+        Decl => Token::Decl,
+        TypeKw => Token::TypeKw,
+        Ptr => Token::Ptr,
+        Void => Token::Void,
+        Cc => Token::Cc,
+        Ellipsis => Token::Ellipsis,
+        AttrsKw => Token::AttrsKw,
+        Const => Token::Const,
+        Iadd => Token::Iadd,
+        Isub => Token::Isub,
+        Imul => Token::Imul,
+        Udiv => Token::Udiv,
+        Sdiv => Token::Sdiv,
+        Urem => Token::Urem,
+        Srem => Token::Srem,
+        Fadd => Token::Fadd,
+        Fsub => Token::Fsub,
+        Fmul => Token::Fmul,
+        Fdiv => Token::Fdiv,
+        Frem => Token::Frem,
+        And => Token::And,
+        Or => Token::Or,
+        Xor => Token::Xor,
+        Shl => Token::Shl,
+        Ushr => Token::Ushr,
+        Sshr => Token::Sshr,
+        Icmp => Token::Icmp,
+        Fcmp => Token::Fcmp,
+        Select => Token::Select,
+        Copy => Token::Copy,
+        Call => Token::Call,
+        Vconst => Token::Vconst,
+        Load => Token::Load,
+        Store => Token::Store,
+        Alloca => Token::Alloca,
+        Gep => Token::Gep,
+        Sextend => Token::Sextend,
+        Uextend => Token::Uextend,
+        Ireduce => Token::Ireduce,
+        Fptrunc => Token::Fptrunc,
+        Fpext => Token::Fpext,
+        Fptosi => Token::Fptosi,
+        Fptoui => Token::Fptoui,
+        Sitofp => Token::Sitofp,
+        Uitofp => Token::Uitofp,
+        Ptrtoint => Token::Ptrtoint,
+        Inttoptr => Token::Inttoptr,
+        Bitcast => Token::Bitcast,
+        Ret => Token::Ret,
+        Jmp => Token::Jmp,
+        Br => Token::Br,
+        Unreachable => Token::Unreachable,
+        Switch => Token::Switch,
+        Default => Token::Default,
+        FatArrow => Token::FatArrow,
+        Eq => Token::Eq,
+        Colon => Token::Colon,
+        Comma => Token::Comma,
+        LParen => Token::LParen,
+        RParen => Token::RParen,
+        LBrace => Token::LBrace,
+        RBrace => Token::RBrace,
+        LBracket => Token::LBracket,
+        RBracket => Token::RBracket,
+        LAngle => Token::LAngle,
+        RAngle => Token::RAngle,
+        Arrow => Token::Arrow,
+        IntTy => Token::IntTy(<String>),
+        FloatFmt => Token::FloatFmt(<String>),
+        HexLit => Token::HexLit(<String>),
+        FloatLit => Token::FloatLit(<String>),
+        IntLit => Token::IntLit(<String>),
+        Local => Token::Local(<String>),
+        Global => Token::Global(<String>),
+        Str => Token::Str(<String>),
+        Ident => Token::Ident(<String>),
+    }
+}
+
+pub Module: Vec<Item> = {
+    <_l:Newline*> <items:ItemSeq> => items,
+};
+
+ItemSeq: Vec<Item> = {
+    => Vec::new(),
+    <i:Item> <rest:ItemSeq> => {
+        let mut v = vec![i];
+        v.extend(rest);
+        v
+    },
+};
+
+Item: Item = {
+    <_t:Target> <_k:Triple> <s:Str> <_n:Newline+> => Item::Triple(s),
+    <_t:Target> <_k:Layout> <s:Str> <_n:Newline+> => Item::Layout(s),
+    <_k:Source> <s:Str> <_n:Newline+> => Item::Source(s),
+    <_k:ModuleAsm> <s:Str> <_n:Newline+> => Item::ModuleAsm(s),
+    <_k:TypeKw> <n:Local> <_e:Eq> <ty:Type> <_n:Newline+> => Item::TypeDef { name: n, ty },
+    <pre:ItemPrefix*> <_g:GlobalKw> <n:Global> <_c:Colon> <ty:Type> <tail:GlobalTail> <_n:Newline+> =>
+        Item::Global { prefix: pre, name: n, ty, constant: false, init: tail.0, align: tail.1 },
+    <pre:ItemPrefix*> <_g:ConstantKw> <n:Global> <_c:Colon> <ty:Type> <tail:GlobalTail> <_n:Newline+> =>
+        Item::Global { prefix: pre, name: n, ty, constant: true, init: tail.0, align: tail.1 },
+    <pre:ItemPrefix*> <_e:ExternKw> <_g:GlobalKw> <n:Global> <_c:Colon> <ty:Type> <tail:GlobalTail> <_n:Newline+> =>
+        Item::Global { prefix: pre, name: n, ty, constant: false, init: tail.0, align: tail.1 },
+    <pre:ItemPrefix*> <_k:Fn> <n:Global> <_a:LParen> <p:Params> <_b:RParen> <_c:Arrow> <r:Type> <ra:ParamAttr*> <cc:CcOpt> <fa:FnAttrsOpt> <_d:LBrace> <_n2:Newline*> <bs:BlockList> <_e:RBrace> <_n:Newline+> =>
+        Item::Function(FnAst { name: n, prefix: pre, params: p.0, variadic: p.1, ret: r, ret_attrs: ra, cc, fn_attrs: fa, blocks: bs }),
+    <pre:ItemPrefix*> <_k:Decl> <n:Global> <_a:LParen> <p:Params> <_b:RParen> <_c:Arrow> <r:Type> <ra:ParamAttr*> <cc:CcOpt> <fa:FnAttrsOpt> <_n:Newline+> =>
+        Item::Decl(FnAst { name: n, prefix: pre, params: p.0, variadic: p.1, ret: r, ret_attrs: ra, cc, fn_attrs: fa, blocks: Vec::new() }),
+};
+
+GlobalTail: (Option<InitVal>, u32) = {
+    => (None, 0),
+    <_e:Eq> <v:Init> => (Some(v), 0),
+    <_e:Eq> <v:Init> <_c:Comma> <_a:Ident> <_p:LParen> <al:IntLit> <_q:RParen> =>
+        (Some(v), al.parse().unwrap_or(0)),
+    <_c:Comma> <_a:Ident> <_p:LParen> <al:IntLit> <_q:RParen> =>
+        (None, al.parse().unwrap_or(0)),
+};
+
+Init: InitVal = {
+    <i:IntLit> => InitVal::Int(i),
+    <h:HexLit> => InitVal::Hex(h),
+    <f:FloatLit> => InitVal::Float(f),
+    <_c:Ident> <s:Str> => InitVal::CString(s),
+};
+
+CcOpt: Option<String> = {
+    => None,
+    <_k:Cc> <_a:LParen> <i:Ident> <_b:RParen> => Some(i),
+};
+
+Params: (Vec<Param>, bool) = {
+    => (Vec::new(), false),
+    <es:ParamEntries> => {
+        let mut params = Vec::new();
+        let mut variadic = false;
+        for e in es {
+            match e {
+                ParamEntry::Param(p) => params.push(p),
+                ParamEntry::Variadic => variadic = true,
+            }
+        }
+        (params, variadic)
+    },
+};
+
+ParamEntries: Vec<ParamEntry> = {
+    <e:ParamEntry> <rest:(Comma ParamEntry)*> => {
+        let mut v = vec![e];
+        for (_, q) in rest {
+            v.push(q);
+        }
+        v
+    },
+};
+
+ParamEntry: ParamEntry = {
+    <ty:Type> <n:Local> <a:ParamAttr*> => ParamEntry::Param(Param { ty, name: n, attrs: a }),
+    <_e:Ellipsis> => ParamEntry::Variadic,
+};
+
+ItemPrefix: ItemPrefix = {
+    <i:Ident> => ItemPrefix::Simple(i),
+    <i:Ident> <_a:LParen> <m:Ident> <_b:RParen> => ItemPrefix::WithIdent(i, m),
+    <i:Ident> <_a:LParen> <n:IntLit> <_b:RParen> => ItemPrefix::WithInt(i, n),
+};
+
+ParamAttr: ParamAttr = {
+    <i:Ident> => ParamAttr::Simple(i),
+    <i:Ident> <_a:LParen> <t:Type> <_b:RParen> => ParamAttr::WithType(i, t),
+    <i:Ident> <_a:LParen> <n:IntLit> <_b:RParen> => ParamAttr::WithInt(i, n),
+};
+
+FnAttrsOpt: Vec<String> = {
+    => Vec::new(),
+    <_a:AttrsKw> <_b:LParen> <list:AttrList> <_c:RParen> => list,
+};
+
+AttrList: Vec<String> = {
+    <a:Ident> <rest:(Comma Ident)*> => {
+        let mut v = vec![a];
+        for (_, q) in rest {
+            v.push(q);
+        }
+        v
+    },
+};
+
+Type: TypeAst = {
+    Void => TypeAst::Void,
+    Ptr => TypeAst::Ptr,
+    <b:IntTy> => TypeAst::Int(b),
+    <f:FloatFmt> => TypeAst::Fmt(f),
+    <i:Ident> => TypeAst::Name(i),
+    <n:Local> => TypeAst::Named(n),
+    <_a:LBracket> <n:IntLit> <_x:Ident> <t:Type> <_b:RBracket> => TypeAst::Array(n, Box::new(t)),
+    <_a:LAngle> <n:IntLit> <_x:Ident> <t:Type> <_b:RAngle> => TypeAst::Vector(n, Box::new(t)),
+    <_a:LBrace> <ts:TypeList> <_b:RBrace> => TypeAst::Struct(ts),
+};
+
+TypeList: Vec<TypeAst> = {
+    => Vec::new(),
+    <t:Type> <rest:(Comma Type)*> => {
+        let mut v = vec![t];
+        for (_, q) in rest {
+            v.push(q);
+        }
+        v
+    },
+};
+
+BlockList: Vec<BlockAst> = {
+    <b:Block*> => b,
+};
+
+Block: BlockAst = {
+    <l:Ident> <_c:Colon> <_n:Newline> <s:Stmts> => BlockAst { label: l, params: Vec::new(), stmts: s },
+    <l:Ident> <_a:LParen> <p:Params> <_b:RParen> <_c:Colon> <_n:Newline> <s:Stmts> =>
+        BlockAst { label: l, params: p.0, stmts: s },
+};
+
+Stmts: Vec<StmtAst> = {
+    <s:Stmt*> => s,
+};
+
+Stmt: StmtAst = {
+    <r:Results> <_e:Eq> <_c:Const> <t:Type> <v:ConstVal> <_n:Newline> =>
+        StmtAst { results: r, op: "const".to_string(), args: vec![Arg::Const(t, v)], mem: None },
+    <_c:Const> <t:Type> <v:ConstVal> <_n:Newline> =>
+        StmtAst { results: Vec::new(), op: "const".to_string(), args: vec![Arg::Const(t, v)], mem: None },
+    <r:Results> <_e:Eq> <_o:Icmp> <cond:Ident> <a:Arg> <_c:Comma> <b:Arg> <_n:Newline> =>
+        StmtAst { results: r, op: "icmp".to_string(), args: vec![Arg::Ident(cond), a, b], mem: None },
+    <r:Results> <_e:Eq> <_o:Fcmp> <cond:Ident> <a:Arg> <_c:Comma> <b:Arg> <_n:Newline> =>
+        StmtAst { results: r, op: "fcmp".to_string(), args: vec![Arg::Ident(cond), a, b], mem: None },
+    <_o:Icmp> <cond:Ident> <a:Arg> <_c:Comma> <b:Arg> <_n:Newline> =>
+        StmtAst { results: Vec::new(), op: "icmp".to_string(), args: vec![Arg::Ident(cond), a, b], mem: None },
+    <_o:Fcmp> <cond:Ident> <a:Arg> <_c:Comma> <b:Arg> <_n:Newline> =>
+        StmtAst { results: Vec::new(), op: "fcmp".to_string(), args: vec![Arg::Ident(cond), a, b], mem: None },
+    <r:Results> <_e:Eq> <_o:Alloca> <ty:Type> <meta:AllocaMeta> <_n:Newline> =>
+        StmtAst { results: r, op: "alloca".to_string(), args: vec![Arg::AllocaMeta { ty, meta }], mem: None },
+    <r:Results> <_e:Eq> <_v:Vconst> <ty:Type> <_a:LBracket> <lanes:LaneSeq> <_b:RBracket> <big:Ident?> <_n:Newline> =>
+        StmtAst {
+            results: r,
+            op: "vconst".to_string(),
+            args: vec![Arg::Vconst { ty, lanes, big: big.as_deref() == Some("big") }],
+            mem: None,
+        },
+    <r:Results> <_e:Eq> <_o:Switch> <disc:Arg> <body:SwitchBody> <_n:Newline> =>
+        StmtAst { results: r, op: "switch".to_string(), args: vec![disc, body], mem: None },
+    <_o:Switch> <disc:Arg> <body:SwitchBody> <_n:Newline> =>
+        StmtAst { results: Vec::new(), op: "switch".to_string(), args: vec![disc, body], mem: None },
+    <r:Results> <_e:Eq> <_o:Call> <f:Global> <_a:LParen> <a:Args> <_b:RParen> <_n:Newline> => {
+        let mut v = vec![Arg::Global(f)];
+        v.extend(a);
+        StmtAst { results: r, op: "call".to_string(), args: v, mem: None }
+    },
+    <_o:Call> <f:Global> <_a:LParen> <a:Args> <_b:RParen> <_n:Newline> => {
+        let mut v = vec![Arg::Global(f)];
+        v.extend(a);
+        StmtAst { results: Vec::new(), op: "call".to_string(), args: v, mem: None }
+    },
+    <r:Results> <_e:Eq> <op:ConvOp> <v:Arg> <_t:Ident> <ty:Type> <_n:Newline> =>
+        StmtAst { results: r, op, args: vec![v, Arg::Ident("to".to_string()), type_to_arg(ty)], mem: None },
+    <op:ConvOp> <v:Arg> <_t:Ident> <ty:Type> <_n:Newline> =>
+        StmtAst { results: Vec::new(), op, args: vec![v, Arg::Ident("to".to_string()), type_to_arg(ty)], mem: None },
+    <r:Results> <_e:Eq> <op:Op> <a:Args> <m:MemFlagsOpt> <_n:Newline> => StmtAst { results: r, op, args: a, mem: m },
+    <op:Op> <a:Args> <m:MemFlagsOpt> <_n:Newline> => StmtAst { results: Vec::new(), op, args: a, mem: m },
+};
+
+Results: Vec<String> = {
+    <l:Local> => vec![l],
+    <_a:LParen> <l:Local> <rest:(Comma Local)*> <_b:RParen> => {
+        let mut v = vec![l];
+        for (_, q) in rest {
+            v.push(q);
+        }
+        v
+    },
+};
+
+ConvOp: String = {
+    Sextend => "sextend".to_string(),
+    Uextend => "uextend".to_string(),
+    Ireduce => "ireduce".to_string(),
+    Fptrunc => "fptrunc".to_string(),
+    Fpext => "fpext".to_string(),
+    Fptosi => "fptosi".to_string(),
+    Fptoui => "fptoui".to_string(),
+    Sitofp => "sitofp".to_string(),
+    Uitofp => "uitofp".to_string(),
+    Ptrtoint => "ptrtoint".to_string(),
+    Inttoptr => "inttoptr".to_string(),
+    Bitcast => "bitcast".to_string(),
+};
+
+Op: String = {
+    Iadd => "iadd".to_string(),
+    Isub => "isub".to_string(),
+    Imul => "imul".to_string(),
+    Udiv => "udiv".to_string(),
+    Sdiv => "sdiv".to_string(),
+    Urem => "urem".to_string(),
+    Srem => "srem".to_string(),
+    Fadd => "fadd".to_string(),
+    Fsub => "fsub".to_string(),
+    Fmul => "fmul".to_string(),
+    Fdiv => "fdiv".to_string(),
+    Frem => "frem".to_string(),
+    And => "and".to_string(),
+    Or => "or".to_string(),
+    Xor => "xor".to_string(),
+    Shl => "shl".to_string(),
+    Ushr => "ushr".to_string(),
+    Sshr => "sshr".to_string(),
+    Select => "select".to_string(),
+    Copy => "copy".to_string(),
+    Load => "load".to_string(),
+    Store => "store".to_string(),
+    Gep => "gep".to_string(),
+    Ret => "ret".to_string(),
+    Jmp => "jmp".to_string(),
+    Br => "br".to_string(),
+    Unreachable => "unreachable".to_string(),
+};
+
+AllocaMeta: Vec<(String, String)> = {
+    => Vec::new(),
+    <_c:Comma> <m:MetaItem> <rest:(Comma MetaItem)*> => {
+        let mut v = vec![m];
+        for (_, q) in rest {
+            v.push(q);
+        }
+        v
+    },
+};
+
+MetaItem: (String, String) = {
+    <k:Ident> <_a:LParen> <v:IntLit> <_b:RParen> => (k, v),
+};
+
+LaneSeq: Vec<String> = {
+    <l:Lane> <rest:(Comma Lane)*> => {
+        let mut v = vec![l];
+        for (_, q) in rest {
+            v.push(q);
+        }
+        v
+    },
+};
+
+Lane: String = {
+    <h:HexLit> => h,
+    <i:IntLit> => i,
+};
+
+SwitchBody: Arg = {
+    <_a:LBrace> <es:EntrySeq> <_b:RBrace> => {
+        let mut cases = Vec::new();
+        let mut default = None;
+        for e in es {
+            match e {
+                SwitchEntry::Case(v, a) => cases.push((v, a)),
+                SwitchEntry::Default(a) => default = Some(Box::new(a)),
+            }
+        }
+        Arg::Switch { cases, default }
+    },
+};
+
+EntrySeq: Vec<SwitchEntry> = {
+    <e:Entry> <rest:(Comma Entry)*> => {
+        let mut v = vec![e];
+        for (_, q) in rest {
+            v.push(q);
+        }
+        v
+    },
+};
+
+Entry: SwitchEntry = {
+    <v:IntLit> <_f:FatArrow> <b:Arg> => SwitchEntry::Case(v, b),
+    <_d:Default> <_f:FatArrow> <b:Arg> => SwitchEntry::Default(b),
+};
+
+MemFlagsOpt: Option<(String, Vec<String>)> = {
+    => None,
+    <i:Ident> <_a:LParen> <l:AttrList> <_b:RParen> => Some((i, l)),
+};
+
+Args: Vec<Arg> = {
+    => Vec::new(),
+    <a:Arg> <rest:(Comma Arg)*> => {
+        let mut v = vec![a];
+        for (_, q) in rest {
+            v.push(q);
+        }
+        v
+    },
+};
+
+Arg: Arg = {
+    <l:Local> => Arg::Local(l),
+    <l:Local> <_a:LParen> <a:Args> <_b:RParen> => Arg::BlockCall(l, a),
+    <g:Global> => Arg::Global(g),
+    <i:IntLit> => Arg::Int(i),
+    <h:HexLit> => Arg::Hex(h),
+    <f:FloatLit> => Arg::Float(f),
+    <b:IntTy> => Arg::IntTy(b),
+    <f:FloatFmt> => Arg::Fmt(f),
+    Ptr => Arg::Ptr,
+    Void => Arg::Void,
+    <_k:Const> <t:Type> <v:ConstVal> => Arg::Const(t, v),
+};
+
+ConstVal: ConstVal = {
+    <i:IntLit> => ConstVal::Int(i),
+    <h:HexLit> => ConstVal::Hex(h),
+    <f:FloatLit> => ConstVal::Float(f),
+};

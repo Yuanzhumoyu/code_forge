@@ -11,6 +11,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added (2026-12-10) — Forge 打印器补齐 metadata
+
+- `text::forge::print` 现在输出指令/终结符/全局/函数的 metadata 附件（`, !kind !N`）与模块级 metadata 定义段（命名节点 + 被引用的数字节点），复用 `text::display` 的同源格式化；Forge 方言的 metadata 语法即 LLVM 语法。
+- Forge 解析器暂不解析 metadata（显式方言边界，切换默认 `Display` 前再决定是否补文法）。
+
+### Added (2026-12-10) — Forge 文本方言解析器 v1（S1.1c）
+
+- 新增 `forge-ir-forge-parser`（logos + lalrpop，仅 dev-dependency）：解析 `forge-text` v1——模块头、函数/声明、块参数、`const`、二元算术/位运算、`icmp`/`fcmp`、`select`、`copy`、`load`/`store`/`alloca`/`gep` 与 `ret`/`jmp`/`br`/`unreachable`。
+- 往返测试 `printer → parser → printer` 十三组夹具逐字节幂等（简单函数、控制流块参数、内存、`call`、`switch`、转换指令、globals、`vconst`、函数/参数/返回属性、全局符号属性、内存标志、变参、alloca 对齐）；打印器改为优先使用 IR 中保存的块/值名，常量只在操作数位置内联。
+- 支持标量 int/float 与 `[N x i8]` c 字符串全局初值；默认 `Display` 仍为 LLVM 文本（解析器尚未覆盖全部打印输出与 LLVM 往返测试迁移）。
+
 ### Added (2026-12-10) — Forge 文本方言打印机（S1.1b）
 
 - 新增 `forge_ir::text::forge::print::{module_to_string, function_to_string}`：类型一次、块参数、`const` 内联与 `%block` 引用；覆盖模块头/全局/函数/块、算术/比较/转换/内存/调用与 `ret`/`jmp`/`br`/`switch`/`unreachable`。形态测试见 `crates/foundation/forge-ir/tests/forge_display.rs`。默认 `Display` 暂仍输出 LLVM 文本，待 S1.1c 的 Forge 解析器落地后与 `Display` 一起切换。

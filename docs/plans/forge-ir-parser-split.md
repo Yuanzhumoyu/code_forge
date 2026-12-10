@@ -190,6 +190,20 @@ P6 冷构建中位改善 **58.2%**（见 §7 实测）。
     `tests/forge_display.rs` 的三个夹具），随后扩展指令覆盖；解析器
     覆盖全部打印机输出后，才把默认 `Display` 切到 Forge，并把断言 LLVM
     文本的测试改指向 `text::llvm::print`。
+  - **打印器已补 metadata（2026-12-10）**：复用 `text::display` 的附件/定义
+    格式化，Forge 文本输出指令/终结符/全局/函数的 metadata 附件与模块定义段；
+    **解析器仍不解析 metadata**（切换 `Display` 前需决定是否补 metadata 文法，
+    或在 Forge 解析侧明确拒绝）。
+  - **v1 已落地（2026-12-10）**：`forge-ir-forge-parser` 覆盖模块头、
+    函数/声明、块与块参数、const、二元算术/位运算、icmp/fcmp、select、
+    copy、load/store/alloca/gep 与 ret/jmp/br/unreachable；三组往返
+    （简单函数、控制流块参数、内存）、`call`、`switch` 与转换指令
+    （`sextend %x to i64`）、globals（标量 / `[N x i8]` c 字符串初值）
+    与 `vconst`、函数/参数/返回属性、全局符号属性（linkage/visibility/
+    dll/TLS/unnamed_addr/addrspace）、内存标志（`mem(...)`）、变参与
+    alloca count/align 共 13 组逐字节幂等。**尚未覆盖**：复杂全局初值、
+    section/comdat、metadata 解析、尾调用/personality、命名/聚合类型
+    细节、多返回值；这些补齐前不切换默认 `Display`。
 
 ## 6. 守卫与门禁改动
 

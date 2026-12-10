@@ -30,7 +30,7 @@ fn control_flow_uses_block_params_and_percent_refs() {
     .unwrap();
     let text = print::module_to_string(&m);
     assert!(text.contains("(i32 %"), "块参数缺失：{text}");
-    assert!(text.contains("jmp %b1"), "{text}");
+    assert!(text.contains("jmp %header"), "{text}");
     assert!(text.contains("br %"), "{text}");
     assert!(text.contains("icmp slt %"), "{text}");
 }
@@ -48,4 +48,16 @@ fn memory_ops_print_explicit_types_where_required() {
     assert!(text.contains("store const i32 7, %"), "{text}");
     assert!(text.contains("load i32, %"), "{text}");
     assert!(text.contains("gep i32, %"), "{text}");
+}
+
+#[test]
+fn metadata_attachments_and_defs_print() {
+    let m = forge_ir_llvm_parser::parse_module(
+        "define i32 @f(ptr %p) {\nentry:\n  %v = load i32, ptr %p, !tbaa !5\n  ret i32 %v\n}\n\
+         !5 = !{!\"root\"}\n",
+    )
+    .unwrap();
+    let text = print::module_to_string(&m);
+    assert!(text.contains("!tbaa !5"), "{text}");
+    assert!(text.contains("!5 = "), "{text}");
 }

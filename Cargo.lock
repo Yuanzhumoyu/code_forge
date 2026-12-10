@@ -804,6 +804,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-ir-forge-parser"
+version = "0.1.0"
+dependencies = [
+ "forge-ir",
+ "forge-ir-llvm-parser",
+ "lalrpop",
+ "lalrpop-util",
+ "logos",
+]
+
+[[package]]
 name = "forge-ir-llvm-parser"
 version = "0.1.0"
 dependencies = [
