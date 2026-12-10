@@ -25,7 +25,7 @@ fn context(options: CompileOptions) -> Arc<CompileContext<x86::TargetMachine>> {
 
 fn compile(source: &str, options: CompileOptions) -> CompiledModule {
     CompileSession::from_context(context(options))
-        .compile_module(&forge_ir_llvm_parser::parse_module(source).unwrap())
+        .compile_module(&forge_ir_llvm::parse_module(source).unwrap())
         .unwrap()
 }
 
@@ -391,8 +391,7 @@ fn native_modules_reject_foreign_targets_and_changed_same_named_abi() {
     // 反向情形：产物来自改写的约定，标准上下文也不能按同名放行。
     let foreign_provider = CompileSession::from_context(changed.clone())
         .compile_module(
-            &forge_ir_llvm_parser::parse_module("define i64 @entry(i64 %x) { ret i64 %x }")
-                .unwrap(),
+            &forge_ir_llvm::parse_module("define i64 @entry(i64 %x) { ret i64 %x }").unwrap(),
         )
         .unwrap();
     assert!(

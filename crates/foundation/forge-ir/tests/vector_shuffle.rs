@@ -157,7 +157,7 @@ fn malformed_shapes_are_rejected() {
 #[test]
 fn llvm_text_retains_poison_and_changed_result_length() {
     let source = "define <2 x float> @shuffle(<4 x float> %a, <4 x float> %b) {\nentry:\n %s = shufflevector <4 x float> %a, <4 x float> %b, <2 x i32> <i32 7, i32 poison>\n ret <2 x float> %s\n}";
-    let module = forge_ir_llvm_parser::parse_module(source).unwrap();
+    let module = forge_ir_llvm::parse_module(source).unwrap();
     let f = module.get_function(FuncRef::new(0));
     let (_, inst) = f
         .dfg
@@ -170,12 +170,13 @@ fn llvm_text_retains_poison_and_changed_result_length() {
         vec![ShuffleLane::Index(7), ShuffleLane::Poison]
     );
     assert_eq!(f.types.borrow().vector_len(f.return_types()[0]), Some(2));
-    let printed = forge_ir::text::llvm::print::module_to_string(&module);
+    let printed =
+        forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint).expect("print");
     assert!(
         printed.contains("<2 x i32> <i32 7, i32 poison>"),
         "{printed}"
     );
-    let reparsed = forge_ir_llvm_parser::parse_module(&printed).unwrap();
+    let reparsed = forge_ir_llvm::parse_module(&printed).unwrap();
     let function = reparsed.get_function(FuncRef::new(0));
     let (_, instruction) = function
         .dfg
@@ -194,7 +195,7 @@ fn llvm_text_retains_poison_and_changed_result_length() {
     );
     // 规范文本改变行列位置；保留语义并检查再次打印稳定，二进制往返另有逐字节回归。
     assert_eq!(
-        forge_ir::text::llvm::print::module_to_string(&reparsed),
+        forge_ir::text::TextExt::to_text(&reparsed, &forge_ir_llvm_text::LlvmPrint).expect("print"),
         printed
     );
 }
@@ -210,9 +211,6 @@ fn llvm_text_does_not_drop_invalid_mask_entries() {
         let source = format!(
             "define <2 x float> @shuffle(<4 x float> %a, <4 x float> %b) {{\nentry:\n %s = shufflevector <4 x float> %a, <4 x float> %b, <2 x i32> <{mask}>\n ret <2 x float> %s\n}}"
         );
-        assert!(
-            forge_ir_llvm_parser::parse_module(&source).is_err(),
-            "{mask}"
-        );
+        assert!(forge_ir_llvm::parse_module(&source).is_err(), "{mask}");
     }
 }

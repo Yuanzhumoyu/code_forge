@@ -23,7 +23,7 @@ use forge_ir::ir::dfg::{TermMetadataAttach, ValueDef};
 use forge_ir::ir::metadata::{AttachedMetadata, MetadataId, MetadataKind};
 use forge_ir::ir::types::{FunctionSignature, TypeContext};
 use forge_ir::{CallConvId, Function, Inst, InstFlags, Opcode, TypeId, Value};
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 fn am(kind: MetadataKind, node: u32) -> AttachedMetadata {
     AttachedMetadata {

@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use forge_ir::verify::Verifier;
 use forge_ir::{IrCache, Module, check_binary_compat};
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 struct Args {
     files: Vec<PathBuf>,
@@ -212,8 +212,10 @@ fn run_one(path: &Path, args: &Args, cache: Option<&IrCache>) -> Result<Stats, B
         }
     }
     // 3. 文本一致（文本是用户可见语义的规范形）
-    let before = forge_ir::text::llvm::print::module_to_string(&module);
-    let after = back.to_string();
+    let before =
+        forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint).expect("print");
+    let after =
+        forge_ir::text::TextExt::to_text(&back, &forge_ir_llvm_text::LlvmPrint).expect("print");
     if before != after {
         let first = before
             .lines()

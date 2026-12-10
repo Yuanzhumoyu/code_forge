@@ -11,10 +11,12 @@
 //!
 //! 每条的"为什么还剩这些"都必须写清，否则下一个人无法判断能不能继续降：
 //!
-//! - `display.rs`：2 处是入口（`Module::fmt` / `function_to_string`），其余 12 处在
-//!   `#[cfg(test)] mod tests` 的测试辅助函数里（每个测试各取一次，不影响生产路径）。
+//! - `forge-ir-llvm-text/src/module.rs`：1 处是入口（`LlvmModuleDisplay::fmt`）。
+//! - `forge-ir-llvm-text/src/function.rs`：1 处是入口（`function_to_string`）。
+//! - `forge-ir-llvm-text/src/tests.rs`：12 处在 `#[cfg(test)]` 的测试辅助函数里
+//!   （每个测试各取一次，不影响生产路径）。
 //! - `verify.rs`：只剩 `verify()` 入口 1 处。
-//! - 解析器（原 `text/parser/semantics*.rs`）已迁到 `forge-ir-llvm-parser`，
+//! - 解析器（原 `text/parser/semantics*.rs`）已迁到 `forge-ir-llvm`，
 //!   不再计入本 crate 的读路径预算。
 //! - `types.rs`：13 处是 `TypeContext` 的**一次性查询封装**（`ctx.size_bytes(ty)`
 //!   这类），每次调用恰好 1 次读锁；多查询调用方应改用 `&TypeStore`（见
@@ -47,9 +49,19 @@ const BUDGETS: &[(&str, usize, &str)] = &[
         "比较构造入口一次快照核对类型；标量直接返回 i1，向量在释放快照后驻留谓词类型",
     ),
     (
-        "crates/foundation/forge-ir/src/text/display.rs",
-        14,
-        "2 处入口 + 12 处测试辅助",
+        "crates/foundation/forge-ir-llvm-text/src/module.rs",
+        1,
+        "`LlvmModuleDisplay::fmt` 入口取一次读锁",
+    ),
+    (
+        "crates/foundation/forge-ir-llvm-text/src/function.rs",
+        1,
+        "`function_to_string` 入口取一次读锁",
+    ),
+    (
+        "crates/foundation/forge-ir-llvm-text/src/tests.rs",
+        12,
+        "12 个测试辅助函数各取一次（不影响生产路径）",
     ),
     (
         "crates/foundation/forge-ir/src/verify.rs",

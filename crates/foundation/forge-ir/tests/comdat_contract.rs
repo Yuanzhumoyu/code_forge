@@ -13,7 +13,7 @@ fn all_comdat_selection_kinds_survive_text_and_binary_roundtrip() {
         let source = format!(
             "$key = comdat {name}\n@key = global i32 17, comdat($key)\ndefine i32 @member() comdat $key {{ entry: ret i32 29 }}"
         );
-        let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
+        let module = forge_ir_llvm::parse_module(&source).unwrap();
         assert_eq!(module.get_comdat(ComdatId(0)).kind, kind);
         assert_eq!(
             module
@@ -23,8 +23,9 @@ fn all_comdat_selection_kinds_survive_text_and_binary_roundtrip() {
                 .comdat,
             Some(ComdatId(0))
         );
-        let text = forge_ir::text::llvm::print::module_to_string(&module);
-        let roundtrip = forge_ir_llvm_parser::parse_module(&text).unwrap();
+        let text = forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+            .expect("print");
+        let roundtrip = forge_ir_llvm::parse_module(&text).unwrap();
         assert_eq!(roundtrip.get_comdat(ComdatId(0)).kind, kind);
         let bytes = module.to_binary();
         let decoded = forge_ir::Module::from_binary(&bytes).unwrap();
@@ -43,7 +44,7 @@ fn all_comdat_selection_kinds_survive_text_and_binary_roundtrip() {
 fn unknown_comdat_kind_is_rejected_instead_of_becoming_any() {
     for name in ["newest", "noduplicates", "wrong_kind"] {
         assert!(
-            forge_ir_llvm_parser::parse_module(&format!("$key = comdat {name}"))
+            forge_ir_llvm::parse_module(&format!("$key = comdat {name}"))
                 .err()
                 .unwrap()
                 .to_string()

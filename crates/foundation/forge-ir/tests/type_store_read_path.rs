@@ -18,9 +18,10 @@
 
 use forge_ir::ir::builder::FunctionBuilder;
 use forge_ir::ir::types::{FunctionSignature, TypeContext};
-use forge_ir::text::display::function_to_string;
+use forge_ir::text::TextExt;
 use forge_ir::verify::Verifier;
 use forge_ir::{Function, Module, TypeId};
+use forge_ir_llvm_text::LlvmPrint;
 
 /// 一个内容较"重"的模块：参数化入口块 + 第二个块 + 整型/浮点/向量常量——
 /// 覆盖 display 里会查类型的那些路径（值字面量、块参数、签名、函数头）。
@@ -55,7 +56,7 @@ fn rich_module() -> (Module, TypeContext) {
 fn module_display_takes_one_read_lock() {
     let (m, ctx) = rich_module();
     ctx.debug_reset_read_count();
-    let text = forge_ir::text::llvm::print::module_to_string(&m);
+    let text = forge_ir::text::TextExt::to_text(&m, &forge_ir_llvm_text::LlvmPrint).expect("print");
     let reads = ctx.debug_read_count();
     assert!(
         text.contains("rich"),
@@ -75,7 +76,7 @@ fn function_display_takes_one_read_lock() {
     let (m, ctx) = rich_module();
     let func = m.iter_functions().next().expect("一个函数");
     ctx.debug_reset_read_count();
-    let text = function_to_string(func);
+    let text = TextExt::to_text(func, &LlvmPrint).expect("print");
     let reads = ctx.debug_read_count();
     assert!(text.contains("define"), "单函数文本应含 define");
     assert_eq!(reads, 1, "function_to_string 必须只取 1 次类型读锁");
@@ -87,7 +88,8 @@ fn repeated_display_keeps_the_budget() {
     let (m, ctx) = rich_module();
     ctx.debug_reset_read_count();
     for _ in 0..3 {
-        let _ = forge_ir::text::llvm::print::module_to_string(&m);
+        let _ =
+            forge_ir::text::TextExt::to_text(&m, &forge_ir_llvm_text::LlvmPrint).expect("print");
     }
     assert_eq!(
         ctx.debug_read_count(),
@@ -249,7 +251,7 @@ fn src_vec(n: usize) -> String {
 }
 
 fn snapshots(src: &str) -> usize {
-    forge_ir_llvm_parser::parse_module(src)
+    forge_ir_llvm::parse_module(src)
         .unwrap_or_else(|e| panic!("parse 失败：{e}"))
         .types
         .debug_read_count()
@@ -332,16 +334,17 @@ fn write_path_never_clones_in_real_workload() {
     ctx.debug_reset_read_count();
 
     // 1) 打印（入口取一次快照）+ 校验 + 再 intern 新类型（同一 ctx 上混合读写）
-    let _ = forge_ir::text::llvm::print::module_to_string(&m);
+    let _ = forge_ir::text::TextExt::to_text(&m, &forge_ir_llvm_text::LlvmPrint).expect("print");
     assert!(verifier.verify(&func).is_ok(), "IR 应合法");
     let _ = ctx.vector_ty(ctx.i32_ty(), 8);
     let _ = ctx.int_ty(24);
     // 2) 文本层（解析器内部大量 interning）
-    let parsed = forge_ir_llvm_parser::parse_module(
+    let parsed = forge_ir_llvm::parse_module(
         "define i32 @f(i32 %a) {\nentry:\n  %x = add i32 %a, 1\n  ret i32 %x\n}\n",
     )
     .expect("parse");
-    let _ = forge_ir::text::llvm::print::module_to_string(&parsed);
+    let _ =
+        forge_ir::text::TextExt::to_text(&parsed, &forge_ir_llvm_text::LlvmPrint).expect("print");
 
     assert_eq!(
         ctx.debug_cow_clone_count(),

@@ -15,7 +15,7 @@
 
 use forge_ir::ir::function::Function;
 use forge_ir::ir::opcode::Opcode;
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 /// `(行, 列)`；任一维缺失即视为无位置。
 type Loc = Option<(u32, u32)>;
@@ -172,8 +172,10 @@ fn per_block_spans_and_phi_terminator_gap() {
 #[test]
 fn locations_do_not_leak_into_the_text_layer() {
     let src = "define i32 @f(i32 %a, i32 %b) {\nentry:\n  %x = add i32 %a, %b\n    %y = mul i32 %x, %x\n  ret i32 %y\n}\n";
-    let t1 = forge_ir::text::llvm::print::module_to_string(&parse_module(src).expect("parse"));
-    let t2 = forge_ir::text::llvm::print::module_to_string(&parse_module(&t1).expect("reparse"));
+    let m1 = parse_module(src).expect("parse");
+    let t1 = forge_ir::text::TextExt::to_text(&m1, &forge_ir_llvm_text::LlvmPrint).expect("print");
+    let m2 = parse_module(&t1).expect("reparse");
+    let t2 = forge_ir::text::TextExt::to_text(&m2, &forge_ir_llvm_text::LlvmPrint).expect("print");
     assert_eq!(t1, t2, "带位置的模块打印后必须仍可幂等重解析");
     assert!(
         !t1.contains("line ") && !t1.contains(":3:3"),

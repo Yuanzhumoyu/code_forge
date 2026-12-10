@@ -1,6 +1,6 @@
 //! 长字面量必须以有界调用栈处理；子进程隔离栈溢出，失败不会终止整个回归集合。
 
-use forge_ir_llvm_parser::{lexer::Token, parse_module};
+use forge_ir_llvm::{lexer::Token, parse_module};
 
 fn bounded_stack(name: &str, task: fn()) {
     const CASE: &str = "FORGE_LONG_LITERAL_CASE";
@@ -55,7 +55,7 @@ fn long_escaped_metadata_string_keeps_unicode_and_exact_token_boundaries() {
         || {
             let text = "中文\\n\\\"\\\\".repeat(65_536);
             let source = format!("\"{text}\" ret");
-            let mut lexer = forge_ir_llvm_parser::lexer::lexer(&source);
+            let mut lexer = forge_ir_llvm::lexer::lexer(&source);
             assert_eq!(
                 lexer.next(),
                 Some(Ok(Token::StrLit("中文\n\"\\".repeat(65_536))))
@@ -75,7 +75,7 @@ fn long_unterminated_literals_report_lexical_errors_without_stack_growth() {
         || {
             for prefix in ["\"", "c\""] {
                 let source = format!("{prefix}{}", "\\41".repeat(65_536));
-                let mut lexer = forge_ir_llvm_parser::lexer::lexer(&source);
+                let mut lexer = forge_ir_llvm::lexer::lexer(&source);
                 // 未闭合c字符串按既有最长匹配规则先返回合法标识符c；
                 // 后续引号仍必须产生词法错误，不能把错误提前位置当作新契约。
                 if prefix == "c\"" {

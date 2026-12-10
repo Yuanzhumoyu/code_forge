@@ -165,7 +165,7 @@ fn prepare(d: &Path, head: usize, flag: &str, options: CompileOptions) -> Result
         "%A = type {{ [3 x i8] }}\n%B = type {{ [9 x i8] }}\ndeclare win64 i64 @native({prefix_tys}, %A, %B, i64)\ndefine win64 i64 @forge(ptr %a, ptr %b, i64 %tail) {{\nentry:\n %x = load %A, ptr %a\n %y = load %B, ptr %b\n %r = call win64 i64 @native({prefix_args}, %A %x, %B %y, i64 %tail)\n ret i64 %r\n}}\n"
     );
     fs::write(d.join("caller.ir"), &src).unwrap();
-    let mut module = forge_ir_llvm_parser::parse_module(&src).map_err(|e| e.to_string())?;
+    let mut module = forge_ir_llvm::parse_module(&src).map_err(|e| e.to_string())?;
     module.set_data_layout(DataLayout::parse(layout).map_err(|e| e.to_string())?);
     verify_caller_dataflow(&module, head)?;
     let compiled = CompileSession::for_module(x86::TargetMachine::new(), &module)

@@ -2,7 +2,7 @@ use super::*;
 use forge_ir::{Endianness, FuncRef};
 
 fn declaration(source: &str) -> FunctionContract {
-    let module = forge_ir_llvm_parser::parse_module(source).unwrap();
+    let module = forge_ir_llvm::parse_module(source).unwrap();
     FunctionContract::for_declaration(
         module.get_function(FuncRef::new(0)),
         &CompileContext::new_with_abi(
@@ -91,7 +91,7 @@ fn source_types_are_structural_and_lossless_across_stores() {
 fn layouts_follow_target_pointer_width_and_endian_without_host_assumptions() {
     for bytes in [1, 2, 4, 8, 16] {
         for endian in [Endianness::Little, Endianness::Big] {
-            let module = forge_ir_llvm_parser::parse_module("declare ptr @f(ptr)").unwrap();
+            let module = forge_ir_llvm::parse_module("declare ptr @f(ptr)").unwrap();
             let f = module.get_function(FuncRef::new(0));
             let mut store = (*f.types.borrow()).clone();
             store.data_layout.pointer_layout.insert(0, (bytes, bytes));

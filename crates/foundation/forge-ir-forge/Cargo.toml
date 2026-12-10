@@ -1,0 +1,20 @@
+[package]
+license = "MIT OR Apache-2.0"
+publish = false
+name = "forge-ir-forge"
+version = "0.1.0"
+edition = "2024"
+description = "forge-ir 的人体工学文本方言（forge-text）解析器；只作 dev-dependency 使用"
+
+[dependencies]
+forge-ir = { path = "../forge-ir" }
+logos = { version = "0.16.1", features = ["state_machine_codegen"] }
+lalrpop-util = "0.23.1"
+
+[dev-dependencies]
+forge-ir-llvm = { path = "../forge-ir-llvm" }
+# 打印往返测试用 Forge 打印器（解析器本体不再打印）。
+forge-ir-forge-text = { path = "../forge-ir-forge-text" }
+
+[build-dependencies]
+lalrpop = "0.23.1"

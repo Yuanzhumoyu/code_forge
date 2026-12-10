@@ -41,7 +41,7 @@ fn stack_follows_large_code_and_data_image() {
             "@data = global [{} x i8] zeroinitializer\ndefine i64 @main() {{ entry: ret i64 42 }}",
             code_bytes + 8193
         );
-        let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
+        let module = forge_ir_llvm::parse_module(&source).unwrap();
         let compiled = code_forge::backend::CompileSession::new(
             code_forge::backend::arm64::TargetMachine::new(),
         )

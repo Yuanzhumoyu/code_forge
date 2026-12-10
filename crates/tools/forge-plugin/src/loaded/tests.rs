@@ -203,8 +203,7 @@ fn resources() -> CompileResources {
 
 fn compile(resources: &CompileResources) -> Result<CompiledArtifact, IrError> {
     let module =
-        forge_ir_llvm_parser::parse_module("define sysv64 void @empty() { entry: ret void }")
-            .unwrap();
+        forge_ir_llvm::parse_module("define sysv64 void @empty() { entry: ret void }").unwrap();
     compile_request(
         &connection(Arc::new(())),
         "x86_64",
@@ -306,8 +305,7 @@ fn loader_preserves_explicit_and_absent_standalone_environments() {
     let _serial = SERIAL.lock().unwrap();
     let resources = resources();
     let module =
-        forge_ir_llvm_parser::parse_module("define sysv64 void @empty() { entry: ret void }")
-            .unwrap();
+        forge_ir_llvm::parse_module("define sysv64 void @empty() { entry: ret void }").unwrap();
     let target = forge_codegen::ir::TargetTriple::parse("tiny-vendor-system-abi-revision");
     for target in [Some(&target), None, Some(&target)] {
         MODE.store(if target.is_some() { 4 } else { 5 }, Ordering::SeqCst);

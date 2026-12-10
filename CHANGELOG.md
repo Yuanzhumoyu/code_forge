@@ -11,32 +11,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-10) — 打印器迁出 forge-ir；Print/Parse 拆分
+
+- **破坏性**：`forge-ir` 不再包含任何打印器/解析器，也不再实现 `Display for Module/Function`；文本能力拆为 `text::{Print<T>, Parse<T>, TextTarget, PrintCtx, TextError, TextExt}`。
+- 打印器迁入轻量 crate：`forge-ir-llvm-text::LlvmPrint`、`forge-ir-forge-text::ForgePrint`（纯格式化，无 logos/lalrpop）；解析器 crate 更名为 `forge-ir-llvm` / `forge-ir-forge`，提供 `LlvmParser` / `ForgeParser` 与 `Parse<T>` 实现。
+- forge-codegen 的 `FORGE_TRACE_IR` 诊断改为显式依赖 `forge-ir-forge-text`；普通依赖图仍不含 logos/lalrpop。
+- 迁移全部调用点与测试到新 crate/`write_with`/`read_with` 入口；`Display` 相关测试改为显式打印。
+
 ### Changed (2026-12-10) — 默认 IR 文本切到 Forge 方言（S1.1b/c）
 
-- **破坏性**：`Display for Module` 与 `text::function_to_string` 现在输出 Forge 方言文本；严格 LLVM 文本改由 `text::llvm::print::{module_to_string, function, function_to_string}` 显式请求（`LlvmModuleDisplay` 包装器保留原实现）。
-- 迁移仓库内 50+ 处依赖 LLVM 文本的测试/bench/示例到 `text::llvm::print`；forge-codegen 的 `FORGE_TRACE_IR` 诊断改用 Forge `function_to_string`。
+- **破坏性**：`Display for Module` 与 `text::function_to_string` 现在输出 Forge 方言文本；严格 LLVM 文本改由 `forge-ir-llvm-text::llvm::{module_to_string, function, function_to_string}` 显式请求（`LlvmModuleDisplay` 包装器保留原实现）。
+- 迁移仓库内 50+ 处依赖 LLVM 文本的测试/bench/示例到 `forge-ir-llvm-text::llvm`；forge-codegen 的 `FORGE_TRACE_IR` 诊断改用 Forge `function_to_string`。
 - Forge 打印器同步补齐：命名类型定义、函数 visibility/dll、metadata 附件与定义段。
 
 ### Added (2026-12-10) — Forge 打印器补齐 metadata
 
-- `text::forge::print` 现在输出指令/终结符/全局/函数的 metadata 附件（`, !kind !N`）与模块级 metadata 定义段（命名节点 + 被引用的数字节点），复用 `text::display` 的同源格式化；Forge 方言的 metadata 语法即 LLVM 语法。
+- `forge-ir-forge-text::forge` 现在输出指令/终结符/全局/函数的 metadata 附件（`, !kind !N`）与模块级 metadata 定义段（命名节点 + 被引用的数字节点），复用 `text::display` 的同源格式化；Forge 方言的 metadata 语法即 LLVM 语法。
 - Forge 解析器暂不解析 metadata（显式方言边界，切换默认 `Display` 前再决定是否补文法）。
 
 ### Added (2026-12-10) — Forge 文本方言解析器 v1（S1.1c）
 
-- 新增 `forge-ir-forge-parser`（logos + lalrpop，仅 dev-dependency）：解析 `forge-text` v1——模块头、函数/声明、块参数、`const`、二元算术/位运算、`icmp`/`fcmp`、`select`、`copy`、`load`/`store`/`alloca`/`gep` 与 `ret`/`jmp`/`br`/`unreachable`。
+- 新增 `forge-ir-forge`（logos + lalrpop，仅 dev-dependency）：解析 `forge-text` v1——模块头、函数/声明、块参数、`const`、二元算术/位运算、`icmp`/`fcmp`、`select`、`copy`、`load`/`store`/`alloca`/`gep` 与 `ret`/`jmp`/`br`/`unreachable`。
 - 往返测试 `printer → parser → printer` 十三组夹具逐字节幂等（简单函数、控制流块参数、内存、`call`、`switch`、转换指令、globals、`vconst`、函数/参数/返回属性、全局符号属性、内存标志、变参、alloca 对齐）；打印器改为优先使用 IR 中保存的块/值名，常量只在操作数位置内联。
 - 支持标量 int/float 与 `[N x i8]` c 字符串全局初值；默认 `Display` 仍为 LLVM 文本（解析器尚未覆盖全部打印输出与 LLVM 往返测试迁移）。
 
 ### Added (2026-12-10) — Forge 文本方言打印机（S1.1b）
 
-- 新增 `forge_ir::text::forge::print::{module_to_string, function_to_string}`：类型一次、块参数、`const` 内联与 `%block` 引用；覆盖模块头/全局/函数/块、算术/比较/转换/内存/调用与 `ret`/`jmp`/`br`/`switch`/`unreachable`。形态测试见 `crates/foundation/forge-ir/tests/forge_display.rs`。默认 `Display` 暂仍输出 LLVM 文本，待 S1.1c 的 Forge 解析器落地后与 `Display` 一起切换。
+- 新增 `forge_ir::forge-ir-forge-text::forge::{module_to_string, function_to_string}`：类型一次、块参数、`const` 内联与 `%block` 引用；覆盖模块头/全局/函数/块、算术/比较/转换/内存/调用与 `ret`/`jmp`/`br`/`switch`/`unreachable`。形态测试见 `crates/foundation/forge-ir/tests/forge_display.rs`。默认 `Display` 暂仍输出 LLVM 文本，待 S1.1c 的 Forge 解析器落地后与 `Display` 一起切换。
 
 ### Changed (2026-12-10) — IR 文本解析器拆分（S1.1）
 
-- **破坏性**：`forge_ir::text::parse_module`/`parse_function` 与 `text::parser` 模块移除；LLVM 文本解析移入新 crate `forge-ir-llvm-parser`（logos + lalrpop），消费者仅作 dev-dependency（测试框架 `forge-tests` 源码除外）。
-- `forge-ir` 不再依赖 `logos`/`lalrpop-util`，`build.rs` 不再生成 LALRPOP 表，`text` feature 删除；打印侧改为 `text::names::llvm_mnemonic` + 显式入口 `text::llvm::print`。
-- 冷 `cargo check -p forge-codegen --lib`（每次全新 target/build-dir、`CARGO_BUILD_JOBS=1`）中位 **364 s → 152 s（−58.2%）**（2026-12-10，基线 `05b25e77`，3 次采样）；`cargo tree -p forge-codegen --edges normal` 不再含 `lalrpop-util`/`forge-ir-llvm-parser`（`logos` 仅剩 `forge-isa-dsl`）。
+- **破坏性**：`forge_ir::text::parse_module`/`parse_function` 与 `text::parser` 模块移除；LLVM 文本解析移入新 crate `forge-ir-llvm`（logos + lalrpop），消费者仅作 dev-dependency（测试框架 `forge-tests` 源码除外）。
+- `forge-ir` 不再依赖 `logos`/`lalrpop-util`，`build.rs` 不再生成 LALRPOP 表，`text` feature 删除；打印侧改为 `text::names::llvm_mnemonic` + 显式入口 `forge-ir-llvm-text::llvm`。
+- 冷 `cargo check -p forge-codegen --lib`（每次全新 target/build-dir、`CARGO_BUILD_JOBS=1`）中位 **364 s → 152 s（−58.2%）**（2026-12-10，基线 `05b25e77`，3 次采样）；`cargo tree -p forge-codegen --edges normal` 不再含 `lalrpop-util`/`forge-ir-llvm`（`logos` 仅剩 `forge-isa-dsl`）。
 
 ### Changed (2026-12-08) — forge-ir 文本输出可直接喂 LLVM 工具
 

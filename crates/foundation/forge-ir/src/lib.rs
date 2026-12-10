@@ -51,10 +51,10 @@ pub mod error;
 pub mod ir;
 pub mod util;
 
-/// 文本层：LLVM 文本 IR 的**打印机**（`display`/`llvm::print`/`names`）。
-///
-/// 解析器已拆到 `forge-ir-llvm-parser`（只作 dev-dependency）；本 crate 的普通
-/// 依赖图不含 `logos`/`lalrpop`。拆分边界守卫见 `tests/text_feature_gate.rs`。
+/// 文本层：**只有**方言抽象（`Print`/`Parse`/`TextTarget`/`PrintCtx`/`TextError`/
+/// `TextExt`）。具体打印器在 `forge-ir-llvm-text`/`forge-ir-forge-text`，解析器在
+/// `forge-ir-llvm`/`forge-ir-forge`；本 crate 的依赖图不含 `logos`/`lalrpop`，
+/// 也没有 `Display for Module`。
 pub mod text;
 
 pub mod verify;

@@ -242,7 +242,7 @@ fn readonly_zero_and_relocation_placeholders_keep_initialized_storage() {
 
 #[test]
 fn parsed_module_zero_globals_share_the_sparse_output_path() {
-    let ir = forge_ir_llvm_parser::parse_module(
+    let ir = forge_ir_llvm::parse_module(
         r#"
         target datalayout = "e-p:32:32-i24:32"
         @zero = private global i24 0

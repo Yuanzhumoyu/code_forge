@@ -26,8 +26,7 @@ fn registry(rtype: u32) -> forge_abi::AbiRegistry {
 #[test]
 fn function_module_and_single_adapter_retain_the_request_contract() {
     let source =
-        forge_ir_llvm_parser::parse_module("define sysv64 i32 @value() { entry: ret i32 7 }")
-            .unwrap();
+        forge_ir_llvm::parse_module("define sysv64 i32 @value() { entry: ret i32 7 }").unwrap();
     let base = CompileContext::new_with_abi(
         Arc::new(x86::TargetMachine::new()),
         CompileOptions::off(),
@@ -75,8 +74,7 @@ fn function_module_and_single_adapter_retain_the_request_contract() {
 #[test]
 fn conflicting_tables_fail_before_compilation_and_invalid_wire_tables_are_rejected() {
     let source =
-        forge_ir_llvm_parser::parse_module("define sysv64 void @value() { entry: ret void }")
-            .unwrap();
+        forge_ir_llvm::parse_module("define sysv64 void @value() { entry: ret void }").unwrap();
     let mut abi = registry(17);
     let mut other = abi.binding("x86_64", "win64").unwrap().clone();
     other

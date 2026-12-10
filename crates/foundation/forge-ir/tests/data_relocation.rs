@@ -22,13 +22,13 @@ fn pointer_authentication_is_validated_before_retaining_unsupported_semantics() 
         ("ptr @base, i32 0, i64 0, i64 0", "address discriminator"),
     ] {
         let source = format!("@base = global i8 0 @p = constant ptr ptrauth ({arguments})");
-        let err = forge_ir_llvm_parser::parse_module(&source)
+        let err = forge_ir_llvm::parse_module(&source)
             .err()
             .expect("invalid ptrauth must be rejected")
             .to_string();
         assert!(err.contains(message), "{err}");
     }
-    let module = forge_ir_llvm_parser::parse_module(
+    let module = forge_ir_llvm::parse_module(
         "@base = global i8 0 @p = constant ptr ptrauth (ptr @base, i32 0)",
     )
     .unwrap();
@@ -103,11 +103,12 @@ fn bare_symbol_initializers_compose_with_linkage_address_space_and_comments() {
 @c = addrspace(7) constant ptr addrspace(7) @d
 @d = external addrspace(7) global i8
 "#;
-    let module = forge_ir_llvm_parser::parse_module(source).unwrap();
+    let module = forge_ir_llvm::parse_module(source).unwrap();
     assert_eq!(module.global_count(), 6);
-    let reparsed =
-        forge_ir_llvm_parser::parse_module(&forge_ir::text::llvm::print::module_to_string(&module))
-            .unwrap();
+    let reparsed = forge_ir_llvm::parse_module(
+        &forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint).expect("print"),
+    )
+    .unwrap();
     for name in ["a", "b", "c"] {
         let original = module
             .get_global(module.find_global(name).unwrap())
@@ -154,7 +155,7 @@ fn binary_rejects_malformed_expression_trees_and_truncated_relocations() {
         module.add_global(global).unwrap();
         assert!(Module::from_binary(&module.to_binary()).is_err());
     }
-    let module = forge_ir_llvm_parser::parse_module("@a = global ptr @b @b = global i8 1").unwrap();
+    let module = forge_ir_llvm::parse_module("@a = global ptr @b @b = global i8 1").unwrap();
     let bytes = module.to_binary();
     for end in 0..bytes.len() {
         assert!(Module::from_binary(&bytes[..end]).is_err(), "{end}");
@@ -311,10 +312,11 @@ fn parsed_nested_gep_and_symbol_difference_survive_binary_without_text_evaluatio
 @delta = global i{bits} sub (i{bits} ptrtoint (ptr @other to i{bits}), i{bits} ptrtoint (ptr @base to i{bits}))
 "#
             );
-            let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
-            let text = forge_ir::text::llvm::print::module_to_string(&module);
+            let module = forge_ir_llvm::parse_module(&source).unwrap();
+            let text = forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print");
             let reparsed =
-                forge_ir_llvm_parser::parse_module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+                forge_ir_llvm::parse_module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
             let binary = Module::from_binary(&module.to_binary()).unwrap();
             for candidate in [&module, &reparsed, &binary] {
                 for (name, expected_values) in [

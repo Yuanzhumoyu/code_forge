@@ -3,7 +3,7 @@
 > [progress] 2026-12-09 · **目标方言（S1.1b/c 实现）**。Forge IR 与 LLVM IR
 > 共享同一份内存表示；本文定义的文本方言面向**人**（调试、测试、手写 IR），
 > LLVM 严格方言面向**工具**（clang/llc/语料）。最终默认 `Display` 切换为本方言，
-> 严格 LLVM 输出走 `text::llvm::print`。
+> 严格 LLVM 输出走 `forge-ir-llvm-text::llvm`。
 >
 > 相关：[LLVM 严格方言](../reference/llvm-ir-text.md)、
 > [S1.1 解析器拆分设计](forge-ir-parser-split.md)、
@@ -547,8 +547,8 @@ opcode 未登记时，语法要求 `%r: <ty> = ...` 形式（冒号类型），�
 
 1. **打印机**（S1.1b）：实现于 `forge-ir` 核心（纯格式化，无重依赖）；
    `Display for Module/Function` 切换到本方言，严格 LLVM 文本改由
-   `text::llvm::print` 显式请求。
-2. **解析器**（S1.1c）：独立 `forge-ir-forge-parser`，使用 logos/lalrpop，
+   `forge-ir-llvm-text::llvm` 显式请求。
+2. **解析器**（S1.1c）：独立 `forge-ir-forge`，使用 logos/lalrpop，
    只作 dev-dependency；普通依赖图不得出现它。
 3. **回归**：本方言的 print→parse→print 幂等、错误用例（未定义值/块、
    块实参数不符、类型冲突）、与内存 IR 的字段级对照。

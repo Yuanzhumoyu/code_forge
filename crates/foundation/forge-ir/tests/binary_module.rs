@@ -20,7 +20,7 @@ use forge_ir::{
     GlobalVariable, IR_FORMAT_VERSION, ImmStr, IrError, Module, SectionId, TypeId,
     check_binary_compat,
 };
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 use std::fs;
 use std::path::Path;
 
@@ -414,7 +414,8 @@ fn llvm_corpus_binary_roundtrip_is_text_identical() {
         let Ok(module) = parsed else {
             continue; // 正向但当前语法层不支持的用例（既有基线里已知）
         };
-        let before = forge_ir::text::llvm::print::module_to_string(&module);
+        let before = forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+            .expect("print");
         let bytes = module.to_binary();
         let decoded = match Module::from_binary(&bytes) {
             Ok(d) => d,
@@ -423,7 +424,8 @@ fn llvm_corpus_binary_roundtrip_is_text_identical() {
                 continue;
             }
         };
-        let after = forge_ir::text::llvm::print::module_to_string(&decoded);
+        let after = forge_ir::text::TextExt::to_text(&decoded, &forge_ir_llvm_text::LlvmPrint)
+            .expect("print");
         if before != after {
             let at = before
                 .lines()

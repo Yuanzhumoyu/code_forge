@@ -155,14 +155,15 @@ fn explicit_and_llvm_implicit_tls_addresses_preserve_each_access_model() {
                  define ptr @address() {{ entry: {address}\n }}",
                 model.llvm_name()
             );
-            let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
-            let printed = forge_ir::text::llvm::print::module_to_string(&module);
+            let module = forge_ir_llvm::parse_module(&source).unwrap();
+            let printed = forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print");
             assert!(
                 printed.contains(&format!("tls_addr ptr @state, {}", model.name())),
                 "{printed}"
             );
             for restored in [
-                forge_ir_llvm_parser::parse_module(&printed).unwrap(),
+                forge_ir_llvm::parse_module(&printed).unwrap(),
                 Module::from_binary(&module.to_binary()).unwrap(),
             ] {
                 assert_eq!(
@@ -186,7 +187,8 @@ fn explicit_and_llvm_implicit_tls_addresses_preserve_each_access_model() {
                     model
                 );
                 assert_eq!(
-                    forge_ir::text::llvm::print::module_to_string(&restored),
+                    forge_ir::text::TextExt::to_text(&restored, &forge_ir_llvm_text::LlvmPrint)
+                        .expect("print"),
                     printed
                 );
             }
@@ -209,12 +211,7 @@ fn textual_tls_rejects_missing_models_unknown_names_and_non_tls_symbols() {
             "@state = thread_local global i32 0\n@ordinary = global i32 0\n\
              define ptr @f() {{ entry: %p = {address}\n ret ptr %p\n }}"
         );
-        assert!(
-            forge_ir_llvm_parser::parse_module(&source).is_err(),
-            "{address}"
-        );
+        assert!(forge_ir_llvm::parse_module(&source).is_err(), "{address}");
     }
-    assert!(
-        forge_ir_llvm_parser::parse_module("@state = thread_local(unknown) global i32 0").is_err()
-    );
+    assert!(forge_ir_llvm::parse_module("@state = thread_local(unknown) global i32 0").is_err());
 }

@@ -98,7 +98,7 @@ pub fn verify(dll: &Path) {
             let mut params = vec!["i64 %a", "i64 %b"];
             params.insert(position, "ptr sret([2 x i64]) inreg %out");
             let params = params.join(", ");
-            let source = forge_ir_llvm_parser::parse_module(&format!(
+            let source = forge_ir_llvm::parse_module(&format!(
                 r#"
 define compiler_sret void @write_result({params}) {{
 entry:
@@ -214,7 +214,7 @@ entry:
                     let address = format!("ptr sret([2 x i64]){attribute} %out");
                     formals.insert(position, address.clone());
                     actual.insert(position, address);
-                    let module = forge_ir_llvm_parser::parse_module(&format!(
+                    let module = forge_ir_llvm::parse_module(&format!(
                         r#"
 define compiler_pointer_boundary void @write_boundary({}) {{
 entry:
@@ -348,7 +348,7 @@ ret_classify = [{{ inreg=true, when={{kind='float'}}, do={{direct={{pool='marked
         vec![floating[floating.len() - 2].clone()],
     );
     marked_abi.insert_binding(binding).unwrap();
-    let marked_source = forge_ir_llvm_parser::parse_module(&format!(
+    let marked_source = forge_ir_llvm::parse_module(&format!(
         r#"
 define compiler_inreg inreg double @marked_double(double inreg %value) {{
 entry:
@@ -440,7 +440,7 @@ entry:
         lengths[1] < lengths[0],
         "独立编译的插件必须实际消费每次请求的 O0/O2"
     );
-    let module = forge_ir_llvm_parser::parse_module(
+    let module = forge_ir_llvm::parse_module(
         r#"
 @value = global i64 17
 define i64 @callee() { entry: ret i64 23 }

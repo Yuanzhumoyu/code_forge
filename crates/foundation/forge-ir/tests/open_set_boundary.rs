@@ -25,7 +25,7 @@
 //! （`src/` 里不得重现代码表、公开面不得出现 `String` 字段）。
 
 use forge_ir::ir::data_layout::{DataLayout, TargetTriple};
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 /// 读 `src/**/*.rs`，返回 (相对路径, 去掉 `#[cfg(test)]` 尾部的主体)。
 fn src_bodies() -> Vec<(String, String)> {
@@ -75,7 +75,7 @@ fn target_names_are_open_data_roundtripping_unknown_arches() {
     let src = "target triple = \"loongarch64-acme-none-elf\"\nsource_filename = \"odd name.c\"\nmodule asm \"nop\"\n\
                define i32 @f() {\n  %e:\n    ret i32 0\n}\n";
     let m = parse_module(src).expect("parse");
-    let text = forge_ir::text::llvm::print::module_to_string(&m);
+    let text = forge_ir::text::TextExt::to_text(&m, &forge_ir_llvm_text::LlvmPrint).expect("print");
     assert!(
         text.contains("target triple = \"loongarch64-acme-none-elf\""),
         "未知架构名应原样输出：\n{text}"

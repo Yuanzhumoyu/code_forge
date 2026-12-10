@@ -1,6 +1,6 @@
 //! 比较的逻辑结果是 i1 或同形状 i1 向量，与目标指针和计算寄存器宽度无关。
 use forge_ir::*;
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 fn verify_roundtrip(source: &str) -> Module {
     let module = parse_module(source).unwrap();
@@ -9,10 +9,11 @@ fn verify_roundtrip(source: &str) -> Module {
             .verify(function)
             .unwrap();
     }
-    let printed = forge_ir::text::llvm::print::module_to_string(&module);
+    let printed =
+        forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint).expect("print");
     let loaded = parse_module(&printed).unwrap();
     assert_eq!(
-        forge_ir::text::llvm::print::module_to_string(&loaded),
+        forge_ir::text::TextExt::to_text(&loaded, &forge_ir_llvm_text::LlvmPrint).expect("print"),
         printed
     );
     let binary = Module::from_binary(&module.to_binary()).unwrap();

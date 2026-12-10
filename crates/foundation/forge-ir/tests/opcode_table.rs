@@ -407,13 +407,13 @@ fn llvm_name_table_is_consistent() {
         assert_eq!(op.info().llvm_parse, None);
         assert_eq!(Opcode::from_llvm_name(op.info().llvm), None);
     }
-    let err = forge_ir_llvm_parser::llvm_mapping::opcode("icmp").expect_err("icmp 需要条件");
+    let err = forge_ir_llvm::llvm_mapping::opcode("icmp").expect_err("icmp 需要条件");
     assert!(
         err.to_string().contains("condition"),
         "错误提示应说明需要条件，实际：{err}"
     );
     assert!(
-        forge_ir_llvm_parser::llvm_mapping::opcode("nosuchopcode").is_err(),
+        forge_ir_llvm::llvm_mapping::opcode("nosuchopcode").is_err(),
         "未知名字必须报错（不兜底）"
     );
 }

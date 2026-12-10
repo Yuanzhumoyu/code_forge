@@ -12,7 +12,7 @@ fn contract(module: &Module) -> DataContract {
 }
 
 fn parsed(source: &str) -> DataContract {
-    contract(&forge_ir_llvm_parser::parse_module(source).unwrap())
+    contract(&forge_ir_llvm::parse_module(source).unwrap())
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn pointer_models_and_endian_are_target_data_not_host_properties() {
         for endian in [Endianness::Little, Endianness::Big] {
             let make = |pointer_bytes, target_endian| {
                 let module =
-                    forge_ir_llvm_parser::parse_module("@a = external global { i8, ptr }").unwrap();
+                    forge_ir_llvm::parse_module("@a = external global { i8, ptr }").unwrap();
                 {
                     let mut types = module.types.borrow_mut();
                     types
@@ -79,8 +79,7 @@ fn address_space_representation_and_storage_access_are_contracts() {
     ] {
         assert!(!a.same_storage(&parsed(source)), "{source}");
     }
-    let module =
-        forge_ir_llvm_parser::parse_module("@a = external addrspace(7) global i32").unwrap();
+    let module = forge_ir_llvm::parse_module("@a = external addrspace(7) global i32").unwrap();
     let original = contract(&module);
     // 即使对象不含指针，自身地址空间的表示也不能丢失；未使用的空间则无需一致。
     module
@@ -102,7 +101,7 @@ fn address_space_representation_and_storage_access_are_contracts() {
 #[test]
 fn layout_changes_cannot_hide_behind_equal_type_names_or_access_size() {
     let make = |alignment| {
-        let module = forge_ir_llvm_parser::parse_module("@a = external global i24").unwrap();
+        let module = forge_ir_llvm::parse_module("@a = external global i24").unwrap();
         module
             .types
             .borrow_mut()

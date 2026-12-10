@@ -1,7 +1,7 @@
 //! 文本解析器拆分守卫（S1.1）。
 //!
 //! 历史背景：解析器原与打印机一起由 `features = ["text"]` 门控（v3 S7）。
-//! S1.1 起解析器（logos + lalrpop）已移到独立 crate `forge-ir-llvm-parser`，
+//! S1.1 起解析器（logos + lalrpop）已移到独立 crate `forge-ir-llvm`，
 //! 只作消费者的 dev-dependency；`forge-ir` 的普通依赖图不再含
 //! `logos`/`lalrpop`。这个边界靠"能编译"验证不了——只要有人把 parser 模块、
 //! 依赖或 feature 加回 `forge-ir`，冷构建收益会悄悄消失。所以这里做源码级断言：
@@ -10,8 +10,8 @@
 //! 2. `forge-ir` 的 Cargo.toml 不含 `logos`/`lalrpop-util`/`lalrpop`，也没有
 //!    `text` feature；
 //! 3. `build.rs` 不生成 LALRPOP 表；
-//! 4. `forge-ir-llvm-parser` 存在、依赖 `forge-ir`、build-dep 含 `lalrpop`；
-//! 5. `forge-codegen` 的普通 `[dependencies]` 不得出现 `forge-ir-llvm-parser`
+//! 4. `forge-ir-llvm` 存在、依赖 `forge-ir`、build-dep 含 `lalrpop`；
+//! 5. `forge-codegen` 的普通 `[dependencies]` 不得出现 `forge-ir-llvm`
 //!    （只允许在 `[dev-dependencies]`）。
 //!
 //! 行为侧证据由门禁的 `cargo check -p forge-ir --lib` 与 `cargo tree` 提供；
@@ -66,7 +66,7 @@ fn section<'a>(manifest: &'a str, name: &str) -> Vec<&'a str> {
 fn parser_sources_are_not_in_forge_ir() {
     assert!(
         !manifest_dir().join("src/text/parser").exists(),
-        "`src/text/parser` 必须移入 `forge-ir-llvm-parser`（S1.1）"
+        "`src/text/parser` 必须移入 `forge-ir-llvm`（S1.1）"
     );
     let text_mod = read("src/text/mod.rs");
     assert!(
@@ -123,7 +123,7 @@ fn build_script_does_not_generate_lalrpop() {
     let build = read("build.rs");
     assert!(
         !build.contains("lalrpop"),
-        "`build.rs` 不得再调用 lalrpop（语法表由 forge-ir-llvm-parser 生成）"
+        "`build.rs` 不得再调用 lalrpop（语法表由 forge-ir-llvm 生成）"
     );
     assert!(
         !build.contains("CARGO_FEATURE_TEXT"),
@@ -139,7 +139,7 @@ fn build_script_does_not_generate_lalrpop() {
 /// **守卫 4**：解析器 crate 存在且依赖方向正确。
 #[test]
 fn parser_crate_exists_with_expected_shape() {
-    let root = manifest_dir().join("../forge-ir-llvm-parser");
+    let root = manifest_dir().join("../forge-ir-llvm");
     let cargo = std::fs::read_to_string(root.join("Cargo.toml"))
         .unwrap_or_else(|e| panic!("读不到解析器 crate 的 Cargo.toml：{e}"));
     assert!(
@@ -165,12 +165,12 @@ fn consumers_keep_parser_out_of_normal_dependencies() {
         .unwrap_or_else(|e| panic!("读不到 forge-codegen/Cargo.toml：{e}"));
     let normal = section(&text, "[dependencies]").join("\n");
     assert!(
-        !normal.contains("forge-ir-llvm-parser"),
+        !normal.contains("forge-ir-llvm = "),
         "forge-codegen 的普通 [dependencies] 不得出现解析器（只允许 dev-dependencies）"
     );
     let dev = section(&text, "[dev-dependencies]").join("\n");
     assert!(
-        dev.contains("forge-ir-llvm-parser"),
+        dev.contains("forge-ir-llvm = "),
         "forge-codegen 的测试需要解析器作为 dev-dependency"
     );
 }

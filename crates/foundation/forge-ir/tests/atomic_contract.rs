@@ -1,6 +1,6 @@
 //! 原子语义必须穿过解析、打印、二进制和验证；宿主宽度不决定访问宽度。
 use forge_ir::*;
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 #[test]
 fn atomic_text_and_binary_preserve_order_scope_alignment_and_volatility() {
@@ -47,7 +47,9 @@ entry:
                     assert!(atoms[..4].iter().all(|a| a.2.is_volatile()));
                     let binary = module.to_binary();
                     let decoded = Module::from_binary(&binary).unwrap();
-                    let text = forge_ir::text::llvm::print::module_to_string(&decoded);
+                    let text =
+                        forge_ir::text::TextExt::to_text(&decoded, &forge_ir_llvm_text::LlvmPrint)
+                            .expect("print");
                     assert!(text.contains("load atomic volatile"));
                     assert!(text.contains("store atomic volatile"));
                     let reparsed = parse_module(&text).unwrap();
@@ -61,7 +63,8 @@ entry:
                         .collect();
                     assert_eq!(after, atoms);
                     assert_eq!(
-                        forge_ir::text::llvm::print::module_to_string(&reparsed),
+                        forge_ir::text::TextExt::to_text(&reparsed, &forge_ir_llvm_text::LlvmPrint)
+                            .expect("print"),
                         text
                     );
                 }

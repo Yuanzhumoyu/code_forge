@@ -1,17 +1,13 @@
-//! 文本层：LLVM 文本 IR 的**打印机**（S1.1 起解析器在独立 crate）。
+//! 文本层**抽象**：只有 [`api`]（`Print`/`Parse`/`TextTarget`/`PrintCtx`/
+//! `TextError`/`TextExt`）与目标类型 `Module`/`Function`。
 //!
-//! - [`display`]：`impl Display for Module` 等打印路径；
-//! - [`llvm`]：严格 LLVM 文本的显式打印入口（`text::llvm::print`）；
-//! - [`names`]：Opcode → LLVM 文本名的拼装（打印侧，不依赖解析器）。
+//! 具体方言的打印器与解析器都已移出本 crate：
 //!
-//! 解析器（logos + lalrpop）已移入 `forge-ir-llvm-parser`，只作 dev-dependency；
-//! 本 crate 的普通依赖图不再含 `logos`/`lalrpop`。
+//! - 打印：`forge-ir-llvm-text`（`LlvmPrint`）与 `forge-ir-forge-text`
+//!   （`ForgePrint`）；
+//! - 解析：`forge-ir-llvm`（`LlvmParser`）与 `forge-ir-forge`（`ForgeParser`）。
+//!
+//! 因此本 crate 的依赖图不含 `logos`/`lalrpop`，也不再有 `Display for Module`。
 
 pub mod api;
-pub use api::{Format, PrintCtx, TextError, TextTarget};
-pub mod display;
-pub mod forge;
-pub mod llvm;
-pub mod names;
-
-pub use forge::print::function_to_string;
+pub use api::{Parse, Print, PrintCtx, TextError, TextExt, TextTarget};

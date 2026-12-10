@@ -1502,7 +1502,7 @@ mod tests {
     %c = extractvalue [2 x i32] [i32 1, i32 2], 1
     ret i32 %c
 }";
-        let module = forge_ir_llvm_parser::parse_module(src).expect("parse");
+        let module = forge_ir_llvm::parse_module(src).expect("parse");
         let mut func = module.iter_functions().next().unwrap().clone();
         let pass = ConstFoldPass::new();
         let result = pass.run_on_function(&mut func).unwrap();
@@ -1530,7 +1530,7 @@ mod tests {
     %c = extractvalue {i32, i32} %a, 1
     ret i32 %c
 }";
-        let module = forge_ir_llvm_parser::parse_module(src).expect("parse");
+        let module = forge_ir_llvm::parse_module(src).expect("parse");
         let mut func = module.iter_functions().next().unwrap().clone();
         let pass = ConstFoldPass::new();
         let result = pass.run_on_function(&mut func).unwrap();
@@ -1762,7 +1762,7 @@ mod tests {
     %r = fadd float 1.5, float 2.5
     ret float %r
 }";
-        let module = forge_ir_llvm_parser::parse_module(src).expect("parse");
+        let module = forge_ir_llvm::parse_module(src).expect("parse");
         let mut func = module.iter_functions().next().unwrap().clone();
         let pass = ConstFoldPass::new();
         pass.run_on_function(&mut func).expect("fold");

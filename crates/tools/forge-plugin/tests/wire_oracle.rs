@@ -275,8 +275,7 @@ fn independent_parser_accepts_current_request_and_rejects_missing_abi() {
         CompileOptions, DiagnosticOptions, OptimizerOptions, PassVerify, TargetFeatures, Trace,
         VerifyLevel,
     };
-    let source =
-        forge_ir_llvm_parser::parse_module("define void @probe() { entry: ret void }").unwrap();
+    let source = forge_ir_llvm::parse_module("define void @probe() { entry: ret void }").unwrap();
     let options = CompileOptions::speed(forge_opt::OptimizationLevel::O2)
         .with_verify(VerifyLevel::On)
         .with_target_features(TargetFeatures::from_names(["lse", "custom32.atomic"]).unwrap())

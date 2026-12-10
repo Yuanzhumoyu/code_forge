@@ -121,26 +121,29 @@ fn retarget_refreshes_cfg_and_noreturn_has_no_fallthrough() {
 #[test]
 fn text_keeps_different_values_for_same_target_edges() {
     let (f, _, _) = branch(16);
-    let text = forge_ir::text::display::function_to_string(&f);
-    let parsed = forge_ir_llvm_parser::parse_module(&text).unwrap();
+    let text = forge_ir::text::TextExt::to_text(&f, &forge_ir_llvm_text::LlvmPrint).expect("print");
+    let parsed = forge_ir_llvm::parse_module(&text).unwrap();
     let f = parsed.get_function(FuncRef::new(0));
     Verifier::with_ctx(f.types.clone()).verify(f).unwrap();
     let view = f.dfg.term_asm_br(f.entry_block.unwrap()).unwrap();
     assert_eq!(view.edges.len(), 2);
     assert_ne!(view.edges[0].args, view.edges[1].args);
-    assert_eq!(text, forge_ir::text::display::function_to_string(f));
+    assert_eq!(
+        text,
+        forge_ir::text::TextExt::to_text(&f, &forge_ir_llvm_text::LlvmPrint).expect("print")
+    );
 }
 
 #[cfg(feature = "text")]
 #[test]
 fn callbr_is_never_silently_replaced_by_a_jump() {
     let source = "define void @f() { entry: callbr void asm sideeffect \"jmp ${0:l}\", \"!i\"() to label %next [label %other] next: ret void other: ret void }";
-    assert!(forge_ir_llvm_parser::parse_module(source).is_err());
+    assert!(forge_ir_llvm::parse_module(source).is_err());
     for source in [
         include_str!("llvm_assembler_cases/callbr.ll"),
         include_str!("llvm_assembler_cases/call-arg-is-callee.ll"),
     ] {
-        let error = forge_ir_llvm_parser::parse_module(source)
+        let error = forge_ir_llvm::parse_module(source)
             .err()
             .expect("callbr must be rejected");
         assert!(error.to_string().contains("callbr"), "{error}");
@@ -196,13 +199,18 @@ fn outputs_are_defined_on_each_exit_independent_of_pointer_width() {
         assert_eq!(decoded.asm_output_captures(entry).unwrap(), captures);
         #[cfg(feature = "text")]
         {
-            let text = forge_ir::text::display::function_to_string(&f);
-            let parsed = forge_ir_llvm_parser::parse_module(&text).unwrap();
+            let text = forge_ir::text::TextExt::to_text(&f, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print");
+            let parsed = forge_ir_llvm::parse_module(&text).unwrap();
             let parsed = parsed.get_function(FuncRef::new(0));
             Verifier::with_ctx(parsed.types.clone())
                 .verify(parsed)
                 .unwrap();
-            assert_eq!(text, forge_ir::text::display::function_to_string(parsed));
+            assert_eq!(
+                text,
+                forge_ir::text::TextExt::to_text(&parsed, &forge_ir_llvm_text::LlvmPrint)
+                    .expect("print")
+            );
         }
     }
 }

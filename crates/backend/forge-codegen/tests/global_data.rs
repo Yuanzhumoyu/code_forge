@@ -172,7 +172,7 @@ fn check_data_install_resolves_imports_and_publishes_only_after_complete_validat
     let mut domains = loader(machine.clone());
     let image = |bits, declaration: &str| {
         let source = format!("target datalayout = \"e-p:{bits}:{bits}\"\n{declaration}");
-        let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
+        let module = forge_ir_llvm::parse_module(&source).unwrap();
         CompileSession::from_arc(machine.clone())
             .compile_module(&module)
             .unwrap()
@@ -228,7 +228,7 @@ fn check_unsupported_global_semantics_cannot_be_published_as_ordinary_bytes<M: T
     ];
     for declaration in declarations {
         let source = format!("@good = global i64 0\n{declaration}");
-        let module = forge_ir_llvm_parser::parse_module(&source).unwrap();
+        let module = forge_ir_llvm::parse_module(&source).unwrap();
         // 序列化不能清掉阻止占位字节执行的语义状态。
         let module = Module::from_binary(&module.to_binary()).unwrap();
         let compiled = CompileSession::from_arc(machine.clone())
@@ -261,8 +261,7 @@ fn check_evaluated_expression_bytes_are_loadable_and_narrow_import_addresses_are
 ) -> bool {
     let machine = Arc::new(machine);
     let module =
-        forge_ir_llvm_parser::parse_module("@literal = global ptr inttoptr (i64 42 to ptr)")
-            .unwrap();
+        forge_ir_llvm::parse_module("@literal = global ptr inttoptr (i64 42 to ptr)").unwrap();
     let compiled = CompileSession::from_arc(machine.clone())
         .compile_module(&module)
         .unwrap();
@@ -282,7 +281,7 @@ fn check_evaluated_expression_bytes_are_loadable_and_narrow_import_addresses_are
         expected
     );
 
-    let module = forge_ir_llvm_parser::parse_module(
+    let module = forge_ir_llvm::parse_module(
         "target datalayout = \"e-p:8:8\"\n@imported = external global i8",
     )
     .unwrap();

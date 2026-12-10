@@ -83,7 +83,7 @@ fn agg_param_over_16_bytes_routes_by_convention() {
     // - sysv64 ⇒ `aggregate size_gt 16 ⇒ stack`（整块进传出参数区），发射侧尚未接
     //   ⇒ 必须 fail-closed。
     use forge_ir::ir::types::{CallConvId, ConvName};
-    use forge_ir_llvm_parser::parse_module;
+    use forge_ir_llvm::parse_module;
     ensure_registered();
     let src = r#"
 define i32 @sum({i64, i64, i64, i64} %p) {

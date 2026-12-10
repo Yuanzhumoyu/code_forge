@@ -783,7 +783,7 @@ fn serialized_codegen_preserves_local_relocation_identity() {
     let registry = forge_codegen::Registry::new();
     let mut loader = PluginLoader::new();
     let plugin = unsafe { loader.load_plugin_into(&fixture_dylib(), &registry) }.unwrap();
-    let module = forge_ir_llvm_parser::parse_module(
+    let module = forge_ir_llvm::parse_module(
         r#"
 @value = global i64 17
 define i64 @G0() {

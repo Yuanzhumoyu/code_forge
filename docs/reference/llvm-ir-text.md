@@ -2,10 +2,10 @@
 
 > [active] 2026-12-09 · 本文描述 **`text::llvm` 方言**：严格遵循
 > [LLVM Language Reference](https://llvm.org/docs/LangRef.html) 的官方文本语法，
-> 用于 clang/llc 互操作、汇编语料与编译器对比。当前实现位于
-> `forge-ir/src/text/`（解析器 `text::parser`、打印器 `text::display`）；
-> S1.1 拆分后解析器移入 `forge-ir-llvm-parser`、打印入口固定为
-> `text::llvm::print`（见 [forge-ir-parser-split.md](../plans/forge-ir-parser-split.md)）。
+> 用于 clang/llc 互操作、汇编语料与编译器对比。当前实现：打印器
+> `forge-ir-llvm-text`（`LlvmPrint` + `support` 共享面），解析器
+> `forge-ir-llvm`（`LlvmParser`）；均经 `forge_ir::text::{Print, Parse}`
+> 显式调用（见 [forge-ir-parser-split.md](../plans/forge-ir-parser-split.md)）。
 >
 > **方言边界**：只接受官方 LLVM 文本语法。Forge 专有构造（`stack_addr`、
 > `tls_addr`、`asm_br` 等）**不属于**本方言，见 §10 与 Forge 方言文档
@@ -339,7 +339,7 @@ clang -x ir -O2 -c kernel.ll -o kernel.o
 ## 10. 参考
 
 - [LLVM Language Reference](https://llvm.org/docs/LangRef.html)（语法权威）
-- 本仓库解析器：`crates/foundation/forge-ir/src/text/parser/grammar.lalrpop`
-- 打印器：`crates/foundation/forge-ir/src/text/display.rs`
+- 本仓库解析器：`crates/foundation/forge-ir-llvm/src/grammar.lalrpop`
+- 打印器：`crates/foundation/forge-ir-llvm-text/src/`（module/function/insts/… 职责模块）
 - 方言拆分设计：[forge-ir-parser-split.md](../plans/forge-ir-parser-split.md)
 - Forge 方言：[forge-ir-text-syntax.md](../plans/forge-ir-text-syntax.md)

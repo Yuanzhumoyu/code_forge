@@ -13,8 +13,7 @@ use std::sync::Arc;
 #[test]
 fn target_discovery_preserves_named_implementations_of_the_same_machine() {
     let source =
-        forge_ir_llvm_parser::parse_module("define sysv64 i32 @answer() { entry: ret i32 42 }")
-            .unwrap();
+        forge_ir_llvm::parse_module("define sysv64 i32 @answer() { entry: ret i32 42 }").unwrap();
     let registry = Registry::new();
     for (name, prefix) in [("vendor_fast", "fast32"), ("vendor_small", "small16")] {
         registry
@@ -133,8 +132,7 @@ fn invalid_entry_and_missing_abi_are_errors() {
     assert!(matches!(error, forge_ir::IrError::Semantic(_)), "{error}");
     assert!(error.to_string().contains("入口"), "{error}");
     assert_eq!(error.gap_id(), None);
-    let module =
-        forge_ir_llvm_parser::parse_module("define i64 @answer() { entry: ret i64 42 }").unwrap();
+    let module = forge_ir_llvm::parse_module("define i64 @answer() { entry: ret i64 42 }").unwrap();
     assert!(
         compiler
             .compile(&FunctionRequest {
@@ -156,8 +154,7 @@ fn erased_compilation_preserves_cancellation_and_releases_budget() {
     let resources = CompileResources::new(executor.clone(), cancel.clone());
     let machine = Arc::new(executor_machine::InterruptMachine::new(2, cancel));
     let compiler: Arc<dyn ErasedCompiler> = Arc::new(MachineCompiler::new(machine));
-    let source =
-        forge_ir_llvm_parser::parse_module("define i64 @answer() { entry: ret i64 42 }").unwrap();
+    let source = forge_ir_llvm::parse_module("define i64 @answer() { entry: ret i64 42 }").unwrap();
     let abi = forge_abi::builtin::registry().unwrap();
     let options = CompileOptions::off();
     let request = FunctionRequest {
@@ -199,8 +196,7 @@ fn static_and_external_work_share_one_admission_budget() {
     use std::sync::mpsc;
     let executor = Arc::new(CompileExecutor::new(ExecutionLimits::new(1, 1, 1).unwrap()));
     let resources = CompileResources::new(executor.clone(), CancellationToken::new());
-    let source =
-        forge_ir_llvm_parser::parse_module("define i64 @answer() { entry: ret i64 42 }").unwrap();
+    let source = forge_ir_llvm::parse_module("define i64 @answer() { entry: ret i64 42 }").unwrap();
     let abi = forge_abi::builtin::registry().unwrap();
     let options = CompileOptions::off();
     let compiler = MachineCompiler::new(Arc::new(forge_codegen::x86::TargetMachine::new()));

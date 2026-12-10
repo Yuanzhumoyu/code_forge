@@ -21,7 +21,7 @@ type MixedExecutor = fn(&[ImageFunction<'_>], u32, &[u64]) -> Result<u64, String
 fn compile<M: TargetMachine>(machine: M, source: &str, options: CompileOptions) -> CompiledModule {
     CompileSession::new(machine)
         .with_options(options)
-        .compile_module(&forge_ir_llvm_parser::parse_module(source).unwrap())
+        .compile_module(&forge_ir_llvm::parse_module(source).unwrap())
         .unwrap()
 }
 
@@ -105,12 +105,11 @@ fn foreign_binding<M: TargetMachine>(machine: M, convention: &str, exec: ModuleE
     ));
     let provider = CompileSession::from_context(context.clone())
         .compile_module(
-            &forge_ir_llvm_parser::parse_module("define i64 @entry(i64 %x) { ret i64 %x }")
-                .unwrap(),
+            &forge_ir_llvm::parse_module("define i64 @entry(i64 %x) { ret i64 %x }").unwrap(),
         )
         .unwrap();
     let importer = CompileSession::from_context(context)
-        .compile_module(&forge_ir_llvm_parser::parse_module("declare i64 @entry(i64)").unwrap())
+        .compile_module(&forge_ir_llvm::parse_module("declare i64 @entry(i64)").unwrap())
         .unwrap();
     for (modules, module) in [([&importer, &provider], 0), ([&provider, &importer], 1)] {
         assert!(

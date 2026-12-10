@@ -18,7 +18,7 @@ fn four_models_keep_distinct_relocations_runtime_identity_and_canonical_sequence
         ("initial_exec", vec![T::GotThreadOffset]),
         ("local_exec", vec![T::ThreadOffset]),
     ] {
-        let module = forge_ir_llvm_parser::parse_module(&format!(
+        let module = forge_ir_llvm::parse_module(&format!(
             "@state = thread_local global i64 17\n\
              define sysv64 ptr @address() {{ entry: %p = tls_addr ptr @state, {model}\n ret ptr %p\n }}"
         )).unwrap();
@@ -74,7 +74,7 @@ fn four_models_keep_distinct_relocations_runtime_identity_and_canonical_sequence
 #[test]
 fn helper_call_uses_sysv64_even_inside_a_win64_function() {
     // 宿主函数的保存义务和被调方的破坏集不同；跨约定必须保护 RDI/RSI 及向量保存槽。
-    let module = forge_ir_llvm_parser::parse_module(
+    let module = forge_ir_llvm::parse_module(
         "@state = thread_local global i64 17\n\
          define win64 ptr @address() { entry: ret ptr @state\n }",
     )

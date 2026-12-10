@@ -126,7 +126,7 @@ entry:
             ));
         }
     }
-    let source = forge_ir_llvm_parser::parse_module(&source).unwrap();
+    let source = forge_ir_llvm::parse_module(&source).unwrap();
     let mut executions = 0;
     for options in [
         CompileOptions::off(),

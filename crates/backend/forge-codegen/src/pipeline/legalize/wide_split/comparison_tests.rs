@@ -151,9 +151,12 @@ fn parsed_comparisons_preserve_predicates_on_narrow_computational_limbs() {
             let bits = 2 * w - 1;
             let original = build(bits, endian);
             let layout = original.types.borrow().data_layout.to_string();
-            let original = forge_ir::text::function_to_string(&original);
+            // 下面用 LLVM 解析器读回，必须打印严格 LLVM 文本（Forge 方言不可解析）。
+            let original =
+                forge_ir::text::TextExt::to_text(&original, &forge_ir_llvm_text::LlvmPrint)
+                    .expect("print");
             let text = format!("target datalayout = \"{layout}\"\n{original}");
-            let module = forge_ir_llvm_parser::parse_module(&text).unwrap();
+            let module = forge_ir_llvm::parse_module(&text).unwrap();
             let mut parsed = module.iter_functions().next().unwrap().clone();
             Verifier::with_ctx(parsed.types.clone())
                 .verify(&parsed)

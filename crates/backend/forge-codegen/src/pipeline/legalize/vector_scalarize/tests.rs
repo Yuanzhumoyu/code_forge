@@ -19,10 +19,14 @@ fn volatile_vector_access_is_not_split_into_multiple_observations() {
         panic!("load definition");
     };
     f.dfg.inst_mut(id).mem_flags = MemFlags::VOLATILE;
-    let before = forge_ir::text::display::function_to_string(&f);
+    let before =
+        forge_ir::text::TextExt::to_text(&f, &forge_ir_llvm_text::LlvmPrint).expect("print");
     let error = expand(&mut f, &crate::arch::riscv64::TargetMachine::new()).unwrap_err();
     assert!(error.to_string().contains("volatile/atomic"), "{error}");
-    assert_eq!(before, forge_ir::text::display::function_to_string(&f));
+    assert_eq!(
+        before,
+        forge_ir::text::TextExt::to_text(&f, &forge_ir_llvm_text::LlvmPrint).expect("print")
+    );
 }
 
 #[test]
@@ -112,7 +116,11 @@ fn scalarized_values_are_retired_and_second_run_is_unchanged() {
     );
     Verifier::with_ctx(f.types.clone()).verify(&f).unwrap();
     f.use_lists.verify(&f.dfg).unwrap();
-    let before = forge_ir::text::display::function_to_string(&f);
+    let before =
+        forge_ir::text::TextExt::to_text(&f, &forge_ir_llvm_text::LlvmPrint).expect("print");
     assert_eq!(expand(&mut f, &machine).unwrap().total(), 0);
-    assert_eq!(before, forge_ir::text::display::function_to_string(&f));
+    assert_eq!(
+        before,
+        forge_ir::text::TextExt::to_text(&f, &forge_ir_llvm_text::LlvmPrint).expect("print")
+    );
 }

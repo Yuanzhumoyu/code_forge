@@ -19,7 +19,9 @@ ahash = "0.8.11"
 toml = "1.1.6"
 
 [dev-dependencies]
-forge-ir-llvm-parser = { path = "../forge-ir-llvm-parser" }
+forge-ir-llvm = { path = "../forge-ir-llvm" }
+# 打印器已移出本 crate；测试/bench/example 只依赖严格 LLVM 打印器。
+forge-ir-llvm-text = { path = "../forge-ir-llvm-text" }
 criterion = "0.8.2"
 
 [[bench]]

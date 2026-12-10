@@ -129,7 +129,7 @@ entry:
 "#
         ));
     }
-    forge_ir_llvm_parser::parse_module(&source).unwrap()
+    forge_ir_llvm::parse_module(&source).unwrap()
 }
 
 fn compile<M: TargetMachine + 'static>(factory: fn() -> M, base: &str) {

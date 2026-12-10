@@ -75,7 +75,7 @@ fn execute(d: &Path, send: bool, flag: &str, options: CompileOptions) -> Result<
         .ok_or("缺目标布局")?;
     let src = if send { SEND } else { RECEIVE };
     fs::write(d.join("forge.ir"), src).unwrap();
-    let mut m: ir::Module = forge_ir_llvm_parser::parse_module(src).map_err(|e| e.to_string())?;
+    let mut m: ir::Module = forge_ir_llvm::parse_module(src).map_err(|e| e.to_string())?;
     m.set_data_layout(DataLayout::parse(layout).map_err(|e| e.to_string())?);
     let compiled = CompileSession::for_module(x86::TargetMachine::new(), &m)
         .map_err(|e| e.to_string())?

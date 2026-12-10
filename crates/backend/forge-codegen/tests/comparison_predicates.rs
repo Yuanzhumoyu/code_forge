@@ -1,6 +1,6 @@
 //! 有效 IR 与当前目标 lowering 能力分别验证；关闭可选 Verifier 也不能误用标量比较。
 use forge_codegen::{CompileOptions, CompileSession, TargetMachine, VerifyLevel};
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 use forge_opt::OptimizationLevel;
 
 fn reject_vectors<M: TargetMachine>(machine: impl Fn() -> M) {

@@ -1,6 +1,6 @@
 //! 符号属性必须跨文本和二进制往返保留，链接器才能实施模块作用域。
 use forge_ir::{CallConvId, FuncRef, Module, ir::symbol::Linkage};
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 #[test]
 fn function_linkage_survives_text_and_binary_roundtrip() {
@@ -17,7 +17,8 @@ fn function_linkage_survives_text_and_binary_roundtrip() {
         for prefix in ["", "dso_local ", "fastcc ", "dso_local fastcc "] {
             let source = format!("define {spelling} {prefix}i32 @helper() {{ entry: ret i32 7 }}");
             let module = parse_module(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
-            let text = forge_ir::text::llvm::print::module_to_string(&module);
+            let text = forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print");
             for back in [
                 parse_module(&text).unwrap_or_else(|e| panic!("{text}: {e}")),
                 Module::from_binary(&module.to_binary()).unwrap(),
@@ -50,7 +51,11 @@ define linkonce_odr i32 @inside() comdat $group { entry: ret i32 3 }
     )
     .unwrap();
     for back in [
-        parse_module(&forge_ir::text::llvm::print::module_to_string(&module)).unwrap(),
+        parse_module(
+            &forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print"),
+        )
+        .unwrap(),
         Module::from_binary(&module.to_binary()).unwrap(),
     ] {
         assert_eq!(
@@ -75,7 +80,11 @@ declare signext i8 @outside(i8 zeroext, ptr byval(%Pair) align 16, ptr sret(%Pai
     )
     .unwrap();
     for back in [
-        parse_module(&forge_ir::text::llvm::print::module_to_string(&module)).unwrap(),
+        parse_module(
+            &forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print"),
+        )
+        .unwrap(),
         Module::from_binary(&module.to_binary()).unwrap(),
         module,
     ] {

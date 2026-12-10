@@ -1,5 +1,5 @@
 use forge_ir::Module;
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 #[test]
 fn forward_aliases_and_structs_have_complete_target_layouts() {
@@ -17,7 +17,8 @@ declare void @take(ptr byval(%array))
         );
         let module = parse_module(&source).unwrap();
         let restored = Module::from_binary(&module.to_binary()).unwrap();
-        let printed = forge_ir::text::llvm::print::module_to_string(&module);
+        let printed = forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+            .expect("print");
         let reparsed = parse_module(&printed).unwrap();
         for candidate in [&module, &restored, &reparsed] {
             let global = candidate
@@ -35,7 +36,8 @@ declare void @take(ptr byval(%array))
             );
         }
         assert_eq!(
-            forge_ir::text::llvm::print::module_to_string(&reparsed),
+            forge_ir::text::TextExt::to_text(&reparsed, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print"),
             printed
         );
     }

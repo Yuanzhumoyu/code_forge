@@ -24,7 +24,7 @@ fn make_context(options: CompileOptions) -> Arc<CompileContext<x86::TargetMachin
 }
 fn compile(source: &str, options: CompileOptions) -> CompiledModule {
     CompileSession::from_context(make_context(options))
-        .compile_module(&forge_ir_llvm_parser::parse_module(source).unwrap())
+        .compile_module(&forge_ir_llvm::parse_module(source).unwrap())
         .unwrap()
 }
 fn diagnostic_context(

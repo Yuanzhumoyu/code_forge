@@ -1,6 +1,6 @@
 //! 字节期望独立写出；只比较两次解析会让编码器与打印器的同类错误互相掩盖。
 use forge_ir::Module;
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 fn data<'a>(module: &'a Module, name: &str) -> &'a [u8] {
     module
@@ -12,7 +12,8 @@ fn data<'a>(module: &'a Module, name: &str) -> &'a [u8] {
 }
 
 fn roundtrip(module: Module) {
-    let text = forge_ir::text::llvm::print::module_to_string(&module);
+    let text =
+        forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint).expect("print");
     let loaded = parse_module(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
     for (_, global) in module.iter_globals() {
         assert_eq!(
@@ -31,7 +32,10 @@ fn roundtrip(module: Module) {
             global.name
         );
     }
-    assert_eq!(forge_ir::text::llvm::print::module_to_string(&loaded), text);
+    assert_eq!(
+        forge_ir::text::TextExt::to_text(&loaded, &forge_ir_llvm_text::LlvmPrint).expect("print"),
+        text
+    );
 }
 
 #[test]
@@ -47,7 +51,8 @@ fn nested_symbolic_initializers_preserve_link_time_state_through_text_and_binary
 "#
             );
             let module = parse_module(&source).unwrap();
-            let text = forge_ir::text::llvm::print::module_to_string(&module);
+            let text = forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print");
             let reparsed = parse_module(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
             let binary = Module::from_binary(&module.to_binary()).unwrap();
             for candidate in [&module, &reparsed, &binary] {
@@ -75,10 +80,15 @@ fn nested_symbolic_initializers_preserve_link_time_state_through_text_and_binary
                 assert_eq!(literal.init.as_ref().unwrap()[expected], 42);
             }
             assert_eq!(
-                forge_ir::text::llvm::print::module_to_string(&reparsed),
+                forge_ir::text::TextExt::to_text(&reparsed, &forge_ir_llvm_text::LlvmPrint)
+                    .expect("print"),
                 text
             );
-            assert_eq!(forge_ir::text::llvm::print::module_to_string(&binary), text);
+            assert_eq!(
+                forge_ir::text::TextExt::to_text(&binary, &forge_ir_llvm_text::LlvmPrint)
+                    .expect("print"),
+                text
+            );
         }
     }
 }
@@ -333,11 +343,13 @@ entry:
             };
             let expected = vec![([first, vec![255; bits / 8]].concat(), order)];
             assert_eq!(vectors(&module), expected);
-            let text = forge_ir::text::llvm::print::module_to_string(&module);
+            let text = forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print");
             let reparsed = parse_module(&text).unwrap_or_else(|error| panic!("{error}\n{text}"));
             assert_eq!(vectors(&reparsed), expected, "{text}");
             assert_eq!(
-                forge_ir::text::llvm::print::module_to_string(&reparsed),
+                forge_ir::text::TextExt::to_text(&reparsed, &forge_ir_llvm_text::LlvmPrint)
+                    .expect("print"),
                 text
             );
         }
@@ -352,7 +364,8 @@ fn malformed_global_bytes_print_a_diagnostic_without_panicking() {
             forge_ir::GlobalVariable::mutable("g", forge_ir::TypeId::I32).with_init(vec![7]),
         )
         .unwrap();
-    let printed = forge_ir::text::llvm::print::module_to_string(&module);
+    let printed =
+        forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint).expect("print");
     assert!(printed.contains("<invalid-initializer:"), "{printed}");
     assert!(parse_module(&printed).is_err());
 }

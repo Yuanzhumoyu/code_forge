@@ -7,7 +7,7 @@ use code_forge::prelude::*;
 use forge_tests::exec::image::ImageInput;
 
 fn compile<M: TargetMachine>(machine: M, source: &str, options: CompileOptions) -> CompiledModule {
-    let module = forge_ir_llvm_parser::parse_module(source).unwrap();
+    let module = forge_ir_llvm::parse_module(source).unwrap();
     CompileSession::new(machine)
         .with_options(options)
         .compile_module(&module)
@@ -275,7 +275,7 @@ fn image_rejects_missing_imports_contracts_and_unsupported_storage() {
             "local declaration",
         ),
     ] {
-        let mut source = forge_ir_llvm_parser::parse_module("declare i64 @missing()").unwrap();
+        let mut source = forge_ir_llvm::parse_module("declare i64 @missing()").unwrap();
         source.get_function_mut(FuncRef::new(0)).symbol.linkage = linkage;
         let module = CompileSession::new(x86::TargetMachine::new())
             .compile_module(&source)

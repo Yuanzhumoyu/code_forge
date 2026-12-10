@@ -1,0 +1,13 @@
+[package]
+license = "MIT OR Apache-2.0"
+publish = false
+name = "forge-ir-llvm-text"
+version = "0.1.0"
+edition = "2024"
+description = "forge-ir 的严格 LLVM 文本打印器（轻量；不含 logos/lalrpop）"
+
+[dependencies]
+forge-ir = { path = "../forge-ir" }
+# 打印实现直接用到任意精度整数与 SmallVec（metadata 值）。
+dashu = "0.6.0"
+smallvec = "1.16.4"

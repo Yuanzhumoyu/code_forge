@@ -15,6 +15,8 @@ forge-abi = { path = "../../foundation/forge-abi" }
 # 链接层重定位表的**数据形状**（v27 M6-98）：表内容来自目标约定数据。
 forge-abi-model = { path = "../../foundation/forge-abi-model" }
 forge-dsl = { path = "../../frontend/forge-dsl" }
+# legalize 诊断（schedule.rs）用 Forge 文本打印器。
+forge-ir-forge-text = { path = "../../foundation/forge-ir-forge-text" }
 # v32 §7：可选 Bevy 反射适配（jit_rust_abi）；核心 JitType/bind 不依赖它。
 bevy_reflect = { version = "0.20", optional = true, default-features = false }
 smallvec = "1.16.4"
@@ -33,7 +35,9 @@ libc = { version = "0.2", optional = true }
 windows-sys = { version = "0.61.2", optional = true, features = ["Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
-forge-ir-llvm-parser = { path = "../../foundation/forge-ir-llvm-parser" }
+forge-ir-llvm = { path = "../../foundation/forge-ir-llvm" }
+# legalize 单元测试比较 LLVM 文本。
+forge-ir-llvm-text = { path = "../../foundation/forge-ir-llvm-text" }
 # 测量报告的注册名可含 JSON 特殊字符，不手写转义。
 serde_json = "1"
 sha2 = "=0.10.9"

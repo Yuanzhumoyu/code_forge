@@ -1,6 +1,6 @@
 //! 饱和转换必须与可能产生 poison 的转换保持独立，文本与缓存不能混淆两者。
 use forge_ir::*;
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 #[test]
 fn saturating_conversion_roundtrips_and_rejects_wrong_types() {
@@ -15,9 +15,14 @@ entry:
 "#
             );
             let module = parse_module(&source).unwrap();
-            let printed = forge_ir::text::llvm::print::module_to_string(&module);
+            let printed = forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print");
             assert_eq!(
-                forge_ir::text::llvm::print::module_to_string(&parse_module(&printed).unwrap()),
+                forge_ir::text::TextExt::to_text(
+                    &parse_module(&printed).unwrap(),
+                    &forge_ir_llvm_text::LlvmPrint
+                )
+                .expect("print"),
                 printed
             );
             let binary = module.to_binary();

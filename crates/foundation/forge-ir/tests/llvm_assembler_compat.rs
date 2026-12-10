@@ -8,7 +8,7 @@
 //! 当前正向下界和负向零误接受按实测设定，避免宽松阈值掩盖语义校验丢失。
 
 use forge_ir::verify::Verifier;
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 use std::fs;
 use std::path::Path;
 

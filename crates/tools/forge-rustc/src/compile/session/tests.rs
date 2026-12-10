@@ -27,8 +27,7 @@ fn captured_named_backend_keeps_its_actual_abi_and_object_rules() {
     );
     assert!(!compilation.object_link().is_empty());
     let source =
-        forge_ir_llvm_parser::parse_module("define win64 i32 @answer() { entry: ret i32 42 }")
-            .unwrap();
+        forge_ir_llvm::parse_module("define win64 i32 @answer() { entry: ret i32 42 }").unwrap();
     let artifact = compilation
         .compile_artifact(source.get_function(FuncRef::new(0)), &object_options())
         .unwrap();
@@ -69,8 +68,7 @@ fn response_from_another_isa_is_rejected_before_export() {
     )
     .unwrap();
     let source =
-        forge_ir_llvm_parser::parse_module("define win64 void @empty() { entry: ret void }")
-            .unwrap();
+        forge_ir_llvm::parse_module("define win64 void @empty() { entry: ret void }").unwrap();
     let error = compilation
         .compile_artifact(source.get_function(FuncRef::new(0)), &CompileOptions::off())
         .unwrap_err();
@@ -167,8 +165,7 @@ impl ErasedCompiler for ChangedResponse {
 #[test]
 fn static_responses_obey_the_complete_request_and_release_rejected_resources() {
     let source =
-        forge_ir_llvm_parser::parse_module("define win64 i32 @answer() { entry: ret i32 42 }")
-            .unwrap();
+        forge_ir_llvm::parse_module("define win64 i32 @answer() { entry: ret i32 42 }").unwrap();
     let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for change in 0..7 {
         let compilation = Compilation::capture(

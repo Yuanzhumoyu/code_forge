@@ -1,0 +1,12 @@
+[package]
+license = "MIT OR Apache-2.0"
+publish = false
+name = "forge-ir-forge-text"
+version = "0.1.0"
+edition = "2024"
+description = "forge-ir 的 Forge 人体工学文本打印器（轻量；不含 logos/lalrpop）"
+
+[dependencies]
+forge-ir = { path = "../forge-ir" }
+# 复用 LLVM 打印器的类型拼写与 metadata 格式化（纯格式化，无解析依赖）。
+forge-ir-llvm-text = { path = "../forge-ir-llvm-text" }

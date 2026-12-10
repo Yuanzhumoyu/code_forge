@@ -1,10 +1,10 @@
 //! LLVM IR 解析器集成测试矩阵（各语法构造）。
 //!
-//! 使用 `forge_ir_llvm_parser`（目录归类后文本层统一在 `src/text/`）。
+//! 使用 `forge_ir_llvm`（目录归类后文本层统一在 `src/text/`）。
 //! 每个测试断言解析构建的 forge IR 结构（opcode/操作数/类型/terminator）。
 
 use forge_ir::ir::opcode::Opcode;
-use forge_ir_llvm_parser::{parse_function, parse_module};
+use forge_ir_llvm::{parse_function, parse_module};
 
 /// 按序收集函数内全部指令 opcode。
 fn opcodes(f: &forge_ir::ir::function::Function) -> Vec<Opcode> {

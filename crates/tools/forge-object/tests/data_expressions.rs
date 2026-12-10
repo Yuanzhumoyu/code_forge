@@ -203,7 +203,7 @@ fn parsed_globals_keep_gep_addends_private_scope_and_allocation_padding() {
         ("e", Endianness::Little, Architecture::I386),
         ("E", Endianness::Big, Architecture::PowerPc),
     ] {
-        let module = forge_ir_llvm_parser::parse_module(&format!(
+        let module = forge_ir_llvm::parse_module(&format!(
             r#"
             target datalayout = "{endian_text}-p:32:32-i24:32"
             @value = private global i24 9

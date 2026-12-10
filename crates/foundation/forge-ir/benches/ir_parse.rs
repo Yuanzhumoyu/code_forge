@@ -8,7 +8,7 @@
 //! 5.1 grammar 拆分二次评估：增量编译 ~2s（<15s 阈值），暂不拆分。
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 /// 中等规模模块（含全局、常量表达式、聚合、多函数、异常处理）——覆盖文本层
 /// 主要语法路径的解析吞吐。
@@ -65,7 +65,8 @@ fn bench_parse_display_roundtrip(c: &mut Criterion) {
     c.bench_function("parse_display_roundtrip", |b| {
         b.iter(|| {
             let m = parse_module(MEDIUM_MODULE).expect("parse");
-            let text = forge_ir::text::llvm::print::module_to_string(&m);
+            let text = forge_ir::text::TextExt::to_text(&m, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print");
             let m2 = parse_module(&text).expect("reparse");
             std::hint::black_box(m2);
         });

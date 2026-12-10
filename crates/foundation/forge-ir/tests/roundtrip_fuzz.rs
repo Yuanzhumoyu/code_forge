@@ -16,7 +16,7 @@
 use forge_ir::ir::dfg::BlockData;
 use forge_ir::ir::function::{Function, Module};
 use forge_ir::ir::immediate::Immediate;
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 use std::collections::HashMap;
 
 // ── 确定性 PRNG：xorshift64*（固定种子可复现，不依赖 rand 版本行为）──
@@ -821,14 +821,16 @@ fn assert_globals_eq(m1: &Module, m2: &Module, text: &str) {
 fn fuzz_roundtrip(src: &str, seed: u64, iter: usize) {
     let m1 = parse_module(src)
         .unwrap_or_else(|e| panic!("[seed={seed:#x} iter={iter}] parse1 failed:\n{src}\n{e}"));
-    let text1 = forge_ir::text::llvm::print::module_to_string(&m1);
+    let text1 =
+        forge_ir::text::TextExt::to_text(&m1, &forge_ir_llvm_text::LlvmPrint).expect("print");
     let m2 = parse_module(&text1)
         .unwrap_or_else(|e| panic!("[seed={seed:#x} iter={iter}] reparse failed:\n{text1}\n{e}"));
     assert_modules_eq(&m1, &m2, &text1);
     assert_globals_eq(&m1, &m2, &text1);
     // 文本幂等（与 corpus_roundtrip 同强度）：打印-解析必须收敛，且第 2 轮输出
     // 与第 1 轮逐字节相同——全局/元数据的打印规范化若有残留漂移会在这里现形。
-    let text2 = forge_ir::text::llvm::print::module_to_string(&m2);
+    let text2 =
+        forge_ir::text::TextExt::to_text(&m2, &forge_ir_llvm_text::LlvmPrint).expect("print");
     assert_eq!(text1, text2, "[seed={seed:#x} iter={iter}] 文本不幂等");
 
     // ── 二进制往返（同强度、同一批随机模块）──
@@ -844,7 +846,8 @@ fn fuzz_roundtrip(src: &str, seed: u64, iter: usize) {
     });
     assert_modules_eq(&m1, &m3, &text1);
     assert_globals_eq(&m1, &m3, &text1);
-    let text3 = forge_ir::text::llvm::print::module_to_string(&m3);
+    let text3 =
+        forge_ir::text::TextExt::to_text(&m3, &forge_ir_llvm_text::LlvmPrint).expect("print");
     assert_eq!(
         text3, text1,
         "[seed={seed:#x} iter={iter}] 二进制往返后文本不一致"

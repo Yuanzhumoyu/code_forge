@@ -40,7 +40,7 @@ pub fn module_in<M: TargetMachine>(source: &str, context: &CompileContext<M>) ->
         .lines()
         .any(|line| line.trim_start().starts_with("target datalayout"))
     {
-        return forge_ir_llvm_parser::parse_module(source).unwrap();
+        return forge_ir_llvm::parse_module(source).unwrap();
     }
     // 初值在解析时已按布局物化；解析之后再设置布局会留下 LP64 大小的字节初值。
     // 先交付完整目标声明，指针结构、零初值和字段偏移从一开始就采用同一布局。
@@ -48,8 +48,7 @@ pub fn module_in<M: TargetMachine>(source: &str, context: &CompileContext<M>) ->
         || target_layout(context.machine()),
         |signatures| signatures.data_layout().clone(),
     );
-    forge_ir_llvm_parser::parse_module(&format!("target datalayout = \"{layout}\"\n{source}"))
-        .unwrap()
+    forge_ir_llvm::parse_module(&format!("target datalayout = \"{layout}\"\n{source}")).unwrap()
 }
 
 pub fn compiled_in<M: TargetMachine>(

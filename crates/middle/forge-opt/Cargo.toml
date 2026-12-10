@@ -9,6 +9,8 @@ description = "Forge Optimizer: extensible IR optimization framework with 15+ pa
 [dependencies]
 forge-compile-model = { path = "../../foundation/forge-compile-model" }
 forge-ir = { path = "../../foundation/forge-ir" }
+# 诊断输出用 Forge 文本打印器（`verification.rs`）。
+forge-ir-forge-text = { path = "../../foundation/forge-ir-forge-text" }
 smallvec = "1.16.4"
 dashu = "0.6.0"
 log = "0.4"
@@ -18,4 +20,4 @@ rayon = { version = "1", optional = true }
 parallel = ["dep:rayon"]
 
 [dev-dependencies]
-forge-ir-llvm-parser = { path = "../../foundation/forge-ir-llvm-parser" }
+forge-ir-llvm = { path = "../../foundation/forge-ir-llvm" }

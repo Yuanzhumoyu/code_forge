@@ -1,6 +1,6 @@
 //! 调用描述必须跨文本、二进制和指令克隆保真，包括 void 调用及常量实参属性。
 use forge_ir::{FuncRef, Module, Opcode, TypeId};
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 #[test]
 fn open_conventions_and_inreg_compose_on_every_function_boundary() {
@@ -26,7 +26,11 @@ entry:
         );
         let module = parse_module(&source).unwrap();
         for restored in [
-            parse_module(&forge_ir::text::llvm::print::module_to_string(&module)).unwrap(),
+            parse_module(
+                &forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                    .expect("print"),
+            )
+            .unwrap(),
             Module::from_binary(&module.to_binary()).unwrap(),
         ] {
             let expected = forge_ir::CallConvId::from_text(convention).unwrap();
@@ -65,7 +69,11 @@ entry:
 "#;
     let module = parse_module(source).unwrap();
     for back in [
-        parse_module(&forge_ir::text::llvm::print::module_to_string(&module)).unwrap(),
+        parse_module(
+            &forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print"),
+        )
+        .unwrap(),
         Module::from_binary(&module.to_binary()).unwrap(),
     ] {
         for f in back.iter_functions() {
@@ -110,7 +118,11 @@ fn open_conventions_compose_with_tail_return_attrs_and_explicit_signatures() {
             );
             let module = parse_module(&source).unwrap();
             for back in [
-                parse_module(&forge_ir::text::llvm::print::module_to_string(&module)).unwrap(),
+                parse_module(
+                    &forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                        .expect("print"),
+                )
+                .unwrap(),
                 Module::from_binary(&module.to_binary()).unwrap(),
             ] {
                 let f = back.get_function(FuncRef::new(0));
@@ -187,7 +199,11 @@ entry:
 "#;
     let module = parse_module(source).unwrap();
     for module in [
-        parse_module(&forge_ir::text::llvm::print::module_to_string(&module)).unwrap(),
+        parse_module(
+            &forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint)
+                .expect("print"),
+        )
+        .unwrap(),
         Module::from_binary(&module.to_binary()).unwrap(),
         module,
     ] {
@@ -227,7 +243,8 @@ entry:
 }
 "#;
     let module = parse_module(source).unwrap();
-    let text = forge_ir::text::llvm::print::module_to_string(&module);
+    let text =
+        forge_ir::text::TextExt::to_text(&module, &forge_ir_llvm_text::LlvmPrint).expect("print");
     assert!(text.contains("i8 zeroext 7"), "{text}");
     assert!(text.contains("byval(%Pair) align 16"), "{text}");
     for back in [

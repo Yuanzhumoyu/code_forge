@@ -18,5 +18,5 @@ object = { workspace = true, features = ["write"] }
 crc32fast = { version = "1.5", default-features = false }
 
 [dev-dependencies]
-forge-ir-llvm-parser = { path = "../../foundation/forge-ir-llvm-parser" }
+forge-ir-llvm = { path = "../../foundation/forge-ir-llvm" }
 forge-test-model = { path = "../../foundation/forge-test-model" }

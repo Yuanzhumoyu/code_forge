@@ -6,7 +6,7 @@ use forge_object::{TargetConfig, compose_objects, write_module};
 use object::{Object, ObjectSection, ObjectSymbol};
 
 fn compile(source: &str, target: &TargetConfig) -> CompiledModule {
-    let mut module = forge_ir_llvm_parser::parse_module(source).unwrap();
+    let mut module = forge_ir_llvm::parse_module(source).unwrap();
     for function in module.iter_functions_mut() {
         function.calling_convention = CallConvId::named("win64");
     }
@@ -179,7 +179,7 @@ fn data_only_modules_support_narrow_and_big_endian_targets() {
 #[test]
 fn named_instruction_fields_require_explicit_tables_and_failed_exports_can_retry() {
     use forge_abi_model::LinkFormat;
-    let mut ir = forge_ir_llvm_parser::parse_module(
+    let mut ir = forge_ir_llvm::parse_module(
         r#"target datalayout = "e-p:64:64"
         declare i64 @external_call()
         define i64 @caller() { entry: %v = call i64 @external_call() ret i64 %v }"#,
@@ -318,7 +318,7 @@ fn check_riscv_calls<M: forge_codegen::TargetMachine>(
         declare i{bits} @external_call()
         define i{bits} @caller() {{ entry: %v = call i{bits} @external_call() ret i{bits} %v }}"#
     );
-    let mut ir = forge_ir_llvm_parser::parse_module(&source).unwrap();
+    let mut ir = forge_ir_llvm::parse_module(&source).unwrap();
     for function in ir.iter_functions_mut() {
         function.calling_convention = CallConvId::named(conv);
     }

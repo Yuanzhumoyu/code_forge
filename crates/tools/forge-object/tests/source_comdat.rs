@@ -766,7 +766,7 @@ fn compiled_module_owns_source_directory_after_ir_is_dropped() {
         TargetConfig::new(BinaryFormat::Coff, Architecture::X86_64, Endianness::Little).unwrap();
     let compiled = {
         let source = "$key = comdat largest\n@key = global i32 17, comdat($key)\ndefine i32 @member() comdat $key { entry: ret i32 29 }";
-        let mut module = forge_ir_llvm_parser::parse_module(source).unwrap();
+        let mut module = forge_ir_llvm::parse_module(source).unwrap();
         module
             .iter_functions_mut()
             .for_each(|f| f.calling_convention = forge_ir::CallConvId::named("win64"));
@@ -885,7 +885,7 @@ fn independent_llvm_group_and_native_caller_agree_on_data_led_selection() {
     // 两份对象只有 key 参与公共名字解析，私有成员通过 key 内的目标指针访问。
     // MSVC/LLD 对两份纯 LLVM 对象的同名公共关联成员也会报重复定义，
     // 故另存纯 LLVM 失败证据；此处以常见的单公共 key / 私有实现模式实际链接。
-    let mut source = forge_ir_llvm_parser::parse_module(r#"
+    let mut source = forge_ir_llvm::parse_module(r#"
         target datalayout = "e-p:64:64"
         $key = comdat largest
         @key = global { ptr, ptr, ptr, i32 } { ptr @member, ptr @zero, ptr @reference, i32 17 }, comdat($key)

@@ -6,7 +6,7 @@ use forge_opt::OptimizationLevel;
 use std::sync::Arc;
 
 fn reject_invalid_model<M: TargetMachine>(machine: impl Fn() -> M) {
-    let mut module = forge_ir_llvm_parser::parse_module(
+    let mut module = forge_ir_llvm::parse_module(
         "@state = thread_local global i32 0\n\
          define void @unused() { entry: %p = tls_addr ptr @state, local_exec\n ret void\n }",
     )
@@ -41,7 +41,7 @@ fn malformed_unused_tls_is_rejected_before_optimization_on_declared_targets() {
 
 #[test]
 fn ordinary_address_of_tls_fails_before_any_object_is_published() {
-    let mut module = forge_ir_llvm_parser::parse_module(
+    let mut module = forge_ir_llvm::parse_module(
         "@state = thread_local global i32 0\n\
          define ptr @address() { entry: ret ptr @state\n }",
     )
@@ -78,7 +78,7 @@ fn reject_unavailable_tls<M: TargetMachine>(
         "initial_exec",
         "local_exec",
     ] {
-        let module = forge_ir_llvm_parser::parse_module(&format!(
+        let module = forge_ir_llvm::parse_module(&format!(
             "@state = thread_local global i32 0\n\
              define ptr @address() {{ entry: %p = tls_addr ptr @state, {model}\n ret ptr %p\n }}"
         ))
@@ -127,7 +127,7 @@ fn plugin_requests_preserve_tls_symbol_and_each_explicit_access_model() {
         "initial_exec",
         "local_exec",
     ] {
-        let module = forge_ir_llvm_parser::parse_module(&format!(
+        let module = forge_ir_llvm::parse_module(&format!(
             "@state = thread_local global i32 0\n\
              define ptr @address() {{ entry: %p = tls_addr ptr @state, {model}\n ret ptr %p\n }}"
         ))
@@ -171,7 +171,7 @@ fn plugin_requests_preserve_tls_symbol_and_each_explicit_access_model() {
 
 #[test]
 fn standalone_plugin_tls_requires_the_owned_module_symbol_table() {
-    let module = forge_ir_llvm_parser::parse_module(
+    let module = forge_ir_llvm::parse_module(
         "@state = thread_local global i32 0\n\
          define ptr @address() { entry: ret ptr @state\n }",
     )

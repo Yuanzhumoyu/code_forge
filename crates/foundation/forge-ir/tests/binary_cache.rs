@@ -11,7 +11,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use forge_ir::{CacheKey, IrCache, Module};
-use forge_ir_llvm_parser::parse_module;
+use forge_ir_llvm::parse_module;
 
 /// 每个用例独占一个目录（`CARGO_TARGET_TMPDIR` 是 cargo 给测试目标的临时目录）。
 fn tmp_dir(name: &str) -> PathBuf {

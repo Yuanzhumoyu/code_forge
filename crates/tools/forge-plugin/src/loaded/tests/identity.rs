@@ -35,8 +35,7 @@ fn named_plugin_uses_its_isa_for_compilation_and_link_contracts() {
     assert!(lifetime.upgrade().is_some());
 
     let source =
-        forge_ir_llvm_parser::parse_module("define sysv64 void @empty() { entry: ret void }")
-            .unwrap();
+        forge_ir_llvm::parse_module("define sysv64 void @empty() { entry: ret void }").unwrap();
     let abi = forge_abi::builtin::registry().unwrap();
     assert!(abi.binding(compiler.name(), "sysv64").is_none());
     assert!(abi.binding(compiler.isa(), "sysv64").is_some());

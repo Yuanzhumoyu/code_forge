@@ -2847,7 +2847,7 @@ pub const CASES: &[Case] = &[
             |m, providers| {
                 // 外部提供者返回自己的私有函数地址；入口编译时看不到函数体，
                 // 只能在实际执行地址空间中取得指针，再完成真正的间接调用。
-                *m = forge_ir_llvm_parser::parse_module(
+                *m = forge_ir_llvm::parse_module(
                     "declare ptr @callback_address()\n\
                      define i64 @main() { entry:\n\
                          %callback = call ptr @callback_address()\n\
@@ -2857,7 +2857,7 @@ pub const CASES: &[Case] = &[
                 )
                 .unwrap();
                 providers.push(
-                    forge_ir_llvm_parser::parse_module(
+                    forge_ir_llvm::parse_module(
                         "define private i64 @add42(i64 %x) { entry:\n\
                              %result = add i64 %x, 42\n\
                              ret i64 %result\n\

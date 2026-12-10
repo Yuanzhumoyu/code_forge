@@ -10,7 +10,7 @@ pub(crate) fn after_pass(
     if options.dump_each() {
         eprintln!(
             "[forge-opt] === IR after pass '{pass}' ===\n{}",
-            forge_ir::text::function_to_string(function)
+            forge_ir::text::TextExt::to_text(function, &forge_ir_forge_text::ForgePrint).expect("print")
         );
     }
     let policy = options.verify().resolved();
@@ -29,7 +29,7 @@ pub(crate) fn after_pass(
             if options.dump_on_error() {
                 eprintln!(
                     "[forge-opt] === IR after pass '{pass}'（校验失败）===\n{}",
-                    forge_ir::text::function_to_string(function)
+                    forge_ir::text::TextExt::to_text(function, &forge_ir_forge_text::ForgePrint).expect("print")
                 );
             }
             let detail = hard
