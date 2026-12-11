@@ -409,6 +409,31 @@ O0 仍 9.7–25×（无优化语义）。**剩余**：D 跨调用保存 loop-car
 策略，下一个大杠杆，需独立 A/B）；E 常量位移用 imm8 形式（ISA 表工作）；
 F O0 质量（策略/可调试性取舍）。
 
+### 9.5 剩余项 D/E（2026-12-12）
+
+**D（跨调用 loop-carried 值）记录 no-go。** 诊断确认计数器本已分配在 callee-saved
+（r3/RBX），是在循环体被**驱逐**——根因是 `LiveInterval::next_use_after` 只看线性
+后继，回边上的下一次使用返回 `None`，Belady 把它当“永不再用”优先驱逐。两种
+修法实测均超预算并全部回退：
+
+| 变体 | spills | simple_add |
+| --- | ---: | ---: |
+| 基线 | 455 | 2.51 ms |
+| 自然循环最早使用 | 640（+41%） | 1.99 ms |
+| 仅 header 使用 / 仅含调用循环 | 464（+9） | 2.80 ms |
+
+按“spills/edits 不得上升”的棘轮记 no-go；后续需代价感知驱逐（非二元保护）或
+明确接受有界溢写，属独立立项。
+
+**E（x86 常量位移 imm8）已落地**（`3ccc7c18`）。lowering 增加 ISA 无关折叠：
+`Ishl/Ushr/Sshr` 的移位量由 `Iconst` 定义时暴露为 `imm0`；x86 表规则在
+`imm0 < 64` 时选 `C1 /4|/5|/7`，否则回退既有 CL 形式，语义不变。many_ops
+热点变为 `shrq $0xd` 等（496 条 imm8、0 条 CL 常量位移），−4.8%。
+
+**最终 O2（相对 LLVM）**：simple_add **1.71×**、many_ops **1.16×**、
+loop **1.23×**（五次运行并列在 COMPARISONS.md）。残余：位移量 Iconst 仍物化为
+死 `movabs`（机器级 DCE 另立项）；arm64/riscv imm 位移为独立后续项。
+
 ## 10. 验收与运行环境
 
 - 门禁：`cargo forge gate`（全套），子集 `quick`/`linux`/`windows`/`rustc`/`perf`；
