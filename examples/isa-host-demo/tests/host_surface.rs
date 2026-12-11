@@ -86,6 +86,25 @@ fn generated_file_targets_the_runtime_crate_only() {
             path.display()
         )
     });
+    // S1.2：发行/示例宿主走分段生成，主件只 `include!` 片段；断言看
+    // “主件 + 同前缀片段”的合并文本，避免把分段误判为丢失内容。
+    let mut combined = text.clone();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .expect("生成物必须有文件名");
+    if let Some(parent) = path.parent() {
+        for entry in std::fs::read_dir(parent).expect("生成物目录可读") {
+            let entry = entry.expect("目录项可读");
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let main_name = path.file_name().unwrap().to_string_lossy();
+            if name.starts_with(stem) && name.ends_with(".rs") && name != main_name {
+                combined.push_str(&std::fs::read_to_string(entry.path()).expect("片段可读"));
+            }
+        }
+    }
+    let text = combined;
 
     // 生成物是**紧凑 token 文本**（`TokenStream::to_string()`），断言一律压平空白后做；
     // 先剥掉 `#[doc = r"…"]` 的**注释文本**——那是散文，允许提历史名字
