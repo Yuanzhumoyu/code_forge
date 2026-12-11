@@ -297,6 +297,13 @@ impl PassManager {
 
         if level >= OptimizationLevel::O2 {
             // O2: advanced scalar + loop + IPA optimizations
+            // mem2reg 是常规 -O2 的一部分：先把 MIR 局部从 alloca/store/load
+            // 提升为 SSA，后续 GVN/SCCP/LICM 才看得到寄存器值。O3 在 inline
+            // 之后会再跑一次（内联会暴露新的 alloca）。
+            pm.add_pass(
+                Box::new(crate::scalar::mem2reg::Mem2RegPass::new()),
+                PassRunMode::Once,
+            );
             pm.add_pass(
                 Box::new(crate::scalar::gvn::GvnPass::new()),
                 PassRunMode::Once,

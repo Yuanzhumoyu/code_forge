@@ -365,6 +365,23 @@ O0 仍有 9.6–29.6×（栈往返为主）。**剩余主因**：`forge-opt` 只
 O2 可得 simple_add/loop 再约 25%，但属管线策略变更，需重定 golden/JIT 基线，
 **单独立项**，未随本次提交。
 
+### 9.3 O2 接入 Mem2Reg（2026-12-11，已落地）
+
+`forge-opt` 此前只在 O3 跑 Mem2Reg；O2 下 MIR 局部仍是 alloca/store/load。
+现将 Mem2RegPass 放到 O2 管线开头（后续 GVN/SCCP/LICM 才能看到 SSA 值），
+O3 在 inline 之后保留第二次执行（内联会暴露新的 alloca）。
+
+复测（O2，相对 LLVM）：
+
+| kernel | before O2-m2r | after | ratio before → after |
+| --- | ---: | ---: | ---: |
+| simple_add | 4.83 ms | 4.29 ms | 3.72× → **3.11×** |
+| many_ops | 22.66 ms | 20.28 ms | 4.78× → **4.37×** |
+| loop | 13.59 ms | 9.54 ms | 2.79× → **1.98×** |
+
+验证：forge-opt 全测试、forge-codegen lib 3870、forge-rustc e2e 10/10 全绿。
+剩余差距主要在 **O0**（9.5–29×，该档本就无优化）与 O2 尚未覆盖的质量项。
+
 ## 10. 验收与运行环境
 
 - 门禁：`cargo forge gate`（全套），子集 `quick`/`linux`/`windows`/`rustc`/`perf`；
