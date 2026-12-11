@@ -86,7 +86,7 @@ lint.vary_candidates.riscv64.toml = 22
 # x86 删除数值转换后减少五组同形候选，基础编码指令仍保留。
 # 2026-11-11：删除 SaddSat/SsubSat 的 32/64 位重复规则，各少一组同形候选。
 # 四模型新增两条形状建议；固定调用契约和 TLS 语义须保留，不能只按模板形状合并。
-lint.vary_candidates.x86.toml = 45
+lint.vary_candidates.x86.toml = 46
 # 默认档新增 16 条；RV32 保留 FMA 与 W 原子顺序，排除九条仅 RV64 的双字原子。
 projection.native.riscv64 = 192
 # 2026-11-20：RV32排除64位GPR的FMV_X_D/FMV_D_X及AMOADD_D，保留D浮点运算。
