@@ -1620,13 +1620,39 @@ insts = ["XOR {out}, {0}, {1}"]
 insts = ["XORI {out}, {0}, -1"]
 
 
+# 常量移位量优先走立即数形式（`slli/srli/srai`，shamt 槽由变体决定：RV32 5 位、
+# RV64 6 位）。lowering 把 operand1 的 Iconst 真值折进 `imm0`；IR 已按位宽掩码，
+# 这里再按结果位宽限制范围（i32 < 32、i64 < 64），保证装得进 shamt 槽；越界或
+# 非常量操作数不命中 → 回退下面的寄存器计数形式（硬件按 XLEN 掩码，语义不变）。
+[[lower.Ishl]]
+when = { and = [{ eq = ["rd", 64] }, { lt = ["imm0", 64] }] }
+insts = ["SLLI {out}, {0}, {imm0}"]
+
+[[lower.Ishl]]
+when = { and = [{ eq = ["rd", 32] }, { lt = ["imm0", 32] }] }
+insts = ["SLLI {out}, {0}, {imm0}"]
+
 [[lower.Ishl]]
 insts = ["SLL {out}, {0}, {1}"]
 
+[[lower.Ushr]]
+when = { and = [{ eq = ["rd", 64] }, { lt = ["imm0", 64] }] }
+insts = ["SRLI {out}, {0}, {imm0}"]
+
+[[lower.Ushr]]
+when = { and = [{ eq = ["rd", 32] }, { lt = ["imm0", 32] }] }
+insts = ["SRLI {out}, {0}, {imm0}"]
 
 [[lower.Ushr]]
 insts = ["SRL {out}, {0}, {1}"]
 
+[[lower.Sshr]]
+when = { and = [{ eq = ["rd", 64] }, { lt = ["imm0", 64] }] }
+insts = ["SRAI {out}, {0}, {imm0}"]
+
+[[lower.Sshr]]
+when = { and = [{ eq = ["rd", 32] }, { lt = ["imm0", 32] }] }
+insts = ["SRAI {out}, {0}, {imm0}"]
 
 [[lower.Sshr]]
 insts = ["SRA {out}, {0}, {1}"]
