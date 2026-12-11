@@ -339,6 +339,32 @@ forge 后端编译同一份 `.rs`，gcc 用等价 `.c`。
 （run `20261211T140553Z-7b860c0de170`，dirty=true；未作为基线入库）。
 本次同时修复 `run.py render` 传 `Path` 对象给 argparse 的崩溃（转 `str`）。
 
+### 9.2 根因修复与复测（2026-12-11，`f929170e`）
+
+对 9.1 的 16–19× 差距做反汇编/IR 追踪，定位并修复三个**通用**缺陷：
+
+1. rustc 降级层把每个标量 `Copy/Move` 都走 `copy_bytes`→`memmove`（原生 u64
+   也是每轮 8 字节 memmove）；现按目标类型布局对 Int/Float/Pointer 标量直存，
+   其余保留字节拷贝回退。
+2. ABI 参数/返回 packing 恒走临时槽+字节拷贝；`count==bytes` 的标量载体改为
+   直接 load/store。
+3. `ConstValue::encode_int` 把整数常量存成 `ConstEntry::Big`，legalize 的
+   `constant_of` 只读 `Bits`，导致常量位移被扩成逐位 barrel shifter；现按类型
+   位宽规范化为 `Bits`（非内建位宽仍回退 Big）。
+
+复测（O2，checksum 一致，相对 LLVM/GCC）：
+
+| kernel | forge (ms) | forge/LLVM | forge/GCC |
+| --- | ---: | ---: | ---: |
+| simple_add | 4.83 | 3.72× | 5.11× |
+| many_ops | 22.66 | 4.78× | 4.86× |
+| loop | 13.59 | 2.79× | 2.79× |
+
+O0 仍有 9.6–29.6×（栈往返为主）。**剩余主因**：`forge-opt` 只在 O3 跑
+`Mem2RegPass`，O2 的 MIR 局部仍是 alloca/store/load。临时实验把 mem2reg 加进
+O2 可得 simple_add/loop 再约 25%，但属管线策略变更，需重定 golden/JIT 基线，
+**单独立项**，未随本次提交。
+
 ## 10. 验收与运行环境
 
 - 门禁：`cargo forge gate`（全套），子集 `quick`/`linux`/`windows`/`rustc`/`perf`；
