@@ -268,6 +268,29 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         }
     }
 
+    /// 若 `ty` 由单个机器标量寄存器承载（整数/浮点/bool；不含指针、向量与
+    /// 聚合），返回它的 codegen 类型。调用方可据此直接 load/store，而不是
+    /// 逐字节复制或逐字节写常量——后者会让 alloca 出现"i8 store + 宽 load"
+    /// 的混合访问，mem2reg 无法提升（循环归纳变量因此常驻栈槽）。
+    pub(crate) fn register_scalar_ty(
+        &mut self,
+        ty: Ty<'tcx>,
+    ) -> Result<Option<TypeId>, ForgeError> {
+        let mut codegen_ty = map_type(ty, self.tcx, self.builder.type_ctx())?;
+        if codegen_ty == TypeId::PTR
+            && let Some(scalar) = self.scalar_agg_int_ty(ty)
+        {
+            codegen_ty = scalar;
+        }
+        let bits = self.builder.type_ctx().scalar_bits(codegen_ty);
+        let scalar = !codegen_ty.is_ptr()
+            && !codegen_ty.is_vector()
+            && (codegen_ty == TypeId::BOOL
+                || (codegen_ty.is_int() && matches!(bits, Some(8 | 16 | 32 | 64)))
+                || (codegen_ty.is_float() && matches!(bits, Some(32 | 64))));
+        Ok(scalar.then_some(codegen_ty))
+    }
+
     fn place(&mut self, place: &mir::Place<'tcx>) -> Result<CPlace<'tcx>, ForgeError> {
         let ty = place.ty(&self.body.local_decls, self.tcx).ty;
         let mut codegen_ty = map_type(ty, self.tcx, self.builder.type_ctx())?;

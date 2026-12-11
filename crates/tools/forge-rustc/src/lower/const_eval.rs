@@ -171,19 +171,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                 // 每轮因此有多次 `memmove(dst, src, N)`，是运行时间差距的主因。
                 // 类型来自 rustc 布局（原生标量 / 小整数聚合），不是按大小猜测；
                 // 指针、胖指针、大聚合与向量仍走字节复制。
-                let mut codegen_ty = map_type(ty, self.tcx, self.builder.type_ctx())?;
-                if codegen_ty.is_ptr()
-                    && let Some(scalar) = self.scalar_agg_int_ty(ty)
-                {
-                    codegen_ty = scalar;
-                }
-                let bits = self.builder.type_ctx().scalar_bits(codegen_ty);
-                let register_scalar = !codegen_ty.is_ptr()
-                    && !codegen_ty.is_vector()
-                    && (codegen_ty == TypeId::BOOL
-                        || (codegen_ty.is_int() && matches!(bits, Some(8 | 16 | 32 | 64)))
-                        || (codegen_ty.is_float() && matches!(bits, Some(32 | 64))));
-                if register_scalar {
+                if let Some(codegen_ty) = self.register_scalar_ty(ty)? {
                     let value = self.load_place(place)?;
                     self.store_repr(value, dst, codegen_ty, ty);
                 } else {

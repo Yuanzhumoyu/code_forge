@@ -98,6 +98,11 @@ fn shift_const(
             };
             let value = if r == 0 {
                 main
+            } else if cross == zero {
+                // 没有高阶肢可并入（单肢移位，或逻辑移位的高位补零）：补齐侧
+                // 恒为 `0 << (w-r)`，再 OR 是死代码，且额外物化移位量/补零常量。
+                let sh = e.iconst_in(at, u64::from(r), w);
+                e.emit_before(at, first, &[main, sh], &[], ty)
             } else {
                 let sh = e.iconst_in(at, u64::from(r), w);
                 let a = e.emit_before(at, first, &[main, sh], &[], ty);

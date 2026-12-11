@@ -103,6 +103,18 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     return Ok(());
                 }
                 if let Rvalue::Use(op, _) = rvalue {
+                    // 裸局部的标量常量用类型化 store。`store_constant` 为处理
+                    // packed/非原生宽度会逐字节写；这里的目标是 rustc 布局对齐
+                    // 的局部槽，逐字节写会让 alloca 变成"i8 store + 宽 load"的
+                    // 混合访问，mem2reg 无法提升（循环归纳变量常驻栈槽）。
+                    if place.projection.is_empty() && matches!(op, Operand::Constant(_)) {
+                        let place_ty = place.ty(&self.body.local_decls, self.tcx).ty;
+                        if self.register_scalar_ty(place_ty)?.is_some() {
+                            let value = self.lower_operand(op)?;
+                            self.store_place(place, value);
+                            return Ok(());
+                        }
+                    }
                     let dst = self.place_addr(place);
                     return self.store_operand(dst, op);
                 }

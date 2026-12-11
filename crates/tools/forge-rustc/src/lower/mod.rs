@@ -157,7 +157,10 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                 (layout, None)
             };
             let size = storage_layout.size.bytes();
-            let addr = storage::allocate_object(&mut builder, size, storage_layout.align.bytes())?;
+            // 原生标量局部用 `alloca <ty>, count 1`，使 mem2reg 能提升为 SSA；
+            // 聚合/指针/逐字节对象仍用 i8 计数缓冲（见 `allocate_local`）。
+            let addr =
+                storage::allocate_local(&mut builder, ty, size, storage_layout.align.bytes())?;
             if crate::trace::trace_enabled("SLOT", compilation.traces()) {
                 let kind = if i == 0 {
                     "ret"

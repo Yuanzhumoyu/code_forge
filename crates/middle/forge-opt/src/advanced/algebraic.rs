@@ -51,12 +51,15 @@ impl OptimizationPass for EGraphPass {
 struct ConstCache {
     map: SecondaryMap<Value, i64>,
     bnot_sources: SecondaryMap<Value, Value>,
+    /// 扩展结果值 →（被扩展的源值，源类型）。用于折叠 `ireduce(extend(x))`。
+    extend_sources: SecondaryMap<Value, (Value, TypeId)>,
 }
 
 impl ConstCache {
     fn build(func: &Function) -> Self {
         let mut map = SecondaryMap::new();
         let mut bnot_sources = SecondaryMap::new();
+        let mut extend_sources = SecondaryMap::new();
 
         for block in func.dfg.block_data_iter() {
             for &inst_id in &block.inst_order {
@@ -73,12 +76,22 @@ impl ConstCache {
                         Opcode::Bnot if !inst.operands.is_empty() => {
                             bnot_sources.insert(v, inst.operands[0]);
                         }
+                        Opcode::Uextend | Opcode::Sextend if !inst.operands.is_empty() => {
+                            let src = inst.operands[0];
+                            if let Some(src_ty) = func.dfg.value_type(src) {
+                                extend_sources.insert(v, (src, src_ty));
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
         }
-        Self { map, bnot_sources }
+        Self {
+            map,
+            bnot_sources,
+            extend_sources,
+        }
     }
 
     fn is_zero(&self, v: Value) -> bool {
@@ -437,6 +450,15 @@ fn try_rewrite(inst: &Instruction, cache: &ConstCache, ty: TypeId) -> Option<Rep
                     value: truncate_to_type(c, ty),
                 });
             }
+            // `ireduce(uextend/sextend(x), ty)`：低 `ty` 位就是 `x` 的位，
+            // 当扩展源宽度等于结果宽度时整体等于 `x`。bool 的逐字节存取
+            // （`store_bool` 的 zext i1→i8 + `load_bool` 的 ireduce i8→i1）
+            // 经 mem2reg 转发后留下这条恒等往返，逐条生成 setb/shl/shr。
+            if let Some(&(src, src_ty)) = cache.extend_sources.get(a)
+                && src_ty == ty
+            {
+                return Some(ReplaceAction::Copy { src });
+            }
             None
         }
         // === Sextend / Uextend: extend constant → new constant ===
@@ -474,6 +496,32 @@ mod tests {
         let pass = EGraphPass::new();
         let r = pass.run_on_function(&mut func).unwrap();
         assert!(r.changed);
+    }
+
+    /// `ireduce(uextend(x))`（宽度相同）在任何位上都是 `x`；bool 的逐字节
+    /// 存取经 mem2reg 转发后留下的恒等往返应被折叠，而不是生成 setb/shl/shr。
+    #[test]
+    fn egraph_reduce_of_extend_is_identity() {
+        let sig = FunctionSignature::new(&[(TypeId::I8, "x")], &[TypeId::I8]);
+        let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::I8, "x")]);
+        b.switch_to_block(entry);
+        let x = params[0];
+        let wide = b.uextend(x, TypeId::I32);
+        let back = b.ireduce(wide, TypeId::I8);
+        b.ret(&[back]);
+
+        let mut func = b.finish().expect("build");
+        let pass = EGraphPass::new();
+        let r = pass.run_on_function(&mut func).unwrap();
+        assert!(r.changed);
+        let Some(forge_ir::ir::dfg::ValueDef::Inst(inst, _)) = func.dfg.value_def(back).cloned()
+        else {
+            panic!("ireduce result should be defined by an instruction");
+        };
+        let data = func.dfg.inst_data(inst);
+        assert_eq!(data.opcode, Opcode::Copy);
+        assert_eq!(data.operands.as_slice(), &[x]);
     }
 
     #[test]
