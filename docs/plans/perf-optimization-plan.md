@@ -329,18 +329,27 @@ caller-saved；分配后只保存实际用到的 callee-saved；`SavedRegisters`
   门禁纪律）；同类修复/测试调整/文档修订先在本地累积，验证通过后合并为一条；
   WIP/试错提交在收口前 squash。不要按文件或单个小修复拆成多次提交。
 
-## 11. 当前验证状态（2026-12-08，随迭代漂移）
+## 11. 当前验证状态（2026-12-11，随迭代漂移）
 
 > 状态以代码与测试为准；本节只记录采集时点，提交号随迭代漂移。
 
-- 门禁 `--subset quick`：最近一次完整通过为 **91/91**（`19208112` 附近的树）。
-  之后又落地 JIT 重定位、arm64 解码顺序、`void` 寄存器类、demo8 期望四项修复，
-  **需要重跑**后才能对外声明为全绿。
+- 门禁 `--subset quick`：**2026-12-11 最终树 91/91 全绿**（S1.2/S2.x 与
+  isa-host-demo 宿主守卫修复之后；`CARGO_HOME=target/cargo-home` 用于
+  gate-contract 的离线解包）。
 - 门禁 `--subset rustc`（2026-12-11，S1.2/S2.x 之后）：**47 passed / 4 failed /
   1 skipped**；**`rustc-e2e`、`rustc-build`、`rustc-check`、`rustc-clippy` 全过**。
   4 个失败均为环境缺失、与本计划改动无关：`rustc-native-tls-imports` 缺
   `FORGE_NATIVE_TLS_IMPORTS_CONFIG`、`rustc-abi-linux` 缺 `FORGE_LINUX_ABI_CONFIG`、
   `rustc-std` 缺 `rg`、`nightly-tests` 缺 QEMU riscv64。
+- **整仓 `--no-fail-fast` 实测（2026-12-11，S1.2/S2.x 之后）**：**415 个测试
+  目标通过、55 个失败**（宿主守卫修复前）。分类：
+  QEMU/交叉工具链缺失（117 个用例）、插件夹具离线依赖、GNU aarch64 工具缺失、
+  aarch64 `asm_parse` 语料缺口（1，按纪律不回填）、以及
+  `generated_file_targets_the_runtime_crate_only`——最后一项是 S1.2 分段后
+  守卫只读主件的**真实回归**，已修复（宿主守卫合并同前缀片段断言，5/5 通过）。
+  修复后预期剩余 54 个失败，**全部为环境类 + 已记录的 aarch64 语料缺口**。
+  本轮还因 D: 写满（`os error 112`）中断过一次；删除可重建的 `target/build`
+  后恢复（D: 42G 可用）。
 - 整仓测试 `cargo test --workspace --exclude forge-rustc`（2026-12-09）：
   **197 个测试目标通过**，`541907d6`（"M1–M5 进行中"）留下的红点已逐项收口——
   `demo8` i64 期望、`source_locations` 的无源行断言均已修正并单测通过。
