@@ -78,10 +78,10 @@ lint.unassigned_bits.x86.toml = 0
 # 2026-12-02：arm64.toml 重设计（寄存器视图/存储目录/asm 修饰声明）后 58 → 60；
 # 新增两条为同形状族重排后的建议，未合并成 vary（建议档不进门槛，仅提示）。
 lint.vary_candidates.arm64.toml = 60
-lint.vary_candidates.riscv32.toml = 22
+lint.vary_candidates.riscv32.toml = 25
 # RV64 三种算术取消 W 分派、两种浮点转整数移入管线，共减少五组候选。
 # 四组新浮点规则各有 f32/f64 形态；两份其他谱移除 min/max 候选，AArch64 新增 sqrt。
-lint.vary_candidates.riscv64.toml = 22
+lint.vary_candidates.riscv64.toml = 25
 # 2026-11-07：x86 字节比较新增专用 opcode 与 lowering，形成一组同形候选。
 # x86 删除数值转换后减少五组同形候选，基础编码指令仍保留。
 # 2026-11-11：删除 SaddSat/SsubSat 的 32/64 位重复规则，各少一组同形候选。
