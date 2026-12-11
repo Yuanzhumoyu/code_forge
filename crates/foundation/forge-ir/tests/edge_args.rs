@@ -120,7 +120,6 @@ fn edge_mapping_preserves_distinct_payloads_and_operation_inputs() {
     }
 }
 
-#[cfg(feature = "text")]
 #[test]
 fn repeated_target_text_preserves_each_value() {
     for switch in [false, true] {

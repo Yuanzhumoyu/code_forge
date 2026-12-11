@@ -57,7 +57,6 @@ fn allocation_contract_roundtrips_and_rejects_missing_or_invalid_alignment() {
     }
 }
 
-#[cfg(feature = "text")]
 #[test]
 fn textual_alloca_preserves_zero_large_counts_and_explicit_alignment() {
     for count in [0, 1, (1u64 << 32) + 7, u64::MAX] {
@@ -77,7 +76,7 @@ fn textual_alloca_preserves_zero_large_counts_and_explicit_alignment() {
         .unwrap();
         assert_eq!((info.count, info.align), (count, 64));
         let text =
-            forge_ir::text::TextExt::to_text(&f, &forge_ir_llvm_text::LlvmPrint).expect("print");
+            forge_ir::text::TextExt::to_text(f, &forge_ir_llvm_text::LlvmPrint).expect("print");
         let restored = forge_ir_llvm::parse_module(&text).unwrap();
         let got = restored.get_function(FuncRef::new(0));
         assert_eq!(
@@ -95,7 +94,6 @@ fn textual_alloca_preserves_zero_large_counts_and_explicit_alignment() {
     }
 }
 
-#[cfg(feature = "text")]
 #[test]
 fn textual_alloca_rejects_truncation_and_dynamic_counts() {
     for operand in [

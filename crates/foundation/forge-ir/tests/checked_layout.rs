@@ -178,7 +178,6 @@ fn verifier_reports_layout_failure_before_type_dependent_checks() {
 }
 
 #[test]
-#[cfg(feature = "text")]
 fn text_rejects_huge_types_before_allocating_initializers_or_building_instructions() {
     for text in [
         "@g = global [4294967296 x i8] zeroinitializer",

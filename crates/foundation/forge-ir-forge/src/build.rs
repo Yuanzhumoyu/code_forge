@@ -285,7 +285,7 @@ fn build_fn(
             emit(&mut fb, &types, module, &block_map, &mut values, st, &rets)?;
         }
     }
-    Ok(fb.finish()?)
+    fb.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
