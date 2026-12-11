@@ -6405,6 +6405,117 @@ insts = ["MOVZX {g}, {reduce_shift}", "LSLVX {out}, {0}, {g}", "LSRVX {out}, {ou
 # ── 移位 / 除法 / 取余（v27 M6-100）──
 # 移位：A64 的 LSLV/LSRV/ASRV 是**寄存器计数**（`{0}`=值、`{1}`=位数），与 IR 的
 # `Ishl/Ushr/Sshr` 同序。取余没有单条指令：`q = a / b; rem = a - q*b`（MSUB）。
+#
+# 常量计数优先走位域立即数别名（`lsl/lsr/asr #k` == UBFM/SBFM）：一个 `k`
+# 派生 immr/imms 两个 6 位字段，由 `shift_imm_*` 编码方案按槽宽 32/64 计算。
+# `sf/opc/100110/N` 合在 `opcode[31:22]`（N = sf）；k 越界/非常量 → 回退上面的
+# LSLV/LSRV/ASRV 寄存器计数形式。
+[form.SHIFTBF]
+fields = [
+  "opcode[31:22]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "immr[21:16]",
+  "imms[15:10]",
+]
+
+[operand.shift_lsl_x]
+kind = "imm"
+signed = false
+bits = 64
+encode = "shift_imm_lsl"
+fields = ["immr", "imms"]
+
+[operand.shift_lsl_w]
+kind = "imm"
+signed = false
+bits = 32
+encode = "shift_imm_lsl"
+fields = ["immr", "imms"]
+
+[operand.shift_lsr_x]
+kind = "imm"
+signed = false
+bits = 64
+encode = "shift_imm_lsr"
+fields = ["immr", "imms"]
+
+[operand.shift_lsr_w]
+kind = "imm"
+signed = false
+bits = 32
+encode = "shift_imm_lsr"
+fields = ["immr", "imms"]
+
+[operand.shift_asr_x]
+kind = "imm"
+signed = false
+bits = 64
+encode = "shift_imm_asr"
+fields = ["immr", "imms"]
+
+[operand.shift_asr_w]
+kind = "imm"
+signed = false
+bits = 32
+encode = "shift_imm_asr"
+fields = ["immr", "imms"]
+
+# UBFM 64/32：sf=1/0、opc=10、N=sf。
+[inst.LSLI_X]
+form = "SHIFTBF"
+opcode = 0x34D
+asm = "lsl {dst:r64:out}, {src:r64}, #{k:shift_lsl_x}"
+
+[inst.LSLI_W]
+form = "SHIFTBF"
+opcode = 0x14C
+asm = "lsl {dst:r32:out}, {src:r32}, #{k:shift_lsl_w}"
+
+[inst.LSRI_X]
+form = "SHIFTBF"
+opcode = 0x34D
+asm = "lsr {dst:r64:out}, {src:r64}, #{k:shift_lsr_x}"
+
+[inst.LSRI_W]
+form = "SHIFTBF"
+opcode = 0x14C
+asm = "lsr {dst:r32:out}, {src:r32}, #{k:shift_lsr_w}"
+
+# SBFM 64/32：sf=1/0、opc=00、N=sf。
+[inst.ASRI_X]
+form = "SHIFTBF"
+opcode = 0x24D
+asm = "asr {dst:r64:out}, {src:r64}, #{k:shift_asr_x}"
+
+[inst.ASRI_W]
+form = "SHIFTBF"
+opcode = 0x04C
+asm = "asr {dst:r32:out}, {src:r32}, #{k:shift_asr_w}"
+
+[[lower.Ishl]]
+when = { and = [{ eq = ["rd", 64] }, { lt = ["imm0", 64] }] }
+insts = ["LSLI_X {out}, {0}, {imm0}"]
+
+[[lower.Ishl]]
+when = { and = [{ eq = ["rd", 32] }, { lt = ["imm0", 32] }] }
+insts = ["LSLI_W {out}, {0}, {imm0}"]
+
+[[lower.Ushr]]
+when = { and = [{ eq = ["rd", 64] }, { lt = ["imm0", 64] }] }
+insts = ["LSRI_X {out}, {0}, {imm0}"]
+
+[[lower.Ushr]]
+when = { and = [{ eq = ["rd", 32] }, { lt = ["imm0", 32] }] }
+insts = ["LSRI_W {out}, {0}, {imm0}"]
+
+[[lower.Sshr]]
+when = { and = [{ eq = ["rd", 64] }, { lt = ["imm0", 64] }] }
+insts = ["ASRI_X {out}, {0}, {imm0}"]
+
+[[lower.Sshr]]
+when = { and = [{ eq = ["rd", 32] }, { lt = ["imm0", 32] }] }
+insts = ["ASRI_W {out}, {0}, {imm0}"]
 [[lower.Ishl]]
 when = { eq = ["rd", 64] }
 insts = ["LSLVX {out}, {0}, {1}"]
@@ -7778,3 +7889,137 @@ insts = ["BL {callee}"]
 
 [[lower.CallIndirect]]
 insts = ["BLR {0}"]
+
+# ── A64 立即数移位别名（lsl/lsr/asr #k）：clang --target=aarch64 对拍字节 ──
+# lsl x0,x1,#k / lsr ... / asr ...（k 为常量）；W 形式 k<32。解码按
+# immr/imms 关系区分 lsl/lsr（k=0 同编码归 lsl），asr 是 SBFM 独立 opcode。
+
+[[vectors]]
+asm = "lsl x0, x1, #0"
+bytes = [0x20, 0xFC, 0x40, 0xD3]
+
+[[vectors]]
+asm = "lsl x0, x1, #1"
+bytes = [0x20, 0xF8, 0x7F, 0xD3]
+
+[[vectors]]
+asm = "lsl x0, x1, #5"
+bytes = [0x20, 0xE8, 0x7B, 0xD3]
+
+[[vectors]]
+asm = "lsl x0, x1, #13"
+bytes = [0x20, 0xC8, 0x73, 0xD3]
+
+[[vectors]]
+asm = "lsl x0, x1, #31"
+bytes = [0x20, 0x80, 0x61, 0xD3]
+
+[[vectors]]
+asm = "lsl x0, x1, #63"
+bytes = [0x20, 0x00, 0x41, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #0"
+bytes = [0x20, 0xFC, 0x40, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #1"
+bytes = [0x20, 0xFC, 0x41, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #5"
+bytes = [0x20, 0xFC, 0x45, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #13"
+bytes = [0x20, 0xFC, 0x4D, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #31"
+bytes = [0x20, 0xFC, 0x5F, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #63"
+bytes = [0x20, 0xFC, 0x7F, 0xD3]
+
+[[vectors]]
+asm = "asr x0, x1, #0"
+bytes = [0x20, 0xFC, 0x40, 0x93]
+
+[[vectors]]
+asm = "asr x0, x1, #1"
+bytes = [0x20, 0xFC, 0x41, 0x93]
+
+[[vectors]]
+asm = "asr x0, x1, #5"
+bytes = [0x20, 0xFC, 0x45, 0x93]
+
+[[vectors]]
+asm = "asr x0, x1, #13"
+bytes = [0x20, 0xFC, 0x4D, 0x93]
+
+[[vectors]]
+asm = "asr x0, x1, #31"
+bytes = [0x20, 0xFC, 0x5F, 0x93]
+
+[[vectors]]
+asm = "asr x0, x1, #63"
+bytes = [0x20, 0xFC, 0x7F, 0x93]
+
+[[vectors]]
+asm = "lsl w0, w1, #0"
+bytes = [0x20, 0x7C, 0x00, 0x53]
+
+[[vectors]]
+asm = "lsl w0, w1, #5"
+bytes = [0x20, 0x68, 0x1B, 0x53]
+
+[[vectors]]
+asm = "lsl w0, w1, #13"
+bytes = [0x20, 0x48, 0x13, 0x53]
+
+[[vectors]]
+asm = "lsl w0, w1, #31"
+bytes = [0x20, 0x00, 0x01, 0x53]
+
+[[vectors]]
+asm = "lsr w0, w1, #0"
+bytes = [0x20, 0x7C, 0x00, 0x53]
+
+[[vectors]]
+asm = "lsr w0, w1, #5"
+bytes = [0x20, 0x7C, 0x05, 0x53]
+
+[[vectors]]
+asm = "lsr w0, w1, #13"
+bytes = [0x20, 0x7C, 0x0D, 0x53]
+
+[[vectors]]
+asm = "lsr w0, w1, #31"
+bytes = [0x20, 0x7C, 0x1F, 0x53]
+
+[[vectors]]
+asm = "asr w0, w1, #0"
+bytes = [0x20, 0x7C, 0x00, 0x13]
+
+[[vectors]]
+asm = "asr w0, w1, #5"
+bytes = [0x20, 0x7C, 0x05, 0x13]
+
+[[vectors]]
+asm = "asr w0, w1, #13"
+bytes = [0x20, 0x7C, 0x0D, 0x13]
+
+[[vectors]]
+asm = "asr w0, w1, #31"
+bytes = [0x20, 0x7C, 0x1F, 0x13]
+
+[[vectors]]
+comment = "X 立即数移位量越界（必须 < 位宽）"
+asm = "lsl x0, x1, #64"
+error = "必须 < 位宽"
+
+[[vectors]]
+comment = "W 立即数移位量越界（必须 < 32）"
+asm = "lsl w0, w1, #32"
+error = "必须 < 位宽"

@@ -47,6 +47,8 @@ fn strict_overlap_inventory_matches_snapshot() {
     // Fptosi/Fptoui 的三条交叉宽度分派移入通用合法化，再少三对。
     // 2026-11-08：原判定只检查前序包含后序，误计后序兜底包含前序特化。
     // 加入反方向包含证明后分别去掉 13/16/7 对；不修改发行规则或机器码。
+    // 2026-12-12：x86 新增 Ishl/Ushr/Sshr 的 imm0<64 特化（常量位移走 imm8），
+    // 与无 when 的 CL 兜底构成"特化 + 兜底"的一处部分重叠 ⇒ 22 → 23。
     let inventory = pins::read_pins();
     for (path, _) in common::shipped_specs() {
         let isa = path.file_name().unwrap().to_str().unwrap();

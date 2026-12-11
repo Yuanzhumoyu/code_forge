@@ -272,6 +272,20 @@ pub(crate) fn generate_segments(
     } else {
         quote! {}
     };
+    // 立即数移位助手（`encode = "shift_imm_*"` 的槽才要）：k ↔ 两个派生字段。
+    let shift_imm_helpers = if !prefix_scan
+        && model.operand_slots.iter().any(|s| {
+            matches!(
+                s.encode,
+                Some(SlotEncode::ShiftImmLsl)
+                    | Some(SlotEncode::ShiftImmLsr)
+                    | Some(SlotEncode::ShiftImmAsr)
+            )
+        }) {
+        gen_shift_imm_helpers()
+    } else {
+        quote! {}
+    };
     // 命名位集合助手（`kind = "bits"` 的槽才要）：与 parts 无关（同位域助手）。
     let bitset_helpers = if !prefix_scan
         && model
@@ -370,6 +384,7 @@ pub(crate) fn generate_segments(
         #inst_enum
         #bit_helpers
         #logic_imm_helpers
+        #shift_imm_helpers
         #bitset_helpers
         #imm_name_helpers
         #reg_enum
@@ -1154,6 +1169,37 @@ fn gen_encode(infos: &[InstInfo], m: &IsaModel) -> Result<TokenStream, String> {
                             stmts.extend(place_ts(v, sbf));
                         }
                     }
+                    SlotEncode::ShiftImmLsl | SlotEncode::ShiftImmLsr | SlotEncode::ShiftImmAsr => {
+                        // 宽度取槽（32/64），k 必须 < width。immr/imms 按方案派生：
+                        // lsl = ((-k) mod w, w-1-k)；lsr/asr = (k, w-1)。
+                        let width = proc_macro2::Literal::u32_unsuffixed(slot.width.unwrap_or(0));
+                        let (rim, sim) = match enc {
+                            SlotEncode::ShiftImmLsl => (
+                                quote! { (((#width as u64) - __k) & ((#width as u64) - 1)) },
+                                quote! { ((#width as u64) - 1 - __k) },
+                            ),
+                            _ => (quote! { __k }, quote! { ((#width as u64) - 1) }),
+                        };
+                        stmts.push(quote! {
+                            let __k = match __shift_imm_k(*#fid as u64, #width) {
+                                Some(k) => k,
+                                None => return Err(format!(
+                                    "{}: 立即数移位量 {} 超出 {}-bit 范围（必须 < 位宽）",
+                                    stringify!(#vn), *#fid, #width
+                                )),
+                            };
+                            let (__sir, __sis) = (#rim, #sim);
+                        });
+                        for (i, sname) in sfields.iter().enumerate() {
+                            let sbf = single_field(m, sname, "fields")?;
+                            let v = if i == 0 {
+                                quote! { __sir }
+                            } else {
+                                quote! { __sis }
+                            };
+                            stmts.extend(place_ts(v, sbf));
+                        }
+                    }
                 }
                 continue;
             }
@@ -1394,6 +1440,70 @@ fn gen_logic_imm_helpers() -> TokenStream {
     }
 }
 
+/// 立即数移位的 k ↔ 两个派生字段助手（与 ISA 无关；公式只用操作数值与槽宽）。
+///
+/// 槽宽 = 数据宽度（32/64）。编码要求 `k < width`；解码对非规范位型返回 `None`，
+/// 供解码候选 guard 区分**同 opcode** 的 `lsl`/`lsr`（二者仅在 k=0 重合，约定归
+/// `lsl`）。具体哪个字段是 immr/imms、固定位/操作码与别名文本全部由谱面
+/// `[operand].fields` 与 `[inst.*].match/opcode/fields/asm` 决定，DSL 不感知 ISA。
+fn gen_shift_imm_helpers() -> TokenStream {
+    quote! {
+        /// 合法移位量：`width ∈ {32,64}` 且 `0 <= k < width`。
+        #[inline]
+        fn __shift_imm_k(value: u64, width: u32) -> Option<u64> {
+            if (width == 32 || width == 64) && value < u64::from(width) {
+                Some(value)
+            } else {
+                None
+            }
+        }
+
+        /// 解码左移别名：`immr == imms+1`（k>0），或 k=0 的 `immr=0,imms=w-1`。
+        #[inline]
+        fn __decode_shift_imm_lsl(immr: u64, imms: u64, width: u32) -> Option<u64> {
+            if width != 32 && width != 64 {
+                return None;
+            }
+            let w = u64::from(width);
+            if immr == 0 && imms == w - 1 {
+                return Some(0);
+            }
+            if imms < w - 1 && immr == imms + 1 {
+                return Some(w - 1 - imms);
+            }
+            None
+        }
+
+        /// 解码逻辑右移别名：`imms == w-1` 且 `0 < immr < w`（`immr=0` 归左移）。
+        #[inline]
+        fn __decode_shift_imm_lsr(immr: u64, imms: u64, width: u32) -> Option<u64> {
+            if width != 32 && width != 64 {
+                return None;
+            }
+            let w = u64::from(width);
+            if imms == w - 1 && immr > 0 && immr < w {
+                Some(immr)
+            } else {
+                None
+            }
+        }
+
+        /// 解码算术右移别名：`imms == w-1`（字段形态与逻辑右移相同，由谱面 opcode 区分）。
+        #[inline]
+        fn __decode_shift_imm_asr(immr: u64, imms: u64, width: u32) -> Option<u64> {
+            if width != 32 && width != 64 {
+                return None;
+            }
+            let w = u64::from(width);
+            if imms == w - 1 && immr < w {
+                Some(immr)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// 定宽字位域助手（每个定宽模块生成一次）：/// `__word: [u8; n]` 是 LE 位序的字（bit 0 = 第 0 字节 LSB），字长任意。
 /// `__place` 写 [off, off+width)、`__bits` 读 [off, off+width)（width ≤ 64）。
 /// 用 u128 中间量覆盖"跨字节 + 非字节对齐"的位段（shift ≤ 7，width ≤ 64 → ≤ 71 位）。
@@ -1610,6 +1720,30 @@ fn gen_decode_group(
                 guard = quote! { (#guard) && (#decoded).is_some() };
                 continue;
             }
+            // 可失败的多字段编码（立即数移位）：位型必须能唯一还原操作数。
+            // 同 opcode 的候选（如左移/逻辑右移别名）靠各自的解码谓词互斥。
+            if matches!(
+                slot.encode,
+                Some(SlotEncode::ShiftImmLsl)
+                    | Some(SlotEncode::ShiftImmLsr)
+                    | Some(SlotEncode::ShiftImmAsr)
+            ) && let Some(sfields) = &slot.fields
+            {
+                let width = proc_macro2::Literal::u32_unsuffixed(slot.width.unwrap_or(0));
+                let mut pieces: Vec<TokenStream> = Vec::new();
+                for sname in sfields {
+                    pieces.push(extract_ts(get_bf(m, sname)?));
+                }
+                let func = match slot.encode.unwrap() {
+                    SlotEncode::ShiftImmLsl => quote! { __decode_shift_imm_lsl },
+                    SlotEncode::ShiftImmLsr => quote! { __decode_shift_imm_lsr },
+                    _ => quote! { __decode_shift_imm_asr },
+                };
+                guard = quote! {
+                    (#guard) && (#func(#(#pieces),*, #width).is_some())
+                };
+                continue;
+            }
             if slot.kind != OperandKind::Cond {
                 continue;
             }
@@ -1680,6 +1814,22 @@ fn gen_decode_group(
                         }
                         quote! {
                             __decode_logical_imm(#(#pieces),*, #width) as i64
+                        }
+                    }
+                    SlotEncode::ShiftImmLsl | SlotEncode::ShiftImmLsr | SlotEncode::ShiftImmAsr => {
+                        let width = proc_macro2::Literal::u32_unsuffixed(slot.width.unwrap_or(0));
+                        let mut pieces: Vec<TokenStream> = Vec::new();
+                        for sname in sfields {
+                            pieces.push(extract_ts(get_bf(m, sname)?));
+                        }
+                        let func = match enc {
+                            SlotEncode::ShiftImmLsl => quote! { __decode_shift_imm_lsl },
+                            SlotEncode::ShiftImmLsr => quote! { __decode_shift_imm_lsr },
+                            _ => quote! { __decode_shift_imm_asr },
+                        };
+                        quote! {
+                            #func(#(#pieces),*, #width)
+                                .expect("候选 guard 已保证移位量可解码") as i64
                         }
                     }
                 };

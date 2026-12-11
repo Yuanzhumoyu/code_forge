@@ -2090,6 +2090,20 @@ fn validate_operand_slots(m: &IsaModel) -> Result<(), String> {
                             ));
                         }
                     }
+                    SlotEncode::ShiftImmLsl | SlotEncode::ShiftImmLsr | SlotEncode::ShiftImmAsr => {
+                        // 立即数移位：两个 6 位分量（immr、imms），槽宽 = 数据宽度 32|64。
+                        if widths.as_slice() != [6, 6] {
+                            return Err(format!(
+                                "{path}: shift_imm_* 的 fields 必须是两个 6 位位域（immr、imms），当前 {widths:?}"
+                            ));
+                        }
+                        if !matches!(s.width, Some(32) | Some(64)) {
+                            return Err(format!(
+                                "{path}: shift_imm_* 的 width 必须是 32 或 64（数据宽度），当前 {:?}",
+                                s.width
+                            ));
+                        }
+                    }
                 }
             }
             (Some(_), None) => {

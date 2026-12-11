@@ -324,3 +324,95 @@ fn tm_unreachable_emits_udf() {
         "Unreachable 应发射 UDF（0x0000_0000）：{words:08x?}"
     );
 }
+
+/// 常量移位走立即数别名（`lsl/lsr/asr #k`），编码与 clang 对拍。
+///
+/// 期望字由 `clang --target=aarch64-unknown-linux-gnu` 汇编
+/// `lsl/lsr/asr x0,x1,#k`（k ∈ {0,1,5,13,31,63}）与 `w0,w1,#k`（k ∈ {0,5,13,31}）
+/// 得到，掩掉 rd/rn（位 [31:10]）后逐字比较。i64 走 X 形式；i32 被提升到 64 位肢体
+/// （zext via 变量移位后）走 X 形式；i32 算术右移由 wide_split 的符号扩展序列表达。
+#[test]
+fn shift_immediate_matches_clang_alias_encodings() {
+    // Expected words from clang --target=aarch64 (masked to bits [31:10], i.e.
+    // dropping rd/rn): opcode[31:22] + immr[21:16] + imms[15:10].
+    fn compile_shift(ty: TypeId, kind: &str, k: i64) -> Vec<u8> {
+        let sig = FunctionSignature::new(&[(ty, "a"), (ty, "b")], &[ty]);
+        let mut b = FunctionBuilder::new("s", TypeContext::new(), sig);
+        let (entry, ps) = b.create_block_with_params(&[(ty, "a"), (ty, "b")]);
+        b.switch_to_block(entry);
+        let c = b.const_int(k, ty);
+        let v = match kind {
+            "shl" => b.ishl(ps[0], c),
+            "shr" => b.ushr(ps[0], c),
+            _ => b.sshr(ps[0], c),
+        };
+        b.ret(&[v]);
+        let f = b.finish().expect("build");
+        CompileSession::new(forge_codegen::arm64::TargetMachine::new())
+            .compile(&f)
+            .expect("compile")
+            .function
+            .code
+    }
+    let check = |ty: TypeId, kind: &str, cases: &[(i64, u32)]| {
+        for &(k, expected) in cases {
+            let code = compile_shift(ty, kind, k);
+            let found = code
+                .windows(4)
+                .any(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0xFFFF_FC00 == expected);
+            assert!(
+                found,
+                "{kind} k={k}: expected masked {:08x} in {code:02x?}",
+                expected
+            );
+        }
+    };
+    check(
+        TypeId::I64,
+        "shl",
+        &[
+            (0, 0xD340_FC00),
+            (1, 0xD37F_F800),
+            (5, 0xD37B_E800),
+            (13, 0xD373_C800),
+            (31, 0xD361_8000),
+            (63, 0xD341_0000),
+        ],
+    );
+    check(
+        TypeId::I64,
+        "shr",
+        &[
+            (0, 0xD340_FC00),
+            (1, 0xD341_FC00),
+            (5, 0xD345_FC00),
+            (13, 0xD34D_FC00),
+            (31, 0xD35F_FC00),
+            (63, 0xD37F_FC00),
+        ],
+    );
+    check(
+        TypeId::I64,
+        "asr",
+        &[
+            (0, 0x9340_FC00),
+            (1, 0x9341_FC00),
+            (5, 0x9345_FC00),
+            (13, 0x934D_FC00),
+            (31, 0x935F_FC00),
+            (63, 0x937F_FC00),
+        ],
+    );
+    // i32 被提升到 64 位肢体（zext via var shifts）后走 X 形式：与 clang `lsl x0,x1,#k` 同位。
+    check(
+        TypeId::I32,
+        "shl",
+        &[(5, 0xD37B_E800), (13, 0xD373_C800), (31, 0xD361_8000)],
+    );
+    check(
+        TypeId::I32,
+        "shr",
+        &[(5, 0xD345_FC00), (13, 0xD34D_FC00), (31, 0xD35F_FC00)],
+    );
+    // i32 算术右移走 wide_split 的符号扩展序列（逻辑移位 + 符号填充），不产生单条 asr。
+}

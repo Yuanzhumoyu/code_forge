@@ -2272,6 +2272,24 @@ pub enum SlotEncode {
     /// 这是**非线性**映射（由值的位结构反算分量），故不做位切片；不可编码的值
     /// （全 0、全 1、非"连续 1 段"）在编码期报错。
     LogicalImm,
+    /// **单操作数按宽度派生两个字段**：通用**立即数移位**编码（语义方案，与 ISA 无关）。
+    ///
+    /// 移位量 `k`（操作数值）按槽宽 `w`（32/64）派生两个字段 **按
+    /// `[operand].fields` 声明序**给出：
+    /// - `shift_imm_lsl`: `(immr, imms) = ((-k) mod w, w-1-k)`（左移别名）；
+    /// - `shift_imm_lsr`: `(immr, imms) = (k, w-1)`（逻辑右移别名）；
+    /// - `shift_imm_asr`: 同 `lsr` 的字段（算术右移别名；具体操作码/固定位由谱面
+    ///   `[inst.*].match/opcode/fields` 决定，DSL 不感知 ISA）。
+    ///
+    /// 非法值（`k >= w`）编码期报错（不截断）。解码必须能从两字段唯一还原 `k`：
+    /// `lsl/lsr` 在 `k=0` 同编码，约定归 `lsl`（`lsr` 解码拒绝 `immr==0`）；其余取值域
+    /// 不相交。两个不同 kind 若在同一 opcode 下字段形态相同（如 lsr/asr），由谱面的
+    /// opcode/match 区分——这是谱的责任，DSL 只提供机制。
+    ///
+    /// 与 `logical_imm` 同构：能力由 DSL 提供、谱按名字选择；未声明的谱逐字不变。
+    ShiftImmLsl,
+    ShiftImmLsr,
+    ShiftImmAsr,
 }
 
 impl SlotEncode {
@@ -2282,6 +2300,9 @@ impl SlotEncode {
             SlotEncode::Slice => "slice",
             SlotEncode::ReverseUnsigned => "reverse_unsigned",
             SlotEncode::LogicalImm => "logical_imm",
+            SlotEncode::ShiftImmLsl => "shift_imm_lsl",
+            SlotEncode::ShiftImmLsr => "shift_imm_lsr",
+            SlotEncode::ShiftImmAsr => "shift_imm_asr",
         }
     }
 
@@ -2291,7 +2312,11 @@ impl SlotEncode {
         match self {
             SlotEncode::Marker => 0,
             SlotEncode::Slice => 0,
-            SlotEncode::ReverseUnsigned | SlotEncode::LogicalImm => 1,
+            SlotEncode::ReverseUnsigned
+            | SlotEncode::LogicalImm
+            | SlotEncode::ShiftImmLsl
+            | SlotEncode::ShiftImmLsr
+            | SlotEncode::ShiftImmAsr => 1,
         }
     }
 

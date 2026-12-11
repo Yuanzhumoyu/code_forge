@@ -29,7 +29,10 @@ ambiguity.x86 = ADC_R_IMM32,ADC_R_IMM8S,ADD_R_IMM32,ADD_R_IMM8S,AND_R_IMM32,AND_
 # 2026-12-09：arm64 新增 NEON 浮点寄存器后缀拼法 18 条（fadd/fsub/fmul/fdiv/
 # fmax/fmin × f16/f32/f64），指纹只有 arm64 分量再次变化。
 # 2026-12-09：d 排列改字面量模板后指纹再次变化（x86/riscv 未动）。
-encoding.digest = 953ada37b7b157d8,7889e7083c907a61,8aa5b132d97238cb
+# 2026-12-12：arm64 新增 6 条立即数移位别名（LSLI/LSRI/ASRI × X/W；encode = shift_imm_*），
+# 字段/固定位/别名文本在 arm64.toml，字节经 clang --target=aarch64 对拍与谱内 [[vectors]] 核对；
+# x86/riscv64 分量未动。
+encoding.digest = 953ada37b7b157d8,7889e7083c907a61,669b8e271f36d567
 # v28 P1-3：可合并为族的手写指令（`forge-isa lint --suggest`，只建议、不进门槛）。
 # 2026-12-05：RV64 13 → 9、RV32 12 → 8——FCVT 系 32 条并成四个族，四条建议随之消失；
 # 展开后的规格逐字段相同，逐指令编码字节的多重集不变（见上面 encoding.digest 的说明）。
@@ -96,7 +99,7 @@ projection.rv32.riscv64 = 147
 lint.strict_overlap.arm64.toml = 32
 lint.strict_overlap.riscv32.toml = 0
 lint.strict_overlap.riscv64.toml = 0
-lint.strict_overlap.x86.toml = 22
+lint.strict_overlap.x86.toml = 23
 # CMP_RM8_R 新增一条指令、两种派生寄存器往返样例，原有指令未删除。
 # 2026-11-12：RV64 新增 FSGNJN_D/FSGNJX_D，AArch64 新增 FSQRT_S/FSQRT_D，
 # 每条有两个寄存器编号样本；x86 指令和派生编码保持不变。
@@ -108,11 +111,13 @@ lint.strict_overlap.x86.toml = 22
 # 2026-12-09：arm64 新增 NEON 浮点寄存器后缀拼法 18 条（fadd/fsub/fmul/fdiv/
 # fmax/fmin × f16/f32/f64），派生条目 arm64 3000 → 3252；x86/riscv 分量未变。
 # 2026-12-09：NEON FP 18 条（d 排列改用字面量模板后派生条目 3180）。
-roundtrip.derived = 1625,668,3180
+# 2026-12-12：同 6 条立即数移位别名 → 派生条目 arm64 3180 → 3192（x86/riscv 未动）。
+roundtrip.derived = 1625,668,3192
 # 核对生成物：原 304 条完整保留，八条 TLS 各新增两个自测视图，总数 312。
 # 逐件核对当前生成物：AArch64 传统动态五条迁移为描述符四条，695→694。
 # TLSDESC 共用动态页取址与 ADD，新增描述符 LDR；传统 GD/LD 五条迁移为四条。
 # FMA 新增 x86 两条、RV64 四条；RV64 LR／SC 新增十二条显式 aq／rl 组合，旧指令保留。
 # 2026-12-06：arm64 重设计后指令总数 694 → 735（实例来自既有声明，未新增语义）。
 # 2026-12-09：arm64 指令总数 735 → 753（新增 NEON FP 18 条）。
-spec_totals = x86:321,riscv64:192,arm64:753
+# 2026-12-12：arm64 指令总数 753 → 759（新增 6 条立即数移位别名）。
+spec_totals = x86:321,riscv64:192,arm64:759

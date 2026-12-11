@@ -3646,6 +3646,57 @@ asm = "and {dst:r:out}, {src:r}, #{imm:logicimm}"
     assert!(err.contains("32 或 64"), "err: {err}");
 }
 
+/// A64 立即数移位方案的**声明侧契约**：两个 6 位分量（immr、imms），槽宽 = 数据宽度（32|64）。
+///
+/// 算法本身（k ↔ immr/imms）由生成物里的 `__shift_imm_k`/`__decode_shift_imm_*` 实现；
+/// 端到端由 `isa/arm64.toml` 的 `[[vectors]]`（clang `--target=aarch64` 对拍字节）
+/// 与生成期编解码往返守（`lsl/lsr/asr x0,x1,#k`、`w0,w1,#k`）。
+#[test]
+fn slot_fields_shift_imm_contract() {
+    let doc = r#"
+[meta]
+name = "t"
+[encoding]
+kind = "fixed"
+bits = 32
+[reg.gpr64]
+count = 8
+[operand.shamt]
+kind = "imm"
+signed = false
+bits = 64
+encode = "shift_imm_lsl"
+fields = ["immr", "imms"]
+[operand.r]
+kind = "reg"
+class = "gpr64"
+[form.SHIFTBF]
+fields = ["opcode[31:22]", "rd[4:0]", "rn[9:5]", "immr[21:16]", "imms[15:10]"]
+[inst.LSLI]
+form = "SHIFTBF"
+opcode = 0x34D
+asm = "lsl {dst:r:out}, {src:r}, #{k:shamt}"
+"#;
+    let m = parse_and_validate(doc).expect("shift_imm_lsl 合法");
+    let imm = m
+        .operand_slots
+        .iter()
+        .find(|s| s.name == "shamt")
+        .expect("槽存在");
+    let enc = imm.encode.expect("方案");
+    assert_eq!(enc, super::model::SlotEncode::ShiftImmLsl);
+    assert!(!enc.wants_boundary_flavors());
+    assert_eq!(enc.sample_value(), 1);
+
+    // 校验：字段个数/宽度不对 → 报错；槽宽不是 32/64 → 报错。
+    let bad = doc.replace("fields = [\"immr\", \"imms\"]", "fields = [\"immr\"]");
+    let err = parse_and_validate(&bad).unwrap_err().to_string();
+    assert!(err.contains("两个 6 位"), "err: {err}");
+    let bad = doc.replace("bits = 64\nencode", "bits = 16\nencode");
+    let err = parse_and_validate(&bad).unwrap_err().to_string();
+    assert!(err.contains("32 或 64"), "err: {err}");
+}
+
 // ─────────────── `kind = "bits"`：命名位集合（字母拼接） ───────────────
 
 /// 命名位集合：源文本是表里若干名字的**拼接**（`iorw` = i|o|r|w），编码取位或。
