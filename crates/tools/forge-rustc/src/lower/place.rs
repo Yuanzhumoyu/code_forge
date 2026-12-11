@@ -84,7 +84,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         }
     }
 
-    fn store_repr(&mut self, value: Value, addr: Value, ir: TypeId, ty: Ty<'tcx>) {
+    pub(super) fn store_repr(&mut self, value: Value, addr: Value, ir: TypeId, ty: Ty<'tcx>) {
         if let Some((size, endian)) = self.unaligned_integer_repr(ty) {
             let value = self.pair_integer_value(value, ir);
             let size_ty = self.usize_ty();

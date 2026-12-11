@@ -166,8 +166,30 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         }
         match op {
             Operand::Copy(place) | Operand::Move(place) => {
-                let src = self.place_addr(place);
-                self.copy_bytes(dst, src, u64::from(size))?;
+                // 标量寄存器表示直接用 load/store。逐字节运行时（memmove）会把
+                // 每次原生整数/浮点移动变成一次跨模块调用——实测朴素计数循环
+                // 每轮因此有多次 `memmove(dst, src, N)`，是运行时间差距的主因。
+                // 类型来自 rustc 布局（原生标量 / 小整数聚合），不是按大小猜测；
+                // 指针、胖指针、大聚合与向量仍走字节复制。
+                let mut codegen_ty = map_type(ty, self.tcx, self.builder.type_ctx())?;
+                if codegen_ty.is_ptr()
+                    && let Some(scalar) = self.scalar_agg_int_ty(ty)
+                {
+                    codegen_ty = scalar;
+                }
+                let bits = self.builder.type_ctx().scalar_bits(codegen_ty);
+                let register_scalar = !codegen_ty.is_ptr()
+                    && !codegen_ty.is_vector()
+                    && (codegen_ty == TypeId::BOOL
+                        || (codegen_ty.is_int() && matches!(bits, Some(8 | 16 | 32 | 64)))
+                        || (codegen_ty.is_float() && matches!(bits, Some(32 | 64))));
+                if register_scalar {
+                    let value = self.load_place(place)?;
+                    self.store_repr(value, dst, codegen_ty, ty);
+                } else {
+                    let src = self.place_addr(place);
+                    self.copy_bytes(dst, src, u64::from(size))?;
+                }
             }
             Operand::Constant(ct) => self.store_constant(dst, ct.const_)?,
             Operand::RuntimeChecks(_) => {

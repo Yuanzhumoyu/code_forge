@@ -63,7 +63,7 @@ impl ConstValue {
     /// 写 Iconst。类型仍由原 SSA 结果决定，不从第一个输入的类型反推。
     pub(crate) fn encode(&self, pool: &mut ConstantPool) -> Option<(Opcode, ConstId)> {
         Some(match self {
-            Self::Int(value, _) => (Opcode::Iconst, pool.intern_big(value.clone())),
+            Self::Int(value, ty) => (Opcode::Iconst, encode_int(value, *ty, pool)),
             Self::Float(value, ty) => {
                 let fmt = ty.try_float_format()?;
                 (
@@ -82,7 +82,7 @@ impl ConstValue {
     /// 移出、不再需要它时，避免再多克隆一次 `Big`（SCCP 写回路径）。
     pub(crate) fn into_encode(self, pool: &mut ConstantPool) -> Option<(Opcode, ConstId)> {
         Some(match self {
-            Self::Int(value, _) => (Opcode::Iconst, pool.intern_big(value)),
+            Self::Int(value, ty) => (Opcode::Iconst, encode_int(&value, ty, pool)),
             Self::Float(value, ty) => {
                 let fmt = ty.try_float_format()?;
                 (
@@ -129,5 +129,19 @@ impl ConstValue {
             ConstValue::Int(v, _) => Some(!v.is_zero()),
             ConstValue::Float(v, _) => Some(!v.is_zero()),
         }
+    }
+}
+
+/// 整数常量统一写成 `Bits`（与 lowering 的 `const_int` 同形）。
+///
+/// 折叠产物此前走 `intern_big`（`ConstEntry::Big`），而合法化等下游读者只看
+/// `ConstantPool::bits`（`ConstEntry::Bits`）——折叠出来的移位计数/算术常量
+/// 因此被判成"运行期未知"，触发逐位展开。超出内建位宽的任意精度值仍用 `Big`。
+fn encode_int(value: &Big, ty: TypeId, pool: &mut ConstantPool) -> ConstId {
+    match ty.builtin_scalar_bits() {
+        Some(width) if (1..=128).contains(&width) => {
+            pool.intern_int(value.trunc_to_u128() as i128, width)
+        }
+        _ => pool.intern_big(value.clone()),
     }
 }

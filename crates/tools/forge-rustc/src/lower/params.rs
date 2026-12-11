@@ -18,6 +18,14 @@ impl Argument {
     }
 }
 
+/// 一个 ABI 载体是否是单寄存器标量（整数/浮点/bool/指针），且能直接 load/store。
+///
+/// 聚合、数组与向量必须走字节复制（宽度/布局不等于单个标量寄存器）；
+/// 标量载体的直接访存与按 `count` 字节复制在位级等价，且不引入运行时调用。
+fn scalar_register_piece(types: &TypeContext, ty: TypeId) -> bool {
+    !types.is_vector(ty) && (types.is_int(ty) || types.is_float(ty) || types.is_ptr(ty))
+}
+
 /// 普通 MIR 调用和编译器合成调用共用的物理边界，属性与实参使用同一索引。
 pub(super) struct PreparedCall {
     pub args: Vec<Value>,
@@ -337,6 +345,12 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         let bytes = u64::from(types.size_bytes(piece.ty));
         let count = size.saturating_sub(piece.offset).min(bytes);
         let base = self.byte_offset(addr, piece.offset);
+        // 完整覆盖的标量载体（整数/浮点/bool/指针）直接 load，不必先复制到
+        // 临时槽再读——逐字节运行时会把每次标量 ABI 传递变成一次 memmove 调用。
+        // 只有需要补零/截断（count < bytes）或聚合/向量载体时才走临时槽。
+        if count == bytes && scalar_register_piece(&types, piece.ty) {
+            return Ok(self.load_ty(base, piece.ty));
+        }
         // 载体可比最后一片数据更宽，但不能从对象尾后读取 padding。临时载体
         // 显式补零，原对象按精确范围复制；大端时字节顺序同样自然保留。
         let temp = storage::allocate_object(
@@ -364,13 +378,18 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         let types = self.builder.type_ctx().clone();
         let bytes = u64::from(types.size_bytes(piece.ty));
         let count = size.saturating_sub(piece.offset).min(bytes);
+        let dst = self.byte_offset(addr, piece.offset);
+        // 与 read_abi_piece 对称：完整覆盖的标量载体直接 store。
+        if count == bytes && scalar_register_piece(&types, piece.ty) {
+            self.store_ty(value, dst, piece.ty);
+            return Ok(());
+        }
         let temp = storage::allocate_object(
             &mut self.builder,
             bytes,
             u64::from(types.alignment(piece.ty)),
         )?;
         self.store_ty(value, temp, piece.ty);
-        let dst = self.byte_offset(addr, piece.offset);
         self.copy_bytes(dst, temp, count)?;
         Ok(())
     }

@@ -1454,7 +1454,7 @@ mod tests {
             inst.immediates
                 .first()
                 .and_then(|i| i.as_const())
-                .and_then(|cid| func.constants.big(cid))
+                .and_then(|cid| func.constants.as_big(cid))
                 .and_then(|b| b.try_to_i64())
         } else {
             None
