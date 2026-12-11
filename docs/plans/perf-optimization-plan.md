@@ -317,6 +317,28 @@ caller-saved；分配后只保存实际用到的 callee-saved；`SavedRegisters`
 **状态**：`perf/kernels/`、`perf/harness/`、`perf/families.py` 与 nightly 工作流
 在作者工作区进行中（未提交）；配对比值、CI 归档与棘轮分组规则以最终落盘为准。
 
+### 9.1 首轮 S3 实测（2026-12-11）
+
+三内核（simple_add / many_ops / loop）× O0/O2 × 四实现（forge / llvm-rustc /
+gcc / cranelift），共 24 个 case；QEMU 记 unavailable。`forge` 用 rustc 的
+forge 后端编译同一份 `.rs`，gcc 用等价 `.c`。
+
+| 指标 | forge/llvm | forge/gcc |
+| --- | ---: | ---: |
+| 编译时间 O0 | 1.60–1.66× | 0.49–0.51× |
+| 编译时间 O2 | 1.30–1.33× | 0.41× |
+| 运行时间 O0 | 26–56× | 59–106× |
+| 运行时间 O2 | 16–18× | 25× |
+
+**结论**：编译时间有竞争力（比 gcc 快约 2×，比 LLVM 慢 1.3–1.7×）；
+**生成代码运行质量是主要差距**，O2 下仍比 LLVM 慢 16–18×。后续质量项
+（分支布局/复制合并/立即数折叠/循环优化）应按 S3 的内核数据立项，而非
+继续只盯编译时延。
+
+报告由 `perf/run.py render` 生成到 [COMPARISONS.md](../performance/COMPARISONS.md)
+（run `20261211T140553Z-7b860c0de170`，dirty=true；未作为基线入库）。
+本次同时修复 `run.py render` 传 `Path` 对象给 argparse 的崩溃（转 `str`）。
+
 ## 10. 验收与运行环境
 
 - 门禁：`cargo forge gate`（全套），子集 `quick`/`linux`/`windows`/`rustc`/`perf`；
