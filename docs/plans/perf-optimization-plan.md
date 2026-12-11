@@ -382,6 +382,33 @@ O3 在 inline 之后保留第二次执行（内联会暴露新的 alloca）。
 验证：forge-opt 全测试、forge-codegen lib 3870、forge-rustc e2e 10/10 全绿。
 剩余差距主要在 **O0**（9.5–29×，该档本就无优化）与 O2 尚未覆盖的质量项。
 
+### 9.4 第二轮质量修复（2026-12-11，`846fac97`）
+
+9.3 之后 O2 仍有 2.0–4.4× 差距；反汇编/IR 追踪定位三处通用缺陷：
+
+- **A. 标量局部是 i8 字节缓冲 alloca**（count=N），mem2reg 只提升 count=1，
+  归纳变量始终留在内存且宽度错配（store i8 / load i64）。现按 rustc 布局对
+  原生 int/float 标量分配 `alloca <ty>, count 1`（bool 用 i8），指针/聚合/
+  非常规位宽回退字节缓冲；裸局部常量初始化改类型化 store。alloca 66→54，
+  归纳变量成为 SSA 块参数。
+- **B. 常量位移仍发 fill+OR**：`wide_split::shift_const` 对静态零填充也发
+  `main|cross<<…` 并物化常量；现跳过零填充路径（有符号符号填充保留），
+  任意宽度成立。
+- **C. bool 往返 `ireduce(uextend(x))` 残留**：algebraic 增加源宽==结果宽的
+  恒等折叠，消除逐条件 shl/shr；附回归测试。
+
+官方复测（O2，相对 LLVM；四次运行并列在 COMPARISONS.md）：
+
+| kernel | 9.3 后 | 本轮后 |
+| --- | ---: | ---: |
+| simple_add | 3.11× | **1.90×** |
+| many_ops | 4.37× | **1.18×** |
+| loop | 1.98× | **1.21×** |
+
+O0 仍 9.7–25×（无优化语义）。**剩余**：D 跨调用保存 loop-carried 值（regalloc
+策略，下一个大杠杆，需独立 A/B）；E 常量位移用 imm8 形式（ISA 表工作）；
+F O0 质量（策略/可调试性取舍）。
+
 ## 10. 验收与运行环境
 
 - 门禁：`cargo forge gate`（全套），子集 `quick`/`linux`/`windows`/`rustc`/`perf`；
