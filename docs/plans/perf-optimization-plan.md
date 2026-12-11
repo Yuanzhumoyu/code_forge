@@ -336,6 +336,11 @@ caller-saved；分配后只保存实际用到的 callee-saved；`SavedRegisters`
 - 门禁 `--subset quick`：最近一次完整通过为 **91/91**（`19208112` 附近的树）。
   之后又落地 JIT 重定位、arm64 解码顺序、`void` 寄存器类、demo8 期望四项修复，
   **需要重跑**后才能对外声明为全绿。
+- 门禁 `--subset rustc`（2026-12-11，S1.2/S2.x 之后）：**47 passed / 4 failed /
+  1 skipped**；**`rustc-e2e`、`rustc-build`、`rustc-check`、`rustc-clippy` 全过**。
+  4 个失败均为环境缺失、与本计划改动无关：`rustc-native-tls-imports` 缺
+  `FORGE_NATIVE_TLS_IMPORTS_CONFIG`、`rustc-abi-linux` 缺 `FORGE_LINUX_ABI_CONFIG`、
+  `rustc-std` 缺 `rg`、`nightly-tests` 缺 QEMU riscv64。
 - 整仓测试 `cargo test --workspace --exclude forge-rustc`（2026-12-09）：
   **197 个测试目标通过**，`541907d6`（"M1–M5 进行中"）留下的红点已逐项收口——
   `demo8` i64 期望、`source_locations` 的无源行断言均已修正并单测通过。
