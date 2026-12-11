@@ -135,3 +135,31 @@ S8 时代的 A/B 结论是"生成物文本 −7.5% 在 `cargo check` 上测不�
   576 KB vs 全件 1,015 KB）；
 - **spec_tests 只在 test 构建里展开**：它 34.6% 的体积与 24% 的解析时间是白付的（虽然
   非 test 构建不检查）；若要进一步省，可给它加一层"按需部件"。
+
+## 8. 2026-12-11 S1.2：发行 ISA 生成物分段落地实测
+
+> 采集：2026-12-11，本机 Windows x86_64、`nightly-2026-11-13`；本节的
+> “冷检查”用全新 `CARGO_TARGET_DIR` + `CARGO_BUILD_BUILD_DIR`、
+> `CARGO_INCREMENTAL=0`、`CARGO_BUILD_JOBS=1`、离线，改前/后交错三对。
+
+**布局**：发行 ISA（x86/arm64/riscv64/riscv32）的生成件拆为
+`common` / `encode` / `decode` / `asm` / `machine` / `lowering` +
+按 op 族一个 `lowering_<Op>` 片段 + `spec_tests`；主件只保留
+`include!(concat!(env!("OUT_DIR"), ...))`。测试夹具与外部宿主
+（`pregenerate_host`）保持单文件，避免小谱付出大量片段写盘。
+
+**体积（x86）**：
+
+| 指标 | 改前 | 改后 | 变化 |
+| --- | ---: | ---: | --- |
+| lowering（C 段）非空白 token | 359,989 | 307,369 | **−14.6%** |
+| lowering pretty 文本 | 1,298,689 | 661,266 | −49.1% |
+| 全件非空白 token | 2,633,920 | 2,577,630 | −2.1% |
+
+**冷检查**：`cargo check -p forge-codegen --lib` 交错三对，中位
+165.109 → **155.665 s（−5.72%）**；`--timings` 中 forge-codegen 检查单元
+**37.7 → 27.6 s（−26.8%）**。冷总时间约 125 s 是依赖编译，不受本改动影响。
+
+**正确性**：golden 三 ISA 字节不变；`forge-codegen --lib --all-features` 3870、
+`forge-isa-dsl`、`asm_encoding` 对拍、quick 门禁 91/91 全绿。
+**结论**：分段方案达到验收（C 段 ≥10%、冷检查 ≥5%），未采用整表化/解释器。

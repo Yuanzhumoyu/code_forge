@@ -1066,3 +1066,42 @@ throughput_500/codegen 2364→2386µs（持平）——优化主要改善 spill 
 
 - HIR 收缩方案（设计文档）、DSL 宽度/原子/ABI 修正（P1-8~12）、
   CI 环境钉版 nightly（本机 rustup 权限限制无法实施）。
+
+## 2026-12-11 S2.1–S2.3 实测（Criterion 同机 A/B）
+
+> 采集：2026-12-11，本机 Windows x86_64、release、`cargo bench -p code-forge
+> --bench compile_bench`；baseline `pre-s21` / `pre-s23`。机器噪声 ±10–20%，
+> 数值只作**同机相对 A/B**，不作跨机/跨版本绝对值。S2.1 的三次完整 A/B
+> 报告的是 Criterion change 区间；S2.2/S2.3 为改前/后中位。
+
+### S2.1 regalloc（稠密 liveness + DenseMap）
+
+| 用例 | 改前 | 改后（三次 A/B） | 变化 |
+| --- | ---: | ---: | --- |
+| `codegen_many_ops` | 441.90 µs | 340.5–351.7 µs | −23.8% ~ −26.7% |
+| `codegen_mem` | 362.16 µs | 320.7–332.7 µs | −11.0% ~ −12.9% |
+| `codegen_big_loop` | 522.26 µs | 432.1–438.9 µs | −17.6% ~ −19.9% |
+
+三个重用例中位 −17.6% ~ −19.9%（验收 −15%）；regalloc 分项按非 regalloc
+阶段作固定偏移估算中位 ≈ −32%（验收 −25%）。spills/edits/peak_live 不变。
+
+### S2.2 SCCP / const_fold（worklist + 紧凑 use 集合）
+
+| 用例 | 改前 | 改后 |
+| --- | ---: | ---: |
+| `opt_sccp` | 15.40 µs | 11.78 µs（−23.5%） |
+| `opt_const_fold` | 16.25 µs | 12.58 µs（−22.6%） |
+
+大输入 pass 级探针 SCCP 240 → 124 µs（≈−48%）。吞吐管线 N=10..500：
+O1 −18~−21%、O2 −10~−21%、O3 −13~−19%。IR 输出与改前逐字节一致。
+注意：`opt_pipeline_o*` 的小函数输入里 SCCP/const_fold 只占 5%/3%，
+10%/8% 的管线阈值在该输入上结构性不可达；以吞吐管线与 pass 级为准。
+
+### S2.3 序言/尾声（leaf + 按实际使用保存）
+
+| 用例 | 改前 | 改后 | 变化 |
+| --- | ---: | ---: | --- |
+| `codegen_simple_add` | 134,976 ns | 96,815 ns | −28.3% |
+| `code_size/simple_add` | 301 B | 42 B | −86.0% |
+
+仅 x86（fp-outside）；arm64/riscv 保持整表保存，golden 字节不变。
