@@ -441,6 +441,37 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     );
                 }
             }
+            // 常量移位量：把 operand1 的 Iconst **真值**折进 imm0，供目标模板
+            // 选择立即数移位编码（如 x86 `C1 /4|/5|/7 ib`）。这是 ISA 无关的
+            // 形态暴露——是否用立即数形式完全由谱面 `[[lower.*]]` 的 `imm0`
+            // 谓词决定；移位语义不变（IR 的移位量已按位宽取模，立即数与 CL
+            // 编码对硬件同值；超出立即数范围时谱面规则不命中、回退 CL 形式）。
+            if matches!(inst.opcode, Opcode::Ishl | Opcode::Ushr | Opcode::Sshr)
+                && let Some(&count_v) = inst.operands.get(1)
+                && let Some(value) = (|| {
+                    let def = dfg.value_data_opt(count_v)?.def;
+                    let forge_ir::ir::dfg::ValueDef::Inst(cid_inst, _) = def else {
+                        return None;
+                    };
+                    let id = dfg.inst_data_opt(cid_inst)?;
+                    if id.opcode != Opcode::Iconst {
+                        return None;
+                    }
+                    match id.immediates.first()? {
+                        Immediate::Uint(v) => Some(*v),
+                        Immediate::Int(v) => Some(*v as u64),
+                        Immediate::Const(c) => self
+                            .ctx
+                            .constant_pool
+                            .as_ref()
+                            .and_then(|cp| cp.bits(*c))
+                            .map(|bv| bv.bits as u64),
+                        _ => None,
+                    }
+                })()
+            {
+                self.ctx.current_immediates.insert(0, value);
+            }
             symbols::address_context(&mut self.ctx, inst, dfg)?;
             if inst.opcode == Opcode::StackAddr
                 && let Some(Immediate::Int(v)) = inst.immediates.first()

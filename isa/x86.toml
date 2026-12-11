@@ -3320,6 +3320,26 @@ insts = ["LEA_R64_SIB {out}, [RBP+{off}]"]
 insts = ["LEA_R64_SIB {out}, [RSP+0]"]
 
 # ── 移位（v11 语义：计数搬 RCX（CL 隐式计数）→ D3 /digit）──
+#
+# 常量移位量优先走立即数编码（`C1 /4|/5|/7 ib`）。lowering 把 operand1 的
+# Iconst 真值折进 `imm0`；IR 已按位宽取模，`[0,64)` 内与 CL 形式逐位同义。
+# 其它常量（≥64，或非 Iconst 操作数）不命中 → 回退下面的 CL 形式，硬件
+# 按位宽掩码计数，与 IR 语义一致。
+[[lower.Ishl]]
+when = { lt = ["imm0", 64] }
+insts = ["mov {out}, {0}", "SHL_RM_IMM8 {out}, {imm0}"]
+
+[[lower.Ushr]]
+when = { lt = ["imm0", 64] }
+insts = ["mov {out}, {0}", "SHR_RM_IMM8 {out}, {imm0}"]
+
+[[lower.Sshr]]
+when = { and = [{ eq = ["rs1_width", 64] }, { lt = ["imm0", 64] }] }
+insts = ["mov {out}, {0}", "SAR_RM_IMM8 {out}, {imm0}"]
+
+[[lower.Sshr]]
+when = { lt = ["imm0", 64] }
+insts = ["movsxd {out}, {0}", "SAR_RM_IMM8 {out}, {imm0}"]
 
 [[lower.Ishl]]
 insts = ["mov {out}, {0}", "mov RCX, {1}", "SHL_RM_CL {out}"]
