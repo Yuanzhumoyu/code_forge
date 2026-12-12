@@ -246,6 +246,23 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                         crate::machine::inst::MachineInst::uses(inst),
                         crate::machine::inst::MachineInst::defs(inst)
                     );
+                    // 分配后归属：绑定表的 vreg → 最终物理寄存器/溢出槽（v27 调试用）。
+                    if let Some(binds) = binds {
+                        let resolved: Vec<String> = binds
+                            .iter()
+                            .map(|b| {
+                                let place = if let Some(preg) = alloc_result.preg(b.vreg) {
+                                    format!("{preg:?}")
+                                } else if alloc_result.is_spilled(b.vreg) {
+                                    format!("spill@{}", alloc_result.spill_slot(b.vreg).offset)
+                                } else {
+                                    "unassigned".to_string()
+                                };
+                                format!("{}:{:?} v{} -> {place}", b.field, b.role, b.vreg.index())
+                            })
+                            .collect();
+                        eprintln!("[vcode]     resolved={resolved:?}");
+                    }
                     gi += 1;
                 }
             }
