@@ -487,6 +487,14 @@ loop 1.30×；写路径的收益（此前曾到 1.71×）需要先修好该潜�
 属独立立项。读路径、标量 `store_operand`、常量 `Bits`、O2 mem2reg、对齐与
 DCE 均保留。
 
+**复现收窄（2026-12-12）**：用快路径后端跑独立小样例，以下形态**全部正确**：
+`extern "win64" fn(usize, usize)`、`fn(ptr, usize, u32, u32)`、Rust ABI 的
+16 字节 `repr(C)` 聚合参数、以及 16 字节元组返回。`__rust_alloc` 的 O0 IR
+是纯 SSA（无参数落槽），因此触发面不在通用 ABI 落槽，而与该探针的
+**全局分配器/多 CGU 链路**有关。下一步需在探针内做**分配后** VCode 转储
+（现有 `FORGE_TRACE_VCODE` 为分配前）对照 size/align 两个 store 的物理
+寄存器与帧偏移。
+
 ## 10. 验收与运行环境
 
 - 门禁：`cargo forge gate`（全套），子集 `quick`/`linux`/`windows`/`rustc`/`perf`；
