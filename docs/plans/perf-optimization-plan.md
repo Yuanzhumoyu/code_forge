@@ -504,10 +504,12 @@ MovRm8R64  src: RDI, dst: RDX      # 读 v655 -> 实际读到 4（size 槽）
 resolved: v655 -> PReg RDI, v663 -> PReg RDI
 ```
 
-即：两个活跃区间重叠的值被分到同一物理寄存器；liveness 的 Use 绑定
-（`MovRm8R64` 上的 `Use v655`）已登记，冲突发生在分配/区间覆盖层。
-下一步：在 `regalloc_bt` 与区间构造上用这段指令序做单测复现并修正，
-而不是回退写快路径。
+即：两个活跃区间重叠的值被分到同一物理寄存器。`FORGE_TRACE_LIVE` 进一步
+确认 **liveness 正确**：`v655` 在 b2 的 defs=`{inst0,inst2}`、uses=`{inst5}`，
+`v663` 为 `{inst3}`/`{inst7}`，区间重叠成立；块内 def→use 跨度也已填满。
+因此缺陷在**分配器的赋值/驱逐**（或常量 def 的特殊处理），不在 liveness。
+下一步：把这段指令序做成 `regalloc_bt` 单测（两个重叠区间 + 固定物理字段），
+复现后修分配器，而不是回退写快路径。
 
 ## 10. 验收与运行环境
 
