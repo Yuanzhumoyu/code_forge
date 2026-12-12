@@ -97,6 +97,7 @@ fn spill_emission_keeps_outgoing_padding_and_external_saves_in_their_own_regions
                     &Frame { from_sp },
                     &mut sink,
                     external,
+                    &[],
                     &edits,
                     "spill_coordinates",
                     &Default::default(),

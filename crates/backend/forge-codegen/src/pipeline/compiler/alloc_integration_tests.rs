@@ -722,10 +722,13 @@ fn spill_width_and_class_are_independent() {
     assert_eq!(&s16[..2], &[0x0F, 0x11], "16B 同族值换宽度档");
 }
 
-/// S2.3：叶子函数只保存分配后实际用到的 callee-saved。简单加法不碰任何保存
-/// 寄存器；帧坐标仍按约定整张表计算，序言用等量 SP 调整补足差额。
+/// S2.3：只保存分配后**实际用到**的 callee-saved。叶子偏好（caller-saved 优先）
+/// 已于 2026-12-12 关闭（它会提前复用入参载体寄存器，见 `alloc_repro`），因此
+/// 叶子函数现在也可能使用并保存 callee-saved；这里钉住的是“过滤”仍然生效：
+/// 每个保存槽都必须有对应的分配，未使用的 callee-saved 不得保存。帧坐标仍按
+/// 约定整张表计算，序言用等量 SP 调整补足差额。
 #[test]
-fn leaf_function_skips_unused_callee_saved() {
+fn leaf_function_saves_only_used_callee_saved() {
     x86::ensure_registered();
     let sig = FunctionSignature::new(&[(TypeId::I32, "a"), (TypeId::I32, "b")], &[TypeId::I32])
         .with_calling_convention(CallConvId::builtin(ConvName::Win64));
@@ -738,11 +741,22 @@ fn leaf_function_skips_unused_callee_saved() {
     let (_artifact, alloc) = CompileSession::new(x86::TargetMachine::new())
         .compile_with_alloc(&func)
         .expect("compile leaf");
-    assert!(
-        alloc.saved_registers.slots().is_empty(),
-        "叶子加法不使用保存寄存器：{:?}",
-        alloc.saved_registers.slots()
-    );
+    let used: Vec<_> = alloc.assignments.iter().flatten().copied().collect();
+    for slot in alloc.saved_registers.slots() {
+        assert!(
+            used.iter().any(|p| p.num == slot.reg.num),
+            "保存槽必须对应实际分配：{:?}",
+            slot
+        );
+    }
+    // Win64 的 RBX/RBP/RSI/RDI/R12 在本函数里未被分配 ⇒ 不得进入保存表。
+    for unused in [3u32, 5, 6, 7, 12] {
+        assert!(
+            !alloc.saved_registers.slots().iter().any(|s| s.reg.num == unused),
+            "未使用的 callee-saved r{unused} 不应保存：{:?}",
+            alloc.saved_registers.slots()
+        );
+    }
     assert!(
         alloc.callee_saved_bytes > 0,
         "fp-outside 帧坐标仍以约定整张表计算（序言负责补差额）"

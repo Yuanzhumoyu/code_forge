@@ -370,12 +370,14 @@ impl<I: MachineInst + 'static> CompileState<I> {
         // S2.3：叶子 = 函数体内没有调用。只有 fp-outside 才把"优先 caller-saved"
         // 与"只保存实际用到的 callee-saved"配对——fp-inside 仍按整张表保存，
         // 提前翻转偏好只会增加其它 ISA 的溢出/字节变化。
-        let is_leaf = machine.abi().frame_layout().kind
-            == crate::machine::abi::FrameLayoutKind::Outside
-            && !self
-                .vcode
-                .blocks()
-                .any(|block| block.instructions.iter().any(|inst| inst.is_call()));
+        // S2.3 的“叶子优先 caller-saved”已**关闭**（2026-12-12）：它会把
+        // caller-saved 里的**入参载体寄存器**（RCX/RDX/R8/R9…）提前分给临时值，
+        // 而分配器不知道“入参尚未复制到局部”的时序，实测导致 `alloc_repro` 中
+        // size/align 互换（干净后端 16、叶子偏好 4）。在修正该时序前保持原排序。
+        // “只保存实际用到的 callee-saved”过滤不受影响，仍然保留（正确且是
+        // S2.3 字节收益的主要来源）。
+        let _ = machine;
+        let is_leaf = false;
 
         let reg_info = NewRegAllocConfig {
             topology: std::sync::Arc::clone(&static_config.topology),

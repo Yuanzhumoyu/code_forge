@@ -408,7 +408,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                 } else {
                     self.place_addr(place)
                 };
-                self.receive_parameter(addr, &plan, values)?;
+                self.receive_parameter(addr, &plan, values, true)?;
                 pi += count;
             }
             if self.requires_caller_location {
@@ -848,7 +848,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
 
                     if !results.is_empty() {
                         let base = self.place_addr(destination);
-                        self.receive_parameter(base, &boundary.result, &results)?;
+                        self.receive_parameter(base, &boundary.result, &results, true)?;
                     }
 
                     if let Some(target_bb) = target {

@@ -511,7 +511,7 @@ resolved: v655 -> PReg RDI, v663 -> PReg RDI
 下一步：把这段指令序做成 `regalloc_bt` 单测（两个重叠区间 + 固定物理字段），
 复现后修分配器，而不是回退写快路径。
 
-### 9.8 写快路径的最终处置（no-go，2026-12-12）
+### 9.8 写快路径的根因与修复（2026-12-12，已修复）
 
 为把 §9.7 的误编译钉死，新增独立复现 `target/tmp/alloc_repro.rs`（不入库）：
 自定义 `GlobalAlloc` 记录 `Layout` 并调用 `alloc::alloc::alloc(16,4)`。
@@ -530,8 +530,17 @@ clean 后端返回 16，写快路径后端稳定返回 4（align），复现 100
 读路径、标量 `store_operand`、常量 `Bits`、O2 mem2reg、对齐与 DCE 保留。
 真实 O2 为 simple_add 6.27×、many_ops 1.85×、loop 1.30×（相对 LLVM）。
 
-后续若重启：以 `alloc_repro.rs` 为验收，先加“源 vreg → 临时槽 → 目标地址”
-的值级转储，修好溢出/重载复制链后再启用写快路径。
+**当日修复**：进一步隔离发现根因是 **S2.3 的“叶子优先 caller-saved”**——它会把
+caller-saved 里的**入参载体寄存器**（RCX/RDX/R8/R9…）提前分给临时值，而分配器
+不知道“入参尚未复制到局部”的时序，导致 size/align 互换（`is_leaf=false` 时
+`alloc_repro` 立即恢复 16）。修复为：**关闭叶子偏好排序**，保留“只保存实际
+用到的 callee-saved”过滤（正确且是字节收益的主要来源）；同时恢复写快路径
+（入口与调用结果均可直存）。
+
+修复后验收：`alloc_repro`=16、e2e 10/10、codegen lib 3772、quick 91/91；
+O2 相对 LLVM **simple_add 1.76×、many_ops 1.12×、loop 1.24×**。
+x86 golden 因寄存器选择变化（叶子现在也保存实际使用的 callee-saved）重基线，
+arm64/riscv 不变。
 
 ## 10. 验收与运行环境
 

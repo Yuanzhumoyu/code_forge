@@ -374,10 +374,16 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         size: u64,
         piece: &Piece,
         value: Value,
+        allow_direct: bool,
     ) -> Result<(), ForgeError> {
         let types = self.builder.type_ctx().clone();
         let bytes = u64::from(types.size_bytes(piece.ty));
         let count = size.saturating_sub(piece.offset).min(bytes);
+        if allow_direct && count == bytes && scalar_register_piece(&types, piece.ty) {
+            let dst = self.byte_offset(addr, piece.offset);
+            self.store_ty(value, dst, piece.ty);
+            return Ok(());
+        }
         let temp = storage::allocate_object(
             &mut self.builder,
             bytes,
@@ -466,6 +472,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         addr: Value,
         plan: &Parameter,
         values: &[Value],
+        allow_direct: bool,
     ) -> Result<(), ForgeError> {
         if values.len() != plan.slots().len() {
             return Err(ForgeError::Message(
@@ -476,7 +483,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
             Passing::Ignore => {}
             Passing::Direct(parts) => {
                 for (piece, value) in parts.iter().zip(values) {
-                    self.write_abi_piece(addr, plan.size, piece, *value)?;
+                    self.write_abi_piece(addr, plan.size, piece, *value, allow_direct)?;
                 }
             }
             Passing::Cast {
@@ -490,7 +497,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     } else {
                         aggregate
                     };
-                    self.write_abi_piece(addr, plan.size, part, value)?;
+                    self.write_abi_piece(addr, plan.size, part, value, allow_direct)?;
                 }
             }
             Passing::Indirect { .. } => self.copy_bytes(addr, values[0], plan.size)?,

@@ -339,6 +339,8 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 let start_off = u32::try_from(sink.offset())
                     .map_err(|_| IrError::Emit("source row offset exceeds its carrier".into()))?;
                 let dump_gi = gi;
+                let binds: &[crate::machine::lowering::OperandBind] =
+                    self.inst_ops.get(gi).map(|b| b.as_slice()).unwrap_or(&[]);
                 Self::emit_inst_with_spills(
                     inst,
                     encoder.as_ref(),
@@ -348,6 +350,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     frame_lowering.as_ref(),
                     sink,
                     callee_saved_bytes,
+                    binds,
                     // v23 M5：溢出编辑由**分配器**产出（谁溢出、用哪个 scratch、改写哪个
                     // 字段、要不要写回），发射侧只按序执行。
                     alloc_result
@@ -476,6 +479,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         frame_lowering: &dyn crate::machine::frame::TargetFrameLowering<Inst = I>,
         sink: &mut CodeSink,
         callee_saved_bytes: i32,
+        binds: &[crate::machine::lowering::OperandBind],
         edits: &[crate::pipeline::alloc_result::SpillEdit],
         fname: &str,
         diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
@@ -537,6 +541,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         //（`FORGE_DUMP_VCODE` 打的是回写前的占位态）。
         if diagnostics.enabled(crate::Trace::Spill) {
             eprintln!("[spill] {fname} ⇒ {inst:?}");
+            eprintln!("[spill] {fname} binds={binds:?}");
         }
         let result = Self::emit_inst(inst, encoder, alloc_result, sink, diagnostics);
 
