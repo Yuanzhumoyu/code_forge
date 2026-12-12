@@ -3160,6 +3160,12 @@ base = "RBP"
 # MOV64_RR RSP, RBP = mov64rr rbp←rsp）
 [machine.text]
 align_pad = 0x90 # `.align` 伪指令填充字节 = NOP
+# 热循环/函数对齐（ISA 数据）：函数入口按缓存行 64B 对齐（小函数整体落在一行内）；
+# 自然循环块 16B，用单字节 0x90 (NOP) 重复填充（长度 1 整除 16）。每函数总填充预算 4096B。
+function_align = 64
+loop_align = 16
+align_fill = [0x90]
+align_budget = 4096
 
 
 # ── 重定位表（v21 W8：表头即重定位名，`operand` 指向槽）：指令写 `reloc = "<名>"` ──

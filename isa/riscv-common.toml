@@ -1519,6 +1519,12 @@ align_pad = 0
 # return block 经 emit_epilogue_jump（jal x0, epilogue_label）跳到统一尾声：
 # 多 return block 函数（fib 双 return）安全；label 槽块号 → 定宽 fixup。
 epilogue_label = true
+# 热循环/函数对齐（ISA 数据）：函数入口 16B；自然循环块（头 + 循环体）16B。
+# 填充 = RISC-V `nop`（`addi x0,x0,0` = 0x00000013）的小端字节；4 字节整除 16。
+function_align = 16
+loop_align = 16
+align_fill = [0x13, 0x00, 0x00, 0x00]
+align_budget = 4096
 
 # ─────────────────────── lowering（低位算术使用完整 GPR 载体）───────────────────────
 

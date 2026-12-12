@@ -61,6 +61,139 @@ pub(crate) struct CompileState<I: MachineInst> {
 }
 
 impl<I: MachineInst + 'static> CompileState<I> {
+    /// **纯值定义的死代码消除**（ISA 无关）。
+    ///
+    /// lowering 只为发射模板/占位符**实际引用**的操作数登记绑定；被规则当作立即数
+    /// （`imm0`、`iconst` 等）消费、之后不再被任何指令读取的 IR 值，其物化
+    /// （如 Iconst → `movabs`）是死定义。这里按 VCode 的读取关系把它们删掉：
+    ///
+    /// 保守判据（任一不满足就保留）：
+    /// - `!has_side_effects()`（非 call/ret/branch/内存访问）且 `clobbers()` 为空；
+    /// - `effects()` 只含 `Pure`（Read/Write/Custom/Trap 一律保留）；
+    /// - 至少一个 `Def` 绑定，且每个 Def 字段 `settable`（写死物理字段可能被后续指令
+    ///   隐式读取，不能删）；
+    /// - 这些 Def 的 vreg 在**任何**指令里都没有被读（Use；形状表同字段同时有 Use 的
+    ///   InOut 也按读算）。
+    ///
+    /// 迭代到不动点：删掉一个定义可能让它的操作数定义也变死。旁表
+    /// （`inst_ops`/`inst_clobbers`）与 `inst_locations` 同步重建，保持逐指令对齐。
+    pub(super) fn eliminate_dead_pure_defs(&mut self) -> usize {
+        use crate::machine::inst::OperandRole;
+        use std::collections::HashSet;
+
+        // 旁表必须与指令逐条对齐；不一致就不做（不拿不确定的索引关系冒险）。
+        if self.inst_ops.len() != self.vcode.num_insts()
+            || self.inst_clobbers.len() != self.vcode.num_insts()
+        {
+            return 0;
+        }
+        let mut removed_total = 0usize;
+        loop {
+            // ① 收集被读的 vreg（Use + 形状表标记为读的 InOut Def）。
+            let mut used: HashSet<XReg> = HashSet::new();
+            {
+                let mut gi = 0usize;
+                for block in self.vcode.blocks() {
+                    for inst in &block.instructions {
+                        if let Some(binds) = self.inst_ops.get(gi) {
+                            let shape = inst.operands();
+                            for b in binds {
+                                let inbound = b.role == OperandRole::Def
+                                    && shape
+                                        .iter()
+                                        .any(|o| o.field == b.field && o.role == OperandRole::Use);
+                                if b.role == OperandRole::Use || inbound {
+                                    used.insert(b.vreg);
+                                }
+                            }
+                        }
+                        gi += 1;
+                    }
+                }
+            }
+
+            // ② 逐指令判定保留/删除。
+            let mut keep: Vec<bool> = Vec::with_capacity(self.inst_ops.len());
+            {
+                let mut gi = 0usize;
+                for block in self.vcode.blocks() {
+                    for inst in &block.instructions {
+                        keep.push(!self.is_dead_pure_def(inst, gi, &used));
+                        gi += 1;
+                    }
+                }
+            }
+            let removed = keep.iter().filter(|k| !**k).count();
+            if removed == 0 {
+                return removed_total;
+            }
+
+            // ③ 同步重建 instructions / inst_locations / inst_ops / inst_clobbers。
+            let mut old_ops = std::mem::take(&mut self.inst_ops);
+            let mut old_clobbers = std::mem::take(&mut self.inst_clobbers);
+            let mut new_ops = Vec::with_capacity(old_ops.len());
+            let mut new_clobbers = Vec::with_capacity(old_clobbers.len());
+            let mut gi = 0usize;
+            for block in self.vcode.blocks_mut() {
+                let insts = std::mem::take(&mut block.instructions);
+                let locs = std::mem::take(&mut block.inst_locations);
+                let mut new_insts = Vec::with_capacity(insts.len());
+                let mut new_locs = Vec::with_capacity(locs.len());
+                for (idx, inst) in insts.into_iter().enumerate() {
+                    if keep[gi] {
+                        new_insts.push(inst);
+                        if let Some(loc) = locs.get(idx) {
+                            new_locs.push(loc.clone());
+                        }
+                        new_ops.push(std::mem::take(&mut old_ops[gi]));
+                        new_clobbers.push(std::mem::take(&mut old_clobbers[gi]));
+                    }
+                    gi += 1;
+                }
+                block.instructions = new_insts;
+                block.inst_locations = new_locs;
+            }
+            self.inst_ops = new_ops;
+            self.inst_clobbers = new_clobbers;
+            removed_total += removed;
+        }
+    }
+
+    /// 单条指令是否是"无人读的纯值定义"（判据见 [`Self::eliminate_dead_pure_defs`]）。
+    fn is_dead_pure_def(
+        &self,
+        inst: &I,
+        gi: usize,
+        used: &std::collections::HashSet<XReg>,
+    ) -> bool {
+        use crate::machine::inst::{EffectKind, OperandRole};
+        if inst.has_side_effects() || !inst.clobbers().is_empty() {
+            return false;
+        }
+        if !inst.effects().iter().all(|e| matches!(e, EffectKind::Pure)) {
+            return false;
+        }
+        let Some(binds) = self.inst_ops.get(gi) else {
+            return false;
+        };
+        let shape = inst.operands();
+        let mut defs = 0usize;
+        for b in binds {
+            if b.role != OperandRole::Def {
+                continue;
+            }
+            defs += 1;
+            let settable = shape.iter().any(|o| o.field == b.field && o.settable);
+            if !settable {
+                return false;
+            }
+            if used.contains(&b.vreg) {
+                return false;
+            }
+        }
+        defs > 0
+    }
+
     pub(super) fn new<M: TargetMachine<Inst = I>>(
         request: &crate::CompileContext<M>,
         func: &Function,

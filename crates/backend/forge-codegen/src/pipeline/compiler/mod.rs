@@ -229,6 +229,18 @@ impl<M: TargetMachine> CompileSession<M> {
             }
         }
 
+        // Stage 5 (peep): 纯值死定义消除（ISA 无关，**仅优化档**）。lowering 只为模板
+        // 实际引用的操作数登记读取；被当作立即数消费的 Iconst 物化（movabs）等因此
+        // 无人读。和 IR 优化管线同档：`opt_level = None`（O0/不优化）保留整条计算链，
+        // 调试形态与指令选择测试依赖"实际发射的链"不被删。
+        let dead_defs = if self.options().opt_level().is_some() {
+            state.eliminate_dead_pure_defs()
+        } else {
+            0
+        };
+        if dead_defs > 0 && diagnostics.enabled(crate::Trace::VCode) {
+            eprintln!("[peep] 删除 {dead_defs} 条无人读的纯值定义");
+        }
         profile.mark("peep");
 
         // Stage 6: Register allocation

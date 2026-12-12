@@ -43,6 +43,91 @@ fn function_alignment<M: TargetMachine>(machine: &M) -> Result<u32, IrError> {
         .ok_or_else(|| IrError::Semantic("backend function alignment overflow".into()))
 }
 
+/// 识别热循环块：CFG 回边对应的**自然循环**。
+///
+/// 回边用 DFS 着色找（可规约 CFG 上"指向灰色祖先"的边；结构化控制流都落在这里）。
+/// 对每条回边 `tail → head`，自然循环 = `{head} ∪ {从 tail 反向可达、且不经过 head
+/// 的块}`；多个循环取并集。顺序由 `layout.block_order` 与 `block_successors` 决定，
+/// 因此**确定**。不可规约的残余边保守地不识别（只是少对齐一个块，不影响语义）。
+///
+/// 对齐**整个循环体**而不只是头：实测仅对齐头时，循环体块被前序代码的收缩推过
+/// 64B 边界（fetch 行数 +1）就会回归；热循环的整体足迹对齐后对上游布局摆动不敏感。
+fn hot_loop_blocks(func: &Function) -> std::collections::HashSet<Block> {
+    use forge_ir::entity::map::SecondaryMap;
+    use std::collections::HashSet;
+    let mut preds: SecondaryMap<Block, Vec<Block>> = SecondaryMap::new();
+    for &u in &func.layout.block_order {
+        for v in func.dfg.block_successors(u) {
+            preds.get_mut_or_default(v).push(u);
+        }
+    }
+    let mut back_edges: Vec<(Block, Block)> = Vec::new(); // (tail, head)
+    let mut state: SecondaryMap<Block, u8> = SecondaryMap::new(); // 0/缺省=白 1=灰 2=黑
+    for &root in &func.layout.block_order {
+        if state.get(root).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        state.insert(root, 1);
+        let mut stack: Vec<(Block, usize)> = vec![(root, 0)];
+        while let Some((u, ci)) = stack.pop() {
+            let succs = func.dfg.block_successors(u);
+            if ci < succs.len() {
+                let v = succs[ci];
+                stack.push((u, ci + 1));
+                match state.get(v).copied().unwrap_or(0) {
+                    0 => {
+                        state.insert(v, 1);
+                        stack.push((v, 0));
+                    }
+                    // 灰色 = 当前 DFS 栈上的祖先 ⇒ 回边；其目标就是循环头。
+                    1 => {
+                        back_edges.push((u, v));
+                    }
+                    _ => {}
+                }
+            } else {
+                state.insert(u, 2);
+            }
+        }
+    }
+    let mut hot = HashSet::new();
+    for (tail, head) in back_edges {
+        hot.insert(head);
+        let mut seen: HashSet<Block> = HashSet::new();
+        let mut work = vec![tail];
+        while let Some(n) = work.pop() {
+            if n == head || !seen.insert(n) {
+                continue;
+            }
+            hot.insert(n);
+            if let Some(ps) = preds.get(n) {
+                work.extend(ps.iter().copied());
+            }
+        }
+    }
+    hot
+}
+
+/// 在 `sink` 当前位置按 `fill` 重复填充到 `align` 的整数倍，消耗共享预算。
+///
+/// `fill` 是本 ISA 的 NOP 编码字节（对齐块前的填充可能被顺序落下执行，不能填
+/// 非法字节）。配置非法（长度不整除）时在 `align` 字节内停止，保证**有界**。
+fn pad_to_alignment(sink: &mut CodeSink, align: u32, fill: &[u8], budget: &mut u32) {
+    if align <= 1 || fill.is_empty() {
+        return;
+    }
+    let align = align as usize;
+    let mut emitted = 0usize;
+    while !sink.offset().is_multiple_of(align) {
+        if emitted + fill.len() > align || fill.len() as u32 > *budget {
+            break;
+        }
+        sink.put_bytes(fill);
+        *budget -= fill.len() as u32;
+        emitted += fill.len();
+    }
+}
+
 impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
     // ── Stage 8-11: Emission ──
 
@@ -180,6 +265,13 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         let vblocks: Vec<&mut VCodeBlock<I>> = self.vcode.blocks_mut().collect();
         let mut vblocks = vblocks;
 
+        // 热循环对齐（ISA 数据；0 = 关闭）。在**可识别自然循环的所有块**前填充，
+        // 填充字节来自 `[machine.text].align_fill`（NOP 编码），总预算按函数共享。
+        let loop_blocks = hot_loop_blocks(_func);
+        let loop_align = frame_lowering.loop_alignment();
+        let align_fill = frame_lowering.text_align_fill();
+        let mut align_budget = frame_lowering.text_align_budget();
+
         // 全局指令索引与分配器使用的 VCode 块序一致，不受尾声内联与边跳板影响。
         let block_starts: Vec<usize> = {
             let mut starts = Vec::with_capacity(vblocks.len());
@@ -213,8 +305,14 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         let mut line_tables: Vec<(u32, forge_ir::SourceLocation)> = Vec::new();
         let mut emit_one = |sink: &mut CodeSink,
                             vb: &mut VCodeBlock<I>,
-                            vcode_idx: usize|
+                            vcode_idx: usize,
+                            align_budget: &mut u32|
          -> Result<(), IrError> {
+            // 填充在标签**之前**：分支目标落在对齐后的块首；顺序落下时执行的是
+            // 合法 NOP（由谱声明的 align_fill 保证）。
+            if loop_blocks.contains(&vb.ir_block) {
+                pad_to_alignment(sink, loop_align, align_fill, align_budget);
+            }
             sink.bind_label(vb.ir_block);
             for (gi, inst) in (block_starts[vcode_idx]..).zip(vb.instructions.iter_mut()) {
                 // v23 M5：绑定表已不再在这里消费（溢出的决策/编辑序列来自分配器），
@@ -286,7 +384,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         // 由 `CodeSink` 记 pending fixup，`bind_label`/`finish` 时统一打补丁（见 `emit.rs`），
         // 前向引用天然成立。回归判据 = 两矩阵（x86 前向跳转 / riscv 分支范围）+ `asm_exec`。
         for (vcode_idx, vb) in vblocks.iter_mut().enumerate() {
-            emit_one(&mut sink, vb, vcode_idx)?;
+            emit_one(&mut sink, vb, vcode_idx, &mut align_budget)?;
         }
 
         // Stage 10: Epilogue（`NO_FRAME` 时整段跳过：naked 的返回由它自己的汇编负责）

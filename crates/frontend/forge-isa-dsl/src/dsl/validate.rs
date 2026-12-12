@@ -291,11 +291,41 @@ pub fn validate_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags, opts: &Validat
     validate_lowering_all(m, idx, d);
     collect(d, idx, validate_patterns(m));
     collect(d, idx, validate_abi(m));
+    collect(d, idx, validate_text(m));
     validate_spill_all(m, idx, d);
     collect(d, idx, validate_vectors(m));
     if opts.strict_overlap {
         validate_lowering_overlap(m, idx, d);
     }
+}
+
+/// `[machine.text]` 的对齐声明：填充序列必须是可执行 NOP 编码（对齐填充前的块
+/// 可能被顺序落下执行），长度整除对齐；预算不能为 0。
+fn validate_text(m: &IsaModel) -> Result<(), String> {
+    let Some(text) = &m.emit else {
+        return Ok(());
+    };
+    if text.function_align == Some(0) {
+        return Err("[machine.text].function_align 不能为 0（缺省 = 不额外对齐）".into());
+    }
+    if text.align_budget == Some(0) {
+        return Err("[machine.text].align_budget 不能为 0（缺省 4096）".into());
+    }
+    let loop_align = text.loop_align.unwrap_or(0);
+    let fill = text.align_fill.as_deref().unwrap_or(&[]);
+    if loop_align == 0 {
+        return Ok(());
+    }
+    if fill.is_empty() {
+        return Err("[machine.text].loop_align > 0 时必须提供 align_fill（NOP 编码字节）".into());
+    }
+    let flen = fill.len() as u32;
+    if flen > loop_align || !loop_align.is_multiple_of(flen) {
+        return Err(format!(
+            "[machine.text]: loop_align ({loop_align}) 必须能被 align_fill 长度 ({flen}) 整除"
+        ));
+    }
+    Ok(())
 }
 
 /// 编码器和完整机器生成器共用名称校验；扩展名称不绑定任何指针/寄存器位宽。

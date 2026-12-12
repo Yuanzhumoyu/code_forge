@@ -4474,6 +4474,22 @@ pub struct EmitSection {
     /// （仅单 return block 函数安全）。
     #[serde(default)]
     pub epilogue_label: Option<bool>,
+    /// **函数入口对齐**（字节；缺省 = 现状,即编码边界）。与编码边界取最小公倍数，
+    /// 由对象/JIT 布局落实（不在函数体内插字节）。
+    #[serde(default)]
+    pub function_align: Option<u32>,
+    /// **热循环对齐**（字节；0/缺省 = 关闭）。发射侧在 CFG 回边识别出的**自然循环
+    /// 所有块**（头 + 循环体）之前用 `align_fill` 填充到该对齐。非零时必须提供
+    /// `align_fill`，且其长度整除本值。
+    #[serde(default)]
+    pub loop_align: Option<u32>,
+    /// 对齐填充的**字节序列**（一般是一条 NOP 的编码）。长度须整除
+    /// `loop_align`；为空 ⇒ 不做对齐。
+    #[serde(default)]
+    pub align_fill: Option<Vec<u8>>,
+    /// 每函数对齐填充的**总字节预算**（缺省 4096）：超出后按块发射序确定性停止。
+    #[serde(default)]
+    pub align_budget: Option<u32>,
 }
 
 // ───────────────────────── [spill.*] ─────────────────────────

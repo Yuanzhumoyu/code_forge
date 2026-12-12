@@ -164,7 +164,7 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 | `[machine.frame.unwind.registers.<类>]` | `columns` `register_bytes` | — | 具名寄存器到 DWARF 列号的映射及完整列宽；无需展开状态的寄存器可省略 |
 | `[machine.frame.stack_probe]` | `threshold` `setup` | `inline` `call` | 完整下降深度超过 threshold 时先探测；inline 与 call 二选一。setup 物化具名寄存器、{symbol} 或含 {size} 的整数表达式；入口活值按物理位区间统一保存 |
 | `[machine.frame.stack_probe.call]` | `symbol` `instruction` `inputs` `clobbers` `stack_align` `stack_residue` | — | 辅助函数的符号、调用指令、读写寄存器及调用前 SP 同余契约；不套用普通 C ABI，指令实际写入从元数据另行合并 |
-| `[machine.text]` | — | `align_pad` `epilogue_label` | 代码对齐填充与尾声标签（从 `[emit]` 迁入；序/尾声由生成器按约定生成，谱里不再写） |
+| `[machine.text]` | — | `align_pad` `epilogue_label` `function_align` `loop_align` `align_fill` `align_budget` | 代码对齐填充与尾声标签（从 `[emit]` 迁入；序/尾声由生成器按约定生成，谱里不再写） |
 | `[machine.spill.<模板名>]` | `class` `load` `store` | `base` `when` `offset_base` `bytes` `align` | 溢出/回填模板（表头 = 模板名，`class` = 它服务的寄存器类；`{N}` = 寄存器序号占位符；`offset_base` = `fp`/`sp` 偏移口径；`bytes` = 显式槽宽，覆盖类宽） |
 | `roles 的条目（内联表）` | `role` | `class` | `roles = [ {{ role = …, class = … }}, … ]`：语义角色声明（生成器按角色查指令，取代旧的 `*_inst` 名指针）；无宽度语义的角色全 ISA 唯一，有宽度语义的按 (角色, 位宽) 唯一 |
 | `[[vectors]]` | — | `asm` `bytes` `error` `partial` `comment` | 数据化测试向量：`{asm, bytes}` 正向 / `{asm, error}` 汇编错误 / `{bytes, error = "DECODE", partial}` 解码错误 / `{bytes}` 解码正向 |
@@ -2399,7 +2399,26 @@ v20 A4 起**序言/尾声不再由谱写**：`[emit.prologue]`/`[emit.epilogue]`
 align_pad = 0x90            # `.align` 伪指令填充字节（缺省 0x00）
 epilogue_label = true       # 是否生成独立尾声标签 + return block 的 epilogue 跳转
                             # （缺省 true；定宽 ISA 无 JMP 可设 false 走 fall-through）
+
+# ── 通用文本对齐（ISA 数据，全部可选；缺省 = 现状、机器码不变）──
+function_align = 64         # 函数入口对齐（字节）。与编码边界取 lcm，由对象/JIT 布局落实
+loop_align = 16             # 热循环对齐（字节；0 = 关闭）。发射器在 CFG 回边识别出的
+                            # 自然循环的所有块（头 + 循环体）之前填充到该对齐
+align_fill = [0x90]         # 填充字节序列（一般是一条 NOP 的编码）。长度须整除
+                            # loop_align；对齐填充前可能顺序落下执行，必须可执行
+align_budget = 4096         # 每函数填充总字节预算；超出后按块发射序确定性停止
 ```
+
+对齐是**与 ISA 无关的机制**：回边用 DFS 着色找（顺序由 `layout.block_order`/
+后继表决定 ⇒ 确定性；不可规约残余只少对齐、不改语义）；每条回边 `tail → head`
+的自然循环 = 头 ∪ 从 tail 反向可达且不经过头的块，多个循环取并集，**整个循环
+足迹**（头 + 循环体）都对齐——只对齐头时，循环体仍可能被前序代码的收缩推过
+缓存行边界而回归。填充字节来自谱面声明，生成器不识别任何助记符。缺省（不写或
+`loop_align = 0`）完全回退到不填充的现状。各谱把 NOP 的**编码**写成数据，例如
+x86 `[0x90]`、A64 `nop` 小端 `[0x1F,0x20,0x03,0xD5]`、RISC-V `nop`
+（`addi x0,x0,0`）小端 `[0x13,0x00,0x00,0x00]`。`align_budget` 约束循环块填充的
+**总字节数**；函数入口对齐由对象/JIT 布局落实，每函数至多 `function_align - 1`
+字节填充，天然有界。
 
 **生成器怎么拼序/尾声**（布局决定时序，模板决定搬运，固定保存义务缺能力时返回错误）：
 

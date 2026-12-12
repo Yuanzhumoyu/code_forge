@@ -3719,6 +3719,12 @@ align_pad = 0
 # （emission.rs 按 needs_epilogue_label=true 布局）。单块函数仍走
 # fall-through 尾声（epilogue 紧跟 return block 时 emission 不空发跳转）。
 epilogue_label = true
+# 热循环/函数对齐（ISA 数据）：函数入口 16B；自然循环块（头 + 循环体）16B。
+# 填充 = A64 `nop` (0xD503201F) 的小端字节；4 字节整除 16，块首天然 4 字节对齐。
+function_align = 16
+loop_align = 16
+align_fill = [0x1F, 0x20, 0x03, 0xD5]
+align_budget = 4096
 
 
 # ─────────────────────── lowering（64 位主；32 位 W 变体按 rs1_width）───────────────────────

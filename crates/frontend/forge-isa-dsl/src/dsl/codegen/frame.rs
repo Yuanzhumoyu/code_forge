@@ -130,6 +130,29 @@ pub(crate) fn gen_frame_lowering(
         .and_then(|e| e.epilogue_label)
         .unwrap_or(true);
 
+    // 文本对齐（缺省 = 现状：函数对齐 1、热循环对齐关闭、无填充）。这些是 ISA 数据，
+    // 生成器只按声明生成访问器；无声明时逐项等于 trait 缺省，机器码不变。
+    let function_align = model
+        .emit
+        .as_ref()
+        .and_then(|t| t.function_align)
+        .unwrap_or(1);
+    let loop_align = model.emit.as_ref().and_then(|t| t.loop_align).unwrap_or(0);
+    let align_budget = model
+        .emit
+        .as_ref()
+        .and_then(|t| t.align_budget)
+        .unwrap_or(4096);
+    let align_fill: Vec<u8> = model
+        .emit
+        .as_ref()
+        .and_then(|t| t.align_fill.clone())
+        .unwrap_or_default();
+    let align_fill_lits: Vec<proc_macro2::Literal> = align_fill
+        .iter()
+        .map(|b| proc_macro2::Literal::u8_unsuffixed(*b))
+        .collect();
+
     // 尾声跳转指令：角色 `epilogue_jump`，缺省回退 `jump`（多数 ISA 两者同一条）。
     // v14 是 `[emit].epilogue_jump_inst` / `[abi].jump_inst` 两个名指针 + 按 ISA
     // 形态猜的默认名（变长 → JMP_REL32、定宽 → JAL）。
@@ -249,6 +272,16 @@ pub(crate) fn gen_frame_lowering(
             }
 
             fn needs_epilogue_label(&self) -> bool { #needs_epilogue_label }
+
+            fn function_alignment(&self) -> u32 { #function_align }
+
+            fn loop_alignment(&self) -> u32 { #loop_align }
+
+            fn text_align_fill(&self) -> &'static [u8] {
+                &[#(#align_fill_lits),*]
+            }
+
+            fn text_align_budget(&self) -> u32 { #align_budget }
 
             fn emit_epilogue_jump(
                 &self,

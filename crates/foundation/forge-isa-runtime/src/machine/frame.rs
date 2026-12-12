@@ -84,6 +84,27 @@ pub trait TargetFrameLowering: Send + Sync + 'static {
         1
     }
 
+    /// **热循环对齐要求**（字节；0 = 不对齐，缺省）。发射侧对 CFG 回边识别出的
+    /// **自然循环的所有块**（头 + 循环体）之前按 [`Self::text_align_fill`] 填充到
+    /// 该对齐；对齐整个循环足迹而非只对齐头，可让热循环对前序代码的布局收缩不敏感。
+    /// 非零时必须同时给出合法的填充字节序列（通常是本 ISA 的 NOP 编码）。
+    fn loop_alignment(&self) -> u32 {
+        0
+    }
+
+    /// 文本对齐填充的**字节序列**（一般是一条 NOP 的编码，如 x86 `0x90`、
+    /// A64/RISC-V 的 4 字节 NOP）。长度必须整除 [`Self::loop_alignment`]。
+    /// 为空表示没有可用的填充编码 ⇒ 不做热循环对齐。
+    fn text_align_fill(&self) -> &'static [u8] {
+        &[]
+    }
+
+    /// 每个函数允许的对齐填充**总字节预算**：超出后停止填充（按块发射序确定性地
+    /// 截断），避免异常 CFG 让文本无限膨胀。缺省 4096 字节。
+    fn text_align_budget(&self) -> u32 {
+        4096
+    }
+
     /// 精确保存该物理视图所需的槽对齐；有对齐要求的后端必须声明要求。
     fn saved_register_alignment(&self, _reg: forge_ir::PReg) -> Result<u32, IrError> {
         Ok(1)

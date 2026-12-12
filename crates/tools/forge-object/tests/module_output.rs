@@ -238,7 +238,9 @@ fn named_instruction_fields_require_explicit_tables_and_failed_exports_can_retry
             }),
         );
         let unit = module.unit("caller").unwrap();
-        assert_eq!(unit.artifact.function.alignment, 4);
+        // arm64 谱在 `[machine.text].function_align` 声明 16B：对象/JIT 布局按
+        // lcm(编码宽度 4, 函数对齐 16) = 16 落实（此前缺省 1 ⇒ 与编码宽度同为 4）。
+        assert_eq!(unit.artifact.function.alignment, 16);
         assert!(std::sync::Arc::ptr_eq(
             &unit.artifact.object_link,
             module.object_link()
