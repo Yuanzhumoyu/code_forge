@@ -491,9 +491,23 @@ DCE 均保留。
 `extern "win64" fn(usize, usize)`、`fn(ptr, usize, u32, u32)`、Rust ABI 的
 16 字节 `repr(C)` 聚合参数、以及 16 字节元组返回。`__rust_alloc` 的 O0 IR
 是纯 SSA（无参数落槽），因此触发面不在通用 ABI 落槽，而与该探针的
-**全局分配器/多 CGU 链路**有关。下一步需在探针内做**分配后** VCode 转储
-（现有 `FORGE_TRACE_VCODE` 为分配前）对照 size/align 两个 store 的物理
-寄存器与帧偏移。
+**全局分配器/多 CGU 链路**有关。**分配后转储已落地**（`d8bc81fc`：`FORGE_DUMP_VCODE=1` 现在逐指令输出
+`字段:角色 v<idx> -> PReg/溢出槽/unassigned`），并直接看到了误编译现场
+（`__rust_alloc` 调用点）：
+
+```text
+MovRRm     dst: RDI, src: R15      # v655 = size
+AddRmR     src: R12, dst: RDI      # v655
+MovRegImm64 dst: RDI, imm: 4       # v663 = align —— 覆盖仍在 RDI 的 v655
+MovRm8R64  src: RDI, dst: RDX      # 读 v655 -> 实际读到 4（size 槽）
+...
+resolved: v655 -> PReg RDI, v663 -> PReg RDI
+```
+
+即：两个活跃区间重叠的值被分到同一物理寄存器；liveness 的 Use 绑定
+（`MovRm8R64` 上的 `Use v655`）已登记，冲突发生在分配/区间覆盖层。
+下一步：在 `regalloc_bt` 与区间构造上用这段指令序做单测复现并修正，
+而不是回退写快路径。
 
 ## 10. 验收与运行环境
 
