@@ -378,18 +378,13 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         let types = self.builder.type_ctx().clone();
         let bytes = u64::from(types.size_bytes(piece.ty));
         let count = size.saturating_sub(piece.offset).min(bytes);
-        let dst = self.byte_offset(addr, piece.offset);
-        // 与 read_abi_piece 对称：完整覆盖的标量载体直接 store。
-        if count == bytes && scalar_register_piece(&types, piece.ty) {
-            self.store_ty(value, dst, piece.ty);
-            return Ok(());
-        }
         let temp = storage::allocate_object(
             &mut self.builder,
             bytes,
             u64::from(types.alignment(piece.ty)),
         )?;
         self.store_ty(value, temp, piece.ty);
+        let dst = self.byte_offset(addr, piece.offset);
         self.copy_bytes(dst, temp, count)?;
         Ok(())
     }
