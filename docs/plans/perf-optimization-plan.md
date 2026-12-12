@@ -511,6 +511,28 @@ resolved: v655 -> PReg RDI, v663 -> PReg RDI
 下一步：把这段指令序做成 `regalloc_bt` 单测（两个重叠区间 + 固定物理字段），
 复现后修分配器，而不是回退写快路径。
 
+### 9.8 写快路径的最终处置（no-go，2026-12-12）
+
+为把 §9.7 的误编译钉死，新增独立复现 `target/tmp/alloc_repro.rs`（不入库）：
+自定义 `GlobalAlloc` 记录 `Layout` 并调用 `alloc::alloc::alloc(16,4)`。
+clean 后端返回 16，写快路径后端稳定返回 4（align），复现 100%。
+
+定位到的证据链：
+
+- `FORGE_TRACE_SPILL`（改写后）：调用点参数正确（RDX=size、R8=flags、R9=align），
+  溢出 def 正确落 scratch 并写槽；
+- 分配器入口反汇编：self/size 存 `-0x370/-0x368`，align 留 R13；函数体从 size
+  槽读取并写 `layout.size`，`Layout::size()` 也以 layout 基址调用；
+- IR 对比：fast 与 clean **语义等价**，差异只有“直接 store”与“临时槽+memmove”。
+
+结论：缺陷在“去掉调用后”的溢出/重载与临时槽复制链（codegen 层），
+现有观测不足以在一次改动内安全修复。**写快路径正式 no-go 并保持回退**；
+读路径、标量 `store_operand`、常量 `Bits`、O2 mem2reg、对齐与 DCE 保留。
+真实 O2 为 simple_add 6.27×、many_ops 1.85×、loop 1.30×（相对 LLVM）。
+
+后续若重启：以 `alloc_repro.rs` 为验收，先加“源 vreg → 临时槽 → 目标地址”
+的值级转储，修好溢出/重载复制链后再启用写快路径。
+
 ## 10. 验收与运行环境
 
 - 门禁：`cargo forge gate`（全套），子集 `quick`/`linux`/`windows`/`rustc`/`perf`；
