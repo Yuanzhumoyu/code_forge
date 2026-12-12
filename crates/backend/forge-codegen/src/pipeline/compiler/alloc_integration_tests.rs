@@ -752,7 +752,11 @@ fn leaf_function_saves_only_used_callee_saved() {
     // Win64 的 RBX/RBP/RSI/RDI/R12 在本函数里未被分配 ⇒ 不得进入保存表。
     for unused in [3u32, 5, 6, 7, 12] {
         assert!(
-            !alloc.saved_registers.slots().iter().any(|s| s.reg.num == unused),
+            !alloc
+                .saved_registers
+                .slots()
+                .iter()
+                .any(|s| s.reg.num == unused),
             "未使用的 callee-saved r{unused} 不应保存：{:?}",
             alloc.saved_registers.slots()
         );
