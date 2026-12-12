@@ -566,6 +566,14 @@ GCC 6、Cranelift 6；`asm` 仍未接线、QEMU 缺失，按契约记 `unavailab
 此前的 17–41× 数字作废（事件开销所致）。COMPARISONS.md 内的 full 运行为
 Cargo 缓存热态，构建秒数只作增量参考。
 
+**事件开销的定量确认**（2026-12-13）：新增
+`FORGE_CODEGEN_EVENTS_SUMMARY_ONLY=1`（只跳过 SPILL-VALUE/SPILL-EDIT）。
+同一 std 构建在 477 个函数上的画像：`frame_us` 从 **107 s 降到 0.30 s**，
+其余 stage 合计约 9 s；说明“frame”窗口的时间几乎全是逐值事件写盘。
+无事件冷构建的 ~122 s 则主要由非 stage 成本占据（链接体积约 218 MB 的调试
+产物、对象合并等），下一步应按“rustc 单单元耗时 − stage 合计”拆出链接/
+调试信息成本，而不是继续从 stage 里找。
+
 ## 10. 验收与运行环境
 
 - 门禁：`cargo forge gate`（全套），子集 `quick`/`linux`/`windows`/`rustc`/`perf`；

@@ -79,6 +79,12 @@ pub static EVENTS: [EventSpec; 9] = [
 /// 转义与落盘只有一份，这里只保留**名字台账**。
 pub use forge_isa_runtime::diagnostics::Field;
 
+/// `FORGE_CODEGEN_EVENTS_SUMMARY_ONLY`：只写摘要事件（跳过 SPILL-VALUE/EDIT）。
+fn summary_only() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("FORGE_CODEGEN_EVENTS_SUMMARY_ONLY").is_some())
+}
+
 /// 按请求路径追加一行 JSON；失败经日志报告，不改变编译结果。
 ///
 /// `fields` 的顺序即输出顺序（确定性）。名字未登记 ⇒ debug 下 panic、release 下照常发出。
@@ -91,6 +97,11 @@ pub fn emit(name: &'static str, options: &crate::DiagnosticOptions, fields: &[(&
     let Some(path) = options.event_path() else {
         return;
     };
+    // 画像模式：逐值/逐指令事件在 std 规模下可达数百万行，写盘本身会主导耗时。
+    // 只跳过这两个海量事件，摘要事件的 stage 时间不受影响。
+    if summary_only() && matches!(name, "SPILL-VALUE" | "SPILL-EDIT") {
+        return;
+    }
     if let Err(error) =
         forge_isa_runtime::diagnostics::emit_to("codegen", path.as_ref(), name, fields)
     {
