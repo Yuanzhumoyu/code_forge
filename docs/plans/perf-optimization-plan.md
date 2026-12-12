@@ -542,6 +542,26 @@ O2 相对 LLVM **simple_add 1.76×、many_ops 1.12×、loop 1.24×**。
 x86 golden 因寄存器选择变化（叶子现在也保存实际使用的 callee-saved）重基线，
 arm64/riscv 不变。
 
+### 9.9 S3 full：stdlib 双后端对比（2026-12-12）
+
+`perf/run.py full` 现产出 **65 个 case 全部 ok**：Forge Criterion 45、LLVM 8、
+GCC 6、Cranelift 6；`asm` 仍未接线、QEMU 缺失，按契约记 `unavailable`。
+为让 stdlib 在无 `rg` 的离线环境可跑，`verification/stdlib.py` 的文件清点
+在 `rg` 不可用时回退 Python 遍历（排除项相同、顺序确定）。
+
+stdlib 双后端（同一份 std 程序，stdout/stderr 逐字节一致，`all_levels_ok=true`；
+构建时间对 Cargo 缓存敏感，下面是首次冷构建的实测）：
+
+| 档 | Forge 构建 | LLVM 构建 | 倍数 | Forge 执行 | LLVM 执行 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| O0 | 1051.7 s | 25.4 s | 41× | 1.776 s | 0.777 s |
+| O2 | 1353.7 s | 77.6 s | 17.4× | 1.824 s | 0.615 s |
+
+结论：**正确性对拍保持逐字节一致**；构建时间的差距远大于三内核（17–41×），
+说明大型 std 输入的编译瓶颈在 Forge 后端本身（MIR 降级/优化/编码），
+而非内核级别的小函数；这是 S1/S2 之后最值得立项的编译时延方向。
+O2 执行仍是 LLVM 的约 3×（与三内核 1.1–1.8× 不同，std 程序分支/分配更重）。
+
 ## 10. 验收与运行环境
 
 - 门禁：`cargo forge gate`（全套），子集 `quick`/`linux`/`windows`/`rustc`/`perf`；

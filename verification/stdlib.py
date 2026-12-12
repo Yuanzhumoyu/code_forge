@@ -63,9 +63,28 @@ def flags_for(configuration, target, cfg):
     return flags or array(configuration.get('build', {}).get('rustflags', []))
 
 
+def _walk_inventory():
+    """`rg` 不可用时的等价清单：同样的排除项，按路径排序保证确定性。"""
+    excluded = {'.git', 'target', '__pycache__', '.npm-cache'}
+    names = []
+    for root, dirs, files in os.walk(ROOT):
+        dirs[:] = sorted(d for d in dirs if d not in excluded)
+        base = Path(root).relative_to(ROOT)
+        for name in sorted(files):
+            rel = (base / name).as_posix()
+            if any(part in excluded for part in rel.split('/')):
+                continue
+            names.append(rel)
+    return names
+
+
 def inventory():
-    names = capture('rg', '--files', '--hidden', '-g', '!target/**', '-g', '!.git/**',
-                    '-g', '!**/target/**', '-g', '!**/__pycache__/**', '-g', '!.npm-cache/**').splitlines()
+    try:
+        names = capture('rg', '--files', '--hidden', '-g', '!target/**', '-g', '!.git/**',
+                        '-g', '!**/target/**', '-g', '!**/__pycache__/**', '-g', '!.npm-cache/**').splitlines()
+    except FileNotFoundError:
+        # 离线/精简环境没有 ripgrep：退回 Python 遍历（清单语义相同）。
+        names = _walk_inventory()
     return {Path(name).as_posix(): digest(ROOT / name) for name in names}
 
 
