@@ -457,11 +457,35 @@ imm8 规则不再绑定 `{1}`。实现了 ISA 无关的 VCode 死纯定义消除
   对上游代码收缩不敏感；函数入口对齐与编码边界取 lcm，由对象/JIT 布局落实。
 - DCE 作为 peep 阶段（仅优化档）重新落地，O0 保留完整计算链。
 
-复测（O2，相对 `9374d75e`）：simple_add 2.254→**2.033 ms（−9.8%）**、
-loop −1.1%、many_ops +0.8%（噪声）；checksum 与 LLVM 一致。
-验证：codegen lib 3772、golden 3/3、asm_encoding、quick 91/91；e2e 的
-`alloc_step_probe` WRONG 在干净 HEAD 上同样复现（既有失败，与本次无关）。
-`COMPARISONS.md` 现并列六次运行。
+当时的复测（在**带误编译的写快路径**上）：simple_add 2.033 ms、loop −1.1%、
+many_ops +0.8%。后续 e2e 定位到该快路径的真实误编译（见 §9.7），回退后
+**正确后端的 O2** 为 simple_add 8.284 ms（6.27× LLVM）、many_ops 9.160 ms
+（1.85×）、loop 6.247 ms（1.30×）——仍远好于 S3 前的 19×/17×/4.8×，但
+不如误编译版本的数字，**此前 1.71×/1.16×/1.23× 的最终值作废**。
+验证：codegen lib 3772、golden 3/3、asm_encoding、quick 91/91；e2e 在
+显式重建 `target/debug/forge_rustc.dll` 后 **10/10**。
+`COMPARISONS.md` 并列七次运行（末次为修正后端）。
+
+### 9.7 ABI 出参/本地写快路径的误编译与回退（2026-12-12）
+
+e2e `alloc_step_probe` 出现稳定的 size/align 互换（`Vec<i32>` 分配请求 4B 而非
+16B，`Vec<u8>` 1B 而非 8B），审计分配器的 poison 校验随之越界。定位过程：
+
+- e2e 的 `backend_dll()` 用 `target/debug/forge_rustc.dll`，而 `cargo test`
+  **不重建 cdylib**；此前多次 e2e 实际测的是陈旧 dll。必须显式
+  `cargo build -p forge-rustc` 后再跑（已写入提交说明）。
+- 用“每次重建 dll”的方式二分：`04e89b1c` 10/10 通过，`f929170e` 失败；
+  再按文件回退，定位到 `params.rs::write_abi_piece` 的“完整覆盖标量直接
+  store”快路径。只回退写路径、保留读路径后 e2e 恢复 10/10。
+- 去掉该 memmove 调用的三种安全化尝试（类型守卫、临时槽 + 类型化 load/store、
+  恢复原分配顺序）**均复现同一互换**：问题不是单条 store 的类型/地址，而是
+  去掉调用后暴露的更深层槽别名/调度问题（size 与 align 落入同一槽位的行为）。
+  诊断未完成，按正确性优先回退写路径。
+
+**性能代价（真实后端）**：O2 相对 LLVM simple_add 6.27×、many_ops 1.85×、
+loop 1.30×；写路径的收益（此前曾到 1.71×）需要先修好该潜在槽别名问题，
+属独立立项。读路径、标量 `store_operand`、常量 `Bits`、O2 mem2reg、对齐与
+DCE 均保留。
 
 ## 10. 验收与运行环境
 
