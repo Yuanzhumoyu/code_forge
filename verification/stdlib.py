@@ -170,6 +170,10 @@ def main():
     parser.add_argument('--build-timeout', type=int, default=7200,
                         help='每份完整生态构建的超时秒数，默认7200')
     parser.add_argument('--output', type=Path, default=ROOT / 'target/stdlib-programs')
+    parser.add_argument('--fresh-target', action='store_true',
+                        help='每次构建使用全新 target/build 目录（冷构建，公平对比）')
+    parser.add_argument('--events', action='store_true',
+                        help='额外写 FORGE_CODEGEN_EVENTS（会显著拖慢构建；默认关闭，只用于画像）')
     parser.add_argument('--metrics', action='store_true',
                         help='额外记录产物大小/.text/指令数/分支数与 Forge codegen 事件')
     parser.add_argument('--runner', nargs=argparse.REMAINDER,
@@ -289,8 +293,13 @@ def main():
                                  hostFlags=host_flags, targetFlags=target_flags,
                                  targetCompilationFlags=compilation_flags,
                                  standardLibraryCompiledByLLVM=True, buildToolsCompiledByLLVM=True))
-        target_dir = ROOT / 'target/stdlib-programs/cache'
-        build_dir = ROOT / 'target/build/stdlib-programs'
+        if arguments.fresh_target:
+            tag = str(time.time_ns())
+            target_dir = output / ('target-' + tag)
+            build_dir = output / ('build-' + tag)
+        else:
+            target_dir = ROOT / 'target/stdlib-programs/cache'
+            build_dir = ROOT / 'target/build/stdlib-programs'
         executable_pairs = []
         for level in arguments.levels:
             env['CARGO_PROFILE_DEV_OPT_LEVEL'] = level
@@ -299,7 +308,7 @@ def main():
                 # Cargo自行合并仓库triple/cfg数组；这里只追加本轮验证参数，避免重复配置项。
                 label = implementation + '-o' + level
                 event_path = output / (label + '-events.jsonl')
-                if implementation == 'forge':
+                if implementation == 'forge' and arguments.events:
                     env['FORGE_CODEGEN_EVENTS'] = str(event_path)
                 else:
                     env.pop('FORGE_CODEGEN_EVENTS', None)
