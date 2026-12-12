@@ -433,3 +433,89 @@
 | --- | --- |
 | qemu_system_aarch64 | qemu-system-aarch64 不在 PATH、显式目录或 FORGE_* 覆盖中 |
 | qemu_system_riscv64 | qemu-system-riscv64 不在 PATH、显式目录或 FORGE_* 覆盖中 |
+
+## 运行 20261212T031134Z-4c31205560ba
+
+- 采集：2026-12-12T03:11:34.124839+00:00
+- 机器：windows-amd64-Intel64 Family 6 Model 154 Stepping 3, GenuineIntel（Intel64 Family 6 Model 154 Stepping 3,
+  GenuineIntel；16890978304 bytes）
+- 提交：`4c31205560ba93d6bb30d998a5dc8ba2ad738b16`；dirty：True
+- 工具：rustc `rustc 1.102.0-nightly (8eb778d04 2026-11-12)`（LLVM 23.1.5）、clang `clang version 20.1.8`、gcc `gcc.EXE (GCC)
+  15.2.0`、cranelift `…`
+
+### 用例
+
+| family | case | opt | compile (µs) | runtime (ns) | artifact bytes | .text bytes | instrs | branches | spills | edits | peak live |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| forge | kernel:simple_add | O0 | 369,853 | 35,914,200 | 253952 | 197688 | 50304 | 6387 | 460 | 3630 | 12 |
+| llvm | kernel:simple_add | O0 | 267,276 | 3,739,000 | 155136 | 105544 | 31265 | 5847 | - | - | - |
+| gcc | kernel:simple_add | O0 | 883,773 | 934,000 | 74774 | 19504 | 5906 | 1384 | - | - | - |
+| forge | kernel:simple_add | O2 | 336,557 | 2,033,300 | 201216 | 151768 | 40218 | 6123 | 422 | 2847 | 13 |
+| llvm | kernel:simple_add | O2 | 287,527 | 1,214,200 | 142848 | 99752 | 29447 | 5588 | - | - | - |
+| gcc | kernel:simple_add | O2 | 890,261 | 956,200 | 74370 | 19408 | 5877 | 1382 | - | - | - |
+| forge | kernel:many_ops | O0 | 374,318 | 117,147,500 | 263680 | 206968 | 52087 | 6401 | 534 | 4260 | 12 |
+| llvm | kernel:many_ops | O0 | 255,377 | 5,066,600 | 155136 | 105656 | 31287 | 5847 | - | - | - |
+| gcc | kernel:many_ops | O0 | 848,544 | 4,870,500 | 74774 | 19696 | 5943 | 1384 | - | - | - |
+| forge | kernel:many_ops | O2 | 339,251 | 5,567,800 | 201728 | 151960 | 40267 | 6123 | 422 | 2847 | 13 |
+| llvm | kernel:many_ops | O2 | 290,341 | 4,746,400 | 143360 | 99864 | 29476 | 5588 | - | - | - |
+| gcc | kernel:many_ops | O2 | 907,500 | 4,712,300 | 74882 | 19520 | 5905 | 1382 | - | - | - |
+| forge | kernel:loop | O0 | 368,573 | 62,946,100 | 255488 | 199160 | 50620 | 6395 | 470 | 3686 | 12 |
+| llvm | kernel:loop | O0 | 256,764 | 5,909,200 | 155136 | 105624 | 31274 | 5849 | - | - | - |
+| gcc | kernel:loop | O0 | 844,111 | 10,634,800 | 74774 | 19552 | 5909 | 1386 | - | - | - |
+| forge | kernel:loop | O2 | 341,439 | 5,850,700 | 201728 | 151960 | 40288 | 6127 | 424 | 2851 | 13 |
+| llvm | kernel:loop | O2 | 287,829 | 4,834,200 | 143360 | 99848 | 29472 | 5589 | - | - | - |
+| gcc | kernel:loop | O2 | 913,958 | 4,786,600 | 74882 | 19472 | 5890 | 1383 | - | - | - |
+| cranelift | kernel:simple_add | O0 | 335.5 | 922,400 | - | - | - | - | - | - | - |
+| cranelift | kernel:simple_add | O2 | 393.1 | 920,400 | - | - | - | - | - | - | - |
+| cranelift | kernel:many_ops | O0 | 475.9 | 5,051,300 | - | - | - | - | - | - | - |
+| cranelift | kernel:many_ops | O2 | 591.4 | 5,032,800 | - | - | - | - | - | - | - |
+| cranelift | kernel:loop | O0 | 481.9 | 5,812,900 | - | - | - | - | - | - | - |
+| cranelift | kernel:loop | O2 | 570.7 | 5,869,500 | - | - | - | - | - | - | - |
+
+### 对比
+
+| a | b | metric | ratio | 95% CI | n | verdict |
+| --- | --- | --- | ---: | --- | ---: | --- |
+| forge/simple_add/O0 | llvm/simple_add/O0 | compile_us | 1.39 | 1.33–1.48 | 9 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/simple_add/O0 | llvm/simple_add/O0 | runtime_ns_per_iter | 9.66 | 9.35–9.84 | 31 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/simple_add/O0 | gcc/simple_add/O0 | compile_us | 0.42 | 0.41–0.44 | 9 | 跨语言等价内核(C),比值 = forge/gcc |
+| forge/simple_add/O0 | gcc/simple_add/O0 | runtime_ns_per_iter | 38.2 | 37.5–38.9 | 31 | 跨语言等价内核(C),比值 = forge/gcc |
+| llvm/simple_add/O0 | gcc/simple_add/O0 | compile_us | 0.31 | 0.29–0.32 | 9 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| llvm/simple_add/O0 | gcc/simple_add/O0 | runtime_ns_per_iter | 3.97 | 3.91–4.00 | 31 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| forge/simple_add/O2 | llvm/simple_add/O2 | compile_us | 1.17 | 1.16–1.20 | 9 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/simple_add/O2 | llvm/simple_add/O2 | runtime_ns_per_iter | 1.69 | 1.63–1.72 | 31 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/simple_add/O2 | gcc/simple_add/O2 | compile_us | 0.38 | 0.37–0.38 | 9 | 跨语言等价内核(C),比值 = forge/gcc |
+| forge/simple_add/O2 | gcc/simple_add/O2 | runtime_ns_per_iter | 2.13 | 2.10–2.15 | 31 | 跨语言等价内核(C),比值 = forge/gcc |
+| llvm/simple_add/O2 | gcc/simple_add/O2 | compile_us | 0.32 | 0.31–0.33 | 9 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| llvm/simple_add/O2 | gcc/simple_add/O2 | runtime_ns_per_iter | 1.25 | 1.23–1.30 | 31 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| forge/many_ops/O0 | llvm/many_ops/O0 | compile_us | 1.47 | 1.39–1.50 | 9 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/many_ops/O0 | llvm/many_ops/O0 | runtime_ns_per_iter | 23.0 | 22.7–23.3 | 31 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/many_ops/O0 | gcc/many_ops/O0 | compile_us | 0.45 | 0.43–0.45 | 9 | 跨语言等价内核(C),比值 = forge/gcc |
+| forge/many_ops/O0 | gcc/many_ops/O0 | runtime_ns_per_iter | 24.2 | 23.8–24.6 | 31 | 跨语言等价内核(C),比值 = forge/gcc |
+| llvm/many_ops/O0 | gcc/many_ops/O0 | compile_us | 0.30 | 0.30–0.31 | 9 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| llvm/many_ops/O0 | gcc/many_ops/O0 | runtime_ns_per_iter | 1.04 | 1.02–1.05 | 31 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| forge/many_ops/O2 | llvm/many_ops/O2 | compile_us | 1.18 | 1.17–1.20 | 9 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/many_ops/O2 | llvm/many_ops/O2 | runtime_ns_per_iter | 1.17 | 1.15–1.20 | 31 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/many_ops/O2 | gcc/many_ops/O2 | compile_us | 0.38 | 0.37–0.39 | 9 | 跨语言等价内核(C),比值 = forge/gcc |
+| forge/many_ops/O2 | gcc/many_ops/O2 | runtime_ns_per_iter | 1.18 | 1.16–1.20 | 31 | 跨语言等价内核(C),比值 = forge/gcc |
+| llvm/many_ops/O2 | gcc/many_ops/O2 | compile_us | 0.32 | 0.32–0.33 | 9 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| llvm/many_ops/O2 | gcc/many_ops/O2 | runtime_ns_per_iter | 1.01 | 0.99–1.03 | 31 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| forge/loop/O0 | llvm/loop/O0 | compile_us | 1.43 | 1.38–1.48 | 9 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/loop/O0 | llvm/loop/O0 | runtime_ns_per_iter | 10.7 | 10.5–10.8 | 31 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/loop/O0 | gcc/loop/O0 | compile_us | 0.43 | 0.42–0.44 | 9 | 跨语言等价内核(C),比值 = forge/gcc |
+| forge/loop/O0 | gcc/loop/O0 | runtime_ns_per_iter | 5.92 | 5.81–5.96 | 31 | 跨语言等价内核(C),比值 = forge/gcc |
+| llvm/loop/O0 | gcc/loop/O0 | compile_us | 0.30 | 0.30–0.31 | 9 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| llvm/loop/O0 | gcc/loop/O0 | runtime_ns_per_iter | 0.56 | 0.55–0.56 | 31 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| forge/loop/O2 | llvm/loop/O2 | compile_us | 1.19 | 1.17–1.20 | 9 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/loop/O2 | llvm/loop/O2 | runtime_ns_per_iter | 1.22 | 1.20–1.23 | 31 | forge/llvm 同源 Rust 内核,比值 = forge/llvm |
+| forge/loop/O2 | gcc/loop/O2 | compile_us | 0.38 | 0.37–0.38 | 9 | 跨语言等价内核(C),比值 = forge/gcc |
+| forge/loop/O2 | gcc/loop/O2 | runtime_ns_per_iter | 1.23 | 1.21–1.24 | 31 | 跨语言等价内核(C),比值 = forge/gcc |
+| llvm/loop/O2 | gcc/loop/O2 | compile_us | 0.32 | 0.31–0.32 | 9 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+| llvm/loop/O2 | gcc/loop/O2 | runtime_ns_per_iter | 1.01 | 1.00–1.03 | 31 | 跨语言等价内核(C),比值 = llvm-rustc/gcc |
+
+### 不可用工具/家族
+
+| 工具/家族 | 原因 |
+| --- | --- |
+| qemu_system_aarch64 | qemu-system-aarch64 不在 PATH、显式目录或 FORGE_* 覆盖中 |
+| qemu_system_riscv64 | qemu-system-riscv64 不在 PATH、显式目录或 FORGE_* 覆盖中 |

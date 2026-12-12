@@ -438,7 +438,7 @@ simple_add 两次复测分别 +2.4%/+21.9%，循环与多数回退为噪声，�
 loop **1.23×**（五次运行并列在 COMPARISONS.md）。残余：位移量 Iconst 仍物化为
 死 `movabs`（机器级 DCE 另立项）；arm64/riscv imm 位移为独立后续项。
 
-### 9.6 死 `movabs` 的通用 DCE（no-go，待对齐机制）
+### 9.6 通用文本对齐 + 死 `movabs` DCE（已落地，`5d897866`）
 
 `FORGE_TRACE_VCODE` 确认每条常量位移有三条死物化（位移量/零填充/归一化常量），
 imm8 规则不再绑定 `{1}`。实现了 ISA 无关的 VCode 死纯定义消除（`peep` 阶段，
@@ -449,9 +449,19 @@ imm8 规则不再绑定 `{1}`。实现了 ISA 无关的 VCode 死纯定义消除
 `main` 缩小后的**代码布局/对齐**，不是语义或循环内 regalloc 差异。按无回归
 纪律回退，未提交。
 
-建议：把“DCE + 通用的热循环/函数对齐机制（ISA 数据驱动的对齐键 + 发射）”
-作为一个联合任务落地（DCE ~0.5 天；对齐 1–2 天 + A/B）；单独落 DCE 需明确
-接受布局摆动。对齐机制本身对所有后端都有价值。
+**已按建议联合落地**（`5d897866`）：
+
+- `[machine.text]` 新增 `function_align`/`loop_align`/`align_fill`/`align_budget`
+  （ISA 数据，缺省 = 现状）；发射侧用 DFS 回边识别自然循环（头 ∪ 循环体），
+  在循环块前用谱声明的 NOP 填充，函数共享预算确定性停止；整个循环足迹对齐，
+  对上游代码收缩不敏感；函数入口对齐与编码边界取 lcm，由对象/JIT 布局落实。
+- DCE 作为 peep 阶段（仅优化档）重新落地，O0 保留完整计算链。
+
+复测（O2，相对 `9374d75e`）：simple_add 2.254→**2.033 ms（−9.8%）**、
+loop −1.1%、many_ops +0.8%（噪声）；checksum 与 LLVM 一致。
+验证：codegen lib 3772、golden 3/3、asm_encoding、quick 91/91；e2e 的
+`alloc_step_probe` WRONG 在干净 HEAD 上同样复现（既有失败，与本次无关）。
+`COMPARISONS.md` 现并列六次运行。
 
 ## 10. 验收与运行环境
 
