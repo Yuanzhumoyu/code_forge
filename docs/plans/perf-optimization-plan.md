@@ -677,3 +677,28 @@ Cargo 缓存热态，构建秒数只作增量参考。
 - 历史与契约：[CHANGELOG](../../CHANGELOG.md)、
   [backend-pipeline.md](../reference/backend-pipeline.md)、
   [backend-gaps.md](../reference/backend-gaps.md)。
+
+## 12. std 执行热点（2026-12-13）
+
+同一 std 示例的 O2 产物自带分项计时（`FORGE_BENCH=1`），两端 checksum 一致：
+
+| 项（O2） | Forge | LLVM | 倍数 |
+| --- | ---: | ---: | ---: |
+| `fib32`（递归） | 44 ms | 9 ms | 4.9× |
+| `sum_sq`（50M 折叠） | **1306 ms** | ~0 ms | ≫ |
+| `sieve2m`（筛法） | 100 ms | 6 ms | 16.7× |
+| `sort200k`（非稳定排序） | 189 ms | 4 ms | 47× |
+
+- 三内核（1.1–1.8×）与 std 热循环（10–100×）差距量级不同：内核是“无调用的直线
+  循环”，std 热循环含**闭包/泛型调用、归纳变量、排序/筛法的长循环体**。
+- 现有 O2 管线没有内联（`for_level(O2)` 使用空函数表，Inline/TailCall 为 no-op），
+  也没有归纳变量简化/循环展开（仅 O3）；LLVM 的 `-O2` 会内联并向量化。
+- 下一步建议（按收益排序）：
+  1. 让 rustc 后端为 O2 提供**函数表**并启用常规内联（最容易命中闭包/泛型调用）；
+  2. O2 启用归纳变量简化与受限循环展开；
+  3. 再评估向量化——这是 LLVM 与 Forge 最大的结构性差距。
+- 验收：`FORGE_BENCH=1` 的四项与三内核同时不回归，checksum 不变。
+- **已试 no-go（2026-12-13）**：把 `ind-var-simplify` 提到 O2，微基准无变化
+  （sum_sq 141 vs 142 ms、sieve2m 87 vs 92 ms，均在噪声内），已回退。说明
+  这些循环的瓶颈不在归纳变量形式，而在**闭包/泛型调用未被内联**与**缺少
+  向量化**；下一步应优先解决内联（函数表），而不是继续加标量循环 pass。
