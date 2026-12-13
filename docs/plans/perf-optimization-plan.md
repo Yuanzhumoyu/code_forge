@@ -590,18 +590,22 @@ Cargo 缓存热态，构建秒数只作增量参考。
   门禁纪律）；同类修复/测试调整/文档修订先在本地累积，验证通过后合并为一条；
   WIP/试错提交在收口前 squash。不要按文件或单个小修复拆成多次提交。
 
-## 11. 当前验证状态（2026-12-11，随迭代漂移）
+## 11. 当前验证状态（2026-12-13，随迭代漂移）
 
 > 状态以代码与测试为准；本节只记录采集时点，提交号随迭代漂移。
 
-- 门禁 `--subset quick`：**2026-12-11 最终树 91/91 全绿**（S1.2/S2.x 与
-  isa-host-demo 宿主守卫修复之后；`CARGO_HOME=target/cargo-home` 用于
-  gate-contract 的离线解包）。
-- 门禁 `--subset rustc`（2026-12-11，S1.2/S2.x 之后）：**47 passed / 4 failed /
-  1 skipped**；**`rustc-e2e`、`rustc-build`、`rustc-check`、`rustc-clippy` 全过**。
-  4 个失败均为环境缺失、与本计划改动无关：`rustc-native-tls-imports` 缺
-  `FORGE_NATIVE_TLS_IMPORTS_CONFIG`、`rustc-abi-linux` 缺 `FORGE_LINUX_ABI_CONFIG`、
-  `rustc-std` 缺 `rg`、`nightly-tests` 缺 QEMU riscv64。
+- 门禁 `--subset quick`：**2026-12-13 最终树 91/91 全绿**（写快路径修复、
+  对齐/DCE、事件摘要模式与 SCCP 清理之后）。
+- 门禁 `--subset rustc`（2026-12-13）：**47 passed / 4 failed / 1 skipped**；
+  失败均为环境：`rustc-native-tls-imports` 缺配置、`rustc-abi-linux` 缺配置、
+  `rustc-debug-locations-gdb` 缺 gdb、`nightly-tests` 缺 QEMU。
+  **`rustc-std` 已通过**（stdlib 文件清点新增无 `rg` 回退；SCCP 折叠后清理
+  不可达块，std O2 不再出 `MultipleEntryBlocks`）。
+- **S3 full（2026-12-13）**：`perf/run.py full` 65 case 全 ok；stdlib 双后端
+  逐字节一致；公平冷构建 Forge/LLVM：O0 118.9/46.2 s（2.57×）、O2
+  143.3/101.1 s（1.42×），执行 O2 1.6/0.6 s。e2e 10/10、forge-codegen lib 3772。
+- 2026-12-13：D: 再次写满（`os error 112` / `LNK1140`），删除 release 基准
+  产物、`target/evidence`、stdlib 缓存后恢复（约 16 G 可用）。
 - **整仓 `--no-fail-fast` 实测（2026-12-11，S1.2/S2.x 之后）**：**415 个测试
   目标通过、55 个失败**（宿主守卫修复前）。分类：
   QEMU/交叉工具链缺失（117 个用例）、插件夹具离线依赖、GNU aarch64 工具缺失、
