@@ -211,7 +211,8 @@ impl Run {
             "{passes:?}"
         );
         assert_eq!(passes.contains(&"licm"), level >= 2, "{passes:?}");
-        assert_eq!(passes.contains(&"mem2reg"), level == 3, "{passes:?}");
+        // O2 起 mem2reg 就是常规管线的一部分（O3 在 inline 后再跑一次）。
+        assert_eq!(passes.contains(&"mem2reg"), level >= 2, "{passes:?}");
         println!(
             "configuration: level={level}, passes={}, fixture={}",
             passes.len(),

@@ -206,6 +206,37 @@ pub fn sccp(func: &mut Function) -> Result<PassResult, IrError> {
         }
     }
 
+    // 折叠后清理不可达块：它们可能带块参数，而无前驱且带参数的块会被
+    // IR 校验判成第二个入口（MultipleEntryBlocks）。先统一杀指令，
+    // 再移除参数（参数可能仍被其它不可达块引用，必须先全部失效）。
+    let entry = func.entry();
+    for (bi, &block_reachable) in reachable.iter().enumerate() {
+        if block_reachable {
+            continue;
+        }
+        let block = Block::new(bi as u32);
+        if block == entry {
+            continue;
+        }
+        let insts = func.dfg.block(block).inst_order.clone();
+        for inst in insts {
+            func.kill_inst(inst);
+        }
+        func.unreachable(block);
+    }
+    for (bi, &block_reachable) in reachable.iter().enumerate() {
+        if block_reachable {
+            continue;
+        }
+        let block = Block::new(bi as u32);
+        if block == entry {
+            continue;
+        }
+        while !func.dfg.block(block).params.is_empty() {
+            func.remove_block_param(block, 0);
+        }
+    }
+
     // Replace constants
     for (bi, &block_reachable) in reachable.iter().enumerate() {
         if !block_reachable {
