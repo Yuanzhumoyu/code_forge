@@ -635,6 +635,18 @@ fn main() {
             xs.sort_unstable();
             xs[100_000]
         });
+        // 无闭包包装的对照：同一循环直接写在 main 里，区分“ms 闭包未内联”
+        // 与“循环本身慢”（FORGE_BENCH 诊断用，不进 stdout 契约）。
+        let t_direct = std::time::Instant::now();
+        let mut acc = 0u64;
+        for i in 0..50_000_000u64 {
+            acc = acc.wrapping_add(i.wrapping_mul(i));
+        }
+        println!(
+            "bench sum_sq_direct={}ms {}",
+            t_direct.elapsed().as_millis(),
+            acc
+        );
         // 结果只用来防优化掉（打印前 8 位，避免输出随优化档位变化——这三个值本身是定值）
         println!(
             "bench_checks fib={fib} sum={sum} primes={primes} sorted_mid_hi={:x}",
