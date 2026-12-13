@@ -702,3 +702,27 @@ Cargo 缓存热态，构建秒数只作增量参考。
   （sum_sq 141 vs 142 ms、sieve2m 87 vs 92 ms，均在噪声内），已回退。说明
   这些循环的瓶颈不在归纳变量形式，而在**闭包/泛型调用未被内联**与**缺少
   向量化**；下一步应优先解决内联（函数表），而不是继续加标量循环 pass。
+
+### 12.1 O2 内联的实施设计（待做，独立大项）
+
+现状：`pipeline/compiler/mod.rs:128` 用 `PassManager::for_level(level)`（空表）；
+Inlining 只在 O3 且表为空 ⇒ 恒 no-op。接口已存在：`forge_opt::PassManager::
+for_level_with_table(level, HashMap<FuncRef, Function>)`。
+
+需要的改造（两遍式、按 CGU）：
+
+1. `backend.rs` 的实例循环前：把本 CGU 每个实例先 `lower` 成 `Function` 并缓存；
+2. 按 `FuncRef ↔ 实例` 建 `HashMap<FuncRef, Function>`（键必须与符号/重定位解析
+   同源，避免同实例多 `FuncRef`）；
+3. 把表穿过 `CompileOptions → Compilation::compile → compile_artifact →
+   compiler/mod.rs` 的优化入口（`ErasedCompiler` 需带表通道，或给
+   `compile_with_table` 新增入口）；
+4. `InlinePass` 在 O2 管线启用（含大小阈值，避免代码膨胀）；随后再评估
+   向量化与循环展开；
+5. 并行编译线程各自持有本 CGU 的表；注意双份 IR 的内存峰值与调试信息映射。
+
+验收：`FORGE_BENCH` 四项 + 三内核不回归、checksum 不变、e2e/quick 全绿。
+
+**已试 no-go（2026-12-13）**：O2 启用 `loop-unroll` 同样无收益（微基准
+`sum_sq` 141 ms 不变、`sieve2m` 84 vs 87 ms，噪声内），已回退。标量循环类
+pass（归纳变量/展开）都不是瓶颈，差距确实只能靠**内联 + 向量化**解决。
