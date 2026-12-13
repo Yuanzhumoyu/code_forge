@@ -9,11 +9,13 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
     /// Rust 指针复制用同一个目标运行时边界完成全部字节搬运。
     /// 合法调用的 count × 元素大小能由目标 usize 表示；ZST 不访问内存。
     /// memmove 负责重叠方向，memcpy 保留 copy_nonoverlapping 的不重叠契约。
+    #[allow(clippy::too_many_arguments)] // 复制上下文：源/目标/长度（值与常量）/元素类型与块
     pub(super) fn lower_copy(
         &mut self,
         src: Value,
         dst: Value,
         count: Value,
+        count_const: Option<u64>,
         t: Ty<'tcx>,
         cur: Block,
         may_overlap: bool,
@@ -30,6 +32,14 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
             ));
         }
         self.builder.switch_to_block(cur);
+        // 小尺寸常量复制（如 `ptr::copy::<u64>(_, _, 1)`）：按 T 的对齐展开成
+        // 宽整数读写，不落到 memcpy 调用（否则常量大小的写入永远留在调用里，
+        // mem2reg 无从提升）。
+        if let Some(total) = count_const.and_then(|count| count.checked_mul(size)) {
+            if self.emit_small_copy(src, dst, total, layout.align.bytes()) {
+                return Ok(());
+            }
+        }
         let element_bytes = self.memory_extent(size)?;
         let bytes = self.builder.imul(count, element_bytes);
         self.copy_memory(dst, src, bytes, may_overlap)
@@ -433,7 +443,16 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
             "copy_nonoverlapping" | "copy" => {
                 if args.len() >= 3 {
                     let t = substs_first_ty(&substs).unwrap_or(self.tcx.types.u8);
-                    self.lower_copy(args[0], args[1], args[2], t, cur_block, name == "copy")?;
+                    let count_const = self.const_operand_u64(&arg_ops[2]);
+                    self.lower_copy(
+                        args[0],
+                        args[1],
+                        args[2],
+                        count_const,
+                        t,
+                        cur_block,
+                        name == "copy",
+                    )?;
                 }
                 vec![]
             },
@@ -454,14 +473,13 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                             value: t,
                         })
                         .map_err(|e| ForgeError::Message(format!("swap layout for {t}: {e:?}")))?;
-                    let size_ty = self.usize_ty();
-                    super::storage::swap_bytes(
-                        &mut self.builder,
-                        size_ty,
-                        a,
-                        b,
-                        layout.size.bytes(),
-                    );
+                    let total = layout.size.bytes();
+                    if total > 0
+                        && !self.emit_small_swap(a, b, total, layout.align.bytes())
+                    {
+                        let size_ty = self.usize_ty();
+                        super::storage::swap_bytes(&mut self.builder, size_ty, a, b, total);
+                    }
                 }
                 vec![]
             },

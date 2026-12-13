@@ -100,10 +100,20 @@ impl Parameter {
 
 fn attributes(attrs: &ArgAttributes) -> ParamAttributes {
     // 保留 ABI 声明；入口、调用和返回的共享分类器要求约定明确解释 InReg。
+    // pointee_size > 0 即 rustc 的 dereferenceable 保证（入口可安全解引用该大小）。
+    let mut extra = Vec::new();
+    if attrs.pointee_size.bytes() > 0 {
+        extra.push("dereferenceable".into());
+    }
     ParamAttributes {
         inreg: attrs.contains(ArgAttribute::InReg),
+        noalias: attrs.contains(ArgAttribute::NoAlias),
+        readonly: attrs.contains(ArgAttribute::ReadOnly),
+        nonnull: attrs.contains(ArgAttribute::NonNull),
+        noundef: attrs.contains(ArgAttribute::NoUndef),
         signext: attrs.arg_ext == ArgExtension::Sext,
         zeroext: attrs.arg_ext == ArgExtension::Zext,
+        extra,
         ..Default::default()
     }
 }
@@ -417,9 +427,24 @@ pub(crate) fn call<'tcx>(
     extras: &[Ty<'tcx>],
     types: &TypeContext,
 ) -> Result<Boundary, crate::error::ForgeError> {
+    call_with_instance(tcx, compilation, func, body, extras, types, None)
+}
+
+/// 与 [`call`] 相同，但允许调用方传入已解析的实例（`FnDef` 类型的 place 调用：
+/// `callee_instance` 只认常量操作数，而直接调用同样需要实例的 FnAbi——例如
+/// `#[track_caller]` 函数的隐式调用者位置参数）。
+pub(crate) fn call_with_instance<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    compilation: &crate::compile::Compilation,
+    func: &Operand<'tcx>,
+    body: &Body<'tcx>,
+    extras: &[Ty<'tcx>],
+    types: &TypeContext,
+    resolved: Option<ty::Instance<'tcx>>,
+) -> Result<Boundary, crate::error::ForgeError> {
     let extras = tcx.mk_type_list(extras);
     let cx = MonoLayoutCx(tcx);
-    let abi = if let Some(instance) = callee_instance(tcx, func) {
+    let abi = if let Some(instance) = resolved.or_else(|| callee_instance(tcx, func)) {
         cx.fn_abi_of_instance(instance, extras)
     } else {
         cx.fn_abi_of_fn_ptr(

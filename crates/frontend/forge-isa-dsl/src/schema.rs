@@ -514,7 +514,7 @@ pub const SECTIONS: &[Section] = &[
         ],
         flatten: &[],
         additional: false,
-        doc: "选择层（**表头即名字、同名可多块**）。一块是哪一种按序判定：① 名字是终结 op（Jmp/Br/Switch/Unreachable/Invoke）⇒ 终结序列，只接受 insts（Jmp/Br 用 {true}/{false}/{target}；Ret 已删除，返回值由 ABI 计划与通用搬运交付）；② 写了 match ⇒ 树型匹配；③ 其余 ⇒ op 规则（名字就是 op 名）",
+        doc: "选择层（**表头即名字、同名可多块**）。一块是哪一种按序判定：① 名字是终结 op（Jmp/Br/BrCmp/Switch/Unreachable/Invoke）⇒ 终结序列，接受 insts 与可选 when/priority（Jmp/Br 用 {true}/{false}/{target}；BrCmp 另用 {lhs}/{rhs}/{cc}/{cc_inv}；Br/BrCmp 的 when 属性：cond/rs1_width/rs2_width/cmp_width/iconst，按 priority 降、谓词叶子数降、声明序裁决，BrCmp 必须保留无 when 兜底；Ret 已删除，返回值由 ABI 计划与通用搬运交付）；② 写了 match ⇒ 树型匹配；③ 其余 ⇒ op 规则（名字就是 op 名）",
     },
     Section {
         path: "[machine]",

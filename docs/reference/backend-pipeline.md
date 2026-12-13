@@ -796,7 +796,7 @@ Rust float-to-int 使用显式饱和指令；文本和打印层从 opcode 的转
 | `pipeline/lowering.rs` | 835 | 生成物 lowering 的宿主侧辅助，与谱面规则一一对应 |
 | `pipeline/legalize/materialize.rs` | 657 | 物化相：按 IR 形态分段单遍改写，切开反而难对照 |
 | `pipeline/va_expand/expand.rs` | 630 | `expand_start`/`expand_arg` 共享局部不变量（游标推进次序）；v31 +9：win64 cursor `Inttoptr` / `Icmp` BOOL / 聚合档提前返回 |
-| `pipeline/compiler/mod.rs` | 456 | 单函数管线与实际签名捕获；完整产物交付在 `output.rs`，模块编排在 `session.rs`；原规模上限不提高 |
+| `pipeline/compiler/mod.rs` | 461 | 单函数管线与实际签名捕获；完整产物交付在 `output.rs`，模块编排在 `session.rs`；+5（2026-12-13：宿主跨函数内联表接入的 `for_level_with_shared_table` 分支） |
 
 缺省上限 **700** 行，扫描面 = `src/pipeline/**` + `src/runtime/**`；上表与守卫里的预算表由
 `file_size_ratchet` 钉成**双向相等**（改动其一就红）。

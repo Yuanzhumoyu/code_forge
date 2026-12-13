@@ -99,6 +99,38 @@ impl IntCC {
         }
     }
 
+    /// 逻辑取反的条件码（`eq`↔`ne`、`slt`↔`sge`、`sle`↔`sgt`、`ult`↔`uge`、`ule`↔`ugt`）。
+    pub fn invert(self) -> IntCC {
+        match self {
+            IntCC::Eq => IntCC::Ne,
+            IntCC::Ne => IntCC::Eq,
+            IntCC::Slt => IntCC::Sge,
+            IntCC::Sge => IntCC::Slt,
+            IntCC::Sle => IntCC::Sgt,
+            IntCC::Sgt => IntCC::Sle,
+            IntCC::Ult => IntCC::Uge,
+            IntCC::Uge => IntCC::Ult,
+            IntCC::Ule => IntCC::Ugt,
+            IntCC::Ugt => IntCC::Ule,
+        }
+    }
+
+    /// 交换比较操作数后的等价条件（`a < b` ⇔ `b > a`；与逻辑取反 `invert` 不同）。
+    pub fn swap_operands(self) -> IntCC {
+        match self {
+            IntCC::Eq => IntCC::Eq,
+            IntCC::Ne => IntCC::Ne,
+            IntCC::Slt => IntCC::Sgt,
+            IntCC::Sgt => IntCC::Slt,
+            IntCC::Sle => IntCC::Sge,
+            IntCC::Sge => IntCC::Sle,
+            IntCC::Ult => IntCC::Ugt,
+            IntCC::Ugt => IntCC::Ult,
+            IntCC::Ule => IntCC::Uge,
+            IntCC::Uge => IntCC::Ule,
+        }
+    }
+
     /// [`IntCC::code`] 的逆（未知码返回 `None`，不兜底）。
     pub fn from_code(code: u8) -> Option<IntCC> {
         Some(match code {

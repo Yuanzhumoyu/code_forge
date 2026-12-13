@@ -271,6 +271,8 @@ fn core_attr_body(name: &str) -> Result<TokenStream, String> {
                 _ => None,
             }
         },
+        // `cmp_width` 只在树型匹配的 `when` 里由宿主驱动注入；普通 op 规则无子树。
+        "cmp_width" => quote! { None },
         "imm0" => quote! {
             ctx.current_immediates.first().copied().map(|v| v as i64)
         },

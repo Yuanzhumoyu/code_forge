@@ -94,7 +94,9 @@ const BUDGETS: [(&str, usize); 5] = [
     ("pipeline/va_expand/expand.rs", 630),
     // 编译会话入口（v30 M2：前置门/合法化批次/命名计时已外提；v31 +1 行传 verify 开关）。
     // v32 M1（+22）：`compile_with_jit_sig` 公共出口 + 合法化后 ABI 签名捕获。
-    ("pipeline/compiler/mod.rs", 456),
+    // +5（2026-12-13）：宿主提供的跨函数内联表接入（`for_level_with_shared_table`
+    //   分支与注释）——表来自请求边界，会话不推断、不重建。
+    ("pipeline/compiler/mod.rs", 461),
 ];
 
 /// 缺省上限：新文件超过它就必须进 [`BUDGETS`] 并写明理由。

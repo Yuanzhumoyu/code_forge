@@ -24,6 +24,139 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         self.copy_memory(dst, src, bytes, true)
     }
 
+    /// 已知对端类型对齐（≥`align`）的字节复制：小尺寸按对齐展开成宽整数
+    /// 访存（与 `emit_small_copy` 相同），否则退回通用 memmove 调用。
+    /// 调用方凭 rustc 类型布局保证对齐（对齐不足的类型不会来到这里）。
+    pub(crate) fn copy_bytes_aligned(
+        &mut self,
+        dst: Value,
+        src: Value,
+        size: u64,
+        align: u64,
+    ) -> Result<(), ForgeError> {
+        if size == 0 {
+            return Ok(());
+        }
+        if self.emit_small_copy(src, dst, size, align) {
+            return Ok(());
+        }
+        self.copy_bytes(dst, src, size)
+    }
+
+    /// 小聚合的标量叶复制：按 rustc 布局把结构体/元组/数组拆成原生标量叶，逐叶
+    /// 以该叶类型 load/store（先全读后全写）。这样聚合搬运与字段访问使用同一
+    /// 内存类型视图；纯按 8 字节整数分块复制会让指针字段槽出现 PTR/I64 混合
+    /// 访问，阻断 mem2reg 提升。叶数超过 8、含无法用单寄存器表示的类型或布局
+    /// 不是确定的 struct/tuple/array 时返回 `false`，调用方退回字节复制。
+    pub(crate) fn copy_scalar_leaves(
+        &mut self,
+        dst: Value,
+        src: Value,
+        ty: Ty<'tcx>,
+    ) -> Result<bool, ForgeError> {
+        let size = layout_bytes(self.tcx, ty);
+        if size == 0 || size > 64 {
+            return Ok(false);
+        }
+        let mut leaves: Vec<(u64, Ty<'tcx>)> = Vec::new();
+        if !self.collect_scalar_leaves(ty, 0, 0, &mut leaves)? {
+            return Ok(false);
+        }
+        if leaves.is_empty() || leaves.len() > 8 {
+            return Ok(false);
+        }
+        let mut loaded = Vec::with_capacity(leaves.len());
+        for &(offset, leaf_ty) in &leaves {
+            let codegen_ty = self.scalar_leaf_codegen_ty(leaf_ty)?;
+            let from = if offset == 0 {
+                src
+            } else {
+                self.byte_offset(src, offset)
+            };
+            let value = self.load_repr(from, codegen_ty, leaf_ty);
+            loaded.push((offset, value, codegen_ty, leaf_ty));
+        }
+        for (offset, value, codegen_ty, leaf_ty) in loaded {
+            let to = if offset == 0 {
+                dst
+            } else {
+                self.byte_offset(dst, offset)
+            };
+            self.store_repr(value, to, codegen_ty, leaf_ty);
+        }
+        Ok(true)
+    }
+
+    fn scalar_leaf_codegen_ty(&self, ty: Ty<'tcx>) -> Result<TypeId, ForgeError> {
+        let mut codegen_ty = map_type(ty, self.tcx, self.builder.type_ctx())?;
+        if codegen_ty == TypeId::PTR
+            && let Some(t) = self.scalar_agg_int_ty(ty)
+        {
+            codegen_ty = t;
+        }
+        Ok(codegen_ty)
+    }
+
+    fn collect_scalar_leaves(
+        &self,
+        ty: Ty<'tcx>,
+        offset: u64,
+        depth: u32,
+        leaves: &mut Vec<(u64, Ty<'tcx>)>,
+    ) -> Result<bool, ForgeError> {
+        if depth > 4 || leaves.len() > 8 {
+            return Ok(false);
+        }
+        let layout = self.type_layout(ty)?;
+        let size = layout.layout.size().bytes();
+        if size == 0 {
+            return Ok(true);
+        }
+        if matches!(
+            layout.layout.backend_repr,
+            rustc_abi::BackendRepr::Scalar(_)
+        ) {
+            let supported = match layout.layout.backend_repr {
+                rustc_abi::BackendRepr::Scalar(scalar) => match scalar.primitive() {
+                    rustc_abi::Primitive::Int(..) => matches!(size, 1 | 2 | 4 | 8),
+                    rustc_abi::Primitive::Float(_) => matches!(size, 4 | 8),
+                    rustc_abi::Primitive::Pointer(_) => {
+                        layout.layout.size == self.tcx.data_layout.pointer_size()
+                    }
+                },
+                _ => false,
+            };
+            if !supported {
+                return Ok(false);
+            }
+            leaves.push((offset, ty));
+            return Ok(true);
+        }
+        // ScalarPair / Memory：只拆字段布局确定的 struct/tuple/array；
+        // 枚举（可能带 niche）与联合保守退回字节复制。
+        let count = match ty.kind() {
+            ty::TyKind::Tuple(tys) => tys.len(),
+            ty::TyKind::Array(_, _) => layout.fields.count(),
+            ty::TyKind::Adt(def, _) if def.is_struct() && !def.is_union() => {
+                def.non_enum_variant().fields.len()
+            }
+            _ => return Ok(false),
+        };
+        if count == 0 || count > 8 {
+            return Ok(false);
+        }
+        for i in 0..count {
+            let field = self.field_ty(ty, i);
+            let Some(next_offset) = offset.checked_add(layout.fields.offset(i).bytes()) else {
+                return Ok(false);
+            };
+            if !self.collect_scalar_leaves(field, next_offset, depth + 1, leaves)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// 访存转发后源可能已经是 bool/u8，不能无条件发 ireduce；地址用显式 ptrtoint。
     pub(super) fn pair_integer_value(&mut self, value: Value, target: TypeId) -> Value {
         let source = self
@@ -289,6 +422,24 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                 || (codegen_ty.is_int() && matches!(bits, Some(8 | 16 | 32 | 64)))
                 || (codegen_ty.is_float() && matches!(bits, Some(32 | 64))));
         Ok(scalar.then_some(codegen_ty))
+    }
+
+    /// 单寄存器整数/指针载体（含指针语义的聚合，如 `MaybeUninit<*mut T>`）：
+    /// 可直接 load/store，不经过复制运行时。浮点/向量/多字聚合返回 None。
+    pub(crate) fn int_ptr_scalar_ty(&mut self, ty: Ty<'tcx>) -> Result<Option<TypeId>, ForgeError> {
+        let layout = self.type_layout(ty)?;
+        let rustc_abi::BackendRepr::Scalar(scalar) = layout.layout.backend_repr else {
+            return Ok(None);
+        };
+        match scalar.primitive() {
+            rustc_abi::Primitive::Int(..) => self.register_scalar_ty(ty),
+            rustc_abi::Primitive::Pointer(_)
+                if layout.layout.size == self.tcx.data_layout.pointer_size() =>
+            {
+                Ok(Some(TypeId::PTR))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn place(&mut self, place: &mir::Place<'tcx>) -> Result<CPlace<'tcx>, ForgeError> {

@@ -3027,11 +3027,11 @@ fn pattern_rejects_payload_op() {
     let doc = PATTERN_BASE.to_string()
         + r#"
 [[lower.PAT2]]
-match = "Fcmp(a, b)"
-insts = ["i {out}, {a}, {b}"]
+match = "Copy(a)"
+insts = ["I {out}, {a}, {b}"]
 "#;
     let err = parse_and_validate(&doc).unwrap_err().to_string();
-    assert!(err.contains("Fcmp"), "err: {err}");
+    assert!(err.contains("Copy"), "err: {err}");
 }
 
 #[test]
@@ -4708,6 +4708,74 @@ fn lower_terminator_section_parses() {
     // v21 W6 乙：终结规则是**数组**（同名多块按声明序累积 ✗）。
     assert_eq!(lower["Jmp"].len(), 1, "一条 Jmp 规则");
     assert!(lower["Jmp"][0].insts[0].contains("{cc}"));
+}
+
+/// 终结序列 `when`/`priority`：同名多块按 priority → 叶子数 → 声明序裁决，
+/// `when` 编译为 `PatPred` 静态量并在生成的 lowering 里调用 `eval_pat_pred`。
+#[test]
+fn term_sequences_accept_when_and_priority() {
+    let doc = gen_cond_doc(
+        CC_ALL_FULL,
+        "[inst.BRROLE]\nform = \"C\"\nopcode = 0x92\nasm = \"brrole {dst:g:out}, {cond:cc}\"\nroles = [\"branch\"]\n\
+         [[lower.BrCmp]]\nwhen = { ge = [\"rs1_width\", 32] }\npriority = 5\ninsts = [\"SETC {out}, {cc_inv}\"]\n\
+         [[lower.BrCmp]]\ninsts = [\"SETC {out}, {cc}\"]\n\
+         [[lower.Br]]\ninsts = [\"SETC {out}, {cc}\"]",
+    );
+    let m = super::parse_and_validate(&doc).expect("谱合法");
+    let seqs = &m
+        .lower_terms
+        .as_ref()
+        .expect("lower 节")
+        .get("BrCmp")
+        .expect("BrCmp")[..];
+    assert_eq!(seqs.len(), 2);
+    assert!(seqs[0].when.is_some());
+    assert_eq!(seqs[0].priority, 5);
+    assert!(seqs[1].when.is_none());
+    let s = super::codegen::generate(&m).expect("生成").to_string();
+    let flat: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        flat.contains("PatPred::Cmp"),
+        "when 应编译成 PatPred 静态量：{s}"
+    );
+    assert!(
+        flat.contains("eval_pat_pred"),
+        "终结候选裁决应调用 eval_pat_pred：{s}"
+    );
+    assert!(flat.contains("__term_attr"), "应生成终结属性快照闭包：{s}");
+}
+
+#[test]
+fn term_sequence_validation_rejects_bad_when() {
+    // BrCmp 必须保留无 when 兜底（融合时 Icmp 被跳过，不能回落普通 Br）。
+    let doc = gen_cond_doc(
+        CC_ALL_FULL,
+        "[[lower.BrCmp]]\nwhen = { ge = [\"rs1_width\", 32] }\ninsts = [\"SETC {out}, {cc}\" ]",
+    );
+    let err = super::parse_and_validate(&doc)
+        .expect_err("缺兜底应报错")
+        .to_string();
+    assert!(err.contains("兜底"), "{err}");
+
+    // 未知终结属性编译期拒绝。
+    let doc = gen_cond_doc(
+        CC_ALL_FULL,
+        "[[lower.BrCmp]]\nwhen = { eq = [\"rd\", 64] }\ninsts = [\"SETC {out}, {cc}\"]\n[[lower.BrCmp]]\ninsts = [\"SETC {out}, {cc_inv}\"]",
+    );
+    let err = super::parse_and_validate(&doc)
+        .expect_err("未知属性应报错")
+        .to_string();
+    assert!(err.contains("未知终结属性") && err.contains("rd"), "{err}");
+
+    // Jmp 无分支条件，拒绝 when。
+    let doc = gen_cond_doc(
+        CC_ALL_FULL,
+        "[[lower.Jmp]]\nwhen = { eq = [\"cond\", 1] }\ninsts = [\"SETC {out}, {cc}\"]",
+    );
+    let err = super::parse_and_validate(&doc)
+        .expect_err("Jmp when 应报错")
+        .to_string();
+    assert!(err.contains("只有 `Br`/`BrCmp` 支持终结谓词"), "{err}");
 }
 
 /// v21 W6：**谱里声明了 `[[lower.Jmp]]` 就必须走谱面序列**（未声明才回落旧硬编码路径）。

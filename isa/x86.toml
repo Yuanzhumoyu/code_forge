@@ -3217,22 +3217,46 @@ insts = ["MOV_REG_IMM64 {out}, {iconst}"]
 # ADD_RM_R 语义 add {1}, {0}：dest=op1(inout)、src=op0(in)。
 # Iadd:out = a + b → mov out,a; add out,b（{1} = 第二个 IR 操作数）
 [[lower.Iadd]]
+when = { and = [{ ge = ["rs1_width", 32] }, { ge = ["imm0", -2147483648] }, { le = ["imm0", 2147483647] }] }
+insts = ["mov {out}, {0}", "ADD_R_IMM32 {out}, {imm0}"]
+
+[[lower.Iadd]]
 insts = ["mov {out}, {0}", "add {1}, {out}"]
+
+[[lower.Isub]]
+when = { and = [{ ge = ["rs1_width", 32] }, { ge = ["imm0", -2147483648] }, { le = ["imm0", 2147483647] }] }
+insts = ["mov {out}, {0}", "SUB_R_IMM32 {out}, {imm0}"]
 
 [[lower.Isub]]
 insts = ["mov {out}, {0}", "sub {1}, {out}"]
 
 [[lower.Band]]
+when = { and = [{ ge = ["rs1_width", 32] }, { ge = ["imm0", -2147483648] }, { le = ["imm0", 2147483647] }] }
+insts = ["mov {out}, {0}", "AND_R_IMM32 {out}, {imm0}"]
+
+[[lower.Band]]
 insts = ["mov {out}, {0}", "and {1}, {out}"]
 
 [[lower.Bor]]
+when = { and = [{ ge = ["rs1_width", 32] }, { ge = ["imm0", -2147483648] }, { le = ["imm0", 2147483647] }] }
+insts = ["mov {out}, {0}", "OR_R_IMM32 {out}, {imm0}"]
+
+[[lower.Bor]]
 insts = ["mov {out}, {0}", "or {1}, {out}"]
+
+[[lower.Bxor]]
+when = { and = [{ ge = ["rs1_width", 32] }, { ge = ["imm0", -2147483648] }, { le = ["imm0", 2147483647] }] }
+insts = ["mov {out}, {0}", "XOR_R_IMM32 {out}, {imm0}"]
 
 [[lower.Bxor]]
 insts = ["mov {out}, {0}", "xor {1}, {out}"]
 
 [[lower.Imul]]
 insts = ["mov {out}, {0}", "IMUL_R_RM {out}, {1}"]
+
+[[lower.Icmp]]
+when = { and = [{ ge = ["rs1_width", 32] }, { ge = ["iconst", -2147483648] }, { le = ["iconst", 2147483647] }] }
+insts = ["xor {out}, {out}", "CMP_R_IMM32 {0}, {iconst}", "SETCC_RM8 {out}, {cc}"]
 
 [[lower.Icmp]]
 insts = ["xor {out}, {out}", "cmp {1}, {0}", "SETCC_RM8 {out}, {cc}"]
@@ -3297,6 +3321,14 @@ insts = ["mov {out}, {0}"]
 expr = "64 - scalar_bits(arg(0))"
 [placeholder.reduce_shift]
 expr = "64 - scalar_bits(out)"
+
+[[lower.Uextend]]
+when = { and = [{ eq = ["rs1_width", 1] }, { eq = ["rd", 64] }] }
+insts = ["mov {out}, {0}", "AND_R_IMM32 {out}, 1"]
+
+[[lower.Uextend]]
+when = { eq = ["rd", 64] }
+insts = ["mov {out}, {0}", "SHL_RM_IMM8 {out}, {extend_shift}", "SHR_RM_IMM8 {out}, {extend_shift}"]
 
 [[lower.Uextend]]
 insts = ["mov {g}, {0}", "SHL_RM_IMM8 {g}, {extend_shift}", "SHR_RM_IMM8 {g}, {extend_shift}", "mov {out}, {g}"]
@@ -3371,6 +3403,59 @@ insts = ["mov {out}, {0}", "mov RCX, {1}", "SAR_RM_CL {out}"]
 
 [[lower.Select]]
 insts = ["TEST_RM_R {0}, {0}", "mov {out}, {2}", "CMOVCC_R_RM {out}, {1}, 5"]
+
+# 比较结果直接驱动的 Select：`Select(Icmp(a,b), x, y)` 用 CMP 标志直接 CMOV，
+# 省去 Icmp 的 xor/setcc 与 Select 的 test；条件码来自子树比较（cond 属性）。
+# 与 BrCmp/Iadd 模式一样，窄比较（cmp_width<16）与窄结果交回通用规则。
+[[lower.SELECT_EQ]]
+match = "Select(Icmp(a, b), x, y)"
+when = { and = [{ eq = ["cond", 1] }, { ge = ["cmp_width", 16] }, { ge = ["rd", 16] }] }
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Eq"]
+
+[[lower.SELECT_NE]]
+match = "Select(Icmp(a, b), x, y)"
+when = { and = [{ eq = ["cond", 2] }, { ge = ["cmp_width", 16] }, { ge = ["rd", 16] }] }
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Ne"]
+
+[[lower.SELECT_SLT]]
+match = "Select(Icmp(a, b), x, y)"
+when = { and = [{ eq = ["cond", 3] }, { ge = ["cmp_width", 16] }, { ge = ["rd", 16] }] }
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Slt"]
+
+[[lower.SELECT_SLE]]
+match = "Select(Icmp(a, b), x, y)"
+when = { and = [{ eq = ["cond", 4] }, { ge = ["cmp_width", 16] }, { ge = ["rd", 16] }] }
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Sle"]
+
+[[lower.SELECT_SGT]]
+match = "Select(Icmp(a, b), x, y)"
+when = { and = [{ eq = ["cond", 5] }, { ge = ["cmp_width", 16] }, { ge = ["rd", 16] }] }
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Sgt"]
+
+[[lower.SELECT_SGE]]
+match = "Select(Icmp(a, b), x, y)"
+when = { and = [{ eq = ["cond", 6] }, { ge = ["cmp_width", 16] }, { ge = ["rd", 16] }] }
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Sge"]
+
+[[lower.SELECT_ULT]]
+match = "Select(Icmp(a, b), x, y)"
+when = { and = [{ eq = ["cond", 7] }, { ge = ["cmp_width", 16] }, { ge = ["rd", 16] }] }
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Ult"]
+
+[[lower.SELECT_ULE]]
+match = "Select(Icmp(a, b), x, y)"
+when = { and = [{ eq = ["cond", 8] }, { ge = ["cmp_width", 16] }, { ge = ["rd", 16] }] }
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Ule"]
+
+[[lower.SELECT_UGT]]
+match = "Select(Icmp(a, b), x, y)"
+when = { and = [{ eq = ["cond", 9] }, { ge = ["cmp_width", 16] }, { ge = ["rd", 16] }] }
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Ugt"]
+
+[[lower.SELECT_UGE]]
+match = "Select(Icmp(a, b), x, y)"
+when = { and = [{ eq = ["cond", 10] }, { ge = ["cmp_width", 16] }, { ge = ["rd", 16] }] }
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Uge"]
 
 # min/max、Abs、空指针判断与 Freeze 由通用合法化处理，不重复定义固定寄存器宽度语义。
 
@@ -3507,6 +3592,19 @@ rows = [
 [[lower.Fma]]
 vary = { elem = [1, 2], sfx = ["SS", "SD"] }
 insts = ["MOV{sfx} {out}, {0}", "VFMADD213{sfx} {out}, {1}, {2}"]
+
+# 无符号比较结果的加 1/加 0（`x + uextend(icmp)`）：CMP 留下的 CF 直接交给
+# ADC/SBB，省掉 xor+setcc+uextend 与独立 add（`ult`: x + CF = adc 0；
+# `uge`: x + (1-CF) = sbb -1）。条件码来自子树内唯一的比较指令（`cond` 属性）。
+[[lower.IADD_ULT]]
+match = "Iadd(x, Uextend(Icmp(a, b)))"
+when = { and = [{ eq = ["cond", 7] }, { ge = ["rd", 16] }, { ge = ["cmp_width", 16] }] }
+insts = ["mov {out}, {x}", "cmp {b}, {a}", "ADC_R_IMM8S {out}, 0"]
+
+[[lower.IADD_UGE]]
+match = "Iadd(x, Uextend(Icmp(a, b)))"
+when = { and = [{ eq = ["cond", 10] }, { ge = ["rd", 16] }, { ge = ["cmp_width", 16] }] }
+insts = ["mov {out}, {x}", "cmp {b}, {a}", "SBB_R_IMM8S {out}, -1"]
 
 # ── [[pattern]]（S6）：Fadd(Fmul(a,b), c) → mul+add 融合 ──
 # 树型多 op 匹配：内部节点 Fmul 要求单 use、同块，整棵子树 fused 成 3 条
@@ -5117,6 +5215,19 @@ insts = [
   "JCC_REL32 {cc}, {false}",
   "JMP_REL32 {true}",
 ]
+
+# 比较+条件分支融合（Icmp 单 use 时）：CMP 直接决定 JCC，逆条件跳 false。
+# 比较分支 + 右操作数可编码 i32 常量：直接 cmp reg, imm32，不先物化常量寄存器。
+[[lower.BrCmp]]
+when = { and = [
+  { ge = ["rs1_width", 32] },
+  { ge = ["iconst", -2147483648] },
+  { le = ["iconst", 2147483647] },
+] }
+insts = ["CMP_R_IMM32 {lhs}, {iconst}", "JCC_REL32 {cc_inv}, {false}", "JMP_REL32 {true}"]
+
+[[lower.BrCmp]]
+insts = ["cmp {rhs}, {lhs}", "JCC_REL32 {cc_inv}, {false}", "JMP_REL32 {true}"]
 
 # 返回值按 ABI 物理落点使用本谱已有的搬运能力；不另列单值／多值模板。
 

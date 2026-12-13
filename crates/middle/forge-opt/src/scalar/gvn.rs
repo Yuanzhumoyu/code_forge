@@ -85,6 +85,9 @@ pub fn global_value_numbering(func: &mut Function) -> Result<PassResult, IrError
     let mut to_kill: Vec<Inst> = Vec::new();
     // Scope stack: top of stack is current block's scope
     let mut scopes: Vec<HashMap<ExprKey, Value>> = vec![];
+    // 常量作用域：同值同宽 Iconst/Fconst 共享支配当前块的定义，使下游表达式键
+    // （如 `gep arg, const 8`）在不同块中也能命中 CSE。
+    let mut const_scopes: Vec<HashMap<(Opcode, ConstId, TypeId), Value>> = vec![];
     // Constant map: Value → (Big value, TypeId)
     let mut const_map: SecondaryMap<Value, ConstValue> = SecondaryMap::new();
 
@@ -97,6 +100,7 @@ pub fn global_value_numbering(func: &mut Function) -> Result<PassResult, IrError
         entry_id,
         &dom_children,
         &mut scopes,
+        &mut const_scopes,
         &mut replacements,
         &mut const_map,
         &mut to_kill,
@@ -149,6 +153,7 @@ fn gvn_dfs(
     block_id: Block,
     dom_children: &SecondaryMap<Block, Vec<Block>>,
     scopes: &mut Vec<HashMap<ExprKey, Value>>,
+    const_scopes: &mut Vec<HashMap<(Opcode, ConstId, TypeId), Value>>,
     replacements: &mut SecondaryMap<Value, Value>,
     const_map: &mut SecondaryMap<Value, ConstValue>,
     to_kill: &mut Vec<Inst>,
@@ -168,6 +173,7 @@ fn gvn_dfs(
     }
     // 1. Enter block: push new scope
     scopes.push(HashMap::new());
+    const_scopes.push(HashMap::new());
 
     // 2. Process all instructions in this block
     // inst_ids 需复制一份：循环内要调用借用**整个 DFG** 的方法
@@ -207,12 +213,24 @@ fn gvn_dfs(
         let ty = func.dfg.value_data(inst_result).ty;
         let inst = func.dfg.inst_mut(*inst_id);
 
-        // 共享读取器按浮点类型解码 Bits；NaN 留给原运算处理。
+        // 共享读取器按浮点类型解码 Bits；NaN 留给原运算处理。同值同宽常量
+        // 复用支配当前块的首个定义，让表达式键的操作数身份保持一致。
         if matches!(inst.opcode, Opcode::Iconst | Opcode::Fconst) {
-            if let Some(cid) = inst.immediates.first().and_then(|i| i.as_const())
-                && let Some(value) = ConstValue::decode(&func.constants, cid, inst.opcode, ty)
-            {
-                const_map.insert(inst_result, value);
+            let opcode = inst.opcode;
+            if let Some(cid) = inst.immediates.first().and_then(|i| i.as_const()) {
+                let key = (opcode, cid, ty);
+                let existing = const_scopes.iter().rev().find_map(|s| s.get(&key).copied());
+                if let Some(existing) = existing {
+                    replacements.insert(inst_result, existing);
+                    to_kill.push(*inst_id);
+                    result.instructions_removed += 1;
+                    result.changed = true;
+                } else {
+                    if let Some(value) = ConstValue::decode(&func.constants, cid, opcode, ty) {
+                        const_map.insert(inst_result, value);
+                    }
+                    const_scopes.last_mut().unwrap().insert(key, inst_result);
+                }
             }
             continue;
         }
@@ -300,6 +318,7 @@ fn gvn_dfs(
                 child,
                 dom_children,
                 scopes,
+                const_scopes,
                 replacements,
                 const_map,
                 to_kill,
@@ -311,6 +330,7 @@ fn gvn_dfs(
 
     // 4. Leave block: pop scope
     scopes.pop();
+    const_scopes.pop();
 }
 
 // ============================================================
@@ -531,5 +551,64 @@ mod tests {
             Some(TypeId::VOID),
             "l2 应被消除并复用 l1"
         );
+    }
+
+    #[test]
+    fn gvn_load_reused_across_store_to_adjacent_gep_pointer() {
+        let sig = FunctionSignature::new(&[(TypeId::PTR, "p")], &[TypeId::I64]);
+        let mut b = FunctionBuilder::new("t", TypeContext::new(), sig);
+        let (entry, ep) = b.create_block_with_params(&[(TypeId::PTR, "p")]);
+        let (body, bp) = b.create_block_with_tys(&[TypeId::PTR]);
+        b.switch_to_block(entry);
+        b.jump(body, &[ep[0]]);
+        b.switch_to_block(body);
+        let q = bp[0];
+        let eight = b.const_int(8i64, TypeId::I64);
+        let q8 = b.gep(q, &[eight], TypeId::I8);
+        let v1 = b.load(q, TypeId::I64);
+        let v2 = b.load(q8, TypeId::I64);
+        b.store(v1, q);
+        let v3 = b.load(q8, TypeId::I64);
+        let sum = b.iadd(v2, v3);
+        b.ret(&[sum]);
+        let mut func = b.finish().unwrap();
+        let r = GvnPass::new().run_on_function(&mut func).unwrap();
+        assert!(r.changed);
+        assert_eq!(
+            func.dfg.value_type(v3),
+            Some(TypeId::VOID),
+            "load after store to adjacent 8B slot should reuse v2"
+        );
+        Verifier::with_ctx(func.types.clone())
+            .verify(&func)
+            .unwrap();
+    }
+
+    #[test]
+    fn gvn_cse_gep_across_blocks_with_duplicate_constants() {
+        let sig = FunctionSignature::new(&[(TypeId::PTR, "p")], &[TypeId::PTR]);
+        let mut b = FunctionBuilder::new("gep_cse", TypeContext::new(), sig);
+        let (entry, ep) = b.create_entry_block();
+        let (b1, _) = b.create_block_with_tys(&[]);
+        let (b2, _) = b.create_block_with_tys(&[]);
+        b.switch_to_block(entry);
+        b.jump(b1, &[]);
+        b.switch_to_block(b1);
+        let c1 = b.const_int(8i64, TypeId::I64);
+        let _g1 = b.gep(ep[0], &[c1], TypeId::I8);
+        b.jump(b2, &[]);
+        b.switch_to_block(b2);
+        let c2 = b.const_int(8i64, TypeId::I64);
+        let g2 = b.gep(ep[0], &[c2], TypeId::I8);
+        b.ret(&[g2]);
+        let mut f = b.finish().unwrap();
+        let r = GvnPass::new().run_on_function(&mut f).unwrap();
+        assert!(r.changed);
+        assert_eq!(
+            f.dfg.value_type(g2),
+            Some(TypeId::VOID),
+            "duplicate GEP with equal constant must be CSE'd across blocks"
+        );
+        Verifier::with_ctx(f.types.clone()).verify(&f).unwrap();
     }
 }

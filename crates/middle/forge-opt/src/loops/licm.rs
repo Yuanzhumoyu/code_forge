@@ -241,17 +241,28 @@ fn mark_invariants(
                 // （每迭代读同一位置 → 提前到 preheader 只读一次等价）。
                 // volatile / 原子 load 保留可观察语义，不外提。
                 if crate::scalar::cse::is_load_op(&inst.opcode) {
-                    // 外提可能让零次迭代路径执行读取，必须有不陷阱保证。
-                    if MemoryEffects::of(inst).ordered
-                        || !inst
-                            .mem_flags
-                            .contains(forge_ir::ir::mem_flags::MemFlags::NOTRAP)
-                    {
-                        continue;
-                    }
+                    // 外提可能让零次迭代路径执行读取，必须有不陷阱保证：
+                    // 显式 NOTRAP，或地址基于带 `dereferenceable` 保证的
+                    // noalias 形参（rustc 的 &T，入口即保证可解引用）。
                     let Some(access) = alias.access(func, inst) else {
                         continue;
                     };
+                    let dereferenceable_param = match access.region.address.object {
+                        MemoryObject::NoAliasParam(idx) => {
+                            func.param_attrs.get(idx as usize).is_some_and(|attrs| {
+                                attrs.extra.iter().any(|e| e.as_str() == "dereferenceable")
+                            })
+                        }
+                        _ => false,
+                    };
+                    if MemoryEffects::of(inst).ordered
+                        || !(dereferenceable_param
+                            || inst
+                                .mem_flags
+                                .contains(forge_ir::ir::mem_flags::MemFlags::NOTRAP))
+                    {
+                        continue;
+                    }
                     if write_locs.iter().any(|write| {
                         write.is_none_or(|region| {
                             access.region.alias(region) != AliasResult::NoAlias
@@ -322,6 +333,36 @@ fn hoist_to_header(
     }
     if ordered.len() != ids.len() {
         return 0;
+    }
+    // 同一循环里相同地址/类型/标志的 load 可能分别被外提（如展开的两半
+    // 循环体）；在这里直接复用第一个结果，避免为此再跑一遍整函数 GVN。
+    let mut seen_loads: std::collections::HashMap<(bool, Vec<Value>, Option<TypeId>, u16), Value> =
+        std::collections::HashMap::new();
+    let mut duplicate_loads: Vec<(Inst, Value)> = Vec::new();
+    for &id in &ordered {
+        let inst = func.dfg.inst_data(id);
+        if !matches!(inst.opcode, Opcode::Load | Opcode::Fload) {
+            continue;
+        }
+        let Some(&result) = inst.results.first() else {
+            continue;
+        };
+        let key = (
+            inst.opcode == Opcode::Fload,
+            inst.operands.to_vec(),
+            func.dfg.value_type(result),
+            inst.mem_flags.bits(),
+        );
+        if let Some(&previous) = seen_loads.get(&key) {
+            duplicate_loads.push((id, previous));
+        } else {
+            seen_loads.insert(key, result);
+        }
+    }
+    for (duplicate, previous) in duplicate_loads {
+        if let Some(&result) = func.dfg.inst_data(duplicate).results.first() {
+            func.replace_all_uses(result, previous);
+        }
     }
     let source_blocks: HashSet<_> = invariants.iter().map(|(block, _)| *block).collect();
     for block in source_blocks {
@@ -594,6 +635,60 @@ mod tests {
         }
         assert_eq!(loads.len(), 1, "load 应被外提（只剩 1 条）");
         assert_ne!(loads[0], body_blk, "load 不应留在循环体");
+    }
+
+    /// 无 noalias 写别名的形参 load（带 dereferenceable 保证，无 NOTRAP
+    /// 标志）也可以外提；另一 noalias 形参上的 store 不阻碍。
+    #[test]
+    fn licm_hoists_dereferenceable_noalias_param_load() {
+        use forge_ir::ir::function::ParamAttributes;
+        let sig = FunctionSignature::new(&[(TypeId::PTR, "p"), (TypeId::PTR, "q")], &[TypeId::I32]);
+        let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "p"), (TypeId::PTR, "q")]);
+        b.set_param_attrs(vec![
+            ParamAttributes {
+                noalias: true,
+                extra: vec!["dereferenceable".into()],
+                ..Default::default()
+            },
+            ParamAttributes {
+                noalias: true,
+                ..Default::default()
+            },
+        ]);
+        b.switch_to_block(entry);
+        let preheader = b.create_block();
+        let header = b.create_block();
+        let body_blk = b.create_block();
+        let exit = b.create_block();
+        b.jump(preheader, &[]);
+        b.switch_to_block(preheader);
+        let zero = b.constant(0i32);
+        let n = b.constant(10i32);
+        let cond = b.icmp(IntCC::Slt, zero, n);
+        b.jump(header, &[]);
+        b.switch_to_block(header);
+        b.branch(cond, body_blk, &[], exit, &[]);
+        b.switch_to_block(body_blk);
+        let v = b.load(params[0], TypeId::I32);
+        let seven = b.constant(7i32);
+        b.store(seven, params[1]);
+        let one = b.constant(1i32);
+        let _used = b.iadd(v, one);
+        b.jump(header, &[]);
+        b.switch_to_block(exit);
+        b.ret(&[]);
+        let mut func = b.finish().expect("build");
+        let r = LicmPass::new().run_on_function(&mut func).unwrap();
+        assert!(r.changed);
+        let loads_in_body = func
+            .dfg
+            .block(body_blk)
+            .inst_order
+            .iter()
+            .filter(|&&id| matches!(func.dfg.inst_data(id).opcode, Opcode::Load))
+            .count();
+        assert_eq!(loads_in_body, 0, "dereferenceable noalias 形参 load 应外提");
     }
 
     /// P1-5 负向：循环体对同一槽 store + load → load 与 store MayAlias，

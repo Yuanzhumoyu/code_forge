@@ -156,7 +156,7 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 | `[pred.<名字>]` | `expr` | — | 命名谓词（**表头即属性名**，不写 `name`） |
 | `[asm.pseudo.<名>]` | `asm` `emit` | `only_variants` | 汇编器伪指令（**表头即名字**）：文本级多指令展开，分派按 `asm` 的前导字面，`{名字}` 就是 `emit` 用的参数 |
 | `[asm.immfn.<名>]` | `texts` `expr` | — | 立即数修饰（**表头即修饰名**）：`texts` = 同一语义的等价写法列表（`{0}` 是内层表达式），`expr` = 值语义（`{0}` 是内层值） |
-| `[lower.<名字>]` | `insts` | `match` `when` `vary` `dispatch` `temps` `priority` `only_variants` `fixed_sequence` | 选择层（**表头即名字、同名可多块**）。一块是哪一种按序判定：① 名字是终结 op（Jmp/Br/Switch/Unreachable/Invoke）⇒ 终结序列，只接受 insts（Jmp/Br 用 {true}/{false}/{target}；Ret 已删除，返回值由 ABI 计划与通用搬运交付）；② 写了 match ⇒ 树型匹配；③ 其余 ⇒ op 规则（名字就是 op 名） |
+| `[lower.<名字>]` | `insts` | `match` `when` `vary` `dispatch` `temps` `priority` `only_variants` `fixed_sequence` | 选择层（**表头即名字、同名可多块**）。一块是哪一种按序判定：① 名字是终结 op（Jmp/Br/BrCmp/Switch/Unreachable/Invoke）⇒ 终结序列，接受 insts 与可选 when/priority（Jmp/Br 用 {true}/{false}/{target}；BrCmp 另用 {lhs}/{rhs}/{cc}/{cc_inv}；Br/BrCmp 的 when 属性：cond/rs1_width/rs2_width/cmp_width/iconst，按 priority 降、谓词叶子数降、声明序裁决，BrCmp 必须保留无 when 兜底；Ret 已删除，返回值由 ABI 计划与通用搬运交付）；② 写了 match ⇒ 树型匹配；③ 其余 ⇒ op 规则（名字就是 op 名） |
 | `[machine]` | — | `fixed` `scratch` `link` `gpr` `fpr` `addr` `value_gpr` `value_fpr` `frame` `arg_place` `byref_bytes` `stack` `text` `classes` `spill` `int_widths` `int_widths_variant` `multiword_carry` `asm` | 机器事实：固定用途寄存器、溢出 scratch、链接寄存器、寄存器类、帧机制及指令能力；callee-saved 与栈对齐归 ABI 计划，固定 padding 已删除 |
 | `[machine.asm.<类名>]` | `carrier` `spelling` | `max_bits` `registers` `modifiers` | 汇编寄存器约束：载体、文本视图、可分配子集及目标修饰符 |
 | `[machine.frame]` | `sp` | `unwind` `call_push_bytes` `fp` `layout` `saved` `alloc_neg` `address_scratch` `address_add` `address_sub` `stack_probe` | 帧形状：栈指针/帧指针寄存器名 + 布局模式 + 帧指针保存槽 + 栈探测（唯一位置；`[abi.frame]` 已删除） |
@@ -1931,7 +1931,7 @@ x86 只降 1% 的原因：x86 剩余的同 asm/同 ops 组差在**编码键**（
 | `rd` / `rs1_width` / `rs2_width` | 结果/操作数 1/2 的宽度（标量 = `bits()`；向量 = `size_bytes()*8`） |
 | `rd_vec` / `rs1_vec` | 结果/操作数 1 是向量时为字节数（`Some(size_bytes)`），标量无此属性 |
 | `elem` | 元素类型 id（F32=1、F64=2、I32=3、I64=4、I8=5、I16=6；向量经 `element_type()`） |
-| `cond` | 比较条件 id（Fcmp→fcmp_id、Icmp→icmp_id；setcc/cmovcc 用） |
+| `cond` | 比较条件 id（Fcmp→fcmp_id、Icmp→icmp_id；setcc/cmovcc 与树型匹配的 `when` 用；模式中读子树内 Icmp/Fcmp） |
 | `imm0` | `current_immediates[0]`（Vextract/Vinsert/Vsplit 的 lane 索引；**AtomicRmw 的 op 判别值**：Xchg=0/Add=1/Sub=2/...） |
 | `iconst` | 当前指令常量池解析出的**真值**（signed i64；与 `imm0` 的"池索引"区分） |
 | `atomic_width` | 当前原子整数/指针访问的精确位数，由目标 TypeStore 中的值类型给出；不足对齐、非整字节整数和浮点/向量为 None。与地址寄存器宽度无关 |
@@ -2019,6 +2019,25 @@ insts = ["JMP_REL32 {target}"]                     # {target} = 目标块号
 insts = ["TEST_RM_R {cond}, {cond}", "JCC_REL32 {cc}, {false}", "JMP_REL32 {true}"]
 # {cond} = 条件寄存器（lowering 把 IR 条件值绑上去）；{cc}/{cc_inv} = [enum.cond] 反查；
 # {true}/{false} = 两个后继块号
+
+# 同名多块 = 候选序列，按 priority 降 → when 叶子数降 → 声明序裁决，首个命中者发射。
+[[lower.BrCmp]]
+when = { and = [
+  { ge = ["rs1_width", 32] },
+  { ge = ["iconst", -2147483648] },
+  { le = ["iconst", 2147483647] },
+] }
+insts = ["CMP_R_IMM32 {lhs}, {iconst}", "JCC_REL32 {cc_inv}, {false}", "JMP_REL32 {true}"]
+
+[[lower.BrCmp]]
+insts = ["cmp {rhs}, {lhs}", "JCC_REL32 {cc_inv}, {false}", "JMP_REL32 {true}"]
+# 条件值由同块单 use 的 Icmp 定义时，驱动跳过 Icmp 的常规 lowering，
+# BrCmp 直接比较 {lhs}/{rhs}；{cc}/{cc_inv} 是 Icmp 条件及其逆；{true}/{false} 同上。
+# 只融合比较操作数位宽 >= 16 的情况；窄宽度比较（如 i8）交回谱的专用窄规则。
+# BrCmp 必须保留一条无 when 的兜底序列（融合时 Icmp 已跳过，不能回落普通 Br）。
+# 终结 when 可用属性：cond（Icmp 条件码）、rs1_width / cmp_width（左操作数位宽）、
+# rs2_width（右操作数位宽）、iconst（右操作数为 Iconst 时的池常量值）；
+# 模板里的 {iconst} 直接读取该常量（每条终结符开始先重置常量索引，无右常量时为 None）。
 ```
 
 返回分为值交付与尾声：值交付读取物化后的函数 ABI 计划，将每个 Return 操作数
@@ -2148,6 +2167,8 @@ insts = ["cvttsd2si {out}, {0}"]
 | `{vconst_lo2}` / `{vconst_lo}` / `{vconst_hi}` / `{vconst_lo_hi}` / `{vconst_hi_hi}` | 连续 8 字节片段：依次为偏移 0／0／8／16／24，按常量池端序解释，不交错元素；更宽偏移使用 `vconst_bytes(offset, bytes)` |
 | `{vconst_lo_f0}`..`{vconst_lo_f3}` / `{vconst_hi_f0}`..`{vconst_hi_f3}` | 连续 64 位片段的 16 位分片，f0 为最低有效位。lo／hi 分别读取字节 `[0,8)`／`[8,16)`，与元素类型无关 |
 | `{cc}` | 当前 IR 比较条件 → 本 ISA 条件码（**查 `[enum.cond]` 的 `ir` 字段**；宿主函数 `intcc_name` 只做"IR 码 → 条件名"） |
+| `{cc_inv}` | `{cc}` 的逻辑取反条件码（`IntCC::invert`；BrCmp 的条件为真跳 true，故用逆条件跳 false） |
+| `{lhs}` / `{rhs}` | BrCmp 融合比较的两个操作数寄存器（条件值定义处 Icmp 的 operand 0／1） |
 | `IntCC::X` / `FloatCC::X` / `FlagCC::X` | **条件枚举字面量**（可代替 `{cc}` 固定某个条件）。`FlagCC` 是生成物里的**本地枚举**（不在 forge-ir），legacy 的"裸机器码"写法仍接受 |
 | `{global}` | `ctx.current_global` 的 GlobalId（**负编码 -(id+1)**，配 `MOVABS_GLOBAL` → ABS8 重定位） |
 
@@ -2203,7 +2224,10 @@ insts = ["MOVSD {out}, {a}", "MULSD {out}, {b}", "ADDSD {out}, {c}"]
   `{2}`（codegen 改写后交给 lowering 发射器）。`{out}` = 结果。
 - **内部节点单 use**：匹配要求内部节点（如上例的 `Fmul`）**单 use 且同块**——防止
   把一个还被别处引用的值错误融合掉。命中后整棵子树进 consumed 集合，前向主循环
-  `continue` 跳过这些已发射的指令。
+  `continue` 跳过这些已发射的指令。`Icmp`/`Fcmp` 可作模式节点（`Copy`/`Nop` 不可）；
+  模式 `when` 的 `cond` 属性读取子树内唯二比较指令的条件码（如
+  `Iadd(x, Uextend(Icmp(a,b)))` 按 `ult=7`/`uge=10` 选择 ADC/SBB 进位序列；
+  `cmp_width` 给出该比较操作数的标量位宽，用于避开窄宽度专用规则）。
 - **裁决序**：块内逆序预扫，模式按（节点数降序）试匹配，最大树优先；`when` 对根
   指令的派生属性求值（与 `gen_lowering_attrs` 的 `__attr` 同语义）。
 - **发射**：`TargetLowering::lower_pattern(name, &leaf_xregs, &results, ctx)`，

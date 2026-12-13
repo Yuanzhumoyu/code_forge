@@ -46,7 +46,9 @@ pub(crate) fn expand_geps(f: &mut Function) -> Result<(), IrError> {
         let int = types.int_ty(bits);
         let block = original.block;
         let tail = f.dfg.block(block).inst_order.len();
-        let mut address = emit(f, block, Opcode::Ptrtoint, &[base], int);
+        // `None` = 地址仍等于 base，不需要 ptrtoint；只有出现非零偏移才落到整数
+        // 地址空间。stride == 1 时省掉 `imul idx, 1`；常量索引直接折叠偏移。
+        let mut address: Option<Value> = None;
         for (index, &value) in original.operands.iter().skip(1).enumerate() {
             if index > 0 && matches!(types.get(current), TypeEntry::Struct { .. }) {
                 let field = struct_index(f, value)?;
@@ -56,8 +58,10 @@ pub(crate) fn expand_geps(f: &mut Function) -> Result<(), IrError> {
                 current = types
                     .aggregate_elem_type(current, field)
                     .ok_or_else(|| invalid("GEP struct field missing"))?;
-                let offset = constant(f, block, offset, int, bits);
-                address = emit(f, block, Opcode::Iadd, &[address, offset], int);
+                if offset != 0 {
+                    let offset = constant(f, block, offset, int, bits);
+                    add_offset(f, block, &mut address, base, int, offset);
+                }
                 continue;
             }
             let stride = if index == 0 {
@@ -88,27 +92,128 @@ pub(crate) fn expand_geps(f: &mut Function) -> Result<(), IrError> {
             let TypeEntry::Int { bits: source_bits } = types.get(source) else {
                 return Err(invalid("GEP index must be an integer"));
             };
-            let value = match source_bits.cmp(&bits) {
-                std::cmp::Ordering::Less => emit(f, block, Opcode::Sextend, &[value], int),
-                std::cmp::Ordering::Greater => emit(f, block, Opcode::Ireduce, &[value], int),
-                std::cmp::Ordering::Equal => value,
+            let const_index = if *source_bits == bits {
+                iconst_bits(f, value)
+            } else {
+                None
             };
-            let stride = constant(f, block, stride, int, bits);
-            let offset = emit(f, block, Opcode::Imul, &[value, stride], int);
-            address = emit(f, block, Opcode::Iadd, &[address, offset], int);
+            let offset = if stride == 1 {
+                let value = match source_bits.cmp(&bits) {
+                    std::cmp::Ordering::Less => emit(f, block, Opcode::Sextend, &[value], int),
+                    std::cmp::Ordering::Greater => emit(f, block, Opcode::Ireduce, &[value], int),
+                    std::cmp::Ordering::Equal => value,
+                };
+                if iconst_bits(f, value) == Some(0) {
+                    continue;
+                }
+                value
+            } else if let Some(index_bits) = const_index {
+                let raw = index_bits.wrapping_mul(u128::from(stride)) & bit_mask(bits);
+                if raw == 0 {
+                    continue;
+                }
+                constant_bits(f, block, raw, int, bits)
+            } else {
+                let value = match source_bits.cmp(&bits) {
+                    std::cmp::Ordering::Less => emit(f, block, Opcode::Sextend, &[value], int),
+                    std::cmp::Ordering::Greater => emit(f, block, Opcode::Ireduce, &[value], int),
+                    std::cmp::Ordering::Equal => value,
+                };
+                let stride = constant(f, block, stride, int, bits);
+                emit(f, block, Opcode::Imul, &[value, stride], int)
+            };
+            add_offset(f, block, &mut address, base, int, offset);
         }
-        let result = emit(f, block, Opcode::Inttoptr, &[address], pointer);
-        let order = &mut f.dfg.block_mut(block).inst_order;
-        let generated = order.split_off(tail);
-        let position = order.iter().position(|i| *i == id).expect("GEP in block");
-        order.splice(position..position, generated);
-        let inst = f.dfg.inst_mut(id);
-        inst.opcode = Opcode::Copy;
-        inst.operands = smallvec::smallvec![result];
-        inst.immediates.clear();
-        f.refresh_inst_uses(id);
+        let result = match address {
+            None => base,
+            Some(address) => emit(f, block, Opcode::Inttoptr, &[address], pointer),
+        };
+        // 生成指令整体插到 GEP 之前；然后直接把 GEP 的结果替换掉（不再保留
+        // Copy → 后端 mov）。若没有地址运算（零偏移），结果就是 base 本身。
+        {
+            let order = &mut f.dfg.block_mut(block).inst_order;
+            let generated = order.split_off(tail);
+            let position = order.iter().position(|i| *i == id).expect("GEP in block");
+            order.splice(position..position, generated);
+        }
+        f.replace_all_uses_and_kill(id, &[result]);
     }
     Ok(())
+}
+
+fn add_offset(
+    f: &mut Function,
+    block: Block,
+    address: &mut Option<Value>,
+    base: Value,
+    int: TypeId,
+    offset: Value,
+) {
+    let current = match *address {
+        Some(addr) => addr,
+        None => emit(f, block, Opcode::Ptrtoint, &[base], int),
+    };
+    // 动态偏移放在 Iadd 左操作数：两地址 ISA 的「mov out, lhs; op out, rhs」
+    // 在 lhs 于本指令后死亡时可与 out 合并消除复制；常量偏移保持右侧以命中
+    // 目标立即数加规则（`imm0` 契约只看 operand1）。
+    let dynamic_offset = iconst_bits(f, offset).is_none()
+        && !matches!(
+            f.dfg.value_def(offset).copied(),
+            Some(ValueDef::Inst(ii, _))
+                if matches!(
+                    f.dfg.inst_data(ii).opcode,
+                    Opcode::Uextend | Opcode::Sextend
+                )
+        );
+    let operands = if dynamic_offset {
+        [offset, current]
+    } else {
+        [current, offset]
+    };
+    *address = Some(emit(f, block, Opcode::Iadd, &operands, int));
+}
+
+fn bit_mask(bits: u32) -> u128 {
+    if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+fn iconst_bits(f: &Function, value: Value) -> Option<u128> {
+    let ValueDef::Inst(id, 0) = f.dfg.value_data(value).def else {
+        return None;
+    };
+    let inst = f.dfg.inst_data(id);
+    if inst.opcode != Opcode::Iconst {
+        return None;
+    }
+    match inst.immediates.as_slice() {
+        [Immediate::Const(c)] => f.constants.bits(*c).map(|b| b.bits),
+        [Immediate::Int(n)] => Some(u128::from(*n as u64)),
+        [Immediate::Uint(n)] => Some(u128::from(*n)),
+        _ => None,
+    }
+}
+
+fn constant_bits(f: &mut Function, block: Block, raw: u128, ty: TypeId, bits: u32) -> Value {
+    let masked = raw & bit_mask(bits);
+    let signed = if bits < 128 && masked & (1u128 << (bits - 1)) != 0 {
+        (masked | !bit_mask(bits)) as i128
+    } else {
+        masked as i128
+    };
+    let c = f.constants.intern_int(signed, bits);
+    let id = f.make_inst(
+        Opcode::Iconst,
+        block,
+        smallvec::smallvec![],
+        smallvec::smallvec![Immediate::Const(c)],
+        &[ty],
+        InstFlags::NONE,
+    );
+    f.dfg.inst_data(id).results[0]
 }
 
 fn invalid(message: &str) -> IrError {

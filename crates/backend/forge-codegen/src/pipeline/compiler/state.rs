@@ -551,8 +551,15 @@ impl<I: MachineInst + 'static> CompileState<I> {
             &self.inst_ops,
             &self.inst_clobbers,
         )?;
-
-        let mut alloc_result = alloc_result;
+        let mut alloc_result = super::regalloc_trial::release_gpr_scratch(
+            allocator,
+            self.fn_name.as_str(),
+            &self.vcode,
+            &reg_info,
+            &self.inst_ops,
+            &self.inst_clobbers,
+            alloc_result,
+        );
         // **S2.3**：分配后只保存实际用到的 callee-saved。赋过值的物理视图（描述
         // 类可能与保存视图不同宽）或规则级破坏集命中的保存义务才需要保存。
         // fp-outside 的帧坐标仍按整张约定表计算（局部槽/溢出槽偏移在 lowering

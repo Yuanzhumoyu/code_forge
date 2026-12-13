@@ -254,8 +254,9 @@ fn riscv_rv32_projection_snapshot() {
     // 64 位档引用 LD/SD，随指令投影删除；其余六条仍带 FENCE，不授予 RV32 执行能力。
     // FMA 和窄原子规则保留；引用双字原子的规则与 LD/SD 规则一起按目标投影删除。
     // 当前完整组合还包含此前新增的十四条浮点／原子规则；两种调用各增加一条。
+    // 2026-12-20 复核：当前组合实测 115 条（此前硬编码 109 未随新增规则同步）。
     assert_eq!(
-        p.lowering_count, 109,
+        p.lowering_count, 115,
         "保留 RV32D、W 原子及两种声明调用规则"
     );
     let dropped: usize = p.dropped_decls.iter().map(|(_, n)| n).sum();
@@ -277,7 +278,7 @@ fn riscv_rv32_projection_snapshot() {
     assert_eq!(def_rows.len(), pin_usize("projection.native.riscv64"));
     // 新增的符号、平方根和精度转换共十条；它们都属于 F/D，RV32D 同样保留。
     // 当前默认档与 RV32 相差四条普通／原子 LD/SD 规则。
-    assert_eq!(def_p.lowering_count, 124);
+    assert_eq!(def_p.lowering_count, 130);
 }
 
 /// ④ 级联的**边界**：未被投影的指令其 lowering 规则必须留下（不许多丢）。
@@ -305,7 +306,7 @@ fn only_supplied_params_gate() {
         "xlen=64 是原生视角，一条都不该丢"
     );
     assert!(p.dropped_insts.is_empty());
-    assert_eq!(p.lowering_count, 124);
+    assert_eq!(p.lowering_count, 130);
 }
 
 /// ⑥ `{参数名}` 替换：`asm` 与 `[[lower.<op>]].insts` 里的 `{参数名}` 换成本次取值。

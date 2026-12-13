@@ -471,6 +471,25 @@ impl CodegenBackend for CodegenLibBackend {
         // 实例分组计划：单对象 = 1 个（跨 CGU 摊平）计划；多对象 = 每 CGU 一个
         //（组内过滤 allocator shim 并按符号名排序，各 CGU 保留自己的内部副本）。
         let mut plans = build_plans(tcx, codegen_units, multi_object, compilation.traces());
+        // 任务启动前发布函数符号的跨 CGU 可见性表（内联副本的残余引用检查用）。
+        {
+            use code_forge::ir::ir::symbol::Linkage;
+            // 单对象模式（plans 只有一个且无 CGU 名）：所有符号都在同一对象里，
+            // 内部链接的引用也不会跨对象，直接视为可解析。
+            let single_object = plans.iter().all(|plan| plan.cgu_name.is_none());
+            let mut map: HashMap<String, bool> = HashMap::new();
+            for plan in &plans {
+                for (item, info) in &plan.symbols {
+                    if matches!(item, MonoItem::Fn(_)) {
+                        let name = mono_item_sort_key(tcx, *item, compilation.traces());
+                        let external = single_object
+                            || !matches!(info.linkage, Linkage::Internal | Linkage::Private);
+                        map.insert(name, external);
+                    }
+                }
+            }
+            compilation.publish_fn_symbols(map);
+        }
         let mut entry = match crate::entry::build(tcx, &compilation, &options) {
             Ok(entry) => entry,
             Err(error) => {
@@ -1264,10 +1283,17 @@ fn build_plans<'tcx>(
                     .iter()
                     .map(|item| {
                         let data = &cgu.items()[item];
-                        (
-                            *item,
-                            crate::symbols::definition(data.linkage, data.visibility, coff),
-                        )
+                        let mut info =
+                            crate::symbols::definition(data.linkage, data.visibility, coff);
+                        // **链接提升**：函数的分区内部副本改为 LinkOnceODR——内联可能
+                        // 把它带入其他 CGU 并留下跨 CGU 引用；相同副本由链接器按 ODR
+                        // 合并（与 LLVM linkonce_odr 同义）。静态数据保持原链接（有身份语义）。
+                        if matches!(item, MonoItem::Fn(_))
+                            && matches!(info.linkage, code_forge::ir::ir::symbol::Linkage::Internal)
+                        {
+                            info.linkage = code_forge::ir::ir::symbol::Linkage::LinkOnceODR;
+                        }
+                        (*item, info)
                     })
                     .collect(),
                 items,

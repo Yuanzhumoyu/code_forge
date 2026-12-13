@@ -14,6 +14,8 @@ use forge_ir::entity::map::SecondaryMap;
 use forge_ir::*;
 use std::collections::HashSet;
 
+mod alias;
+mod blocks;
 mod call_regs;
 mod frame;
 mod pattern;
@@ -47,16 +49,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         }
     }
 
-    // ── Stage 1: Block Mapping ──
-
-    pub(crate) fn create_blocks(&mut self, func: &Function) {
-        // 块编号只标识实体；合法化会在已有块之间插入新块，实际降级/发射
-        // 顺序必须跟随 Layout。按 arena 顺序会先处理使用块，再处理其定义。
-        for &block_id in &func.layout.block_order {
-            let vblock_id = self.vcode.create_block(block_id);
-            self.block_map.insert(block_id, vblock_id);
-        }
-    }
+    // ── Stage 1-4 在 lowering/blocks.rs（可达块映射 + 逐块选择）──
 
     // ── Stage 2: VReg Pre-allocation ──
 
@@ -119,27 +112,6 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
 
     // ── Stage 4: Instruction Selection ──
 
-    pub(crate) fn lower_all_blocks(
-        &mut self,
-        func: &Function,
-        lowering: &dyn TargetLowering<Inst = I>,
-    ) -> Result<(), IrError> {
-        for &block in &func.layout.block_order {
-            if func.entry_block == Some(block) {
-                self.vcode.switch_to_block(self.block_map[block]);
-                self.capture_implicit_sret()?;
-            }
-            self.lower_block(
-                block,
-                func.dfg.block(block),
-                &func.dfg,
-                &func.use_lists,
-                lowering,
-            )?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn lower_block(
         &mut self,
         block: Block,
@@ -168,9 +140,11 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 &mut roots,
             );
         }
+        if lowering.supports_fused_branch_compare() {
+            self.mark_fused_branch_compare(block, dfg, use_lists, &mut consumed);
+        }
 
-        // block_inst_iter 返回借用迭代器（dfg 是函数参数，与 self 的 &mut 借用
-        // 不冲突）——原实现 cloned().collect() 每块深克隆整块指令，纯浪费。
+        // block_inst_iter 返回借用迭代器，避免每块深克隆整块指令。
         for &ii in &block_data.inst_order {
             if consumed.contains(&ii) {
                 continue; // 内部节点已并入命中模式（整棵子树 fused，不单独 lowering）
@@ -189,33 +163,8 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 })
                 .collect();
 
-            // 同宽整数寄存器中的位重解释可直接复用值，包括小聚合 ABI 载体。
-            // 只在目标寄存器确实容纳整个对象时成立；跨类必须显式搬运。
-            if inst.opcode == Opcode::Bitcast
-                && let (Some(&src), Some(&dst), Some(&reg)) =
-                    (inst.operands.first(), inst.results.first(), args.first())
-                && let (Some(src_ty), Some(dst_ty), Some(store)) = (
-                    dfg.value_type(src),
-                    dfg.value_type(dst),
-                    self.ctx.type_store.as_ref(),
-                )
-                && store.size_bytes(src_ty) == store.size_bytes(dst_ty)
-                && u64::from(store.size_bytes(dst_ty)) * 8
-                    <= u64::from(self.ctx.value_gpr_class.bits())
-                && self.ctx.reg_class_for(&src_ty).is_int()
-                && self.ctx.reg_class_for(&dst_ty).is_int()
-            {
-                // 后布局块中的定义可能已有前向使用。已有身份时发普通搬移，
-                // 不能重绑成源寄存器，使此前使用者变成永远没有定义的值。
-                if let Some(existing) = self.value_to_xreg.get(dst).copied() {
-                    if existing != reg {
-                        self.push_move(existing, reg, self.ctx.value_gpr_class)?;
-                    }
-                    self.ctx.set_value_desc(existing, dst_ty);
-                } else {
-                    self.value_to_xreg.insert(dst, reg);
-                    self.ctx.set_value_desc(reg, dst_ty);
-                }
+            // 同池同宽的位模式重解释（Bitcast / Ptrtoint·Inttoptr）直接复用源 XReg。
+            if self.try_zero_cost_alias(inst, &args, dfg)? {
                 continue;
             }
 
@@ -363,8 +312,18 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 self.ctx.current_alloca_offset = off - self.ctx.stack_slot_shift as i64;
             }
 
+            self.ctx.current_const_index = u32::MAX;
             if let Some(Immediate::Const(cid)) = inst.immediates.first() {
                 // raw（含 tag 位）——DSL 侧用 ConstId::from_raw 还原；用 index() 会丢掉 tag（v3 S2 实测踩过：float/vector 常量全错）
+                self.ctx.current_const_index = cid.raw();
+            } else if inst.opcode == Opcode::Icmp
+                && let Some(&rhs) = inst.operands.get(1)
+                && let Some(ValueDef::Inst(cid_inst, 0)) = dfg.value_def(rhs).copied()
+                && dfg.inst_data(cid_inst).opcode == Opcode::Iconst
+                && let Some(Immediate::Const(cid)) = dfg.inst_data(cid_inst).immediates.first()
+            {
+                // 比较右操作数为 Iconst 时把池常量暴露给 `iconst` 谓词/占位符，
+                // 供 ISA 立即数比较规则（如 x86 CMP_R_IMM32）直接编码，免物化寄存器。
                 self.ctx.current_const_index = cid.raw();
             }
             // 全量 immediates 缓存：Uint/Int/Const 提取为 u64 值列表
@@ -446,8 +405,17 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             // 形态暴露——是否用立即数形式完全由谱面 `[[lower.*]]` 的 `imm0`
             // 谓词决定；移位语义不变（IR 的移位量已按位宽取模，立即数与 CL
             // 编码对硬件同值；超出立即数范围时谱面规则不命中、回退 CL 形式）。
-            if matches!(inst.opcode, Opcode::Ishl | Opcode::Ushr | Opcode::Sshr)
-                && let Some(&count_v) = inst.operands.get(1)
+            if matches!(
+                inst.opcode,
+                Opcode::Ishl
+                    | Opcode::Ushr
+                    | Opcode::Sshr
+                    | Opcode::Iadd
+                    | Opcode::Isub
+                    | Opcode::Band
+                    | Opcode::Bor
+                    | Opcode::Bxor
+            ) && let Some(&count_v) = inst.operands.get(1)
                 && let Some(value) = (|| {
                     let def = dfg.value_data_opt(count_v)?.def;
                     let forge_ir::ir::dfg::ValueDef::Inst(cid_inst, _) = def else {
@@ -779,8 +747,30 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     continue;
                 }
                 // 根指令派生属性上的 `when`（与 lowering 规则 __attr 语义一致）。
+                // 模式还可以查询被匹配子树中唯一的比较指令条件码（`cond`）：
+                // 例如 `Iadd(x, Uextend(Icmp(a,b)))` 按无符号条件选择进位/借位序列。
                 if let Some(when) = spec.when {
-                    let attr = |name: &str| self.pattern_root_attr(dfg, inst, name);
+                    let attr = |name: &str| {
+                        if matches!(name, "cond" | "cmp_width") {
+                            for &inner in &internals {
+                                let inner_inst = dfg.inst_data(inner);
+                                if matches!(inner_inst.opcode, Opcode::Icmp | Opcode::Fcmp) {
+                                    if name == "cmp_width" {
+                                        let tc = self.ctx.type_store.as_deref();
+                                        return inner_inst.operands.first().and_then(|v| {
+                                            dfg.value_type(*v).map(|t| type_width_bits(t, tc))
+                                        });
+                                    }
+                                    return inner_inst.immediates.first().and_then(|im| match im {
+                                        Immediate::IntCC(cc) => Some(i64::from(cc.code())),
+                                        Immediate::FloatCC(cc) => Some(i64::from(cc.code())),
+                                        _ => None,
+                                    });
+                                }
+                            }
+                        }
+                        self.pattern_root_attr(dfg, inst, name)
+                    };
                     if !eval_pat_pred(when, &attr) {
                         continue;
                     }

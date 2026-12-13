@@ -36,6 +36,8 @@ fn reference_live_intervals<I: crate::MachineInst>(
     let mut intervals: HashMap<XReg, LiveInterval> = HashMap::new();
     let mut block_uses: Vec<HashSet<XReg>> = vec![HashSet::new(); num_blocks];
     let mut block_defs: Vec<HashSet<XReg>> = vec![HashSet::new(); num_blocks];
+    let mut block_last: Vec<HashMap<XReg, ProgPoint>> = vec![HashMap::new(); num_blocks];
+    let mut block_last_def: Vec<HashMap<XReg, ProgPoint>> = vec![HashMap::new(); num_blocks];
 
     let mut global_inst = 0usize;
     for (block_idx, block) in blocks.iter().enumerate() {
@@ -55,6 +57,7 @@ fn reference_live_intervals<I: crate::MachineInst>(
                         .entry(xreg)
                         .or_insert_with(|| LiveInterval::new(xreg, xreg.class()));
                     interval.add_use(use_point);
+                    block_last[block_idx].insert(xreg, use_point);
                     interval.cover(use_point);
                     if let Some(&dp) = block_first_def.get(&xreg) {
                         interval.cover_range(dp, use_point);
@@ -67,6 +70,8 @@ fn reference_live_intervals<I: crate::MachineInst>(
                         .entry(xreg)
                         .or_insert_with(|| LiveInterval::new(xreg, xreg.class()));
                     interval.add_def(def_point);
+                    block_last[block_idx].insert(xreg, def_point);
+                    block_last_def[block_idx].insert(xreg, def_point);
                     interval.cover(def_point);
                     block_first_def.entry(xreg).or_insert(def_point);
                 }
@@ -137,11 +142,22 @@ fn reference_live_intervals<I: crate::MachineInst>(
             let last_inst = blocks[block_idx].instructions.len().saturating_sub(1) as u32;
             let block_start = ProgPoint::new(block_u32, 0);
             let block_end = ProgPoint::inst_end(block_u32, last_inst);
-            if live_out[block_idx].contains(vreg) {
+            let in_block = live_in[block_idx].contains(vreg);
+            let out_block = live_out[block_idx].contains(vreg);
+            if in_block && out_block {
                 interval.cover_range(block_start, block_end);
-            }
-            if live_in[block_idx].contains(vreg) && !block_defs[block_idx].contains(vreg) {
-                interval.cover_range(block_start, block_end);
+            } else if in_block {
+                if let Some(&last) = block_last[block_idx].get(vreg) {
+                    interval.cover_range(block_start, last);
+                } else {
+                    interval.cover_range(block_start, block_end);
+                }
+            } else if out_block {
+                if let Some(&last_def) = block_last_def[block_idx].get(vreg) {
+                    interval.cover_range(last_def, block_end);
+                } else {
+                    interval.cover_range(block_start, block_end);
+                }
             }
         }
     }

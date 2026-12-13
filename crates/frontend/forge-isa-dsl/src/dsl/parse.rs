@@ -115,18 +115,16 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
                     return Err(anchor_err("[lower.Ret] 已删除：返回值按 ABI 计划使用通用寄存器搬运，返回指令由尾声发射".into()));
                 }
                 for (key, present) in [
-                    ("when", d.when.is_some()),
                     ("match", d.r#match.is_some()),
                     ("vary", d.vary.is_some()),
                     ("temps", d.temps.is_some()),
                     ("dispatch", d.dispatch.is_some()),
                     ("fixed_sequence", d.fixed_sequence.is_some()),
-                    ("priority", d.priority.is_some()),
                     ("only_variants", d.only_variants.is_some()),
                 ] {
                     if present {
                         return Err(anchor_err(format!(
-                            "[lower.{name}]: 终结序列只支持 `insts`（`{key}` 对它没有意义）"
+                            "[lower.{name}]: 终结序列只支持 `insts` 与可选 `when`/`priority`（`{key}` 对它没有意义）"
                         )));
                     }
                 }
@@ -138,6 +136,8 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
                     .or_default()
                     .push(crate::dsl::model::TermSeq {
                         insts: d.insts.clone(),
+                        when: d.when.clone(),
+                        priority: d.priority.unwrap_or(0),
                     });
                 continue;
             }

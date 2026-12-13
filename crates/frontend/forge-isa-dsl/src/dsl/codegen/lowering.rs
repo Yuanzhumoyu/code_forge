@@ -446,6 +446,14 @@ pub(crate) fn gen_lowering_parts(
                 return Err(crate::IrError::Unsupported(format!(
                     "return values ({}) do not match ABI registers ({})", values.len(), __targets.len())));
             }
+            // 返回目标的固定物理寄存器不在虚拟绑定表里：多个返回值逐项搬运时，
+            // 前一项写入的目标寄存器可能正是后一项源值所在的寄存器（并行拷贝
+            // 冲突），分配器看不见该物理写入就会静默覆盖后续源值。把全部返回
+            // 目标登记进本终结符指令的破坏集，让分配器在返回序列上避开/溢出
+            // 被占用的目标寄存器，保证并行拷贝语义。
+            for &__target in &__targets {
+                ctx.current_clobbers.push(forge_ir::RegClobber::All(__target));
+            }
             // void 没有可搬移的语言层结果，不能分配一个无定义的临时值冒充它。
             // 显式 sret 虽然为 void，仍须履行计划中的地址回送义务。
             if values.is_empty() {
@@ -469,8 +477,12 @@ pub(crate) fn gen_lowering_parts(
     //   变长（x86 JMP_REL32 语义）→ label 槽 = 尾部 imm（REL4 fixup）。
     // 变体名按键派生，避免硬编码 Inst::JmpRel32/Inst::Jal/Inst::B。
     let _jump_vn = crate::dsl::codegen::pascal_ident(&jump_inst);
+    // 终结序列候选：`when` 编译为 `PatPred` 静态量，按 priority/叶子数/声明序裁决。
+    let mut term_statics: Vec<TokenStream> = Vec::new();
+    let br_seqs = gen_term_seqs("Br", model, infos, &name_to_vn, &ph, &mut term_statics)?;
+    let brcmp_seqs = gen_term_seqs("BrCmp", model, infos, &name_to_vn, &ph, &mut term_statics)?;
     // v21 W6：谱声明了 `[lower.Jmp]` 就用**谱面序列**（未声明则走下面的旧路径）。
-    // 同名多块按声明序累积（`Vec<TermSeq>`）⇒ 取第一条（`Jmp` 不带 `when` ✗）。
+    // `Jmp` 无分支条件，校验拒绝 `when`，取第一条即可。
     let spec_jump_body: Option<TokenStream> = match model
         .lower_terms
         .as_ref()
@@ -515,15 +527,54 @@ pub(crate) fn gen_lowering_parts(
         .find(|(n, _)| *n == "eq")
         .map(|(_, c)| c as u8)
         .unwrap_or(4);
+    // 可选 `[lower.BrCmp]`：条件值由同块单 use 的整数比较定义时直接比较操作数
+    // 并按逆条件跳转到 false（驱动在 `supports_fused_branch_compare()` 为真时
+    // 跳过该 Icmp 的常规 lowering）。占位符 `{lhs}`/`{rhs}` = 比较两操作数，
+    // `{cc}`/`{cc_inv}` = 比较条件/其逆，`{true}`/`{false}` = 两后继块。
+    // 同一键可有多条候选序列（如立即数比较上界谓词 + 通用兜底）。
+    let spec_brcmp_body: Option<TokenStream> = if brcmp_seqs.is_empty() {
+        None
+    } else {
+        let choice = term_seq_choice(&brcmp_seqs, "BrCmp");
+        Some(quote! {
+            if let Some(forge_ir::ValueDef::Inst(__cmp_ii, 0)) = dfg.value_def(cond_val) {
+                let __cmp = dfg.inst_data(*__cmp_ii);
+                if __cmp.opcode == forge_ir::Opcode::Icmp && __cmp.block == block {
+                    if let Some(forge_ir::Immediate::IntCC(__cc)) =
+                        __cmp.immediates.first().copied()
+                    {
+                        let __lhs = value_to_xreg
+                            .get(__cmp.operands[0])
+                            .copied()
+                            .ok_or_else(|| crate::prelude::IrError::Internal(
+                                "branch compare lhs has no virtual register".into(),
+                            ))?;
+                        let __rhs = value_to_xreg
+                            .get(__cmp.operands[1])
+                            .copied()
+                            .ok_or_else(|| crate::prelude::IrError::Internal(
+                                "branch compare rhs has no virtual register".into(),
+                            ))?;
+                        // 窄比较（宽度 < 16）可能依赖谱的专用窄宽度规则（如 x86 的
+                        // CMP_RM8_R），BrCmp 的通用比较模板不保证等价，交回常规路径。
+                        if ctx.desc_of(&__lhs).is_some_and(|__d| __d.bits >= 16) {
+                            let __cc_inv = __cc.invert();
+                            let __true_block = then_block.index() as i64;
+                            let __false_block = else_block.index() as i64;
+                            #choice
+                        }
+                    }
+                }
+            }
+        })
+    };
     // v21 W6：谱声明了 `[lower.Br]` 就用谱面序列（未声明则走旧路径）。
-    let spec_branch_body: Option<TokenStream> = match model
+    let spec_branch_body: Option<TokenStream> = model
         .lower_terms
         .as_ref()
         .and_then(|m| m.get("Br"))
         .and_then(|v| v.first())
-    {
-        Some(tl) => Some({
-            let seq = gen_lowering_insts(&tl.insts, infos, &name_to_vn, None, &ph, model)?;
+        .map(|_| {
             // 生成期（**在 `quote!` 之外**）算好条件码字面：`Br` 里 `test` 置 ZF ⇒ 条件码
             // 语义固定为本 ISA 的 `eq`/`ne`；谱面写 `{cc}`/`{cc_inv}` 时用它们。
             let cc_of = |ir: &str| -> u8 {
@@ -536,13 +587,10 @@ pub(crate) fn gen_lowering_parts(
             };
             let cc_eq = cc_of("eq");
             let cc_ne = cc_of("ne");
-            // v21 W6+：`__cc`/`__cc_inv` **只在谱面真的用到 `{cc}`/`{cc_inv}` 时才发射**
-            // ——riscv64 这类"分支条件在助记符/寄存器里、谱里根本没写 `{cc}`"的 ISA
-            // 连条件码表都没有，无条件发射会白白要求 `eq` 有 IR 对应（实际不会用到）。
-            let seq_uses_cc = tl
-                .insts
-                .iter()
-                .any(|i| i.contains("{cc}") || i.contains("{cc_inv}"));
+            // v21 W6+：`__cc`/`__cc_inv` **只在任一 `Br` 候选模板真的用到 `{cc}`/`{cc_inv}`
+            // 时才发射**——riscv64 这类"分支条件在助记符/寄存器里"的 ISA 连条件码表都
+            // 没有，无条件发射会白白要求 `eq` 有 IR 对应。
+            let seq_uses_cc = br_seqs.iter().any(|s| s.uses_cc);
             let cc_bind = if seq_uses_cc {
                 quote! {
                     // v21 W6+：终结层的条件码字段也是 **IR 条件枚举**——机器码经
@@ -567,7 +615,9 @@ pub(crate) fn gen_lowering_parts(
             } else {
                 quote! {}
             };
+            let choice = term_seq_choice(&br_seqs, "Br");
             quote! {
+                #spec_brcmp_body
                 #cc_bind
                 // 条件寄存器（旧硬编码体的 `cond`）：供 `{cond}` 用。
                 let __cond = value_to_xreg
@@ -578,12 +628,94 @@ pub(crate) fn gen_lowering_parts(
                     ))?;
                 let __true_block = then_block.index() as i64;
                 let __false_block = else_block.index() as i64;
-                #(#seq)*
-                Ok(__pack)
+                #choice
             }
-        }),
-        None => None,
+        });
+    // 终结谓词/`{iconst}` 的属性快照：从分支条件的直接同块 Icmp 推导
+    // `cond`/`rs1_width`/`rs2_width`/`cmp_width`/`iconst`；每终结符先把
+    // `current_const_index` 重置哨兵，避免沿用上一条指令的常量。
+    let any_term_when = br_seqs
+        .iter()
+        .chain(brcmp_seqs.iter())
+        .any(|s| s.pred.is_some());
+    let any_term_iconst = br_seqs
+        .iter()
+        .chain(brcmp_seqs.iter())
+        .any(|s| s.uses_iconst);
+    let term_attrs_setup: TokenStream = if any_term_when || any_term_iconst {
+        let attr_closure = if any_term_when {
+            quote! {
+                let __term_attr = |__name: &str| -> Option<i64> {
+                    match __name {
+                        "cond" => __term_cond,
+                        "rs1_width" | "cmp_width" => __term_w1,
+                        "rs2_width" => __term_w2,
+                        "iconst" => __term_iconst,
+                        _ => None,
+                    }
+                };
+            }
+        } else {
+            quote! {}
+        };
+        let silence_unused = if any_term_when {
+            quote! {}
+        } else {
+            quote! { let _ = (__term_cond, __term_w1, __term_w2, __term_iconst); }
+        };
+        quote! {
+            let mut __term_cond: Option<i64> = None;
+            let mut __term_w1: Option<i64> = None;
+            let mut __term_w2: Option<i64> = None;
+            let mut __term_iconst: Option<i64> = None;
+            ctx.current_const_index = u32::MAX;
+            if let Some(forge_ir::ValueDef::Inst(__term_ii, 0)) = dfg.value_def(cond_val) {
+                let __term_cmp = dfg.inst_data(*__term_ii);
+                if __term_cmp.opcode == forge_ir::Opcode::Icmp && __term_cmp.block == block {
+                    if let Some(forge_ir::Immediate::IntCC(__tcc)) =
+                        __term_cmp.immediates.first().copied()
+                    {
+                        __term_cond = Some(__tcc.code() as i64);
+                        if let (Some(&__tlhs), Some(&__trhs)) =
+                            (__term_cmp.operands.first(), __term_cmp.operands.get(1))
+                        {
+                            if let Some(&__lx) = value_to_xreg.get(__tlhs) {
+                                __term_w1 = ctx.desc_of(&__lx).map(|__d| __d.bits as i64);
+                            }
+                            if let Some(&__rx) = value_to_xreg.get(__trhs) {
+                                __term_w2 = ctx.desc_of(&__rx).map(|__d| __d.bits as i64);
+                            }
+                            if let Some(forge_ir::ValueDef::Inst(__term_ci, 0)) =
+                                dfg.value_def(__trhs)
+                            {
+                                let __term_const = dfg.inst_data(*__term_ci);
+                                if __term_const.opcode == forge_ir::Opcode::Iconst
+                                    && let Some(forge_ir::Immediate::Const(__cid)) =
+                                        __term_const.immediates.first().copied()
+                                {
+                                    __term_iconst = ctx
+                                        .constant_pool
+                                        .as_ref()
+                                        .and_then(|__p| __p.as_i64(__cid));
+                                    if __term_iconst.is_some() {
+                                        ctx.current_const_index = __cid.raw();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            #silence_unused
+            #attr_closure
+        }
+    } else {
+        quote! {}
     };
+    let has_brcmp = model
+        .lower_terms
+        .as_ref()
+        .is_some_and(|m| m.contains_key("BrCmp"));
     let branch_body: TokenStream = if let Some(b) = spec_branch_body {
         b
     } else {
@@ -626,7 +758,7 @@ pub(crate) fn gen_lowering_parts(
                 dfg: &crate::prelude::DataFlowGraph,
                 block: crate::prelude::Block,
                 value_to_xreg: &crate::prelude::SecondaryMap<crate::prelude::Value, crate::prelude::XReg>,
-                _block_to_vblock: &crate::prelude::SecondaryMap<crate::prelude::Block, crate::prelude::VBlockId>,
+                block_to_vblock: &crate::prelude::SecondaryMap<crate::prelude::Block, crate::prelude::VBlockId>,
                 ctx: &mut crate::prelude::LowerCtx,
             ) -> Result<crate::prelude::InstPacket<Self::Inst>, crate::prelude::IrError> {
                 let mut __pack: crate::prelude::InstPacket<Self::Inst> =
@@ -641,6 +773,14 @@ pub(crate) fn gen_lowering_parts(
                     Some(crate::prelude::TermKind::Jump) => {
                         let (target, _args) =
                             dfg.term_jump(block).expect("Jump 投影");
+                        // 目标块紧接在当前块之后（布局序）时顺序落下即可，不发射显式跳转。
+                        if block_to_vblock
+                            .get(block)
+                            .zip(block_to_vblock.get(target))
+                            .is_some_and(|(cur, next)| next.0 == cur.0.saturating_add(1))
+                        {
+                            return Ok(__pack);
+                        }
                         #jump_body
                     }
                     Some(crate::prelude::TermKind::AsmBr) => {
@@ -656,6 +796,7 @@ pub(crate) fn gen_lowering_parts(
                     Some(crate::prelude::TermKind::Branch) => {
                         let (cond_val, then_block, _then_args, else_block, _else_args) =
                             dfg.term_branch(block).expect("Branch 投影");
+                        #term_attrs_setup
                         #branch_body
                     }
                     Some(crate::prelude::TermKind::Unreachable) => {
@@ -683,7 +824,8 @@ pub(crate) fn gen_lowering_parts(
     // 操作数符号预绑定见 `lower_inst`（分派前一次算好，作为参数传给各片段）。
     // 树型匹配（S6）：静态 PatternSpec 表 + patterns()/lower_pattern() 方法。
     // 无 树型匹配 → (空, 空)，impl 里不 splice 任何东西（trait 缺省兜底）。
-    let (pattern_statics, pattern_methods) = gen_patterns(infos, &name_to_vn, model)?;
+    let (mut pattern_statics, pattern_methods) = gen_patterns(infos, &name_to_vn, model)?;
+    pattern_statics.extend(term_statics);
 
     let main = quote! {
         /// 谓词属性 `elem` 的数值映射（标量类型；向量元素在 Phase 6 扩展）。
@@ -736,6 +878,10 @@ pub(crate) fn gen_lowering_parts(
 
         impl crate::machine::lowering::TargetLowering for Lowering {
             type Inst = Inst;
+
+            fn supports_fused_branch_compare(&self) -> bool {
+                #has_brcmp
+            }
 
             fn has_declared_rule(
                 &self,
@@ -875,6 +1021,97 @@ fn emit_pat_pred(
         }
     }
     name
+}
+
+/// 一条已生成终结候选序列：可选 `when` 谓词静态名、发射片段、模板特征。
+struct TermSeqEmit {
+    pred: Option<syn::Ident>,
+    seq: Vec<TokenStream>,
+    uses_cc: bool,
+    uses_iconst: bool,
+}
+
+/// 收集某个终结 op 的全部候选序列，按 `priority` 降 → `when` 叶子数降 → 声明序升
+/// 排序（与 op 规则/树模式同一裁决口径）。`when` 编译成 `PatPred` 静态量。
+fn gen_term_seqs(
+    op: &str,
+    model: &IsaModel,
+    infos: &[InstInfo],
+    name_to_vn: &std::collections::HashMap<&str, Vec<&InstInfo>>,
+    ph: &super::placeholder::PlaceholderTable,
+    statics: &mut Vec<TokenStream>,
+) -> Result<Vec<TermSeqEmit>, String> {
+    let Some(list) = model.lower_terms.as_ref().and_then(|m| m.get(op)) else {
+        return Ok(Vec::new());
+    };
+    let mut items: Vec<(usize, i32, u8, Option<Pred>)> = Vec::with_capacity(list.len());
+    for (i, tl) in list.iter().enumerate() {
+        let pred = match &tl.when {
+            Some(v) => Some(pred::parse(v).map_err(|e| format!("[[lower.{op}]].when: {e}"))?),
+            None => None,
+        };
+        let leaves = pred
+            .as_ref()
+            .map(|p| pred::leaf_count(p).min(u8::MAX as usize) as u8)
+            .unwrap_or(0);
+        items.push((i, tl.priority, leaves, pred));
+    }
+    items.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut out = Vec::with_capacity(items.len());
+    for (order, _, _, pred) in items {
+        let tl = &list[order];
+        let seq = gen_lowering_insts(&tl.insts, infos, name_to_vn, None, ph, model)?;
+        let pred_ident = pred.as_ref().map(|p| {
+            let mut wseq = 0usize;
+            emit_pat_pred(p, &format!("__TERM_{op}_{order}"), &mut wseq, statics)
+        });
+        let uses_cc = tl
+            .insts
+            .iter()
+            .any(|i| i.contains("{cc}") || i.contains("{cc_inv}"));
+        let uses_iconst = tl.insts.iter().any(|i| i.contains("{iconst}"));
+        out.push(TermSeqEmit {
+            pred: pred_ident,
+            seq,
+            uses_cc,
+            uses_iconst,
+        });
+    }
+    Ok(out)
+}
+
+/// 生成一条终结候选列表的运行时选择：首个谓词命中者发射并 `return Ok(__pack)`；
+/// 无 `when` 的兜底序列无条件发射；全不命中走明确的缺规则错误（fail-closed）。
+fn term_seq_choice(seqs: &[TermSeqEmit], op: &str) -> TokenStream {
+    let mut out = TokenStream::new();
+    for s in seqs {
+        let seq = &s.seq;
+        if let Some(pred) = &s.pred {
+            out.extend(quote! {
+                if crate::machine::pattern::eval_pat_pred(&#pred, &__term_attr) {
+                    #(#seq)*
+                    return Ok(__pack);
+                }
+            });
+        } else {
+            out.extend(quote! {
+                #(#seq)*
+                return Ok(__pack);
+            });
+        }
+    }
+    let msg = format!("DSL lowering: [[lower.{op}]] no matching terminator sequence");
+    out.extend(quote! {
+        return Err(crate::prelude::IrError::capability(
+            "SPEC_LOWERING_RULE_MISSING",
+            #msg,
+        ));
+    });
+    out
 }
 
 /// 匹配树 → 运行期 `PatTerm` 静态（emit 静态项，返回该 Op 节点的 args 切片 ident）。

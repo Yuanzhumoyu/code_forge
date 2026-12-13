@@ -53,6 +53,9 @@ pub struct CompileContext<M: TargetMachine> {
     input: InputContext,
     resources: CompileResources,
     target: Option<Arc<crate::TargetSpec>>,
+    /// 跨函数优化（内联）的只读函数表：键与本函数的 `FuncRef` 同一编号空间。
+    /// 只由宿主在请求边界提供；编译器不推断、不按名字重建。
+    function_table: Option<Arc<HashMap<forge_ir::FuncRef, forge_ir::Function>>>,
 }
 
 /// 环境和符号上下文一起切换。独立函数也有目标环境，但没有模块内 FuncRef 表；
@@ -81,6 +84,7 @@ impl<M: TargetMachine> Clone for CompileContext<M> {
             input: self.input.clone(),
             resources: self.resources.clone(),
             target: self.target.clone(),
+            function_table: self.function_table.clone(),
         }
     }
 }
@@ -138,6 +142,7 @@ impl<M: TargetMachine> CompileContext<M> {
             input: InputContext::Function(None),
             resources,
             target: None,
+            function_table: None,
         };
         context.scope_abi();
         context
@@ -165,6 +170,21 @@ impl<M: TargetMachine> CompileContext<M> {
         self.target = None;
         self.options = options;
         self
+    }
+
+    /// 提供跨函数优化用的只读函数表。表的键必须与本请求函数里的 `FuncRef`
+    /// 同一编号空间（宿主保证）；编译器只按表内条目内联，缺失即按外部调用处理。
+    pub fn with_function_table(
+        mut self,
+        table: Arc<HashMap<forge_ir::FuncRef, forge_ir::Function>>,
+    ) -> Self {
+        self.function_table = Some(table);
+        self
+    }
+
+    /// 跨函数优化函数表（`Arc` 克隆，无则不做 IPA 内联）。
+    pub fn function_table(&self) -> Option<Arc<HashMap<forge_ir::FuncRef, forge_ir::Function>>> {
+        self.function_table.clone()
     }
 
     /// 替换请求的 ABI 数据；模块 worker、合法化、入口及调用点共用同一快照。

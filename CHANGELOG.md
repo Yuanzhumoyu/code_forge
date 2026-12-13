@@ -11,6 +11,82 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-18) — 形参别名/生命周期精度、常量除法、字宽内存运行时与 sret 直写
+
+- 别名/属性：rustc ABI 形参属性映射到 IR（`noalias`/`readonly`/`nonnull`/`noundef` 与 `dereferenceable` 扩展）；`AliasAnalysis` 支持 noalias 形参对象、块参数公共基对象追溯（含回边环忽略）与同一 SSA 指针根上的相对常量偏移区间比较；LICM 可外提 `dereferenceable` noalias 形参 load，LICM 后补跑 GVN 合并重复 load。
+- 循环/参数：`BlockParamCoalescePass` 支持 trivial phi（自身/同一支配值）合并；SCCP 后补跑 `mem2reg` + 块参数合并；活区间对块尾定义、块首不活的 `live_out` 值从最后定义起算，live_in 仅本块使用完的值截到最后出现处；发射侧跳过分配后源=目标的 reg-reg mov；同步刷新三 ISA `many_args` 金标（仅寄存器编号变化，语义等价）并修正 `compiled_alignment` 期望。
+- 窥孔：`PeepholePass` 新增 `udiv/urem x, 2^k → ushr / and`；CopyProp 移到 Peephole 前后（修 `icmp eq (copy (icmp ..)), 0` 漏合并）；`Uextend` 源为 `Icmp/Fcmp` 时复用比较结果寄存器，x86 `Uextend i1 → i64` 用 `mov+and 1`。
+- lowering/运行时：sret 函数返回槽 `_0` 直接绑定隐藏 sret 指针，抹掉每次聚合返回的本地 alloca + `memcpy`；no_std `memmove/memcpy` 对对齐地址按目标指针宽度整字搬运并保留头尾/重叠回退。
+- 实测（同会话交错 6 轮取最小）：`sort_unstable` 20 万探针 36.7 → **~21–22 ms**（累计 900.6 → ~20 ms，≈45×；LLVM 12 ms，约 1.6×），checksum 一致；自定义 memmove/memcpy 对齐+重叠全组合探针 O0/O2 均通过。
+- 编译开销/分配器收敛：LICM 外提阶段直接合并重复 invariant load（撤销 LICM 后二次 GVN）；`regalloc_bt` 支持拷贝合并（`Mov dst,src` 且 src 在本指令后死亡时复用同一物理寄存器；`is_move` 的物理寄存器号与字段序号区分修正），发射侧自搬移跳过改为按绑定字段比较物理寄存器；`partition_lomuto_branchless_cyclic` 帧 136→120 字节、主循环自搬移减少，`sort_unstable` ~19.2 ms；x86 金标 `add_i64`/`branch`/`direct_call` 因序言省寄存器与合并搬移刷新（更短、语义等价）。
+- 尾部 DSE：O2 在最终 DCE 前补跑 `DeadStoreElimPass`，清掉被 SCCP/EGraph/窥孔删掉最后一次读后残留的只写不读本地槽（内联落点不在入口块，mem2reg 不收）；`sort13_optimal` allocas 45→0、IR 685→595 行，`sort9_optimal` allocas 25→0、IR 385→335 行。
+- 新增 `IfConvertPass`：O1/O2 在 JumpThread 后把同目标条件分支的不同实参改写成 `select` + `jmp`（`bidirectional_merge` 采样 17.9%→6.2%，配对 sort 中位 48.3→43.6 ms 限频口径）；小常量复制展开阈值 16→64 B（`split_at_mut` 32B 拷贝调用消失）；no_std `memcpy/memmove` 增加单字对齐快路径。
+- 整数 ALU 立即数 lowering：交换律常量操作数在窥孔规范到右侧；lowering 对 `Iadd/Isub/Band/Bor/Bxor` 把 operand1 `Iconst` 折进 `imm0`，x86 谱对这些运算输出单条 `OP_R_IMM32`（i32 范围、位宽≥32）；`partition_lomuto_branchless_cyclic` assigned 69→63、spills 12→9、帧 120→104。
+- 后段 GVN：O2 在窥孔/CopyProp 后再跑一次 `GvnPass`，复用块参数合并后地址关系显式化的冗余 load（lomuto 主循环 b6 `load [p+8]` 复用首读，assigned 63→62）；新增相邻 GEP 偏移 store 后 load 复用单测。
+- 块参数仿射消元（`BlockParamAffinePass`）：同一块两参数在每条入边满足常量指针偏移差时，用 `gep` 替换使用较少的一侧并删参数；lomuto 循环头 3→2 参数、b5 冗余 load 被 GVN 删除。
+- 比较结果累加融合：树型匹配允许 `Icmp`/`Fcmp` 作内部节点，`when` 的 `cond`/`cmp_width` 读取子树比较条件码与操作数位宽；x86 `Iadd(x, Uextend(Icmp))` 的 `ult`/`uge` 降为 `cmp+adc/sbb`（仅 `cmp_width>=16`，窄比较走专用规则）。
+- 比较分支融合：新增终结序列 `[[lower.BrCmp]]`（`IntCC::invert`、`{lhs}`/`{rhs}`/`{cc_inv}`），单 use 且位宽>=16 的比较+分支直接 `cmp+jcc`；x86 金标 `branch` 刷新（少 3 条指令，语义等价）；lomuto `edits` 73→24、`spills` 5、`sort_unstable` 16.0→13.90 ms（LLVM 11.02 ms，1.26×）。
+- ISA-DSL Select 融合：树模式为 `Select(Icmp(a,b),x,y)` 生成 `mov+cmp+cmov`（覆盖全部 10 种整数条件，`cmp_width/rd>=16`）。
+- 比较布局与指针选择 load 转发：`SinkComparePass`（分支比较下沉）、`LoadSelectForwardPass`（`load(select c,pA,pB)`→`select c,load pA,load pB`）、`SplitSharedComparePass`（按 Select 复制共享比较）；`sort13` vcode 898→673、`sort9` 498→373。
+- GVN 常量去重 + `GetElementPtr` CSE：同值同宽常量复用支配定义，排序网络重复 GEP 跨块合并；`sort13` 673→525、`sort9` 373→297，spills/edits 0；`sort_unstable` ~15.5 ms vs LLVM 12.6 ms 限频（~1.22×）。
+- 寄存器分配驱逐评分：循环携带值（活跃区间覆盖当前点但线性程序点后无 use）不再按 `ProgPoint::MAX` 优先驱逐；lomuto 循环上界常驻寄存器、主循环无 spill 重载，`sort_unstable` 14.97→14.79 ms。
+- 后端布局/跳转：只创建入口可达块（死块不再发 UD2）；无条件 Jump 目标紧随当前块时省略显式 jmp（`sort13` Jmp 46→1、`sort9` 26→1，lomuto vcode 120→109、bidirectional_merge 184→164、insert_tail 54→46）。
+- 比较立即数 lowering：Icmp 常量规范到右操作数（常量在左交换操作数并镜像条件码 `IntCC::swap_operands`），lowering 暴露右操作数 `Iconst` 池常量（每指令重置 `current_const_index`），x86 应用 `CMP_R_IMM32`；终结序列支持可选 `when`/`priority` 候选裁决（`BrCmp` 用谓词选择 `CMP_R_IMM32` 立即数序列或无这的通用兜底）；`small_sort_network` 5 条阈值比较不再物化常量寄存器。
+- 寄存器分配试分配泛化：按寄存器类分组释放 scratch（覆盖 FPR/向量类），并对所有候选取编辑数最优者。
+- 寄存器分配：溢出时试释放一个通用 GPR scratch（保留至少一个 scratch；补调用点破坏声明），仅当编辑数更少才采用；lomuto spills 5→3/edits 25→10，sort13 edits 240→188。
+- 新增 `LoopExitLayoutPass`：循环头唯一出口块前置到循环头之后（只改布局顺序），缩短线性扫描活区间，`bidirectional_merge` spills 21→19、edits 183→165。
+- 块参数并行拷贝按依赖调度：`emit_block_arg_copies` 只有成环才引入临时 vreg，不再为每个回边实参额外生成 tmp 与双搬移（`bidirectional_merge` spills 29→21、edits 217→183，lomuto vcode 107→97）。
+- 两地址操作数顺序优化：GEP 动态偏移放 `Iadd` 左侧、`PeepholePass` 对 `Iadd/Band/Bor/Bxor/Imul` 把跨块/块参数左操作数与同块短生命周期右操作数交换，使分配器可合并 `mov out, lhs` 拷贝；lomuto 非自搬移 `Mov*` 24→20。
+- `forge-opt` 新增线性块合并 `BlockMergePass`：`jmp B` + 唯一前驱 `B` 合并为一块并消除单前驱块参数（`bidirectional_merge` 块 23→10、`sort13_optimal` 48→3）；store→load 转发改为预提取块内写入列表避免纯指令扫描。
+- `forge-opt` 新增 store→load 转发（`StoreLoadForwardPass`：块内/唯一前驱直线链上 MustAlias + 同类型 store 值替换 load）并扩展 DSE 支持唯一后继直线链跨块删除死 store；`sort13_optimal`/`sort9_optimal` load 与 store 从 90/90、50/50 降至 13/13、9/9。
+- 验证：见 `docs/plans/perf-optimization-plan.md` 各轮记录（fmt/forge-opt/forge-ir/forge-codegen/golden/e2e/clippy/quick 门禁/stdlib 双后端 O2 逐字节一致）。
+
+### Changed (2026-12-16) — GEP 地址展开/指针转换别名、DCE 死加载与 CFG 清理
+
+- GEP 展开优化：`stride==1` 省去 `imul idx,1`、常量索引按位宽折叠偏移、零偏移不产生 `ptrtoint/inttoptr`，并用 RAUW 删除原 GEP（不再生成 `Copy`/mov）；`Bitcast` 与同宽 `Ptrtoint`/`Inttoptr` 在 lowering 中直接复用源 XReg（提取到 `pipeline/lowering/alias.rs`）。
+- forge-opt：`DeadCodeElimPass` 删除未被使用的非 volatile `Load`/`Fload`；`JumpThreadPass` 折叠常量条件分支（`br const → jmp` + 空块收缩）并清空折叠后不可达块（含块参数）；O2 在 SCCP 后补跑 `CopyProp` + `JumpThread`，在 EGraph 后补 `CopyProp`、DCE 后再跑 `JumpThread`；新增 `PeepholePass`（`icmp eq/ne (icmp cc a,b), bool常量 → 反转谓词单比较`；`imul x,2^k → ishl x,k`）。
+- 实测（同会话 5 轮取最小）：`sort_unstable` 20 万探针 46.5 → **~40 ms**（累计 900.6 → 40 ms，22.5×；LLVM 12.7 ms）；`fold` 微基准 82→56.5 ms；std 示例 `sum_sq` 654→578 ms、`sieve2m` 28→23 ms、`sort200k` 24→21 ms（checksum 一致）；`direct` 不变。
+- 验证：forge-opt 122 单测 + 全量集成、forge-codegen 3772 单测 + `file_size_ratchet`、e2e 10/10、quick 门禁 91/91、两套 clippy 全绿、stdlib 双后端 O2 逐字节一致（build 1141 s）。
+
+### Changed (2026-12-16) — mem2reg 字段拆分、标量叶复制与返回并行拷贝修复
+
+- `mem2reg` 按常量偏移字段拆分 `alloca i8, count N`（GEP 链 + 同型 load/store 分组、重叠/逃逸保守保留），并改为逐轮不动点提升（先清掉内联残留的参数临时槽再拆分/提升；新分配插在入口块最前避免 `InstOrderViolation`）；`partition_lomuto_branchless_cyclic` 优化后 IR 从 229 行 / 6 allocas / 3 calls 降到 **111 行 / 2 allocas / 0 calls**。
+- lowering：聚合字段里的标量整数/布尔/字符常量改为按类型一次 `store`（不再逐字节 `store i8`）；小聚合（≤64 B、≤8 个标量叶）按 rustc 布局逐叶 `load/store`，保持字段 PTR/I64 类型视图一致（`copy_scalar_leaves`）。
+- 内联：O2 `InlinePass` 阈值 48→256；`many-blocks` 改为统计 lowering 可达块（不跟 unwind/cleanup，常量判别折叠）上限 24 块/96 语句；副本表深度 2→3（修 `partition_lomuto → closure → quicksort closure → call_mut → lt` 链，热循环残余 `lt` 调用归零）、总预算 16→64。
+- 修复后端 bug：返回降级中多个返回值的固定 ABI 目标寄存器不在虚拟绑定表里，逐个搬运时前一个目标写入可能覆盖后一个源寄存器（`Option<usize>` 构造导致 hashbrown SwissTable 迭代返回错值/崩溃）；现把全部返回目标登记进返回终结符的破坏集（`RegClobber::All`），分配器按并行拷贝语义溢出/重载冲突源。
+- 实测（同会话 5 轮取最小）：`sort_unstable` 20 万探针 49.9 → **46.5 ms**（累计 900.6 → 46.5 ms，19.4×；LLVM 12.8 ms）；std 示例 `sort200k` 36→24 ms、`sieve2m` 28 ms、`sum_sq` 654 ms、`sum_sq_direct` 180 ms、`fib32` 27 ms（checksum 一致）；`fold` 82 ms、`direct` 49 ms 不变。
+- 代价：stdlib `forge-o2-build` 1151 s（历史基线 ~990 s，+16%），后续收敛副本预算/阈值；验证：forge-opt 全量 + 2 条新增 mem2reg 测试、e2e 10/10、quick 门禁 91/91、workspace 与后端 clippy 全绿、stdlib 双后端 O2 逐字节一致。
+
+### Changed (2026-12-15) — 链接提升、多级内联副本与小尺寸复制展开
+
+- **链接提升**：多对象模式下 `MonoItem::Fn` 的分区 `Internal` 副本改为 `LinkOnceODR`（相同副本由链接器 ODR 合并）；`build_plans` 后发布函数符号跨 CGU 可见性表，内联副本的残余函数引用按“计划表可见性 / on-demand（非上游共享 + 有 MIR）”逐符号判定（不再一律禁止）。
+- **递归副本表**：`build_copy_table` 支持三层子表（调用方 → 被调方 → 子被调方 → 孙被调方 → 曾孙被调方，总预算 64）；`FnMut::call_mut` 等编译器 shim 实例按 `instance_mir` 有 MIR 处理。
+- **lowering**：`FnDef` 类型的调用目标（含 `&mut fn_item` place）一律直接调用（`params::call_with_instance` 同步用于 FnAbi，修 `#[track_caller]` 隐式参数）；小尺寸常量 `ptr::copy*`/交换按元素对齐展开为宽整数 `load`/`store`；瘦指针赋值直接 `load ptr`/`store ptr`。
+- 指针语义聚合（`MaybeUninit<*mut T>` 等 `BackendRepr::Scalar(Pointer)`）与瘦指针统一按 PTR `load`/`store`；`transmute` 在源/目标同为同宽整型/指针标量时直接 `load → store`（经 `ptrtoint`/`inttoptr`），不再经临时槽+字节复制。O2 每函数内联点数上限（`InlinePass::max_depth`）由 8 提到 64。
+- 实测：`sort_unstable` 探针（20 万元素）**76.2 ms → 58.0 ms**（累计 900.6 → 58.0 ms，15.5×；LLVM 12.6 ms）；std 示例 `sieve2m` 49→27 ms、`sort200k` 43→36 ms、`sum_sq_direct` 239→182 ms（checksum 一致）。
+- 实测：`sort_unstable` 探针（20 万元素）**900.6 ms → 77.9 ms（11.6×）**（LLVM 12.6 ms）；std 示例 `sum_sq` 784→656 ms、`sum_sq_direct` 432→239 ms、`sieve2m` 133→49 ms、`sort200k` 263→43 ms，checksum 一致。
+
+### Changed (2026-12-15) — 内联器支持多基本块 CFG 克隆
+
+- `InlinePass` 对被调方的判定从“直线块链”扩展为**可克隆的小型 CFG**：`cfg_blocks` 按 RPO 取可达块，拒绝 `Invoke`/内联汇编/`AsmBr`/`StackAddr`（栈地址属于被调方帧）、`Switch`/`Resume` 终结符与带实参回入口的边；`clone_cfg_call` 在调用点拆出续接块（块参数 = 调用结果），克隆各块与块参数并按 RPO 重映射，重写分支/跳转/返回/不可达终结符。
+- 成本模型对直线链与通用 CFG 统一（可达块指令数、自递归扫描覆盖全部块）；后端过滤改用 `is_inlinable_callee`，实例上限放宽到 ≤16 个 MIR 块 / ≤96 条语句，内联跳过原因细分（`upstream`/`no-mir`/`naked/link-section`/`c-variadic`/`many-blocks`/`too-large`）。
+- 观察：`swap_if_less` 等带分支小辅助已能进入内联表，但若其副本仍残留函数调用（含跨 CGU 引用的风险），仍被“无函数引用”闸门拒绝；`sort` 的 70× 差距需后续的链接感知闸门或更深子表内联。
+- 内联候选放开 **void（0 结果）调用**：直线块链与 CFG 克隆都支持无返回值的被调方（续接块无参数、返回边空实参），新增 void 分支被调方测试；链接提升/链接感知闸门原型经实验后回退（比较器 shim `FnMut::call_mut` 仍未内联，`sort` 无提速）。
+
+### Changed (2026-12-13) — O2 跨函数内联接线；mem2reg 支持逐字节标量槽
+
+- **行为**：`-O2` 管线现在真正消费函数表并运行 `InlinePass`（此前 O2 把表交给 `TailCallPass`，内联恒为 no-op）；循环内调用的成本惩罚由 10× 降为 3×，小闭包可进入热循环。
+- 新增 `ErasedCompiler::compile_with_table`（默认实现忽略表，第三方后端无需改动）、`CompileContext::with_function_table`、`PassManager::for_level_with_shared_table`、`InlinePass::new_shared`（`Arc` 只读表，跨函数任务共享，不克隆 IR）。
+- rustc 后端在 `-O2+` 为每个函数任务的**直接被调方**降级 IR 副本（共享 `TypeContext`/`FuncRefTable`，不登记行号/DWARF），先过同档优化再入表；`FORGE_TRACE_FN=1` 输出 `inline-copy` / `inline-skip <原因>` 诊断。
+- **修复**：`InlinePass` 现在要求调用结果个数等于被调方返回值个数并逐一替换（胖指针/ScalarPair 返回是两个结果；此前只替换第一个，删除调用后第二个结果变 VOID，`memchr` 的 `AsRef::as_ref` 实测报无效 IR）；克隆体不能完全映射时放弃该调用点，不再回退到被调方的 Value 编号。
+- **修复**：内联克隆不再搬运被调方的指令 `loc`/metadata（两者是函数内下标，跨函数会触发 "debug source scope is outside its function"，`anstyle-wincon` 调试构建实测）；内联代码统一归属调用点位置。
+- **修复**：内联副本降级不再向本任务登记数据根/静态引用（`FuncRefTable::set_reference_only`）；带数据引用的副本整份丢弃，避免 DataGraph 把匿名分配判给调用者 CGU 后对外部**本地符号**产生无解引用（`memchr` 链接期实测）。
+- **mem2reg**：逐字节分配（`alloca i8, count N`，rustc 降级的指针/返回槽）在"全部直接访问同类型、大小等于 N、对齐足够"时提升为 SSA；类型不一致、部分覆盖、对齐不足或地址逃逸仍保留内存。
+- 本机探针（50M 迭代 `fold`，`-C opt-level=2`；同会话交错 8 轮取最小值）：726–744 ms → **≈83 ms（−89%）**；直接 `while` 循环不变，LLVM 同源 10 ms。优化后循环体内已无调用、无 alloca。
+- 收益来自四层：函数表 + `mem2reg` 逐字节槽；`InlinePass` 支持直线块链（`jmp` 链 + 块参数/边实参映射）与 O2 阈值 48；副本的两层表（先内联它自己的直接被调方）；`mem2reg` 的字节级 store→load 转发（逐字节常量写满后宽 load 折成常量），并在 `mem2reg` 之后补一次 DSE（含“只写不读且未逃逸的分配”整组删除），让折叠暴露出的死写当场消失。
+- **修复**：死代码消除只检查指令的第一个结果，多结果指令（如 `uadd_overflow` 的 `(值, 溢出标志)`）会在值无人使用但标志仍被使用时被整条删除（stdlib/memchr 实测 `UndefinedValue`）；现在要求全部结果都无使用者才删除。
+- 为守住 rustc 的 **CGU 本地链接不变式**，只接受预优化后不再含任何 `Immediate::Func` 的副本（否则会把别处 CGU 本地符号的引用搬进新对象，stdlib 链接期实测 `LNK2001`）。结构性上限：被调方 ≤12 个 MIR 块且 ≤32 条语句、每调用者 ≤8 项、同符号只降级一次。本机同一二进制跨启动可差 3.4×（核心放置），跨会话绝对值不可比。
+
 ### Changed (2026-12-10) — 打印器迁出 forge-ir；Print/Parse 拆分
 
 - **破坏性**：`forge-ir` 不再包含任何打印器/解析器，也不再实现 `Display for Module/Function`；文本能力拆为 `text::{Print<T>, Parse<T>, TextTarget, PrintCtx, TextError, TextExt}`。

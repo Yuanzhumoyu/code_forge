@@ -1,5 +1,5 @@
 //! 相同后端走单函数／整模块／序列化入口，不能只在模块包装层补齐对齐。
-use forge_codegen::{CompileContext, CompileOptions, CompileSession};
+use forge_codegen::{CompileContext, CompileOptions, CompileSession, TargetMachine};
 use std::sync::Arc;
 #[path = "common/host_machine.rs"]
 mod host_machine;
@@ -15,6 +15,7 @@ fn every_compile_path_carries_the_backends_entry_alignment() {
         } else {
             host_machine::ExternalMachine::with_code_alignment(alignment)
         };
+        let frame_align = machine.frame_lowering().function_alignment();
         let context = Arc::new(
             CompileContext::new(Arc::new(machine), CompileOptions::off())
                 .with_abi_registry(Arc::new(host_machine::abi_registry())),
@@ -30,14 +31,20 @@ fn every_compile_path_carries_the_backends_entry_alignment() {
         let direct = direct.unwrap();
         let module = module.unwrap();
         let grouped = module.function("answer").unwrap();
-        assert_eq!(direct.function.alignment, alignment);
-        assert_eq!(grouped.alignment, alignment);
+        // 产物对齐 = lcm(ISA 指令地址步长, frame lowering 的函数入口对齐)
+        let (mut a, mut b) = (alignment, frame_align);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let expected = alignment / a * frame_align;
+        assert_eq!(direct.function.alignment, expected);
+        assert_eq!(grouped.alignment, expected);
         assert_eq!(direct.function.code, grouped.code);
         assert_eq!(&direct.signature, module.signature("answer").unwrap());
         let complete = direct;
         let bytes = forge_codegen::plugin_abi::encode_compiled(&complete).unwrap();
         let decoded = forge_codegen::plugin_abi::decode_compiled(&bytes).unwrap();
-        assert_eq!(decoded.function.alignment, alignment);
+        assert_eq!(decoded.function.alignment, expected);
         assert_eq!(decoded.signature, complete.signature);
     }
 }

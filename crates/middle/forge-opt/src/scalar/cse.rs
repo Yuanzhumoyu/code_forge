@@ -189,6 +189,7 @@ pub(crate) fn is_cse_candidate(opcode: &Opcode) -> bool {
             | Opcode::Bitcast
             | Opcode::Select
             | Opcode::Copy
+            | Opcode::GetElementPtr
             | Opcode::Clz
             | Opcode::Ctz
             | Opcode::Popcnt

@@ -39,6 +39,9 @@ pub const PRED_ATTRS: &[&str] = &[
     "rs1_vec",
     "elem",
     "cond",
+    // 仅树型匹配可用：子树内唯一 Icmp/Fcmp 的首个操作数标量位宽（宿主驱动填值；
+    // 普通 op 规则的 __AY 求值恒为 None）。用于避开窄宽度专用 lowering 规则。
+    "cmp_width",
     "imm0",
     // `iconst`：当前指令常量池解析的真值（signed i64）。Iconst 的
     // `imm0` 是 ConstId 池索引（正数），判符号/大小必须用此池解析值。

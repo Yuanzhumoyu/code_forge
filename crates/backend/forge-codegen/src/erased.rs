@@ -1,5 +1,6 @@
 //! 编译层的类型擦除边界；运行层机器不依赖编译器，也不注册管线工厂。
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use forge_abi::AbiRegistry;
@@ -60,6 +61,17 @@ pub trait ErasedCompiler: Send + Sync {
     /// 不提供 name() 默认值，否则外部后端仍会被迫遵循内置命名约定。
     fn isa(&self) -> &str;
     fn compile(&self, request: &FunctionRequest<'_>) -> Result<CompiledArtifact, IrError>;
+
+    /// 带跨函数优化上下文的编译：`table` 的键与请求函数的 `FuncRef` 同一编号
+    /// 空间，宿主负责保证。默认实现**忽略**该表——不做 IPA 的实现仍然合法；
+    /// 只有真正消费它的后端才需要覆写。
+    fn compile_with_table(
+        &self,
+        request: &FunctionRequest<'_>,
+        _table: &Arc<HashMap<FuncRef, Function>>,
+    ) -> Result<CompiledArtifact, IrError> {
+        self.compile(request)
+    }
 }
 
 /// 直接拥有实际机器的适配器。任意 TargetMachine 都可使用，无需 Clone、
@@ -124,6 +136,24 @@ impl<M: TargetMachine> ErasedCompiler for MachineCompiler<M> {
     }
 
     fn compile(&self, request: &FunctionRequest<'_>) -> Result<CompiledArtifact, IrError> {
+        self.compile_request(request, None)
+    }
+
+    fn compile_with_table(
+        &self,
+        request: &FunctionRequest<'_>,
+        table: &Arc<HashMap<FuncRef, Function>>,
+    ) -> Result<CompiledArtifact, IrError> {
+        self.compile_request(request, Some(Arc::clone(table)))
+    }
+}
+
+impl<M: TargetMachine> MachineCompiler<M> {
+    fn compile_request(
+        &self,
+        request: &FunctionRequest<'_>,
+        function_table: Option<Arc<HashMap<FuncRef, Function>>>,
+    ) -> Result<CompiledArtifact, IrError> {
         let function = request.function()?;
         let mut context = CompileContext::new_with_resources(
             Arc::clone(&self.machine),
@@ -141,6 +171,9 @@ impl<M: TargetMachine> ErasedCompiler for MachineCompiler<M> {
         .with_regalloc_static_cache(Arc::clone(&self.regalloc_static))
         .with_conv_clobbers_cache(Arc::clone(&self.conv_clobbers))
         .with_plan_cache(Arc::clone(&self.plan_cache));
+        if let Some(table) = function_table {
+            context = context.with_function_table(table);
+        }
         CompileSession::from_context(Arc::new(context))
             .compile(function)
             .map_err(crate::CompileError::into_ir)

@@ -139,6 +139,26 @@ fn primitives() -> &'static [Prim] {
             xreg: "__cond",
             ctor: sym_ctor,
         },
+        Prim {
+            name: "lhs",
+            kind: PhKind::Reg,
+            loose: false,
+            token_kind: "reg",
+            temp: None,
+            temp_class: None,
+            xreg: "__lhs",
+            ctor: sym_ctor,
+        },
+        Prim {
+            name: "rhs",
+            kind: PhKind::Reg,
+            loose: false,
+            token_kind: "reg",
+            temp: None,
+            temp_class: None,
+            xreg: "__rhs",
+            ctor: sym_ctor,
+        },
         // ── 帧/地址意图 ──
         Prim {
             name: "off",

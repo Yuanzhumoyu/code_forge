@@ -485,6 +485,23 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
     ) -> Result<(), IrError> {
         if edits.is_empty() {
+            // 纯 reg→reg 搬移在分配后源/目标是同一物理寄存器时是 0 字节空操作：
+            // 不发射（跳过后源码行表按 sink.offset 差分自然不记这一行）。
+            if crate::machine::inst::MachineInst::is_move(inst).is_some()
+                && let (Some(d), Some(s)) = (
+                    binds
+                        .iter()
+                        .find(|b| b.role == crate::machine::inst::OperandRole::Def)
+                        .and_then(|b| inst.reg_field_physical(usize::from(b.field))),
+                    binds
+                        .iter()
+                        .find(|b| b.role == crate::machine::inst::OperandRole::Use)
+                        .and_then(|b| inst.reg_field_physical(usize::from(b.field))),
+                )
+                && d == s
+            {
+                return Ok(());
+            }
             return Self::emit_inst(inst, encoder, alloc_result, sink, diagnostics);
         }
         // 后端一次接收同一字节的全部坐标；模板选择不能反过来影响地址计算。

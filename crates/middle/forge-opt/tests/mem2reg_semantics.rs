@@ -101,6 +101,16 @@ fn execute(func: &Function, input: u64) -> u64 {
                     } as u64)
                 }
                 Opcode::Copy => Some(values[&inst.operands[0]]),
+                // 仅供本文件的字节缓冲用例：`gep i8` 按线性字节偏移计算。
+                Opcode::GetElementPtr => {
+                    let base = values[&inst.operands[0]];
+                    let index = values[&inst.operands[1]];
+                    assert!(
+                        matches!(inst.immediates[0], Immediate::Type(TypeId::I8)),
+                        "executor only supports linear i8 geps"
+                    );
+                    Some(base.wrapping_add(index))
+                }
                 Opcode::Nop | Opcode::Ret | Opcode::Jmp | Opcode::Br | Opcode::Switch => None,
                 opcode => panic!("unsupported instruction {opcode:?}"),
             };
@@ -542,4 +552,147 @@ fn invoke_edges_receive_promoted_values_without_losing_existing_arguments() {
     let (_, _, _, _, normal_args, _, unwind_args) = func.dfg.term_invoke(entry).unwrap();
     assert_eq!(normal_args, &[first, input]);
     assert_eq!(unwind_args, &[second, input]);
+}
+
+/// rustc 降级把指针/返回槽做成 `alloca i8, count N, align N`（逐字节缓冲）。
+/// 只要所有直接访问是同一类型且大小、对齐成立，就应提升成 SSA。
+/// 逐字节常量写满 8 字节后按 i64 读回：应折叠成常量，缓冲整体消失。
+#[test]
+fn byte_constant_stores_fold_into_wide_load() {
+    let (mut b, input) = builder();
+    let slot = b.alloca_aligned(TypeId::I8, 8, 8);
+    let one = b.constant(1i8);
+    b.store(one, slot);
+    for offset in 1..8i64 {
+        let index = b.constant(offset);
+        let addr = b.gep(slot, &[index], TypeId::I8);
+        let zero = b.constant(0i8);
+        b.store(zero, addr);
+    }
+    let loaded = b.load(slot, TypeId::I64);
+    let sum = b.iadd(loaded, input);
+    b.ret(&[sum]);
+    let mut func = b.finish().unwrap();
+    promote(&mut func);
+    // mem2reg 只负责把 load 折成常量；死 store/alloca 交给后续 DCE。
+    assert_eq!(count(&func, Opcode::Load), 0);
+    for n in 0..8 {
+        assert_eq!(execute(&func, n), n + 1);
+    }
+}
+
+/// 只有部分字节已知时不能折叠（其余字节可能来自任何写入）。
+#[test]
+fn partial_constant_bytes_keep_the_load() {
+    let (mut b, input) = builder();
+    let slot = b.alloca_aligned(TypeId::I8, 8, 8);
+    let one = b.constant(1i8);
+    b.store(one, slot);
+    let loaded = b.load(slot, TypeId::I64);
+    let sum = b.iadd(loaded, input);
+    b.ret(&[sum]);
+    let mut func = b.finish().unwrap();
+    promote(&mut func);
+    assert_eq!(count(&func, Opcode::Alloca), 1);
+    assert_eq!(count(&func, Opcode::Load), 1);
+}
+
+#[test]
+fn byte_counted_slot_with_consistent_typed_access_is_promoted() {
+    let (mut b, input) = builder();
+    let next = b.create_block();
+    let slot = b.alloca_aligned(TypeId::I8, 8, 8);
+    b.store(input, slot);
+    b.jump(next, &[]);
+    b.switch_to_block(next);
+    let loaded = b.load(slot, TypeId::I64);
+    let one = b.constant(1i64);
+    let sum = b.iadd(loaded, one);
+    b.ret(&[sum]);
+    let mut func = b.finish().unwrap();
+    promote(&mut func);
+    assert_eq!(count(&func, Opcode::Alloca), 0);
+    assert_eq!(count(&func, Opcode::Load), 0);
+    assert_eq!(count(&func, Opcode::Store), 0);
+    for n in 0..8 {
+        assert_eq!(execute(&func, n), n + 1);
+    }
+}
+
+/// 逐字节缓冲的对齐默认是 i8 的自然对齐（1 字节）：更宽的访问不能提升。
+#[test]
+fn byte_counted_slot_without_wide_alignment_stays_in_memory() {
+    let (mut b, input) = builder();
+    let slot = b.alloca(TypeId::I8, 8);
+    b.store(input, slot);
+    let loaded = b.load(slot, TypeId::I64);
+    let one = b.constant(1i64);
+    let sum = b.iadd(loaded, one);
+    b.ret(&[sum]);
+    let mut func = b.finish().unwrap();
+    promote(&mut func);
+    assert_eq!(count(&func, Opcode::Alloca), 1);
+}
+
+/// 同一缓冲被不同类型访问（i64 写、i32 读）时不是单一值，不能提升。
+#[test]
+fn byte_counted_slot_with_mixed_access_types_stays_in_memory() {
+    let (mut b, input) = builder();
+    let slot = b.alloca_aligned(TypeId::I8, 8, 8);
+    b.store(input, slot);
+    let low = b.load(slot, TypeId::I32);
+    let one = b.constant(1i32);
+    let sum = b.iadd(low, one);
+    let wide = b.sextend(sum, TypeId::I64);
+    b.ret(&[wide]);
+    let mut func = b.finish().unwrap();
+    promote(&mut func);
+    assert_eq!(count(&func, Opcode::Alloca), 1);
+}
+
+/// 逐字节缓冲按常量偏移 GEP 访问多个同类型字段：拆成独立槽后各自提升为 SSA。
+#[test]
+fn byte_counted_slot_constant_offset_fields_are_split_and_promoted() {
+    let (mut b, input) = builder();
+    let slot = b.alloca_aligned(TypeId::I8, 16, 8);
+    let zero = b.constant(0i64);
+    let first = b.gep(slot, &[zero], TypeId::I8);
+    b.store(input, first);
+    let eight = b.constant(8i64);
+    let second = b.gep(slot, &[eight], TypeId::I8);
+    let one = b.constant(1i64);
+    let plus = b.iadd(input, one);
+    b.store(plus, second);
+    let a = b.load(first, TypeId::I64);
+    let c = b.load(second, TypeId::I64);
+    let sum = b.iadd(a, c);
+    b.ret(&[sum]);
+    let mut func = b.finish().unwrap();
+    promote(&mut func);
+    assert_eq!(count(&func, Opcode::Alloca), 0);
+    assert_eq!(count(&func, Opcode::Load), 0);
+    assert_eq!(count(&func, Opcode::Store), 0);
+    for n in 0..8 {
+        assert_eq!(execute(&func, n), 2 * n + 1);
+    }
+}
+
+/// 常量偏移字段区间重叠（i64 写、i32 读中间四字节）不是独立标量槽，不能拆。
+#[test]
+fn byte_counted_slot_overlapping_gep_fields_stay_in_memory() {
+    let (mut b, input) = builder();
+    let slot = b.alloca_aligned(TypeId::I8, 16, 8);
+    let zero = b.constant(0i64);
+    let wide = b.gep(slot, &[zero], TypeId::I8);
+    b.store(input, wide);
+    let four = b.constant(4i64);
+    let mid = b.gep(slot, &[four], TypeId::I8);
+    let low = b.load(mid, TypeId::I32);
+    let one = b.constant(1i32);
+    let sum = b.iadd(low, one);
+    let wide_sum = b.sextend(sum, TypeId::I64);
+    b.ret(&[wide_sum]);
+    let mut func = b.finish().unwrap();
+    promote(&mut func);
+    assert_eq!(count(&func, Opcode::Alloca), 1);
 }

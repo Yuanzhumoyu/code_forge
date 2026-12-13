@@ -30,6 +30,7 @@ use crate::{CompiledFunction, IrError};
 use forge_ir::*;
 
 mod output;
+mod regalloc_trial;
 
 /// **编译会话**——IR → 机器码的唯一编译实现（单函数与整模块两条入口都走它）。
 ///
@@ -125,8 +126,13 @@ impl<M: TargetMachine> CompileSession<M> {
         let mut owned: Function;
         let func: &Function = if let Some(level) = self.options().opt_level() {
             owned = func.clone();
-            let pm = forge_opt::PassManager::for_level(level)
-                .with_options(self.options().optimizer().clone())?;
+            // 宿主提供了本 CGU 的函数表 ⇒ IPA 内联可用；没有就退回纯函数内管线
+            //（`for_level` 在 O2+ 会显式告警表为空，而不是静默 no-op）。
+            let pm = match self.context.function_table() {
+                Some(table) => forge_opt::PassManager::for_level_with_shared_table(level, table),
+                None => forge_opt::PassManager::for_level(level),
+            }
+            .with_options(self.options().optimizer().clone())?;
             pm.run_on_function(&mut owned)?;
             &owned
         } else {

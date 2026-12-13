@@ -155,22 +155,56 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 "block argument count differs from destination parameters".into(),
             ));
         }
-        let mut back = Vec::new();
+        struct PendingMove {
+            dst: XReg,
+            src: XReg,
+            class: crate::prelude::RegClass,
+            ty: Option<forge_ir::TypeId>,
+        }
+        let mut pending: Vec<PendingMove> = Vec::new();
         for (&arg, (dst, class)) in args.iter().zip(params) {
             // 源定义的块可能在线性布局中靠后；预分配仍须建立同一个值身份。
             let src = self.get_or_alloc_xreg(arg, class);
             if src == dst {
                 continue;
             }
+            pending.push(PendingMove {
+                dst,
+                src,
+                class,
+                ty: dfg.value_type(arg),
+            });
+        }
+        // 并行拷贝调度：目的不在任何剩余源中被读时可直接写；只有真正成环时
+        // 才分配一个临时保存源值。旧实现给每个实参都造 tmp 与两条搬移，
+        // 循环回边会凭空多出与参数同量的临时 vreg，显著抬高寄存器压力。
+        while !pending.is_empty() {
+            let ready = pending.iter().enumerate().find_map(|(i, m)| {
+                let src_used = pending
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && other.src == m.dst);
+                (!src_used).then_some(i)
+            });
+            if let Some(i) = ready {
+                let m = pending.remove(i);
+                self.push_move(m.dst, m.src, m.class)?;
+                continue;
+            }
+            // 环：保存首个搬移的源到新临时，再把所有读该源的待办改读临时。
+            let src = pending[0].src;
+            let class = pending[0].class;
+            let ty = pending[0].ty;
             let tmp = self.ctx.alloc_xreg(class);
-            if let Some(ty) = dfg.value_type(arg) {
+            if let Some(ty) = ty {
                 self.ctx.set_value_desc(tmp, ty);
             }
             self.push_move(tmp, src, class)?;
-            back.push((dst, tmp, class));
-        }
-        for (dst, tmp, class) in back {
-            self.push_move(dst, tmp, class)?;
+            for m in pending.iter_mut() {
+                if m.src == src {
+                    m.src = tmp;
+                }
+            }
         }
         Ok(())
     }

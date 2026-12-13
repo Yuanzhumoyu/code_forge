@@ -14,6 +14,9 @@ use std::cell::RefCell;
 pub enum MemoryObject {
     /// 当前函数栈帧，含 ABI 定义的传入区。
     Frame,
+    /// 带 `noalias` 属性的函数实参（按形参序号）；与其它对象及不同序号
+    /// 的 noalias 实参不别名。
+    NoAliasParam(u16),
     /// 模块内全局对象编号。
     Global(u32),
     /// IR 中独立分配的结果值；不能与任意帧地址直接判定 NoAlias。
@@ -28,18 +31,26 @@ pub struct MemoryAddress {
     pub object: MemoryObject,
     /// None 表示动态索引、溢出或无法解析，绝不表示偏移零。
     pub offset: Option<i64>,
+    /// 与其它地址证明间隔用的**相对根**：同一 SSA 指针值（沿用 GEP/Copy/
+    /// Bitcast 链回溯）派生的两个地址共享 root，`rel` 是相对根的常量字节偏移。
+    pub root: Option<Value>,
+    pub rel: Option<i64>,
 }
 
 impl MemoryAddress {
     pub const UNKNOWN: Self = Self {
         object: MemoryObject::Unknown,
         offset: None,
+        root: None,
+        rel: None,
     };
 
     fn displaced(self, offset: Option<i64>) -> Self {
         Self {
             object: self.object,
             offset: self.offset.zip(offset).and_then(|(a, b)| a.checked_add(b)),
+            root: self.root,
+            rel: None,
         }
     }
 }
@@ -75,9 +86,30 @@ impl MemoryRegion {
 
     /// 判断字节是否重叠；MustAlias 仅表示区间一致，不代表访问可消除或可重排。
     pub fn alias(self, other: Self) -> AliasResult {
+        // 同一 SSA 指针根上的两个访问：相对偏移 + 固定宽度可证明字节区间
+        // 不相交（`store p` 与随后的 `load [p+8]` 等不需要知道绝对地址）。
+        if let (Some(root_a), Some(root_b)) = (self.address.root, other.address.root)
+            && root_a == root_b
+            && let (Some(a), Some(b), Some(sa), Some(sb)) =
+                (self.address.rel, other.address.rel, self.size, other.size)
+            && sa > 0
+            && sb > 0
+        {
+            let (a, b) = (i128::from(a), i128::from(b));
+            let (sa, sb) = (i128::from(sa), i128::from(sb));
+            if a + sa <= b || b + sb <= a {
+                return AliasResult::NoAlias;
+            }
+            if a == b && sa == sb {
+                return AliasResult::MustAlias;
+            }
+        }
         use MemoryObject::*;
         match (self.address.object, other.address.object) {
             (Unknown, _) | (_, Unknown) => return AliasResult::MayAlias,
+            (NoAliasParam(a), NoAliasParam(b)) if a != b => return AliasResult::NoAlias,
+            (NoAliasParam(_), Frame | Global(_) | Alloca(_))
+            | (Frame | Global(_) | Alloca(_), NoAliasParam(_)) => return AliasResult::NoAlias,
             (Global(a), Global(b)) if a != b => return AliasResult::NoAlias,
             (Global(_), Frame | Alloca(_)) | (Frame | Alloca(_), Global(_)) => {
                 return AliasResult::NoAlias;
@@ -152,9 +184,16 @@ pub struct MemoryAccess {
 }
 
 /// 单函数内的惰性地址分析；修改地址定义、类型布局或切换函数后必须重建。
+#[derive(Clone, Copy)]
+enum Resolution {
+    Addr(MemoryAddress),
+    Cycle,
+}
+
 #[derive(Default)]
 pub struct AliasAnalysis {
     memo: RefCell<SecondaryMap<Value, MemoryAddress>>,
+    resolution: RefCell<SecondaryMap<Value, Resolution>>,
 }
 
 impl AliasAnalysis {
@@ -162,61 +201,198 @@ impl AliasAnalysis {
         Self::default()
     }
 
-    /// 沿 GEP/Copy/Bitcast 追溯来源；不会把未知地址误当作独立内存对象。
+    /// 沿 GEP/Copy/Bitcast/块参数追溯来源；不会把未知地址误当作独立内存对象。
     pub fn address(&self, func: &Function, addr: Value) -> MemoryAddress {
-        self.resolve(func, addr, 0)
-    }
-
-    fn resolve(&self, func: &Function, addr: Value, depth: usize) -> MemoryAddress {
-        if depth >= 64 {
-            return MemoryAddress::UNKNOWN;
-        }
         if let Some(&loc) = self.memo.borrow().get(addr) {
             return loc;
         }
-        // 遇到损坏或循环定义时终止，不能递归溢出。
-        self.memo.borrow_mut().insert(addr, MemoryAddress::UNKNOWN);
-        let loc = self.compute_address(func, addr, depth);
+        let mut visiting = Vec::new();
+        let mut loc = match self.resolve(func, addr, 0, &mut visiting) {
+            Resolution::Addr(loc) => loc,
+            Resolution::Cycle => MemoryAddress::UNKNOWN,
+        };
+        let (root, rel) = self.root_relative(func, addr, 0);
+        loc.root = root;
+        loc.rel = rel;
         self.memo.borrow_mut().insert(addr, loc);
         loc
     }
 
-    fn compute_address(&self, func: &Function, addr: Value, depth: usize) -> MemoryAddress {
-        let Some(ValueDef::Inst(i, _)) = func.dfg.value_def(addr) else {
-            return MemoryAddress::UNKNOWN;
+    /// 沿 GEP/Copy/Bitcast 链求 `(根指针 SSA 值, 相对根的常量字节偏移)`。
+    fn root_relative(
+        &self,
+        func: &Function,
+        addr: Value,
+        depth: usize,
+    ) -> (Option<Value>, Option<i64>) {
+        if depth >= 64 {
+            return (Some(addr), None);
+        }
+        let Some(ValueDef::Inst(i, 0)) = func.dfg.value_def(addr) else {
+            return (Some(addr), Some(0));
         };
         let inst = func.dfg.inst_data(*i);
         match inst.opcode {
-            Opcode::StackAddr => MemoryAddress {
-                object: MemoryObject::Frame,
-                offset: inst.immediates.first().and_then(|im| match im {
-                    Immediate::Int(n) => Some(*n),
-                    _ => None,
-                }),
-            },
-            Opcode::GlobalAddr => match inst.immediates.first() {
-                Some(Immediate::Global(g)) => MemoryAddress {
-                    object: MemoryObject::Global(g.0),
-                    offset: Some(0),
-                },
-                _ => MemoryAddress::UNKNOWN,
-            },
-            Opcode::Alloca => MemoryAddress {
-                object: MemoryObject::Alloca(addr),
-                offset: Some(0),
-            },
             Opcode::GetElementPtr | Opcode::Bitcast | Opcode::Copy => {
                 let Some(&base) = inst.operands.first() else {
-                    return MemoryAddress::UNKNOWN;
+                    return (Some(addr), Some(0));
                 };
-                let loc = self.resolve(func, base, depth + 1);
+                let (root, base_rel) = self.root_relative(func, base, depth + 1);
                 if inst.opcode == Opcode::GetElementPtr {
-                    loc.displaced(constant_gep_offset(func, inst))
+                    let rel = base_rel
+                        .zip(constant_gep_offset(func, inst))
+                        .and_then(|(a, b)| a.checked_add(b));
+                    (root, rel)
                 } else {
-                    loc
+                    (root, base_rel)
                 }
             }
-            _ => MemoryAddress::UNKNOWN,
+            _ => (Some(addr), Some(0)),
+        }
+    }
+
+    fn resolve(
+        &self,
+        func: &Function,
+        addr: Value,
+        depth: usize,
+        visiting: &mut Vec<Value>,
+    ) -> Resolution {
+        if depth >= 64 {
+            return Resolution::Addr(MemoryAddress::UNKNOWN);
+        }
+        if visiting.contains(&addr) {
+            return Resolution::Cycle;
+        }
+        if let Some(&resolved) = self.resolution.borrow().get(addr) {
+            return resolved;
+        }
+        let resolved = self.resolve_uncached(func, addr, depth, visiting);
+        if matches!(resolved, Resolution::Addr(_)) {
+            self.resolution.borrow_mut().insert(addr, resolved);
+        }
+        resolved
+    }
+
+    fn resolve_uncached(
+        &self,
+        func: &Function,
+        addr: Value,
+        depth: usize,
+        visiting: &mut Vec<Value>,
+    ) -> Resolution {
+        let Some(def) = func.dfg.value_def(addr) else {
+            return Resolution::Addr(MemoryAddress::UNKNOWN);
+        };
+        match def {
+            ValueDef::Param(block, param_idx) => {
+                if *block == func.entry() {
+                    let noalias = func
+                        .param_attrs
+                        .get(*param_idx as usize)
+                        .is_some_and(|attr| attr.noalias);
+                    return Resolution::Addr(if noalias {
+                        MemoryAddress {
+                            object: MemoryObject::NoAliasParam(*param_idx),
+                            offset: Some(0),
+                            root: None,
+                            rel: None,
+                        }
+                    } else {
+                        MemoryAddress::UNKNOWN
+                    });
+                }
+                // 块参数：沿入边实参求公共基对象；回到正在解析的参数链的
+                // 回边（Cycle）忽略不计——它只是本参数的 GEP/拷贝延伸。
+                let preds = func.predecessors();
+                let pred_list = match preds.get(*block) {
+                    Some(list) if !list.is_empty() => list.clone(),
+                    _ => return Resolution::Addr(MemoryAddress::UNKNOWN),
+                };
+                visiting.push(addr);
+                let mut common: Option<MemoryObject> = None;
+                let mut valid = true;
+                let mut saw_edge = false;
+                for pred in pred_list {
+                    for args in func.dfg.edge_args_to(pred, *block) {
+                        let Some(&arg) = args.get(*param_idx as usize) else {
+                            valid = false;
+                            continue;
+                        };
+                        match self.resolve(func, arg, depth + 1, visiting) {
+                            Resolution::Cycle => {}
+                            Resolution::Addr(loc) => {
+                                saw_edge = true;
+                                if loc.object == MemoryObject::Unknown {
+                                    valid = false;
+                                } else {
+                                    match common {
+                                        None => common = Some(loc.object),
+                                        Some(obj) if obj == loc.object => {}
+                                        Some(_) => valid = false,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                visiting.pop();
+                Resolution::Addr(match (valid, saw_edge, common) {
+                    (true, true, Some(object)) => MemoryAddress {
+                        object,
+                        offset: None,
+                        root: None,
+                        rel: None,
+                    },
+                    _ => MemoryAddress::UNKNOWN,
+                })
+            }
+            ValueDef::Inst(i, 0) => {
+                let inst = func.dfg.inst_data(*i);
+                let loc = match inst.opcode {
+                    Opcode::StackAddr => MemoryAddress {
+                        object: MemoryObject::Frame,
+                        offset: inst.immediates.first().and_then(|im| match im {
+                            Immediate::Int(n) => Some(*n),
+                            _ => None,
+                        }),
+                        root: None,
+                        rel: None,
+                    },
+                    Opcode::GlobalAddr => match inst.immediates.first() {
+                        Some(Immediate::Global(g)) => MemoryAddress {
+                            object: MemoryObject::Global(g.0),
+                            offset: Some(0),
+                            root: None,
+                            rel: None,
+                        },
+                        _ => MemoryAddress::UNKNOWN,
+                    },
+                    Opcode::Alloca => MemoryAddress {
+                        object: MemoryObject::Alloca(addr),
+                        offset: Some(0),
+                        root: None,
+                        rel: None,
+                    },
+                    Opcode::GetElementPtr | Opcode::Bitcast | Opcode::Copy => {
+                        let Some(&base) = inst.operands.first() else {
+                            return Resolution::Addr(MemoryAddress::UNKNOWN);
+                        };
+                        let base_loc = match self.resolve(func, base, depth + 1, visiting) {
+                            Resolution::Addr(loc) => loc,
+                            Resolution::Cycle => return Resolution::Cycle,
+                        };
+                        if inst.opcode == Opcode::GetElementPtr {
+                            base_loc.displaced(constant_gep_offset(func, inst))
+                        } else {
+                            base_loc
+                        }
+                    }
+                    _ => MemoryAddress::UNKNOWN,
+                };
+                Resolution::Addr(loc)
+            }
+            _ => Resolution::Addr(MemoryAddress::UNKNOWN),
         }
     }
 
@@ -328,6 +504,8 @@ mod tests {
             address: MemoryAddress {
                 object: MemoryObject::Frame,
                 offset: Some(offset),
+                root: None,
+                rel: None,
             },
             size: Some(size),
         };
@@ -389,6 +567,68 @@ mod tests {
                 .alias(alias.region(&func, frame1, TypeId::I8)),
             AliasResult::MayAlias
         );
+    }
+
+    #[test]
+    fn noalias_params_and_block_param_bases_are_distinguished() {
+        use crate::ir::function::ParamAttributes;
+        let sig = FunctionSignature::new(&[(TypeId::PTR, "a"), (TypeId::PTR, "b")], &[]);
+        let mut b = FunctionBuilder::new("noalias", TypeContext::new(), sig);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "a"), (TypeId::PTR, "b")]);
+        b.set_param_attrs(vec![
+            ParamAttributes {
+                noalias: true,
+                ..Default::default()
+            },
+            ParamAttributes {
+                noalias: true,
+                ..Default::default()
+            },
+        ]);
+        let (header, header_params) = b.create_block_with_tys(&[TypeId::PTR]);
+        let header_param = header_params[0];
+        let next = b.create_block();
+        b.switch_to_block(entry);
+        b.jump(header, &[params[0]]);
+        b.switch_to_block(header);
+        let cond = b.constant(0i32);
+        let cond_bool = b.icmp(IntCC::Ne, cond, cond);
+        b.branch(cond_bool, next, &[], next, &[]);
+        b.switch_to_block(next);
+        let zero = b.constant(0i64);
+        let stride = b.gep(header_param, &[zero], TypeId::I8);
+        b.jump(header, &[stride]);
+        let func = b.finish().unwrap();
+        let alias = AliasAnalysis::new();
+        let first = alias.address(&func, params[0]);
+        let second = alias.address(&func, params[1]);
+        let carried = alias.address(&func, stride);
+        assert_eq!(first.object, MemoryObject::NoAliasParam(0));
+        assert_eq!(second.object, MemoryObject::NoAliasParam(1));
+        assert_eq!(carried.object, MemoryObject::NoAliasParam(0));
+        assert_eq!(
+            alias
+                .region(&func, params[0], TypeId::I64)
+                .alias(alias.region(&func, params[1], TypeId::I64)),
+            AliasResult::NoAlias
+        );
+    }
+
+    #[test]
+    fn same_pointer_root_constant_offsets_are_disjoint() {
+        let sig = FunctionSignature::new(&[(TypeId::PTR, "p")], &[]);
+        let mut b = FunctionBuilder::new("root", TypeContext::new(), sig);
+        let (entry, params) = b.create_entry_block();
+        b.switch_to_block(entry);
+        let eight = b.const_int(8i64, TypeId::I64);
+        let p8 = b.gep(params[0], &[eight], TypeId::I8);
+        b.ret(&[]);
+        let func = b.finish().unwrap();
+        let alias = AliasAnalysis::new();
+        let base = alias.region(&func, params[0], TypeId::I64);
+        let next = alias.region(&func, p8, TypeId::I64);
+        assert_eq!(base.alias(next), AliasResult::NoAlias);
+        assert_eq!(next.alias(next), AliasResult::MustAlias);
     }
 
     #[test]

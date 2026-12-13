@@ -253,11 +253,12 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                 let src_v = self.lower_operand(src)?;
                 let dst_v = self.lower_operand(dst)?;
                 let count_v = self.lower_operand(count)?;
+                let count_const = self.const_operand_u64(count);
                 // 元素大小/对齐从 src 操作数的类型取（pointee）
                 let src_ty = src.ty(&self.body.local_decls, self.tcx);
                 let elem = self.pointee_ty(src_ty);
                 let cur = self.builder.current_block();
-                self.lower_copy(src_v, dst_v, count_v, elem, cur, false)?;
+                self.lower_copy(src_v, dst_v, count_v, count_const, elem, cur, false)?;
             }
             StatementKind::Intrinsic(kind) => {
                 if crate::trace::trace_enabled("STMT", self.compilation.traces()) {

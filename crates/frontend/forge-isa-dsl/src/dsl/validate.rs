@@ -289,6 +289,7 @@ pub fn validate_all(m: &IsaModel, idx: &DeclIndex, d: &mut Diags, opts: &Validat
     validate_move_widths(m, idx, d);
     collect(d, idx, validate_references(m));
     validate_lowering_all(m, idx, d);
+    collect(d, idx, validate_terms(m));
     collect(d, idx, validate_patterns(m));
     collect(d, idx, validate_abi(m));
     collect(d, idx, validate_text(m));
@@ -399,6 +400,57 @@ fn validate_lowering_overlap(m: &IsaModel, idx: &DeclIndex, d: &mut Diags) {
             }
         }
     }
+}
+
+/// `[[lower.<终结 op>]]` 的 `when` / `priority` 与兜底约束。
+///
+/// 终结 `when` 的属性从分支条件的直接 `Icmp` 定义推导（见 codegen lowering）：
+/// `cond` / `rs1_width` / `cmp_width` / `rs2_width` / `iconst`。未知属性会让谓词
+/// 恒为假、序列永不命中，因此这里与 op 规则一样在编译期拒绝。
+fn validate_terms(m: &IsaModel) -> Result<(), String> {
+    const TERM_ATTRS: &[&str] = &["cond", "rs1_width", "rs2_width", "cmp_width", "iconst"];
+    let Some(lower) = m.lower_terms.as_ref() else {
+        return Ok(());
+    };
+    for (op, seqs) in lower {
+        let mut fallbacks = 0usize;
+        for (i, s) in seqs.iter().enumerate() {
+            let path = format!("[[lower.{op}]] #{}", i + 1);
+            if let Some(w) = &s.when {
+                if op != "Br" && op != "BrCmp" {
+                    return Err(format!(
+                        "{path}.when: 只有 `Br`/`BrCmp` 支持终结谓词（`{op}` 没有分支条件）"
+                    ));
+                }
+                let pred = super::pred::parse(w).map_err(|e| format!("{path}.when: {e}"))?;
+                let mut attrs = Vec::new();
+                super::pred::attrs_of(&pred, &mut attrs);
+                for a in &attrs {
+                    if !TERM_ATTRS.contains(&a.as_str()) {
+                        return Err(format!(
+                            "{path}.when: 未知终结属性 '{a}'（可用：{}）",
+                            TERM_ATTRS.join("/")
+                        ));
+                    }
+                }
+            } else {
+                fallbacks += 1;
+            }
+        }
+        if fallbacks > 1 {
+            return Err(format!(
+                "[[lower.{op}]]: 无 `when` 的兜底序列最多一条（当前 {fallbacks} 条）"
+            ));
+        }
+        if op == "BrCmp" && fallbacks == 0 {
+            return Err(
+                "[[lower.BrCmp]]: 必须保留一条无 `when` 的兜底序列——融合时 Icmp 已被跳过，\
+                 不能回落到普通 Br 路径"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 // ─────────────────────────── [[vectors]] ───────────────────────────
@@ -2820,16 +2872,16 @@ fn validate_patterns(m: &IsaModel) -> Result<(), String> {
         let tree =
             super::match_tree::parse(&p.r#match).map_err(|e| format!("{path}.match: {e}"))?;
 
-        // Opcode 合法性：仅单元变体可作匹配节点——Fcmp/Icmp 带 payload（运行期
-        // 按完整 Opcode 值比较，无法结构匹配）；Copy/Nop 在 forward 循环 pattern
-        // 分发之前就被 continue 特判。未知名交给 codegen `Opcode::#name` 报错。
+        // Opcode 合法性：仅单元变体可作匹配节点——Copy/Nop 在 forward 循环
+        // pattern 分发之前就被 continue 特判。Icmp/Fcmp 的条件码在 immediate
+        // 通道，已支持的匹配可经 `when` 的 `cond` 属性读取子树比较条件码；
+        // 未知名交给 codegen `Opcode::#name` 报错。
         let mut ops = Vec::new();
         super::match_tree::op_names(&tree, &mut ops);
         for op in &ops {
-            if matches!(op.as_str(), "Fcmp" | "Icmp" | "Copy" | "Nop") {
+            if matches!(op.as_str(), "Copy" | "Nop") {
                 return Err(format!(
-                    "{path}.match: Op '{op}' 不能作模式节点（Fcmp/Icmp 带 payload，\
-                     Copy/Nop 被 forward 循环特判）"
+                    "{path}.match: Op '{op}' 不能作模式节点（被 forward 循环特判）"
                 ));
             }
         }

@@ -86,6 +86,8 @@ fn signed_indices_use_pointer_width_and_object_stride() {
                         let mut f = b.finish().unwrap();
                         expand_geps(&mut f).unwrap();
                         Verifier::with_ctx(f.types.clone()).verify(&f).unwrap();
+                        // GEP 已被 RAUW 删除（不再保留 Copy）；取 return 的实际值。
+                        let result = f.dfg.term_return_values(f.entry()).unwrap()[0];
                         let mut values = HashMap::from([
                             (params[0], 96u128),
                             (params[1], input as u128 & mask(index_bits)),

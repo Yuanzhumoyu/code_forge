@@ -3595,6 +3595,12 @@ pub struct OperandUse {
 pub struct TermSeq {
     /// 指令序列（与 `[[lower.<op>]].insts` 同一套占位符/替换语义）。
     pub insts: Vec<String>,
+    /// 可选结构化谓词：按分支条件的直接 Icmp 定义取值裁决（见 `validate_terms`）。
+    #[serde(default)]
+    pub when: Option<toml::Value>,
+    /// 显式优先级（与 op 规则/树模式同义；缺省 0）。
+    #[serde(default)]
+    pub priority: i32,
 }
 
 // ──────────────────────── `asm` 写法列表（v21 W7）────────────────────────
@@ -4008,7 +4014,7 @@ pub struct SequenceCall {
 pub fn is_term_name(name: &str) -> bool {
     matches!(
         name,
-        "Ret" | "Jmp" | "Br" | "Switch" | "Unreachable" | "Invoke"
+        "Ret" | "Jmp" | "Br" | "BrCmp" | "Switch" | "Unreachable" | "Invoke"
     )
 }
 
@@ -4625,10 +4631,10 @@ pub fn check_term_lowering_supported(m: &IsaModel) -> Result<(), String> {
                     .into(),
             );
         }
-        if !matches!(op.as_str(), "Jmp" | "Br") {
+        if !matches!(op.as_str(), "Jmp" | "Br" | "BrCmp") {
             return Err(format!(
                 "[lower.{op}]: 该终结 lowering 尚未支持（v21 W6 进行中）——已接线的有 \
-                  `[lower.Jmp]`/`[lower.Br]`"
+                  `[lower.Jmp]`/`[lower.Br]`/`[lower.BrCmp]`"
             ));
         }
     }

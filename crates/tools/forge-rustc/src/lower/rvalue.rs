@@ -548,12 +548,26 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         }
         let size = u32::try_from(source_size.bytes())
             .map_err(|_| ForgeError::Message("transmute object exceeds copy range".into()))?;
-        if size != 0 {
-            // 独立槽同时处理源/目的地重叠：先取完整源，再写目的地，不发生交错覆盖。
-            let storage = self.operand_temp(source)?;
-            self.store_operand(storage, operand)?;
-            self.copy_bytes(destination, storage, u64::from(size))?;
+        if size == 0 {
+            return Ok(());
         }
+        // 同宽整数/指针标量（含指针语义聚合）的 transmute 是纯位重解释：
+        // 直接 load → 按目标载体 store（PTR↔整数经 ptrtoint/inttoptr），不再
+        // 经临时槽 + copy 运行时；也保证槽只有一种访问类型供 mem2reg 提升。
+        if !matches!(operand, Operand::RuntimeChecks(_))
+            && let (Some(_), Some(target_ty)) = (
+                self.int_ptr_scalar_ty(source)?,
+                self.int_ptr_scalar_ty(target)?,
+            )
+        {
+            let value = self.lower_operand(operand)?;
+            self.store_repr(value, destination, target_ty, target);
+            return Ok(());
+        }
+        // 独立槽同时处理源/目的地重叠：先取完整源，再写目的地，不发生交错覆盖。
+        let storage = self.operand_temp(source)?;
+        self.store_operand(storage, operand)?;
+        self.copy_bytes(destination, storage, u64::from(size))?;
         Ok(())
     }
     /// 把"整数形式的指针值"转成 IR 的 `ptr`。

@@ -38,6 +38,14 @@ impl RuntimeLayout {
         })
     }
 
+    /// 目标指针字节宽（no_std 字节运行时按它选整字搬运宽度）。
+    pub fn pointer_bytes(&self) -> u64 {
+        self.data
+            .pointer_layout
+            .get(&0)
+            .map_or(1, |&(bytes, _)| u64::from(bytes))
+    }
+
     pub fn builder(&self, name: &str, sig: FunctionSignature) -> FunctionBuilder {
         let mut b = FunctionBuilder::new(name, TypeContext::new(), sig)
             .with_instruction_trace(self.instruction_trace);

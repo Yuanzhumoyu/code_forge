@@ -6,7 +6,7 @@
 //! 收到的叶序、codegen 把模板 `{名字}` 改写成的 `{N}` 一一对应。
 //!
 //! 本模块**只做纯解析**：产出 [`MatchNode`] 树；变量去重、Opcode 合法性
-//!（禁 Fcmp/Icmp/Copy/Nop）等语义校验在 `validate.rs` 完成。
+//!（禁 Copy/Nop）等语义校验在 `validate.rs` 完成。
 
 /// 匹配树节点：IR op 节点或叶变量。
 #[derive(Debug, Clone, PartialEq, Eq)]

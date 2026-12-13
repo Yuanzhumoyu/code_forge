@@ -77,21 +77,28 @@ pub(crate) struct LowerCtxt<'tcx, 'f> {
     /// MIR inliner 会把 #[inline] 实例内联掉、不留定义；forge 优化器没有内联
     /// pass ⇒ 直接调用点会留未定义符号）。
     pub(crate) referenced: &'f mut Vec<(String, Instance<'tcx>)>,
+    /// 这次降级只产出**内联副本**：函数体照常建好，但调试/行信息不写表——
+    /// 真实定义由该实例自己的编译任务发射，副本写表会产生重复 DWARF 条目。
+    pub(crate) inline_copy: bool,
 }
 
 impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
     /// `naked = true`（`#[unsafe(naked)]`）：**一个栈槽都不建**——裸函数不许有栈帧，
     /// 它的函数体只有汇编（参数直接落 ABI 寄存器、由汇编自己读）。
+    #[allow(clippy::too_many_arguments)] // 降级上下文：查询、实例、类型库、符号表、调试模式各自独立
     pub(crate) fn new(
         tcx: TyCtxt<'tcx>,
         instance: &Instance<'tcx>,
         body: &'tcx Body<'tcx>,
+        // 类型库由调用方提供：同一编译任务里的内联副本必须与调用者共享同一
+        // `TypeContext`（`TypeId` 只在同一 store 里有意义），不能各自新建。
+        types: TypeContext,
         func_refs: &'f mut FuncRefTable,
         referenced: &'f mut Vec<(String, Instance<'tcx>)>,
         naked: bool,
+        inline_copy: bool,
         compilation: &'f crate::compile::Compilation,
     ) -> Result<Self, ForgeError> {
-        let types = TypeContext::new();
         types.borrow_mut().data_layout = crate::types::ir_data_layout(tcx);
         let own_boundary = crate::abi::params::definition(tcx, compilation, instance, &types)?;
         let own_sret = matches!(
@@ -204,6 +211,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
             caller_location: None,
             requires_caller_location: instance.def.requires_caller_location(tcx),
             referenced,
+            inline_copy,
         })
     }
     /// switchInt 的判别值：枚举（Adt）discr 先读判别（switchInt 的 case 是
@@ -331,7 +339,10 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         }
         // 记录函数声明的完整来源；合成 span 不借用其他函数的位置。
         // 符号与对象定义一致；backend.rs 仅在 debuginfo 开启时生成调试段。
-        if let Some(location) = crate::source_location::from_span(self.tcx, body.span) {
+        // 内联副本不登记：真实定义由该实例自己的任务发射，副本再写会重复。
+        if !self.inline_copy
+            && let Some(location) = crate::source_location::from_span(self.tcx, body.span)
+        {
             self.func_refs.add_line_entry(&self.sym_name, location);
         }
         // C2 debuginfo 调研：dump rustc 的 var_debug_info（源变量清单：
@@ -344,7 +355,9 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         }
         // Capture the owned storage/type/projection graph only for full debug.
         // Final locations are supplied by the successful compiled artifact.
-        if self.tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::Full {
+        if self.tcx.sess.opts.debuginfo == rustc_session::config::DebugInfo::Full
+            && !self.inline_copy
+        {
             let debug = self.debug_function()?;
             self.func_refs.add_function_debug(debug)?;
         }
@@ -378,6 +391,16 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         if sret {
             self.sret_ptr = Some(entry_params[0]);
             pi = 1;
+            // 返回槽 `_0` 直接落在隐藏 sret 缓冲上：聚合/元组返回不再先建本地
+            // alloca 再在 Ret 处 memcpy 一份（merge_up/merge_down 的热循环每次
+            // 返回 24B 元组，原先每次都要一次 memcpy）。
+            let ret_local = mir::Local::from_usize(0);
+            if let Some(slot) = self.locals.get_mut(&ret_local) {
+                let ret_size = layout_bytes(self.tcx, body.local_decls[ret_local].ty);
+                if ret_size > 0 {
+                    slot.addr = entry_params[0];
+                }
+            }
         }
         // spread_arg 先映射为元组字段，再逐参数消费同一份 FnAbi 计划。
         // ZST 仍占逻辑位置但不占载体槽；禁止以载体耗尽为由静默跳过实参。
@@ -495,7 +518,9 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                         if sz == 0 {
                             self.builder.ret(&[]);
                         } else if let Some(rp) = self.sret_ptr {
-                            self.copy_bytes(rp, base, u64::from(sz))?;
+                            if base != rp {
+                                self.copy_bytes(rp, base, u64::from(sz))?;
+                            }
                             self.builder.ret(&[]);
                         } else {
                             let plan = self.own_boundary.result.clone();
@@ -691,21 +716,25 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     } else {
                         vec![]
                     };
-                    let boundary = crate::abi::params::call(
+                    // 直接调用目标：`FnDef` 类型的常量或 place（`&mut fn_item`）。
+                    // 函数项是零大小类型、没有运行期值，两种形态都直接调用该实例；
+                    // 函数地址只用于真函数指针（`fn(..)` / `&dyn Fn(..)`）。
+                    let direct_instance = self.fn_def_callee(func, body);
+                    let boundary = crate::abi::params::call_with_instance(
                         self.tcx,
                         self.compilation,
                         func,
                         body,
                         &extras,
                         self.builder.type_ctx(),
+                        direct_instance,
                     )?;
                     let callee_sret = matches!(
                         boundary.result.passing,
                         crate::abi::params::Passing::Indirect { .. }
                     );
                     let mut logical = self.expanded_call_arguments(func, &arg_ops)?;
-                    let instance = crate::abi::callee_instance(self.tcx, func);
-                    let virtual_table = if instance
+                    let virtual_table = if direct_instance
                         .is_some_and(|i| matches!(i.def, ty::InstanceKind::Virtual(..)))
                     {
                         let (data, table) = self.virtual_receiver(&arg_ops[0])?;
@@ -720,7 +749,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                     } else {
                         None
                     };
-                    if let Some(instance) = instance {
+                    if let Some(instance) = direct_instance {
                         self.append_caller_location(
                             &instance,
                             bb_data.terminator().source_info,
@@ -735,95 +764,58 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                         site,
                     } = self.prepare_call(&boundary, &logical, result)?;
 
-                    let results: Vec<Value> = if let Operand::Constant(constant) = func {
-                        let fty = constant.const_.ty();
-                        if let ty::TyKind::FnDef(def_id, substs) = fty.kind() {
-                            {
-                                // 直接调用：解析 FnDef → instance → 符号名 → FuncRef 序号。
-                                // 跨 crate 函数（core/alloc 泛型）在符号表注册后，链接器
-                                // 与同一模块内编译出的该函数实例重定位一致。
-                                // 优先 try_resolve 完整单态化（trait 方法等部分替换的
-                                // substs 会导致 symbol_name_for_instance 断言 panic）
-                                let resolved = crate::abi::callee_instance(self.tcx, func);
-                                if crate::trace::trace_enabled("SUBSTS", self.compilation.traces())
-                                {
-                                    eprintln!(
-                                        "[forge] call {def_id:?} substs={substs:?} resolved={}",
-                                        resolved.is_some()
-                                    );
-                                }
-                                let instance = resolved.unwrap_or_else(|| {
-                                    ty::Instance::new_raw(*def_id, substs.skip_binder())
-                                });
-                                // 虚方法（<dyn Trait as Trait>::method）：从 receiver
-                                // 的 fat pointer 加载 vtable，按槽索引间接调用。
-                                // vtable 布局：receiver 是 (数据指针, vtable 指针) 双字；
-                                // 公共槽依次为 drop_in_place/size/align；Virtual 的 idx
-                                // 已包含这些槽，不能再次增加方法区偏移。
-                                if let ty::InstanceKind::Virtual(_, idx) = instance.def {
-                                    // FnAbi 的虚方法 receiver 已变为薄指针。vtable 从
-                                    // 原始逻辑 receiver 读取，不从物理参数序号反推。
-                                    let vtable = virtual_table.ok_or_else(|| {
-                                        ForgeError::Message("virtual call lacks vtable".into())
-                                    })?;
-                                    // vtable 槽：rustc 的 idx 是绝对索引（含
-                                    // drop_in_place/size/align 公共槽偏移），直接用
-                                    let slot_addr = self.byte_offset(
-                                        vtable,
-                                        idx as u64 * self.tcx.data_layout.pointer_size().bytes(),
-                                    );
-                                    // 方法指针**本身是地址** ⇒ 按 `ptr` 读；按 i64 读会让
-                                    // 间接调用的 callee 不是指针（`CallInvalidTarget`）。
-                                    let fn_ptr = self.builder.load(slot_addr, TypeId::PTR);
-                                    self.builder.call_indirect_with_site(
-                                        fn_ptr,
-                                        &args,
-                                        &ret_tys,
-                                        &result_attrs,
-                                        site,
-                                    )
-                                } else {
-                                    // 约定已由 boundary 解析；直接、虚方法与函数指针
-                                    // 共用同一投影，不能在此另建仅检查直接调用的白名单。
-                                    let sym = symbol_name_for_instance(
-                                        self.tcx,
-                                        &instance,
-                                        self.compilation.traces(),
-                                    );
-                                    self.referenced.push((sym.clone(), instance));
-                                    if crate::trace::trace_enabled(
-                                        "CALL",
-                                        self.compilation.traces(),
-                                    ) {
-                                        // v27 M5：mangled 符号会被截断/难读 ⇒ 同时打印
-                                        // **可读的 def path**（与 `=== IR dump: … ===` 同名）。
-                                        eprintln!(
-                                            "[forge] CALLSYM {} -> {}",
-                                            self.fn_name,
-                                            crate::trace::def_path(self.tcx, instance.def_id())
-                                        );
-                                    }
-                                    let fr = self.func_refs.intern(&sym);
-                                    self.builder.call_with_site(
-                                        FuncRef::new(fr),
-                                        &args,
-                                        &ret_tys,
-                                        &result_attrs,
-                                        site,
-                                    )
-                                }
-                            }
-                        } else {
-                            let func_val = match self.fn_item_addr_operand(func, body)? {
-                                Some(v) => v,
-                                None => self.lower_operand(func)?,
-                            };
-                            // 被调者是**地址**：IR 要求 `ptr`（verifier `CallInvalidTarget`）。
-                            // 指针值在本后端按整数宽度走（见 `LowerCtx::ptr_operand`），
-                            // `&dyn T` 的方法指针正是从 vtable 槽 `load i64` 出来的。
-                            let callee = self.ptr_operand(func_val);
+                    let results: Vec<Value> = if let Some(instance) = direct_instance {
+                        // 直接调用：解析 FnDef → instance → 符号名 → FuncRef 序号。
+                        // 跨 crate 函数（core/alloc 泛型）在符号表注册后，链接器
+                        // 与同一模块内编译出的该函数实例重定位一致。
+                        // 虚方法（<dyn Trait as Trait>::method）：从 receiver
+                        // 的 fat pointer 加载 vtable，按槽索引间接调用。
+                        // vtable 布局：receiver 是 (数据指针, vtable 指针) 双字；
+                        // 公共槽依次为 drop_in_place/size/align；Virtual 的 idx
+                        // 已包含这些槽，不能再次增加方法区偏移。
+                        if let ty::InstanceKind::Virtual(_, idx) = instance.def {
+                            // FnAbi 的虚方法 receiver 已变为薄指针。vtable 从
+                            // 原始逻辑 receiver 读取，不从物理参数序号反推。
+                            let vtable = virtual_table.ok_or_else(|| {
+                                ForgeError::Message("virtual call lacks vtable".into())
+                            })?;
+                            // vtable 槽：rustc 的 idx 是绝对索引（含
+                            // drop_in_place/size/align 公共槽偏移），直接用
+                            let slot_addr = self.byte_offset(
+                                vtable,
+                                idx as u64 * self.tcx.data_layout.pointer_size().bytes(),
+                            );
+                            // 方法指针**本身是地址** ⇒ 按 `ptr` 读；按 i64 读会让
+                            // 间接调用的 callee 不是指针（`CallInvalidTarget`）。
+                            let fn_ptr = self.builder.load(slot_addr, TypeId::PTR);
                             self.builder.call_indirect_with_site(
-                                callee,
+                                fn_ptr,
+                                &args,
+                                &ret_tys,
+                                &result_attrs,
+                                site,
+                            )
+                        } else {
+                            // 约定已由 boundary 解析；直接、虚方法与函数指针
+                            // 共用同一投影，不能在此另建仅检查直接调用的白名单。
+                            let sym = symbol_name_for_instance(
+                                self.tcx,
+                                &instance,
+                                self.compilation.traces(),
+                            );
+                            self.referenced.push((sym.clone(), instance));
+                            if crate::trace::trace_enabled("CALL", self.compilation.traces()) {
+                                // v27 M5：mangled 符号会被截断/难读 ⇒ 同时打印
+                                // **可读的 def path**（与 `=== IR dump: … ===` 同名）。
+                                eprintln!(
+                                    "[forge] CALLSYM {} -> {}",
+                                    self.fn_name,
+                                    crate::trace::def_path(self.tcx, instance.def_id())
+                                );
+                            }
+                            let fr = self.func_refs.intern(&sym);
+                            self.builder.call_with_site(
+                                FuncRef::new(fr),
                                 &args,
                                 &ret_tys,
                                 &result_attrs,
@@ -831,11 +823,10 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                             )
                         }
                     } else {
-                        let func_val = match self.fn_item_addr_operand(func, body)? {
-                            Some(v) => v,
-                            None => self.lower_operand(func)?,
-                        };
-                        // 同上：间接调用前把被调者转成 `ptr`。
+                        let func_val = self.lower_operand(func)?;
+                        // 被调者是**地址**：IR 要求 `ptr`（verifier `CallInvalidTarget`）。
+                        // 指针值在本后端按整数宽度走（见 `LowerCtx::ptr_operand`），
+                        // `&dyn T` 的方法指针正是从 vtable 槽 `load i64` 出来的。
                         let callee = self.ptr_operand(func_val);
                         self.builder.call_indirect_with_site(
                             callee,
@@ -1253,37 +1244,41 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         self.referenced.push((sym.clone(), instance));
         self.symbol_addr_value(&sym)
     }
-    /// 调用目标操作数是**函数项**（零大小 `FnDef` 类型）时，把它的值落成符号地址。
+    /// 调用目标操作数是**函数项**（零大小 `FnDef` 类型）时返回解析后的实例。
     ///
     /// MIR 里经 `*_1`（`&mut fn_item`）发起的调用（例如 core `sort_unstable` 把
     /// `&mut T::lt` 传给 `sort_unstable_by`）：`lower_operand` 对 place 会按 8 字节
     /// load，而函数项是 **ZST**（那份内存没有写入）⇒ 得到 0 ⇒ `blr 0`（实测
-    /// `core::slice::sort` 小数组排序必现）。函数项的值就是函数地址，直接取符号。
-    fn fn_item_addr_operand(
-        &mut self,
-        func: &Operand<'tcx>,
-        body: &Body<'tcx>,
-    ) -> Result<Option<Value>, ForgeError> {
+    /// `core::slice::sort` 小数组排序必现）。函数项没有运行期值：它永远指向那一个
+    /// 函数，所以和常量 `FnDef` 一样走**直接调用**（也避免函数地址经内存/间接调用）。
+    fn fn_def_callee(&self, func: &Operand<'tcx>, body: &Body<'tcx>) -> Option<Instance<'tcx>> {
         let fty = match func {
             Operand::Constant(c) => c.const_.ty(),
             Operand::Copy(place) | Operand::Move(place) => place.ty(body, self.tcx).ty,
             // RuntimeChecks 不是值（条件求值用）：不是函数项调用，交给间接路径。
-            Operand::RuntimeChecks(_) => return Ok(None),
+            Operand::RuntimeChecks(_) => return None,
         };
         let ty::TyKind::FnDef(def_id, substs) = fty.kind() else {
-            return Ok(None);
+            return None;
         };
-        let Some(instance) = ty::Instance::try_resolve(
+        // 优先 try_resolve 完整单态化（trait 方法等部分替换的 substs 会导致
+        // symbol_name_for_instance 断言 panic）
+        let resolved = ty::Instance::try_resolve(
             self.tcx,
             ty::TypingEnv::fully_monomorphized(),
             *def_id,
             substs.skip_binder(),
         )
         .ok()
-        .flatten() else {
-            return Ok(None);
-        };
-        Ok(Some(self.fn_addr_value(&instance)))
+        .flatten()
+        .map(|instance| crate::abi::body_instance(self.tcx, instance));
+        if crate::trace::trace_enabled("SUBSTS", self.compilation.traces()) {
+            eprintln!(
+                "[forge] call {def_id:?} substs={substs:?} resolved={}",
+                resolved.is_some()
+            );
+        }
+        Some(resolved.unwrap_or_else(|| ty::Instance::new_raw(*def_id, substs.skip_binder())))
     }
 
     /// 静态（`static`/`static mut`）的符号地址值。符号名规则与 `intern_const_data`

@@ -250,12 +250,20 @@ impl PassManager {
         level: OptimizationLevel,
         fn_table: std::collections::HashMap<FuncRef, Function>,
     ) -> Self {
+        Self::for_level_with_shared_table(level, std::sync::Arc::new(fn_table))
+    }
+
+    /// [`for_level_with_table`](Self::for_level_with_table) 的共享所有权形式：
+    /// 同一张只读函数表可被多个函数任务的 pipeline 同时持有（不克隆 IR）。
+    pub fn for_level_with_shared_table(
+        level: OptimizationLevel,
+        fn_table: std::sync::Arc<std::collections::HashMap<FuncRef, Function>>,
+    ) -> Self {
         let mut pm = Self::new();
         if level == OptimizationLevel::O0 {
             return pm;
         }
 
-        // O1: core scalar optimizations
         pm.add_pass(
             Box::new(crate::scalar::const_fold::ConstFoldPass::new()),
             PassRunMode::UntilFixedPoint,
@@ -281,27 +289,45 @@ impl PassManager {
             Box::new(crate::scalar::jump_thread::JumpThreadPass::new()),
             PassRunMode::UntilFixedPoint,
         );
+        pm.add_pass(
+            Box::new(crate::scalar::if_convert::IfConvertPass::new()),
+            PassRunMode::Once,
+        );
 
-        // At O2, fn_table goes to TailCallPass.
-        // At O3, fn_table goes to InlinePass (more impactful).
-        let (tc_table, inline_table) = if level >= OptimizationLevel::O3 {
-            (std::collections::HashMap::new(), fn_table)
-        } else if level == OptimizationLevel::O2 {
-            (fn_table, std::collections::HashMap::new())
-        } else {
-            (
-                std::collections::HashMap::new(),
-                std::collections::HashMap::new(),
-            )
-        };
-
+        // 函数表的唯一消费者是 InlinePass：O2 在标量化之前内联（内联进来的
+        // alloca/store 由随后这一次 mem2reg 一并 SSA 化），O3 在标量/循环化
+        // 之后内联（更激进、且其后再跑一次 mem2reg）。
+        // TailCall 需要被调方入口可跳转的完整证明，目前不随这张表启用。
         if level >= OptimizationLevel::O2 {
             // O2: advanced scalar + loop + IPA optimizations
+            // **先内联**：闭包/泛型被调方的调用开销在热循环里占比很高，且内联
+            // 越早，后续 mem2reg/GVN/SCCP 对新暴露的代码越有效。成本模型对
+            // 循环内调用按 3× 计（见 `evaluate_inline_cost`），默认阈值即可放进
+            // 小闭包，不需要单独的 O2 阈值。
+            if level == OptimizationLevel::O2 {
+                let mut inline =
+                    crate::ipa::inline::InlinePass::new_shared(std::sync::Arc::clone(&fn_table));
+                // “调用块 + 返回块”的小垫片预优化后约 8–14 条指令；默认 20 在
+                // 循环惩罚（3×）下进不来。128 覆盖到中等大小（如排序里
+                // partition 的闭包副本 ~60 条指令），与 LLVM -O2 的内联尺度对齐。
+                inline.set_threshold(256);
+                // `max_depth` 在本实现里是**每函数内联调用点数上限**（默认 8）：
+                // 排序网络这类全展开的小函数（sort13_optimal 45 个 compare-swap）
+                // 需要把全部（相同的）小被调方内联进来。
+                inline.set_max_depth(64);
+                pm.add_pass(Box::new(inline), PassRunMode::Once);
+            }
             // mem2reg 是常规 -O2 的一部分：先把 MIR 局部从 alloca/store/load
             // 提升为 SSA，后续 GVN/SCCP/LICM 才看得到寄存器值。O3 在 inline
             // 之后会再跑一次（内联会暴露新的 alloca）。
             pm.add_pass(
                 Box::new(crate::scalar::mem2reg::Mem2RegPass::new()),
+                PassRunMode::Once,
+            );
+            // mem2reg（尤其字节级 store→load 转发）会把读删掉、把写入暴露成
+            // 死写；紧跟一次 DSE，让“只写不读”的缓冲整组消失。
+            pm.add_pass(
+                Box::new(crate::scalar::dead_store::DeadStoreElimPass::new()),
                 PassRunMode::Once,
             );
             pm.add_pass(
@@ -311,6 +337,36 @@ impl PassManager {
             pm.add_pass(Box::new(crate::scalar::gvn_pre::PrePass), PassRunMode::Once);
             pm.add_pass(
                 Box::new(crate::scalar::sccp::SccpPass::new()),
+                PassRunMode::Once,
+            );
+            // SCCP/内联会留下新的 copy 与常量条件分支：再传播一次并折叠
+            // 常量分支/空块，避免循环体里残留多余的 mov 与恒真跳转块。
+            pm.add_pass(
+                Box::new(crate::scalar::copy_prop::CopyPropPass::new()),
+                PassRunMode::UntilFixedPoint,
+            );
+            // 窥孔需要先看到 copy-prop 后的真实来源（`icmp eq (copy (icmp ..)), 0`
+            // 要合并成反转谓词）；窥孔恒等分支会生成 Copy，再传播一次清掉。
+            pm.add_pass(
+                Box::new(crate::scalar::peephole::PeepholePass::new()),
+                PassRunMode::Once,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::copy_prop::CopyPropPass::new()),
+                PassRunMode::UntilFixedPoint,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::jump_thread::JumpThreadPass::new()),
+                PassRunMode::UntilFixedPoint,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::block_param_coalesce::BlockParamCoalescePass::new()),
+                PassRunMode::UntilFixedPoint,
+            );
+            // 块参数合并把循环不变量替换回原本的入口定义后，可能暴露此前被
+            // 块参数挡住的新 alloca 直接访问（GEP/phi 消失），再提升一次。
+            pm.add_pass(
+                Box::new(crate::scalar::mem2reg::Mem2RegPass::new()),
                 PassRunMode::Once,
             );
             pm.add_pass(
@@ -330,11 +386,45 @@ impl PassManager {
                 PassRunMode::Once,
             );
             pm.add_pass(
-                Box::new(crate::ipa::tail_call::TailCallPass::new(tc_table)),
+                Box::new(crate::ipa::tail_call::TailCallPass::new(
+                    std::collections::HashMap::new(),
+                )),
                 PassRunMode::Once,
             );
             pm.add_pass(
                 Box::new(crate::advanced::algebraic::EGraphPass::new()),
+                PassRunMode::Once,
+            );
+            // egraph 把 x+0 / x*1 改成 Copy：先 copy-prop 露出真实来源，再做
+            // 标量窥孔，最后再传播一次清理窥孔产生的 Copy。
+            pm.add_pass(
+                Box::new(crate::scalar::copy_prop::CopyPropPass::new()),
+                PassRunMode::UntilFixedPoint,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::peephole::PeepholePass::new()),
+                PassRunMode::Once,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::copy_prop::CopyPropPass::new()),
+                PassRunMode::UntilFixedPoint,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::block_param_affine::BlockParamAffinePass::new()),
+                PassRunMode::Once,
+            );
+            // 块参数合并/二次 mem2reg 把指针关系显式化后，后段再做一次 GVN：
+            // 可消除「合并前地址来自两个块参数、合并后变成同一块参数 + 常量偏移」
+            // 的冗余 load，也清理前段干净化留下的重复纯计算。
+            pm.add_pass(
+                Box::new(crate::scalar::gvn::GvnPass::new()),
+                PassRunMode::Once,
+            );
+            // 中后段遍（SCCP/EGraph/窥孔）会删掉某个 alloca 的最后一次读，留下
+            // 只写不读的本地槽（内联后落在非入口块，mem2reg 不收）。在最终 DCE
+            // 前补一次 DSE，把这些死写连 allocas 一起清掉。
+            pm.add_pass(
+                Box::new(crate::scalar::dead_store::DeadStoreElimPass::new()),
                 PassRunMode::Once,
             );
             // Trailing DCE: collapse instructions that became dead only after
@@ -345,16 +435,73 @@ impl PassManager {
                 Box::new(crate::scalar::dead_code::DeadCodeElimPass::new()),
                 PassRunMode::UntilFixedPoint,
             );
+            // 分支条件由空桥接块前驱里的纯 Icmp 定义时下沉到分支块，随后
+            // JumpThread 可把变空的原块收缩掉，后端 BrCmp 也可直接融合。
+            pm.add_pass(
+                Box::new(crate::scalar::compare_placement::SinkComparePass::new()),
+                PassRunMode::Once,
+            );
+            // 常量分支折成 jmp 后，原分支块要等 DCE 清掉其中的死常量才变成
+            // 空块；DCE 之后再跑一次跳转线程把它收缩掉。
+            pm.add_pass(
+                Box::new(crate::scalar::jump_thread::JumpThreadPass::new()),
+                PassRunMode::UntilFixedPoint,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::if_convert::IfConvertPass::new()),
+                PassRunMode::Once,
+            );
+            // if-convert 产生的指针选择可能重复读取同一对地址：先把
+            // load(select c,pA,pB) 转发为 select(c, load pA, load pB)，
+            // 再按 Select 复制共享比较并清理死指针选择。
+            pm.add_pass(
+                Box::new(crate::scalar::load_select::LoadSelectForwardPass::new()),
+                PassRunMode::Once,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::compare_placement::SplitSharedComparePass::new()),
+                PassRunMode::Once,
+            );
+            // 先把 `jmp B` + 唯一前驱的线性块链合并：消掉桥接跳转与单前驱块参数，
+            // 后续 store-load 转发/DSE 与寄存器分配看到更紧凑的块。
+            pm.add_pass(
+                Box::new(crate::scalar::block_merge::BlockMergePass::new()),
+                PassRunMode::Once,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::loop_layout::LoopExitLayoutPass::new()),
+                PassRunMode::Once,
+            );
+            // 排序网络/交换代码在一串唯一后继块里 store 后立刻 load 同一地址：
+            // 沿唯一前驱直线链转发为 SSA 值，后续 DSE 才能删掉中间死写。
+            pm.add_pass(
+                Box::new(crate::scalar::store_load_forward::StoreLoadForwardPass::new()),
+                PassRunMode::Once,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::dead_store::DeadStoreElimPass::new()),
+                PassRunMode::Once,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::dead_code::DeadCodeElimPass::new()),
+                PassRunMode::Once,
+            );
         }
 
         if level >= OptimizationLevel::O3 {
             // O3: aggressive optimizations (inlining, loop transformations, mem2reg)
             pm.add_pass(
-                Box::new(crate::ipa::inline::InlinePass::new(inline_table)),
+                Box::new(crate::ipa::inline::InlinePass::new_shared(
+                    std::sync::Arc::clone(&fn_table),
+                )),
                 PassRunMode::Once,
             );
             pm.add_pass(
                 Box::new(crate::scalar::mem2reg::Mem2RegPass::new()),
+                PassRunMode::Once,
+            );
+            pm.add_pass(
+                Box::new(crate::scalar::dead_store::DeadStoreElimPass::new()),
                 PassRunMode::Once,
             );
             pm.add_pass(
@@ -374,6 +521,53 @@ impl PassManager {
         }
 
         pm
+    }
+
+    /// **内联副本**的轻量管线：只消除 alloca/store/常量噪音，让内联成本模型
+    /// 看到被调方的真实指令形态；完整优化仍由调用者自己的管线完成。
+    ///
+    /// 副本是"一次性材料"，逐任务为每个直接被调方跑整条 O2（GVN/SCCP/LICM/
+    /// egraph）会让大构建的编译时间成倍增长——这里只保留必需的四个 pass。
+    pub fn inline_copy_pipeline() -> Self {
+        let mut pm = Self::new();
+        pm.add_copy_passes();
+        pm
+    }
+
+    /// 副本预优化 + **一层内联**：副本自己的直接被调方先展开（例如
+    /// `wrap_mut_2` 闭包体里的用户闭包），这样调用者拿到的副本已经不含
+    /// 那层调用——否则把 wrapper 铺进热循环只是换一次调用，收益为零。
+    pub fn inline_copy_pipeline_with_table(
+        table: std::sync::Arc<std::collections::HashMap<FuncRef, Function>>,
+    ) -> Self {
+        let mut pm = Self::new();
+        let mut inline = crate::ipa::inline::InlinePass::new_shared(table);
+        // 第二层内联作用于未 SSA 化的 raw 副本：阈值 24 保持副本紧凑（实测
+        // 48 会把 `select_unpredictable` 的 33 条指令内联进 swap_if_less 副本，
+        // 把它撑到 81 条超过外层 48 阈值而失去内联）。
+        inline.set_threshold(24);
+        pm.add_pass(Box::new(inline), PassRunMode::Once);
+        pm.add_copy_passes();
+        pm
+    }
+
+    fn add_copy_passes(&mut self) {
+        self.add_pass(
+            Box::new(crate::scalar::mem2reg::Mem2RegPass::new()),
+            PassRunMode::Once,
+        );
+        self.add_pass(
+            Box::new(crate::scalar::const_fold::ConstFoldPass::new()),
+            PassRunMode::UntilFixedPoint,
+        );
+        self.add_pass(
+            Box::new(crate::scalar::copy_prop::CopyPropPass::new()),
+            PassRunMode::UntilFixedPoint,
+        );
+        self.add_pass(
+            Box::new(crate::scalar::dead_code::DeadCodeElimPass::new()),
+            PassRunMode::UntilFixedPoint,
+        );
     }
 }
 
@@ -434,6 +628,46 @@ mod pipeline_tests {
 
         // O3 pipeline includes InlinePass with the real function table
         assert!(r.changed, "Pipeline with fn_table should enable inlining");
+    }
+
+    /// O2 也必须消费同一张函数表：热循环里的闭包调用是常规 -O2 的内联目标，
+    /// 旧管线把 O2 的表交给 TailCall，内联在 O2 恒为 no-op。
+    #[test]
+    fn o2_pipeline_inlines_call_inside_loop() {
+        let callee = build_add_one();
+        let callee_ref = FuncRef::new(0);
+        let mut fn_table = std::collections::HashMap::new();
+        fn_table.insert(callee_ref, callee);
+
+        // fn test() { loop { add_one(5) } }（编译期形态，不执行）
+        let sig = FunctionSignature::new(&[], &[TypeId::I32]);
+        let mut b = FunctionBuilder::new("loop_caller", TypeContext::new(), sig);
+        let entry = b.create_block();
+        let body = b.create_block();
+        let exit = b.create_block();
+        b.switch_to_block(entry);
+        let zero = b.constant(0i32);
+        b.jump(body, &[]);
+        b.switch_to_block(body);
+        let five = b.constant(5i32);
+        let cmp = b.icmp(IntCC::Slt, zero, five);
+        let _called = b.call(callee_ref, &[five], &[TypeId::I32]);
+        b.branch(cmp, body, &[], exit, &[]);
+        b.switch_to_block(exit);
+        let done = b.constant(0i32);
+        b.ret(&[done]);
+
+        let mut caller = b.finish().expect("build");
+        let pm = PassManager::for_level_with_table(OptimizationLevel::O2, fn_table);
+        let r = pm.run_on_function(&mut caller).unwrap();
+        assert!(r.changed, "O2 with a function table must inline loop calls");
+
+        let still_calls = caller
+            .dfg
+            .block_data_iter()
+            .flat_map(|blk| blk.inst_order.iter())
+            .any(|&iid| matches!(caller.dfg.inst_data(iid).opcode, Opcode::Call));
+        assert!(!still_calls, "闭合的闭包调用应被内联掉");
     }
 
     /// Verify for_level (without module) still works for backward compat.

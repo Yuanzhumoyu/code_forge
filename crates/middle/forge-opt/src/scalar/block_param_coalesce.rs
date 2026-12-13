@@ -45,6 +45,7 @@ impl OptimizationPass for BlockParamCoalescePass {
 pub fn coalesce_block_params(func: &mut Function) -> Result<PassResult, IrError> {
     let mut result = PassResult::default();
     let preds = func.predecessors().clone();
+    let domtree = func.dominator_tree();
 
     let block_count = func.dfg.block_count();
     for bi in 0..block_count {
@@ -62,35 +63,64 @@ pub fn coalesce_block_params(func: &mut Function) -> Result<PassResult, IrError>
             _ => continue, // entry block — params are function args, don't coalesce
         };
 
-        // For each param, check if all predecessors pass the same value
+        // For each param: (a) all predecessors pass the same value, or
+        // (b) trivial phi——所有入边都是该参数自身或同一个支配本块的值 V
+        // （循环不变量在 mem2reg 建出的回边上常见），可替换为 V。
         let mut params_to_coalesce: Vec<(usize, Value)> = Vec::new();
 
         for param_idx in 0..param_count {
+            let param_val = func.dfg.block(block).param_values[param_idx];
             let mut common_value: Option<Value> = None;
             let mut all_same = true;
+            let mut phi_common: Option<Value> = None;
+            let mut all_trivial = true;
 
             for &pred_block in pred_list {
                 // 一个前驱可有多条到本块的边，只有每条边都传相同值才能合并。
                 let arg = func.dfg.common_edge_arg(pred_block, block, param_idx);
-
-                match (common_value, arg) {
-                    (None, Some(v)) => common_value = Some(v),
-                    (Some(cv), Some(v)) if cv == v => {} // same, continue
-                    (Some(_), Some(_)) => {
-                        all_same = false;
-                        break;
-                    }
-                    _ => {
-                        all_same = false;
-                        break;
+                let Some(arg) = arg else {
+                    all_same = false;
+                    all_trivial = false;
+                    break;
+                };
+                match common_value {
+                    None => common_value = Some(arg),
+                    Some(cv) if cv == arg => {}
+                    Some(_) => all_same = false,
+                }
+                if arg != param_val {
+                    match phi_common {
+                        None => phi_common = Some(arg),
+                        Some(pv) if pv == arg => {}
+                        Some(_) => all_trivial = false,
                     }
                 }
             }
 
-            if all_same
+            let candidate = if all_same
                 && let Some(v) = common_value
-                && v != func.dfg.block(block).param_values[param_idx]
+                && v != param_val
             {
+                Some(v)
+            } else if all_trivial
+                && let Some(v) = phi_common
+                && v != param_val
+                && func.dfg.value_type(v) == func.dfg.value_type(param_val)
+                && match func.dfg.value_def(v) {
+                    Some(ValueDef::Inst(id, _)) => func
+                        .dfg
+                        .inst_data_opt(*id)
+                        .is_some_and(|i| i.block != block && domtree.dominates(i.block, block)),
+                    Some(ValueDef::Param(b, _)) => *b == block || domtree.dominates(*b, block),
+                    Some(ValueDef::AggConst(_) | ValueDef::UndefNamed(_)) => true,
+                    None => false,
+                }
+            {
+                Some(v)
+            } else {
+                None
+            };
+            if let Some(v) = candidate {
                 params_to_coalesce.push((param_idx, v));
             }
         }
@@ -99,10 +129,38 @@ pub fn coalesce_block_params(func: &mut Function) -> Result<PassResult, IrError>
             continue;
         }
 
+        // 解析替换链（V 也可能是本块另一个被合并的参数），跳成环则放弃该条。
+        let block_params = func.dfg.block(block).param_values.clone();
+        let mut resolved: Vec<(usize, Value)> = Vec::new();
+        for &(idx, start) in &params_to_coalesce {
+            let mut target = start;
+            let mut visited: Vec<Value> = vec![block_params[idx]];
+            let mut cyclic = false;
+            while let Some(&(_, next)) = params_to_coalesce
+                .iter()
+                .find(|(pidx, _)| block_params[*pidx] == target && *pidx != idx)
+                .filter(|_| block_params.contains(&target))
+            {
+                if visited.contains(&next) || next == target {
+                    cyclic = true;
+                    break;
+                }
+                visited.push(target);
+                target = next;
+            }
+            if !cyclic && target != block_params[idx] {
+                resolved.push((idx, target));
+            }
+        }
+
+        if resolved.is_empty() {
+            continue;
+        }
+
         result.changed = true;
 
         // Process in reverse order so indices stay valid
-        for &(param_idx, replacement) in params_to_coalesce.iter().rev() {
+        for &(param_idx, replacement) in resolved.iter().rev() {
             let param_val = func.dfg.block(Block::new(bi as u32)).param_values[param_idx];
 
             // RAUW（DFG + use-lists 双更新）
@@ -280,5 +338,30 @@ mod tests {
             1,
             "Param should remain"
         );
+    }
+
+    #[test]
+    fn loop_invariant_self_phi_coalesces_to_entry_value() {
+        let sig = FunctionSignature::new(&[(TypeId::I32, "n")], &[TypeId::I32]);
+        let mut b = FunctionBuilder::new("loop_phi", TypeContext::new(), sig);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::I32, "n")]);
+        let (header, header_params) = b.create_block_with_tys(&[TypeId::I32, TypeId::I32]);
+        let header_param = header_params[0];
+        let exit = b.create_block();
+        b.switch_to_block(entry);
+        b.jump(header, &[params[0], params[0]]);
+        b.switch_to_block(header);
+        let zero = b.constant(0i32);
+        let cond = b.icmp(IntCC::Slt, zero, header_param);
+        b.branch(cond, header, &[header_param, header_param], exit, &[]);
+        b.switch_to_block(exit);
+        b.ret(&[params[0]]);
+        let mut func = b.finish().unwrap();
+        let r = coalesce_block_params(&mut func).unwrap();
+        assert!(r.changed);
+        assert_eq!(func.dfg.block_param_values(header).len(), 1);
+        Verifier::with_ctx(func.types.clone())
+            .verify(&func)
+            .unwrap();
     }
 }

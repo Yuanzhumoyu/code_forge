@@ -235,6 +235,13 @@ pub trait TargetLowering: Send + Sync + 'static {
         ctx: &mut LowerCtx,
     ) -> Result<InstPacket<Self::Inst>, IrError>;
 
+    /// 该 ISA 的 `[lower.BrCmp]` 序列可直接消费条件值定义处的整数比较
+    /// （`icmp` + 条件分支融合）：为真时 lowering 驱动跳过 Icmp 指令的常规
+    /// 降低，把比较操作数留给终结符序列比较并跳转。
+    fn supports_fused_branch_compare(&self) -> bool {
+        false
+    }
+
     /// 树型多指令模式（树型匹配，S6）的发射入口：`pattern_name` 是
     /// [`PatternSpec`](crate::machine::pattern::PatternSpec) 的 `name`，
     /// `args` 是按树 DFS 序绑定的叶变量 XReg，`results` 是根指令的结果 XReg。

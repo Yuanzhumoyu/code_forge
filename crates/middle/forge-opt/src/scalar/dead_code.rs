@@ -102,13 +102,20 @@ fn eliminate_dead_instructions(func: &mut Function) -> usize {
                 continue;
             }
 
-            // 检查是否有使用者
-            if let Some(result_val) = inst.results.first().copied() {
-                let count = use_counts.get(result_val).copied().unwrap_or(0);
-                if count == 0 {
-                    to_kill.push(*inst_id);
-                    removed_this_round += 1;
-                }
+            // 检查是否有使用者：**多结果指令要全部结果都无人使用**才可删。
+            // 只看第一个结果会删掉“溢出标志仍被使用”的算术（如
+            // `uadd_overflow` 的 `(值, 标志)`）——2026-12-14 在 memchr 的
+            // `find_prefilter` 上实测成 `UndefinedValue`。
+            if inst.results.is_empty() {
+                continue;
+            }
+            if inst
+                .results
+                .iter()
+                .all(|&result| use_counts.get(result).copied().unwrap_or(0) == 0)
+            {
+                to_kill.push(*inst_id);
+                removed_this_round += 1;
             }
         }
         for inst in to_kill {
@@ -162,13 +169,12 @@ fn build_use_counts(func: &Function) -> SecondaryMap<Value, usize> {
 
 /// 判断指令是否有副作用（不可消除）。
 ///
-/// P0-5 修复：覆盖全部 may-write/may-fault 指令——原实现仅
-/// Store/Call/CallIndirect，漏了 AtomicRmw/Cmpxchg（有结果）→ 结果未用
-/// 即被删除，**原子副作用丢失**；也漏了可 fault 的 load（改变崩溃语义）。
+/// P0-5 修复：覆盖全部 may-write/may-fault 指令——Store/Call/CallIndirect 以及
+/// 原子读改写类（opcode 表 has_side_effect）。普通 Load/Fload 在 LLVM/Rust
+/// 语义下可删除（非法指针解引用是 UB，非可观察副作用）；volatile load 的保留
+/// 由调用方按 MemFlags 单独守卫。
 fn has_side_effects(opcode: &Opcode) -> bool {
-    // opcode 表是副作用的唯一来源；维护白名单会漏掉新加入的原子 load。
-    // 普通 load 继续保留既有 may-fault 策略。
-    opcode.has_side_effect() || matches!(opcode, Opcode::Load | Opcode::Fload)
+    opcode.has_side_effect()
 }
 
 /// 阶段 2: 消除不可达基本块。
@@ -210,6 +216,11 @@ pub(crate) fn eliminate_dead_blocks(func: &mut Function) -> usize {
                 func.kill_inst(inst);
             }
             func.unreachable(block_id);
+            // 不可达块已无任何入边：块参数永远拿不到实参，保留会让验证器误判
+            // 为多入口参数块（MultipleEntryBlocks），也可能残留值定义。
+            while !func.dfg.block(block_id).param_values.is_empty() {
+                func.remove_block_param(block_id, 0);
+            }
         }
     }
 
@@ -307,6 +318,29 @@ mod tests {
             dead.inst_order.is_empty() || func.dfg.term_is_unreachable(Block::new(1)),
             "被清理的块应是 unreachable"
         );
+    }
+
+    #[test]
+    fn unused_non_volatile_load_is_dead_but_volatile_load_is_kept() {
+        use forge_ir::ir::mem_flags::MemFlags;
+        let sig = FunctionSignature::new(&[(TypeId::PTR, "p")], &[]);
+        let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
+        let (entry, params) = b.create_block_with_params(&[(TypeId::PTR, "p")]);
+        b.switch_to_block(entry);
+        let p = params[0];
+        let _plain = b.load(p, TypeId::I64);
+        let _volatile = b.load_with_flags(p, TypeId::I64, MemFlags::VOLATILE);
+        b.ret(&[]);
+        let mut func = b.finish().expect("build");
+        let pass = DeadCodeElimPass::new();
+        pass.run_on_function(&mut func).unwrap();
+        let loads: Vec<_> = func
+            .dfg
+            .insts()
+            .filter(|(_, i)| matches!(i.opcode, Opcode::Load))
+            .collect();
+        assert_eq!(loads.len(), 1, "普通未用 load 可删，volatile load 必须保留");
+        assert!(loads[0].1.mem_flags.contains(MemFlags::VOLATILE));
     }
 
     /// P0-5 负向：原子指令（AtomicRmw）结果未用也**不可**删除——

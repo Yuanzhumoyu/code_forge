@@ -171,15 +171,43 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                 // 每轮因此有多次 `memmove(dst, src, N)`，是运行时间差距的主因。
                 // 类型来自 rustc 布局（原生标量 / 小整数聚合），不是按大小猜测；
                 // 指针、胖指针、大聚合与向量仍走字节复制。
-                if let Some(codegen_ty) = self.register_scalar_ty(ty)? {
+                // 瘦指针（单个机器字）同样是寄存器标量：load/store 一段指针宽度，
+                // 不落到 memcpy（否则所有指针搬运都会留下调用，周围临时槽也无法
+                // 被 mem2reg 提升）。胖指针（带 metadata）仍走字节复制。
+                // 指针语义的聚合（`MaybeUninit<*mut T>`、`ManuallyDrop<*mut T>` 等）
+                // 与瘦指针同属单寄存器标量：统一按 PTR load/store，避免同一槽被
+                // PTR store 与整数副本读写成混合类型（mem2reg 无法提升）。
+                let scalar_ty = match self.register_scalar_ty(ty)? {
+                    Some(codegen_ty) => Some(codegen_ty),
+                    None => self.int_ptr_scalar_ty(ty)?,
+                };
+                if let Some(codegen_ty) = scalar_ty {
                     let value = self.load_place(place)?;
                     self.store_repr(value, dst, codegen_ty, ty);
                 } else {
                     let src = self.place_addr(place);
-                    self.copy_bytes(dst, src, u64::from(size))?;
+                    if self.copy_scalar_leaves(dst, src, ty)? {
+                        return Ok(());
+                    }
+                    let layout = self.type_layout(ty)?;
+                    self.copy_bytes_aligned(dst, src, u64::from(size), layout.align.bytes())?;
                 }
             }
-            Operand::Constant(ct) => self.store_constant(dst, ct.const_)?,
+            Operand::Constant(ct) => {
+                // 标量整数/布尔/字符常量按类型一次 store（与裸局部常量的
+                // `store_place` 同形）。`store_constant` 为 packed/非原生宽度
+                // 逐字节写；对聚合字段里的标量常量，逐字节写会产生
+                // "i8 store + 宽 load" 的混合访问，mem2reg 无法提升字段槽
+                // （循环中的结构体计数器因此常驻栈内存）。
+                if let Some(codegen_ty) = self.register_scalar_ty(ty)?
+                    && (codegen_ty.is_int() || codegen_ty == TypeId::BOOL)
+                {
+                    let value = self.lower_operand(op)?;
+                    self.store_repr(value, dst, codegen_ty, ty);
+                } else {
+                    self.store_constant(dst, ct.const_)?;
+                }
+            }
             Operand::RuntimeChecks(_) => {
                 let value = self.lower_operand(op)?;
                 self.store_ty(value, dst, map_type(ty, self.tcx, self.builder.type_ctx())?);

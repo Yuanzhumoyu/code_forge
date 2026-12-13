@@ -18,6 +18,8 @@ pub struct FuncRefTable {
     data_roots: Vec<(AllocId, String)>,
     static_refs: Vec<DefId>,
     function_debug: crate::dwarf::instances::DebugTasks,
+    /// 内联副本降级中：只发符号编号，不产生数据根/静态引用（见 set_reference_only）。
+    reference_only: bool,
 }
 
 impl FuncRefTable {
@@ -62,6 +64,11 @@ impl FuncRefTable {
         id
     }
 
+    /// 按任务表编号取符号名（内联副本的残余函数引用检查用）。
+    pub(crate) fn symbol(&self, id: u32) -> Option<&str> {
+        self.symbols.get(id as usize).map(String::as_str)
+    }
+
     pub fn resolve_relocs(&self, func: &mut CompiledFunction) -> Result<(), String> {
         for reloc in &mut func.relocations {
             if let SymbolRef::Function(id) = &reloc.symbol {
@@ -97,7 +104,7 @@ impl FuncRefTable {
     /// 静态引用保留 rustc 定义身份；单有名字不足以交付外部 TLS 的声明种类。
     /// 按首次引用顺序归并，由数据图决定本对象需要定义还是声明。
     pub fn intern_static(&mut self, def_id: DefId, sym: &str) -> u32 {
-        if !self.static_refs.contains(&def_id) {
+        if !self.reference_only && !self.static_refs.contains(&def_id) {
             self.static_refs.push(def_id);
         }
         self.intern_global_named(sym)
@@ -110,6 +117,11 @@ impl FuncRefTable {
     pub fn intern_data(&mut self, alloc: AllocId) -> u32 {
         if let Some(&id) = self.global_by_alloc.get(&alloc) {
             return id;
+        }
+        if self.reference_only {
+            // 副本丢弃：不登记数据根，给一个不会与真实任务混淆的占位名。
+            let placeholder = format!("$forge_inline_data_{}", self.global_by_sym.len());
+            return self.intern_global_named(&placeholder);
         }
         // 占位名只在单个函数任务的机器码里存活；DataGraph 发布对象前逐任务替换。
         let placeholder = format!("$forge_data_root_{}", self.data_roots.len());
@@ -143,6 +155,15 @@ impl FuncRefTable {
 
     pub fn data_roots(&self) -> &[(AllocId, String)] {
         &self.data_roots
+    }
+
+    /// 内联副本降级期间打开：只登记符号编号，**不登记**数据根/静态引用。
+    ///
+    /// 副本本身不会发射；若把它的数据引用记进本任务，DataGraph 会把同一匿名
+    /// 分配/静态判给调用者所在 CGU，生成对别处**本地符号**的外部引用
+    /// （2026-12-13 `memchr` 链接期实测）。带数据引用的副本整份丢弃。
+    pub(crate) fn set_reference_only(&mut self, value: bool) {
+        self.reference_only = value;
     }
 
     pub fn add_line_entry(&mut self, sym: &str, location: SourceLocation) {

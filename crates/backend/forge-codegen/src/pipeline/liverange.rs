@@ -303,6 +303,10 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
     let mut last_use: Vec<Option<ProgPoint>> = vec![None; n_values];
     let mut marked: Vec<bool> = vec![false; n_values];
     let mut touched: Vec<usize> = Vec::new();
+    // 每块内各值最后一次出现（use 或 def）的程序点：只进入本块、不流出块的
+    // live-in 值可在最后一次使用后结束区间，不必占寄存器到块尾。
+    let mut last_event: Vec<Option<ProgPoint>> = vec![None; n_values];
+    let mut block_last: Vec<Vec<(usize, ProgPoint)>> = vec![Vec::new(); num_blocks];
 
     let mut global_inst = 0usize;
     for (block_idx, block) in blocks.iter().enumerate() {
@@ -325,6 +329,7 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
                     }
                     uses[d].push(use_point);
                     last_use[d] = Some(use_point);
+                    last_event[d] = Some(use_point);
                     if !marked[d] {
                         marked[d] = true;
                         touched.push(d);
@@ -338,6 +343,7 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
                     let d = dense.get(bind.vreg).expect("稠密索引已预登记");
                     block_defs[block_idx].set(d);
                     defs[d].push(def_point);
+                    last_event[d] = Some(def_point);
                     if first_def[d].is_none() {
                         first_def[d] = Some(def_point);
                     }
@@ -359,6 +365,9 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
             }
         }
         for &d in &touched {
+            if let Some(last) = last_event[d].take() {
+                block_last[block_idx].push((d, last));
+            }
             first_def[d] = None;
             last_use[d] = None;
             marked[d] = false;
@@ -465,27 +474,47 @@ pub fn compute_live_intervals<I: crate::MachineInst>(
         }
     }
 
-    // ── 阶段 3: 物化区间（按块一次，不做逐值×逐块的重复 cover_range）──
-    // **必须覆盖整块，而不是块首/块尾各 `cover` 单点**：块级 liveness 语义上就是
-    // "整块都活着"；中间留洞会让分配器把该值在这段的寄存器分给别人（v27 M6 实测
-    // `lea` 出来的地址被后来的值踩掉 ⇒ `store` 写到垃圾地址）。
+    // ── 阶段 3: 物化区间 ──
+    // live_in 流出块→整块；仅本块使用→到本块最后一次出现；live_out 且块首
+    // 不活→从最后一个定义到块尾（避免块尾定义的值提前占满整块寄存器）。
     let mut whole: Vec<Vec<LiveSegment>> = vec![Vec::new(); n_values];
+    let mut block_event: Vec<Option<ProgPoint>> = vec![None; n_values];
     for (block_idx, block) in blocks.iter().enumerate() {
         let block_u32 = block_idx as u32;
         let last_inst = block.instructions.len().saturating_sub(1) as u32;
         let block_start = ProgPoint::new(block_u32, 0);
         let block_end = ProgPoint::inst_end(block_u32, last_inst);
-        scratch.reset();
-        scratch.union(&live_in[block_idx]);
-        scratch.and_not(&block_defs[block_idx]);
-        scratch.union(&live_out[block_idx]);
-        let segment = LiveSegment::new(block_start, block_end.after());
-        // **为什么从块首起，而不是"本块最后一次定义"**（2026-11-02 修，实测
-        // `thread_local_roundtrip`）：同一块内**先读后写**的形状是存在的（in-place
-        // 指令、块参数原地覆盖、legalize 改写过的非严格 SSA）。从"最后一次定义"起
-        // 会让这些前置的读落在区间之外——少算即错值；多算只是多溢出几个值。
-        for d in scratch.iter_set() {
-            whole[d].push(segment);
+        let whole_segment = LiveSegment::new(block_start, block_end.after());
+        for &(d, last) in &block_last[block_idx] {
+            block_event[d] = Some(last);
+        }
+        // live_in：流出本块的值覆盖整块；仅在本块内使用完的值覆盖到本块最后
+        // 一次出现（块尾之外的寄存器腾给后续值，也避免返回破坏集误溢出已亡形参）。
+        for d in live_in[block_idx].iter_set() {
+            if live_out[block_idx].test(d) {
+                whole[d].push(whole_segment);
+            } else if let Some(last) = block_event[d] {
+                whole[d].push(LiveSegment::new(block_start, last.after()));
+            } else {
+                whole[d].push(whole_segment);
+            }
+        }
+        // live_out 且块首不活（本块最后定义后才流出）：从最后一个定义覆盖到块尾。
+        let mut out_only = live_out[block_idx].clone();
+        out_only.and_not(&live_in[block_idx]);
+        for d in out_only.iter_set() {
+            let value_defs = &defs[d];
+            let first = value_defs.partition_point(|&p| p < block_start);
+            let last = value_defs.partition_point(|&p| p <= block_end);
+            if last > first {
+                let start = value_defs[last - 1];
+                whole[d].push(LiveSegment::new(start, block_end.after()));
+            } else {
+                whole[d].push(whole_segment);
+            }
+        }
+        for &(d, _) in &block_last[block_idx] {
+            block_event[d] = None;
         }
     }
 

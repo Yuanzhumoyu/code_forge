@@ -245,18 +245,47 @@ impl<'a> BtState<'a> {
                 }
             }
             // def 字段（写新值）：后分配
+            let move_src = if inst.is_move().is_some() && inst_defs.len() == 1 {
+                let mut uses = slot
+                    .iter()
+                    .filter(|b| b.role == crate::machine::inst::OperandRole::Use);
+                match (uses.next(), uses.next()) {
+                    (Some(src), None) => Some(src.vreg),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             for &vreg in &inst_defs {
                 if self.is_spilled(vreg) {
                     spilled_this_inst += 1;
                     self.reload_from_stack(vreg, OperandConstraint::Any)?;
                 } else if !self.assignments.contains_key(&vreg) {
-                    self.assign_reg(
-                        vreg,
-                        OperandConstraint::Any,
-                        self.vreg_class(vreg),
-                        inst_uses,
-                        true,
-                    )?;
+                    // 拷贝合并：`Mov dst, src` 且 src 在本指令后彻底死亡时，
+                    // 直接把 dst 接到 src 的物理寄存器（发射侧随后跳过自搬移）。
+                    let class = self.vreg_class(vreg);
+                    let mut coalesced = false;
+                    if let Some(src) = move_src
+                        && src != vreg
+                        && !self.is_spilled(src)
+                        && let Some(&preg) = self.assignments.get(&src)
+                        && preg.class == class
+                        && let Some(interval) = self.intervals.get(&src)
+                        && interval.end_point() <= use_point.after()
+                        && !self
+                            .current_clobbers
+                            .iter()
+                            .any(|c| self.config.topology.affects(*c, preg))
+                        && self.phys_owners(preg).iter().all(|owner| *owner == src)
+                    {
+                        self.clear_reg_owner(preg, src);
+                        self.assignments.insert(vreg, preg);
+                        self.set_reg_owner(preg, vreg);
+                        coalesced = true;
+                    }
+                    if !coalesced {
+                        self.assign_reg(vreg, OperandConstraint::Any, class, inst_uses, true)?;
+                    }
                 }
             }
             let d_assign = t_assign.map(|t| t.elapsed()).unwrap_or_default();
@@ -456,7 +485,17 @@ impl<'a> BtState<'a> {
                     .map(|v| {
                         self.intervals
                             .get(v)
-                            .and_then(|iv| iv.next_use_after(self.current_point))
+                            .and_then(|iv| match iv.next_use_after(self.current_point) {
+                                Some(p) => Some(p),
+                                // 仍在活跃区间内却在线性程序点之后没有 use：这是经回边
+                                // 在循环头再次使用的循环携带值；若按 MAX 处理会在循环体
+                                // 内优先驱逐并每轮重装。给一个很近的合成点，优先把真正
+                                // 在循环外才使用的值（下一次线性 use 更远）换出去。
+                                None if iv.contains(self.current_point) => {
+                                    Some(self.current_point.after())
+                                }
+                                None => None,
+                            })
                             .unwrap_or(ProgPoint::MAX)
                     })
                     .min()

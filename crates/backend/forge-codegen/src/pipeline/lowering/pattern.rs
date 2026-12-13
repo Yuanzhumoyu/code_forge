@@ -1,6 +1,7 @@
 //! 纯结构匹配：只读取 IR 并记录候选，是否提交由指令选择阶段决定。
 use crate::machine::pattern::PatTerm;
 use forge_ir::*;
+use std::collections::HashSet;
 
 /// S6：递归结构匹配一个 [`PatTerm`] 子树。
 ///
@@ -44,6 +45,58 @@ pub(super) fn match_pat_term(
             }
             internals.push(def_ii);
             true
+        }
+    }
+}
+
+/// 条件分支的条件值若由本块单 use 的整数比较定义，返回该比较指令；
+/// 支持 `[lower.BrCmp]` 的 ISA 跳过它的常规 lowering，由终结序列直接比较跳转。
+pub(super) fn fused_branch_compare_inst(
+    dfg: &DataFlowGraph,
+    block: Block,
+    use_lists: &UseLists,
+) -> Option<Inst> {
+    if dfg.term_kind(block) != Some(crate::ir::TermKind::Branch) {
+        return None;
+    }
+    let (cond_val, _, _, _, _) = dfg.term_branch(block)?;
+    if use_lists.use_count(cond_val) != 1 {
+        return None;
+    }
+    let Some(ValueDef::Inst(ii, 0)) = dfg.value_def(cond_val).copied() else {
+        return None;
+    };
+    let cmp = dfg.inst_data(ii);
+    (cmp.opcode == Opcode::Icmp
+        && cmp.block == block
+        && cmp.operands.len() == 2
+        && matches!(cmp.immediates.first(), Some(Immediate::IntCC(_))))
+    .then_some(ii)
+}
+
+impl<I: crate::machine::inst::MachineInst + 'static> crate::pipeline::compiler::CompileState<I> {
+    /// 标记被 `[lower.BrCmp]` 融合的分支比较指令（跳过其常规 lowering）。
+    pub(super) fn mark_fused_branch_compare(
+        &mut self,
+        block: Block,
+        dfg: &DataFlowGraph,
+        use_lists: &UseLists,
+        consumed: &mut HashSet<Inst>,
+    ) {
+        let Some(cmp_ii) = fused_branch_compare_inst(dfg, block, use_lists) else {
+            return;
+        };
+        let mut wide = false;
+        for (i, &operand) in dfg.inst_data(cmp_ii).operands.iter().enumerate() {
+            let ty = dfg.value_type(operand).unwrap_or(TypeId::VOID);
+            let reg = self.get_or_alloc_xreg(operand, self.value_reg_class(ty));
+            self.ctx.set_value_desc(reg, ty);
+            if i == 0 {
+                wide = self.ctx.desc_of(&reg).is_some_and(|d| d.bits >= 16);
+            }
+        }
+        if wide {
+            consumed.insert(cmp_ii);
         }
     }
 }

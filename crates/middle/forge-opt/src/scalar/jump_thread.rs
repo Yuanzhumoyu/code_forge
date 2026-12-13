@@ -40,6 +40,24 @@ impl OptimizationPass for JumpThreadPass {
     }
 }
 
+/// 常量条件分支折叠：`br const-true/false` 的直接改成无条件跳转，随后空块
+/// 消除会把原分支块一并收缩掉（通常只剩 fallthrough 空块的场景）。
+fn constant_branch_truthy(func: &Function, value: Value) -> Option<bool> {
+    let ValueDef::Inst(inst, 0) = *func.dfg.value_def(value)? else {
+        return None;
+    };
+    let data = func.dfg.inst_data(inst);
+    if data.opcode != Opcode::Iconst {
+        return None;
+    }
+    match data.immediates.first()? {
+        Immediate::Const(cid) => func.constants.as_i64(*cid).map(|v| v != 0),
+        Immediate::Int(v) => Some(*v != 0),
+        Immediate::Uint(v) => Some(*v != 0),
+        _ => None,
+    }
+}
+
 /// 对函数执行跳转线程优化。
 pub fn thread_jumps(func: &mut Function) -> Result<PassResult, IrError> {
     let mut result = PassResult::default();
@@ -48,6 +66,23 @@ pub fn thread_jumps(func: &mut Function) -> Result<PassResult, IrError> {
         return Ok(result);
     }
     let entry = func.entry();
+    // 常量条件分支：先折叠成无条件跳转（保留被选边的块实参），再处理空块。
+    let mut changed = false;
+    for bi in 0..block_count {
+        let block_id = Block::new(bi as u32);
+        if let Some((cond, then_block, then_args, else_block, else_args)) =
+            func.dfg.term_branch(block_id)
+            && let Some(is_true) = constant_branch_truthy(func, cond)
+        {
+            let (target, args) = if is_true {
+                (then_block, then_args.to_vec())
+            } else {
+                (else_block, else_args.to_vec())
+            };
+            func.jump(block_id, target, &args);
+            changed = true;
+        }
+    }
     for bi in 0..block_count {
         let block_id = Block::new(bi as u32);
         let block = func.dfg.block(block_id);
@@ -85,7 +120,14 @@ pub fn thread_jumps(func: &mut Function) -> Result<PassResult, IrError> {
         func.unreachable(block_id);
         result.blocks_removed += 1;
     }
-    result.changed = result.blocks_removed > 0;
+    // 常量分支折叠后未选中的后继可能变得不可达；清空不可达块（删除其中指令与
+    // 终结符用值），否则验证器的支配检查会把这些块里的残留使用判为违规。
+    let cleaned = crate::scalar::dead_code::eliminate_dead_blocks(func);
+    if cleaned > 0 {
+        result.blocks_removed += cleaned;
+        changed = true;
+    }
+    result.changed = changed || result.blocks_removed > 0;
     Ok(result)
 }
 
@@ -238,6 +280,34 @@ mod tests {
         // B1 and B2 should be unreachable
         assert!(func.dfg.term_is_unreachable(Block::new(1)));
         assert!(func.dfg.term_is_unreachable(Block::new(2)));
+    }
+
+    #[test]
+    fn constant_branch_folds_and_drops_empty_fallthrough_block() {
+        let sig = FunctionSignature::new(&[], &[TypeId::I32]);
+        let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
+        let b0 = b.create_block();
+        let b1 = b.create_block();
+        let b2 = b.create_block();
+        let b3 = b.create_block();
+        b.switch_to_block(b0);
+        let one = b.constant(1i32);
+        b.branch(one, b1, &[], b2, &[]);
+        b.switch_to_block(b1);
+        b.jump(b3, &[]);
+        b.switch_to_block(b2);
+        let two = b.constant(2i32);
+        b.ret(&[two]);
+        b.switch_to_block(b3);
+        let three = b.constant(3i32);
+        b.ret(&[three]);
+        let mut func = b.finish().expect("build");
+        let pass = JumpThreadPass::new();
+        let r = pass.run_on_function(&mut func).unwrap();
+        assert!(r.changed);
+        let (target, _) = func.dfg.term_jump(b0).expect("常量分支应折成 jump");
+        assert_eq!(target, b3);
+        assert!(func.dfg.term_is_unreachable(b1));
     }
 
     #[test]
