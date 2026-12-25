@@ -82,6 +82,24 @@ pub(crate) fn compile_pred_guard(pred: &Pred, model: &IsaModel) -> TokenStream {
             let src = attr_expr(name, model);
             quote! { #src.map_or(false, |__g| [#(#vals),*].contains(&__g)) }
         }
+        Pred::Range(name, lo, hi) => {
+            let src = attr_expr(name, model);
+            quote! { #src.map_or(false, |__g| __g >= #lo && __g <= #hi) }
+        }
+        Pred::IsPow2(name) => {
+            let src = attr_expr(name, model);
+            quote! { #src.map_or(false, |__g| __g > 0 && (__g & (__g - 1)) == 0) }
+        }
+        Pred::FitsSigned(name, bits) => {
+            let (lo, hi) = crate::dsl::pred::signed_bounds(*bits);
+            let src = attr_expr(name, model);
+            quote! { #src.map_or(false, |__g| __g >= #lo && __g <= #hi) }
+        }
+        Pred::FitsUnsigned(name, bits) => {
+            let (lo, hi) = crate::dsl::pred::unsigned_bounds(*bits);
+            let src = attr_expr(name, model);
+            quote! { #src.map_or(false, |__g| __g >= #lo && __g <= #hi) }
+        }
     }
 }
 
@@ -93,7 +111,7 @@ pub(crate) fn compile_pred_guard(pred: &Pred, model: &IsaModel) -> TokenStream {
 /// - `[pred.<名>]` 派生属性 → **生成期展开**成它自己的谓词表达式（解析期已保证
 ///   `expr` 只引用核心属性），得到 `Some(1/0)`——同样没有运行时名字查找；
 /// - 未知属性 → `None`（恒假，与 `pred::eval` 一致；名字写错由校验器报错）。
-fn attr_expr(name: &str, model: &IsaModel) -> TokenStream {
+pub(crate) fn attr_expr(name: &str, model: &IsaModel) -> TokenStream {
     if let Some(slot) = crate::dsl::pred::PRED_ATTRS.iter().position(|a| *a == name) {
         let f = format_ident!("{name}");
         let _ = slot;
@@ -426,7 +444,7 @@ pub(crate) fn gen_integration_parts(
     let frame_lowering = super::frame::gen_frame_lowering(infos, model)?;
     let lowering = super::lowering::gen_lowering_parts(infos, model)?;
     let isa_info = gen_isa_info(model, infos)?;
-    let reg_info = gen_reg_info(model)?;
+    let reg_info = gen_reg_info(model, host_abi.is_some())?;
     // v21 W8：定宽 ISA 的重定位补丁器由谱面生成（变长 ISA 返回空 token）。
     let (reloc_patcher, reloc_patcher_method) = super::relocation::generate(infos, model)?;
     let target_machine = gen_target_machine(
@@ -589,7 +607,7 @@ fn gen_isa_info(model: &IsaModel, infos: &[InstInfo]) -> Result<TokenStream, Str
     })
 }
 
-fn gen_reg_info(model: &IsaModel) -> Result<TokenStream, String> {
+fn gen_reg_info(model: &IsaModel, has_host_abi: bool) -> Result<TokenStream, String> {
     // 主 GPR 类 = **元数据派生**（`[meta].default_gpr_width` > 最宽已声明 GPR 组；
     // 缺 GPR 组即 Err）。历史实现锚定 `GPR(8).or(GPR(4)).unwrap_or(16)`——1 字节
     // 寄存器 ISA 两者都不存在 ⇒ 名字表为空 ⇒ sp/fp/scratch/callee_saved/clobber
@@ -726,6 +744,15 @@ fn gen_reg_info(model: &IsaModel) -> Result<TokenStream, String> {
         .into_iter()
         .filter(|t| *t > 16)
         .collect();
+    let wide_limit_expr = if has_host_abi {
+        quote! {
+            __forge_host_abi_factory()
+                .and_then(|h| h.wide_vector_limit())
+                .unwrap_or_else(|| crate::cpu::default_wide_vector_limit(__WIDE))
+        }
+    } else {
+        quote! { crate::cpu::default_wide_vector_limit(__WIDE) }
+    };
     let mut class_entries: Vec<TokenStream> = Vec::new();
     for allocation in &inventory.allocations {
         let class = allocation.class;
@@ -733,10 +760,46 @@ fn gen_reg_info(model: &IsaModel) -> Result<TokenStream, String> {
         let width = class.bytes();
         let count = allocation.count;
         let allocatable = &allocation.slots;
+        let mut caps: Vec<TokenStream> = Vec::new();
+        let mut pair_of_tok: TokenStream = quote! { None };
+        if let Some(group) = model.reg.get(&class) {
+            let mut seen_caps = Vec::new();
+            for &cap in &group.capabilities {
+                if !seen_caps.contains(&cap) {
+                    seen_caps.push(cap);
+                    let cap_tok = match cap {
+                        RegCapability::Allocatable => {
+                            quote! { crate::machine::isa_info::RegCapability::Allocatable }
+                        }
+                        RegCapability::Value => {
+                            quote! { crate::machine::isa_info::RegCapability::Value }
+                        }
+                        RegCapability::Address => {
+                            quote! { crate::machine::isa_info::RegCapability::Address }
+                        }
+                        RegCapability::Predicate => {
+                            quote! { crate::machine::isa_info::RegCapability::Predicate }
+                        }
+                        RegCapability::Flags => {
+                            quote! { crate::machine::isa_info::RegCapability::Flags }
+                        }
+                        RegCapability::Special => {
+                            quote! { crate::machine::isa_info::RegCapability::Special }
+                        }
+                    };
+                    caps.push(cap_tok);
+                }
+            }
+            if let Some(member) = &group.pair_of {
+                pair_of_tok = quote! { Some(#member) };
+            }
+        }
         class_entries.push(quote! {
             crate::machine::isa_info::RegisterClassInfo {
                 name: #name, count: #count as u16, width: #width, prefix: "",
                 reg_class: #class, allocatable: vec![#(#allocatable),*],
+                capabilities: &[#(#caps),*],
+                pair_of: #pair_of_tok,
             }
         });
     }
@@ -790,14 +853,13 @@ fn gen_reg_info(model: &IsaModel) -> Result<TokenStream, String> {
             fn value_fpr_class(&self) -> forge_ir::RegClass { __VALUE_FPR_CLASS }
             fn slot_bytes(&self) -> u16 { __SLOT_BYTES }
             fn vector_tiers(&self) -> &[u16] { &__VECTOR_TIERS }
-            /// **>16B 的宽向量档位**（v23 M3）：谱申报的档位 ∩ 本机能执行的上界。
-            /// 通用管线据此判"这台机器能不能编/跑这么宽的定宽向量"——它不认识
-            /// `avx*` 这类具体能力名（那些留在宿主层 `forge_isa_runtime::cpu`）。
+            /// **>16B 的宽向量档位**：由谱申报的 `[meta].vector_tiers` 与后端可选的
+            /// `HostAbi::wide_vector_limit` 宿主探针相交，公共运行时不硬编码任何 ISA 特性名。
             fn wide_vector_bytes(&self) -> &'static [u16] {
                 const __WIDE: &[u16] = &[#(#wide_tiers),*];
                 crate::machine::reg_info::wide_vectors_upto(
                     __WIDE,
-                    crate::cpu::host_wide_vector_limit(),
+                    #wide_limit_expr,
                 )
             }
             fn class_for_type(&self, ty: forge_ir::TypeId, types: &forge_ir::TypeStore) -> Option<forge_ir::RegClass> {
@@ -1005,48 +1067,155 @@ fn gen_target_machine(
     })
 }
 
-/// 解析 lowering/emit 模板中的内存操作数文本 → MemRef 构造表达式。
-/// 支持 `{base}+{off}`（base = 物理寄存器名或 `{off}` 偏移符号）。
-///
-/// v21 W7：偏移符号（`{off}`/`{alloca}`）的取值**统一取占位符注册表**
-/// （`placeholder::ctor_for`，此处有真实 `slot` ⇒ 不需要伪造）——
-/// 这里不再手抄第二份语义。
-pub(crate) fn parse_mem_template(
+/// 内存模板解析结果：除 `MemRef` 构造表达式外，若基址或变址绑定了虚拟寄存器占位符
+/// （如 `[{0}+{1}*2]`、`[{0}+{1}+8]`），同时返回对应的 `XReg` 表达式供分配器着色回填。
+pub(crate) struct MemTemplateBind {
+    pub expr: TokenStream,
+    pub base_xreg: Option<TokenStream>,
+    pub index_xreg: Option<TokenStream>,
+}
+
+/// 解析 lowering 模板中的通用寻址表达式 `[base + index*scale + disp]`，
+/// 支持物理寄存器、帧偏移占位符以及虚拟寄存器占位符 `{N}`。
+pub(crate) fn parse_mem_template_vreg(
     text: &str,
     ctx: &str,
     slot: &crate::dsl::model::OperandSlot,
     ph: &super::placeholder::PlaceholderTable,
-) -> Result<TokenStream, String> {
+) -> Result<MemTemplateBind, String> {
     let t = text.trim().trim_start_matches('[').trim_end_matches(']');
-    let (base_part, disp_part) = match t.split_once('+') {
-        Some((b, d)) => (b.trim().to_string(), Some(d.trim().to_string())),
-        None => match t.split_once('-') {
-            Some((b, d)) => (b.trim().to_string(), Some(format!("-{d}"))),
-            None => (t.trim().to_string(), None),
-        },
-    };
     // 占位符注册表是**唯一**的偏移符号语义来源（`{off}`/`{alloca}` 等）。
     let sym = |name: &str| super::placeholder::ctor_for(ph, name, slot);
-    let base: TokenStream = if let Some(e) = sym(&base_part) {
-        e
-    } else {
-        let reg = format_ident!("{base_part}");
-        quote! { Reg::#reg }
-    };
-    let disp: TokenStream = match disp_part {
-        Some(d) => {
-            // 位移字面量属于 MemRef 的有符号坐标；不能经通用占位符生成 u32。
-            if let Ok(v) = d.parse::<i64>() {
-                quote! { #v }
-            } else if let Some(e) = sym(&d) {
-                e
-            } else {
-                return Err(format!("{ctx}: mem disp '{d}' 无法解析"));
+    // 按顶层 `+` / `-` 切分寻址项（跳过 `{...}` 内部，保留负号）。
+    let mut terms: Vec<(bool, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut neg = false;
+    let mut depth = 0u32;
+    for ch in t.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '+' | '-' if depth == 0 => {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    terms.push((neg, trimmed.to_string()));
+                }
+                cur.clear();
+                neg = ch == '-';
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        terms.push((neg, trimmed.to_string()));
+    }
+
+    let mut base_expr: Option<TokenStream> = None;
+    let mut base_xreg: Option<TokenStream> = None;
+    let mut index_expr: Option<TokenStream> = None;
+    let mut index_xreg: Option<TokenStream> = None;
+    let mut scale_val: u8 = 1;
+    let mut disp_expr: Option<TokenStream> = None;
+
+    let resolve_reg = |tok: &str| -> (TokenStream, Option<TokenStream>) {
+        if super::placeholder::kind_matches(ph, tok, crate::dsl::model::OperandKind::Reg) {
+            let xr = super::placeholder::xreg_for(ph, tok);
+            if xr.to_string() != "0u32" {
+                return (
+                    quote! { <Reg as forge_ir::PhysReg>::from_index(0, __ADDR_CLASS) },
+                    Some(xr),
+                );
             }
         }
-        None => quote! { 0i64 },
+        if let Some(e) = sym(tok) {
+            return (e, None);
+        }
+        let reg = format_ident!("{tok}");
+        (quote! { Reg::#reg }, None)
     };
-    Ok(quote! { MemRef { base: Some(#base), disp: #disp, index: None, scale: 1 } })
+
+    for (is_neg, term) in terms {
+        if let Some((lhs, rhs)) = term.split_once('*') {
+            if is_neg {
+                return Err(format!("{ctx}: mem index '{term}' 不支持负缩放"));
+            }
+            let sc: u8 = rhs
+                .trim()
+                .parse()
+                .map_err(|_| format!("{ctx}: mem scale '{}' 必须是 1/2/4/8", rhs.trim()))?;
+            if !matches!(sc, 1 | 2 | 4 | 8) {
+                return Err(format!("{ctx}: mem scale '{sc}' 必须是 1/2/4/8"));
+            }
+            let (ie, ix) = resolve_reg(lhs.trim());
+            index_expr = Some(ie);
+            index_xreg = ix;
+            scale_val = sc;
+            continue;
+        }
+        let signed_term = if is_neg {
+            format!("-{term}")
+        } else {
+            term.clone()
+        };
+        if let Ok(v) = signed_term.parse::<i64>() {
+            disp_expr = Some(quote! { #v });
+            continue;
+        }
+        // 若不是寄存器占位符，先查偏移/帧占位符（`{off}`/`{alloca}` 等）。
+        if !super::placeholder::kind_matches(ph, &term, crate::dsl::model::OperandKind::Reg)
+            && let Some(e) = sym(&term)
+        {
+            if is_neg {
+                disp_expr = Some(quote! { -(#e) });
+            } else if base_expr.is_none()
+                && term.starts_with('{')
+                && matches!(term.as_str(), "{fp}" | "{sp}")
+            {
+                base_expr = Some(e);
+            } else if disp_expr.is_none() && base_expr.is_some() {
+                disp_expr = Some(e);
+            } else {
+                base_expr = Some(e);
+            }
+            continue;
+        }
+        if is_neg {
+            return Err(format!("{ctx}: mem disp '-{term}' 无法解析"));
+        }
+        let (re, rx) = resolve_reg(&term);
+        if base_expr.is_none() {
+            base_expr = Some(re);
+            base_xreg = rx;
+        } else if index_expr.is_none() {
+            index_expr = Some(re);
+            index_xreg = rx;
+            scale_val = 1;
+        } else {
+            return Err(format!("{ctx}: mem 表达式 '{text}' 包含多余项 '{term}'"));
+        }
+    }
+
+    let base = match base_expr {
+        Some(b) => quote! { Some(#b) },
+        None => quote! { None },
+    };
+    let index = match index_expr {
+        Some(idx) => quote! { Some(#idx) },
+        None => quote! { None },
+    };
+    let disp = disp_expr.unwrap_or_else(|| quote! { 0i64 });
+    Ok(MemTemplateBind {
+        expr: quote! { MemRef { base: #base, disp: #disp, index: #index, scale: #scale_val } },
+        base_xreg,
+        index_xreg,
+    })
 }
 
 /// 从 lowering 模板收集写死的物理寄存器（RAX/RDX 等，非 {占位符}）→

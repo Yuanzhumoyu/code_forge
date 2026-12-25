@@ -1,6 +1,7 @@
 //! 从运行时位模式构造三个输入，验证 FMA 只在最终结果舍入一次。
 //! 期望由宿主标准库 mul_add 独立计算；客体不嵌入宿主函数地址。
 use code_forge::backend::{self, CompileOptions, CompileSession, TargetMachine};
+use code_forge::ir::Verifier;
 use code_forge::prelude::*;
 use forge_test_model::{CaseResult, MatrixReport, Outcome};
 use forge_tests::exec::executor::{Executor, QemuAarch64Executor, QemuRiscv64Executor};
@@ -76,12 +77,12 @@ fn build(ty: TypeId) -> Function {
             };
             let slot = b.alloca(ty, 1);
             b.store(bits, slot);
-            b.fload(slot, ty)
+            b.load(slot, ty)
         })
         .collect();
     let result = b.fma(values[0], values[1], values[2]);
     let slot = b.alloca(ty, 1);
-    b.fstore(result, slot);
+    b.store(result, slot);
     let bits = b.load(slot, raw);
     let bits = if raw == TypeId::I64 {
         bits

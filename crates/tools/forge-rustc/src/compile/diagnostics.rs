@@ -51,6 +51,10 @@ pub(super) fn parse(
         .with_traces(traces)
         .with_function_filter(value("FORGE_CODEGEN_TRACE_FILTER")?)
         .with_event_path(event_path)
+        .with_event_summary_only(boolean(
+            "FORGE_CODEGEN_EVENTS_SUMMARY_ONLY",
+            value("FORGE_CODEGEN_EVENTS_SUMMARY_ONLY")?,
+        )?)
         .with_verify_registers(verify(
             "FORGE_VERIFY_REGALLOC",
             value("FORGE_VERIFY_REGALLOC")?,

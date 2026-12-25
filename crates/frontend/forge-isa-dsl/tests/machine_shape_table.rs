@@ -111,6 +111,22 @@ fn machine_inst_methods_are_table_driven() {
 ///
 /// 判据是"生成物里没有这个方法体"，而不是"值对不对"——值对不对由
 /// `operand_model_guard`（三谱全部指令变体逐条对拍）守。
+/// 检查生成文本里是否包含完整的函数声明 `fn <name>`（排除 `fn uses_flags` 等前缀碰撞）。
+fn has_fn_decl(text: &str, sig: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(sig) {
+        let after = start + pos + sig.len();
+        let next = bytes.get(after).copied();
+        let is_ident_cont = next.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !is_ident_cont {
+            return true;
+        }
+        start = after;
+    }
+    false
+}
+
 #[test]
 fn derived_methods_are_not_emitted_any_more() {
     for (path, _) in common::shipped_specs() {
@@ -118,7 +134,7 @@ fn derived_methods_are_not_emitted_any_more() {
         let text = tm_text(path.to_str().unwrap());
         for sig in DERIVED_FROM_OPERANDS {
             assert!(
-                !text.contains(sig),
+                !has_fn_decl(&text, sig),
                 "{name}: 生成物里又出现了 `{sig}`——它应由 `MachineInst::operands` 的缺省实现\
                  派生（v23 M4）；再发射一份就是「同一事实两处表示」（改一处忘一处 = 静默错值）"
             );

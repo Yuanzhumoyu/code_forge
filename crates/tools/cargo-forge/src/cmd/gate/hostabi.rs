@@ -18,12 +18,16 @@ struct Manifest {
 #[derive(serde::Deserialize)]
 struct Entry {
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     host_abi: Vec<HostAbi>,
 }
 
 #[derive(serde::Deserialize)]
 struct HostAbi {
     when: String,
+    #[serde(default)]
+    convention: String,
 }
 
 /// 当前宿主是否由 manifest 申报了任一宿主 ABI。
@@ -31,20 +35,39 @@ struct HostAbi {
 /// `false` ⇒ 任何目标机在本平台都不会报告 `host_abi`，原生执行矩阵无从产生；
 /// 调用方据此把“必须 Executed”的原生矩阵要求视为不可得（Checked 矩阵仍全量必需）。
 pub(super) fn declared(root: &Path) -> anyhow::Result<bool> {
+    Ok(!matched_for_toolchain(root, None)?.is_empty())
+}
+
+/// 查询 `isa/manifest.toml` 中匹配当前宿主的 `(isa_name, convention)` 声明列表。
+///
+/// 若传入 `toolchain`（如 `"+nightly-..."`），则用该工具链执行 `rustc --print cfg`，
+/// 保证 `doctor` 与 `gate` 共享同一份声明式宿主 ABI 判定，零平台硬编码。
+pub(crate) fn matched_for_toolchain(
+    root: &Path,
+    toolchain: Option<&str>,
+) -> anyhow::Result<Vec<(String, String)>> {
     let text = std::fs::read_to_string(root.join("isa/manifest.toml"))
         .context("读不到 isa/manifest.toml")?;
     let manifest: Manifest = toml::from_str(&text).context("解析 isa/manifest.toml")?;
-    let cfgs = host_cfgs()?;
-    Ok(manifest
-        .isa
-        .iter()
-        .flat_map(|entry| entry.host_abi.iter())
-        .any(|host| evaluate(&host.when, &cfgs).unwrap_or(false)))
+    let cfgs = host_cfgs(toolchain)?;
+    let mut matched = Vec::new();
+    for entry in &manifest.isa {
+        for host in &entry.host_abi {
+            if evaluate(&host.when, &cfgs).unwrap_or(false) {
+                matched.push((entry.name.clone(), host.convention.clone()));
+            }
+        }
+    }
+    Ok(matched)
 }
 
 /// `rustc --print cfg` 的原始事实：键 → 值集合（无值谓词如 `unix` 记为键存在）。
-fn host_cfgs() -> anyhow::Result<Cfgs> {
-    let output = Command::new("rustc")
+fn host_cfgs(toolchain: Option<&str>) -> anyhow::Result<Cfgs> {
+    let mut cmd = Command::new("rustc");
+    if let Some(tc) = toolchain {
+        cmd.arg(tc);
+    }
+    let output = cmd
         .args(["--print", "cfg"])
         .output()
         .context("启动 rustc --print cfg")?;

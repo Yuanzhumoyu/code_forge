@@ -1,10 +1,10 @@
 //! 有内存效果的终结符必须参与跨块 load 可用性和循环写集合。
 use forge_ir::ir::mem_flags::MemFlags;
 use forge_ir::*;
-use forge_opt::{OptimizationPass, loops::licm::LicmPass, scalar::gvn::GvnPass};
+use forge_opt::{OptimizationPass, advanced::aegraph::AeGraphPass, loops::licm::LicmPass};
 
 #[test]
-fn gvn_keeps_load_after_asm_exit() {
+fn aegraph_keeps_load_after_asm_exit() {
     let mut b = FunctionBuilder::new(
         "asm_memory",
         TypeContext::new(),
@@ -20,7 +20,7 @@ fn gvn_keeps_load_after_asm_exit() {
     let difference = b.isub(after, before);
     b.ret(&[difference]);
     let mut f = b.finish().unwrap();
-    GvnPass::new().run_on_function(&mut f).unwrap();
+    AeGraphPass::new().run_on_function(&mut f).unwrap();
     assert_eq!(
         f.dfg
             .insts()

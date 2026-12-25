@@ -24,33 +24,42 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
             .map(|declaration| declaration.ty)
             .collect();
         let mut drafts = Vec::with_capacity(types.len());
+        let mut local_allocas: Vec<Option<code_forge::ir::Inst>> = Vec::with_capacity(types.len());
         for (local, _) in self.body.local_decls.iter_enumerated() {
-            let storage = match self.locals.get(&local) {
-                None => StorageView::Unavailable,
+            let (storage, alloca_inst) = match self.locals.get(&local) {
+                None => (StorageView::Unavailable, None),
                 Some(slot) => {
-                    let object = match self.builder.value_def(slot.addr) {
-                        Some(code_forge::ir::ValueDef::Inst(id, _)) => id.index(),
+                    let inst_id = match self.builder.value_def(slot.addr) {
+                        Some(code_forge::ir::ValueDef::Inst(id, _)) => id,
                         _ => {
                             return Err(ForgeError::Message(
                                 "debug storage root is not an allocated object".into(),
                             ));
                         }
                     };
+                    let object = inst_id.index();
                     if slot.indirect_layout.is_some() {
-                        StorageView::Indirect {
-                            object,
-                            storage: slot.storage_layout.clone(),
-                        }
+                        (
+                            StorageView::Indirect {
+                                object,
+                                storage: slot.storage_layout.clone(),
+                            },
+                            Some(inst_id),
+                        )
                     } else {
-                        StorageView::Direct {
-                            object,
-                            offset: 0,
-                            storage: slot.storage_layout.clone(),
-                        }
+                        (
+                            StorageView::Direct {
+                                object,
+                                offset: 0,
+                                storage: slot.storage_layout.clone(),
+                            },
+                            Some(inst_id),
+                        )
                     }
                 }
             };
             drafts.push(storage);
+            local_allocas.push(alloca_inst);
         }
         let body = self.body;
         let addresses = addresses::SourceAddresses::collect(body);
@@ -167,6 +176,9 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
             }
         }
         let mut signature_roots = signatures::TypeRoots::new(&mut types);
+        // 完整调试信息下，标记被源码变量引用的局部 Alloca 为有副作用，
+        // 阻止 O2 的 mem2reg/dead_store/dead_code 消除它们导致栈帧位置丢失。
+        mark_debug_allocas(&mut self.builder, &local_allocas, &sources);
         let signature =
             signature_roots.body_signature(body, self.own_boundary.variadic_fixed.is_some())?;
         let (scopes, origins) =
@@ -523,4 +535,48 @@ fn pointer_addend(offset: u64, bytes: u64) -> Result<i64, ForgeError> {
         ));
     }
     Ok(((offset << shift) as i64) >> shift)
+}
+
+/// 遍历 `var_debug_info` 产生的源码变量，将其引用的局部 `Alloca` 标记为 `SIDE_EFFECT`，
+/// 防止 O2 优化（`mem2reg` / `dead_store` / `dead_code`）删除被 DWARF 位置引用的栈槽。
+fn mark_debug_allocas(
+    builder: &mut code_forge::ir::FunctionBuilder,
+    local_allocas: &[Option<code_forge::ir::Inst>],
+    sources: &[SourceVariable],
+) {
+    let mut mark_root = |root: usize| {
+        if let Some(Some(inst)) = local_allocas.get(root) {
+            builder.add_inst_flags(*inst, code_forge::ir::InstFlags::SIDE_EFFECT);
+        }
+    };
+    let mut mark_value = |value: &SourceValue| match value {
+        SourceValue::Place { root, projections } => {
+            mark_root(*root);
+            for projection in projections {
+                if let Projection::Index { root } = projection {
+                    mark_root(*root);
+                }
+            }
+        }
+        SourceValue::Address { root, place } => {
+            mark_root(*root);
+            mark_root(place.root);
+            for projection in &place.projections {
+                if let Projection::Index { root } = projection {
+                    mark_root(*root);
+                }
+            }
+        }
+        SourceValue::Constant { .. } => {}
+    };
+    for source in sources {
+        match &source.description {
+            SourceDescription::Whole(value) => mark_value(value),
+            SourceDescription::Composite { fragments, .. } => {
+                for fragment in fragments {
+                    mark_value(&fragment.value);
+                }
+            }
+        }
+    }
 }

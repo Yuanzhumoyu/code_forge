@@ -20,7 +20,7 @@ opcode = 7
 match = { rs = 0, imm = 0 }
 asm = "call {target:r}"
 effect = ["Call"]
-implicit_regs = ["A2"]
+clobbers = ["A2"]
 [machine.frame.stack_probe]
 threshold = 32
 setup = ["ADDRESS A0, {symbol}", "SIZE A1, {size}"]

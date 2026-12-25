@@ -6,6 +6,7 @@ mod host_machine;
 
 use forge_codegen::{
     CompileInput, CompileOptions, ErasedCompiler, FunctionRequest, MachineCompiler, Registry,
+    TargetMachine,
 };
 use forge_ir::{FuncRef, Module};
 use std::sync::Arc;
@@ -78,8 +79,12 @@ fn external_same_name_instances_compile_without_pipeline_registration() {
         abi: &abi,
         resources: &resources,
     };
+    let base_alignment = host_machine::ExternalMachine::new()
+        .frame_lowering()
+        .function_alignment()
+        .max(16);
     let mut compilers = Vec::new();
-    for alignment in [16, 64] {
+    for alignment in [base_alignment, base_alignment * 2] {
         let machine = Arc::new(host_machine::ExternalMachine::with_code_alignment(
             alignment,
         ));

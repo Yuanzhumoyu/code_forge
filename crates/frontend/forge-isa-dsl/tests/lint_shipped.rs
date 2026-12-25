@@ -115,13 +115,9 @@ fn op_gap_matches_section_10_3() {
             "{isa} 的能力缺口口径与 §10.3 不一致（补了 lowering？宿主加了 op？）：{cov:?}"
         );
     }
-    // x86 的三条真缺口点名（宿主与谱都没有）——其余两类不算缺口。
+    // 四份发行谱的真缺口均已清零（AddrSpaceCast 补齐、Resume 归终结符、VaArg 归宿主管线）。
     let x86 = coverage("x86.toml", &host_ops);
-    assert_eq!(
-        x86.gaps,
-        vec!["AddrSpaceCast", "Resume", "VaArg"],
-        "{x86:?}"
-    );
+    assert!(x86.gaps.is_empty(), "{x86:?}");
 }
 
 /// V4c 的"未引用 `ref`"清单（**opt-in 档**）：预留名字是合法写法，因此只钉数字。

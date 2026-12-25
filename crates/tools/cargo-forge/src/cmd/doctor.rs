@@ -123,14 +123,44 @@ pub fn run(env: &Env) -> anyhow::Result<i32> {
         advice: d_advice,
     });
 
-    // (e) host 目标提示
+    // (e) host 目标提示：基于 isa/manifest.toml 的 host_abi[].when 声明动态判定，不写死单一三元组。
     let (e_ok, e_detail, e_advice) = match &host {
-        Some(h) if h.contains("x86_64-pc-windows-msvc") => (true, h.clone(), vec![]),
-        Some(h) => (
-            false,
-            format!("{h}（forge-rustc 端到端仅验证于 x86_64-pc-windows-msvc）"),
-            vec!["forge backend dll 是 PE-COFF；其他宿主请自行对照支持矩阵".to_string()],
-        ),
+        Some(h) => match env.repo_root.as_deref() {
+            Some(root) => {
+                match crate::cmd::gate::hostabi::matched_for_toolchain(root, Some(&env.toolchain)) {
+                    Ok(matches) if !matches.is_empty() => {
+                        let summary = matches
+                            .iter()
+                            .map(|(isa, conv)| format!("{isa}/{conv}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        (
+                            true,
+                            format!("{h}（manifest 声明宿主 ABI: {summary}）"),
+                            vec![],
+                        )
+                    }
+                    Ok(_) => (
+                        false,
+                        format!("{h}（isa/manifest.toml 未为当前宿主声明 host_abi）"),
+                        vec![
+                        "检查 isa/manifest.toml 的 [[isa]].host_abi 条件，或仅使用交叉编译/AOT 产物"
+                            .to_string(),
+                    ],
+                    ),
+                    Err(err) => (
+                        false,
+                        format!("{h}（无法解析 isa/manifest.toml: {err}）"),
+                        vec!["确认在 code-forge 仓库内运行且 isa/manifest.toml 有效".to_string()],
+                    ),
+                }
+            }
+            None => (
+                true,
+                format!("{h}（未定位仓库，跳过 manifest host_abi 核对）"),
+                vec![],
+            ),
+        },
         None => (false, "无法获取 host（rustc 不可用）".to_string(), vec![]),
     };
     items.push(Item {

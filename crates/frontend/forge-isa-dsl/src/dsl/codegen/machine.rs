@@ -45,6 +45,10 @@ pub(crate) fn gen_reg_enum(model: &IsaModel) -> Result<TokenStream, String> {
                 RegClass::FPR(w) => (quote! { forge_ir::RegClass::FPR(#w)}, w),
                 RegClass::VEC(w) => (quote! { forge_ir::RegClass::VEC(#w)}, w),
                 RegClass::KReg(w) => (quote! { forge_ir::RegClass::KReg(#w)}, w),
+                RegClass::Custom { id, bits } => (
+                    quote! { forge_ir::RegClass::Custom { id: #id, bits: #bits } },
+                    bits,
+                ),
             };
             class_arms.push(quote! { Reg::#v => #cls });
             // 宽度（位）：opsize 推导与 decode 宽度视图用
@@ -232,15 +236,14 @@ pub(crate) fn gen_machine_inst(
         }
         // effect 标签（本循环多处用：is_branch/is_call/is_ret/effects/is_move）
         let eff = &info.inst.effect;
-        // implicit_regs：指令隐式破坏的物理寄存器（cqo 的 RDX、idiv 的
+        // clobbers：指令隐式破坏的物理寄存器（cqo 的 RDX、idiv 的
         // RAX/RDX）→ MachineInst::clobbers（regalloc 在本指令点避开）。
-        // 名字解析 **fail-closed**：解析不到即生成期报错（历史实现 `filter_map`
-        // 静默丢弃 ⇒ clobber 集缺失 ⇒ regalloc 会分配被隐式破坏的寄存器）。
+        // 名字解析 **fail-closed**：解析不到即生成期报错。
         {
             let mut registers = super::label_sequence::clobbers(info, infos, model)?;
-            for r in info.inst.implicit_regs.as_deref().unwrap_or(&[]) {
+            for r in info.inst.clobbers.as_deref().unwrap_or(&[]) {
                 let (class, idx) = crate::dsl::register_alloc::named(model, r)
-                    .map_err(|e| format!("[inst.{}].implicit_regs: {e}", info.inst.name))?;
+                    .map_err(|e| format!("[inst.{}].clobbers: {e}", info.inst.name))?;
                 if !registers.contains(&(class, idx)) {
                     registers.push((class, idx));
                 }
@@ -263,27 +266,41 @@ pub(crate) fn gen_machine_inst(
         let mut use_idxs: Vec<u8> = Vec::new();
         let mut def_idxs: Vec<u8> = Vec::new();
         let mut reg_fields: Vec<(usize, &syn::Ident, &OperandSlot)> = Vec::new();
-        for (_, fid, slot, role) in info.operands.iter() {
-            if slot.kind != OperandKind::Reg {
-                continue;
-            }
-            let idx = reg_fields.len();
-            match role {
-                OperandRole::In => use_idxs.push(idx as u8),
-                OperandRole::Out => def_idxs.push(idx as u8),
-                OperandRole::InOut => {
-                    use_idxs.push(idx as u8);
-                    def_idxs.push(idx as u8);
+        let mut reg_field_names: Vec<&str> = Vec::new();
+        let mut mem_fields: Vec<&syn::Ident> = Vec::new();
+        for (op_name, fid, slot, role) in info.operands.iter() {
+            if slot.kind == OperandKind::Reg {
+                let idx = reg_fields.len();
+                match role {
+                    OperandRole::In => use_idxs.push(idx as u8),
+                    OperandRole::Out => def_idxs.push(idx as u8),
+                    OperandRole::InOut => {
+                        use_idxs.push(idx as u8);
+                        def_idxs.push(idx as u8);
+                    }
                 }
+                reg_fields.push((idx, fid, slot));
+                reg_field_names.push(op_name.as_str());
+            } else if slot.kind == OperandKind::Mem {
+                mem_fields.push(fid);
             }
-            reg_fields.push((idx, fid, slot));
         }
-        let n_regs = reg_fields.len();
+        let n_plain_regs = reg_fields.len();
+        let n_regs = n_plain_regs + mem_fields.len() * 2;
         let fids: Vec<&syn::Ident> = reg_fields.iter().map(|(_, f, _)| *f).collect();
-        // def 的 ReuseInput：InOut 字段复用它在 use 列表里的位置（两地址指令）。
+        // def 的 ReuseInput：优先采用显式声明的 `tied = [["dst", "src"]]`，
+        // 否则 InOut 字段复用它在 use 列表里的位置（两地址指令）。
         let def_reuse: Vec<u8> = def_idxs
             .iter()
             .map(|d| {
+                let dst_name = reg_field_names[*d as usize];
+                if let Some((_, src_name)) = info.inst.tied.iter().find(|(dn, _)| dn == dst_name)
+                    && let Some(src_field) = reg_field_names.iter().position(|n| n == src_name)
+                    && let Some(use_pos) =
+                        use_idxs.iter().position(|u| usize::from(*u) == src_field)
+                {
+                    return use_pos as u8;
+                }
                 use_idxs
                     .iter()
                     .position(|u| u == d)
@@ -309,6 +326,28 @@ pub(crate) fn gen_machine_inst(
                     class_codes.push(idx as u8 + 1);
                 }
                 None => class_codes.push(0),
+            }
+        }
+        // 每个 MemRef 字段的 base/index 子槽使用目标地址类（`__ADDR_CLASS`）。
+        let mut mem_use_idxs: Vec<u8> = Vec::with_capacity(mem_fields.len() * 2);
+        if !mem_fields.is_empty() {
+            let addr_expr = quote! { __ADDR_CLASS };
+            let addr_text = addr_expr.to_string();
+            let addr_code = match slot_class_texts.iter().position(|x| *x == addr_text) {
+                Some(i) => i as u8 + 1,
+                None => {
+                    slot_classes.push(addr_expr);
+                    slot_class_texts.push(addr_text);
+                    slot_classes.len() as u8
+                }
+            };
+            for k in 0..mem_fields.len() {
+                let base_idx = (n_plain_regs + k * 2) as u8;
+                let index_idx = base_idx + 1;
+                mem_use_idxs.push(base_idx);
+                mem_use_idxs.push(index_idx);
+                class_codes.push(addr_code);
+                class_codes.push(addr_code);
             }
         }
 
@@ -353,30 +392,56 @@ pub(crate) fn gen_machine_inst(
         let cls_lit = class_codes
             .iter()
             .map(|i| proc_macro2::Literal::u8_unsuffixed(*i));
-        let rewrite_slots = reg_fields.iter().map(|(_, _, slot)| {
-            let classes = slot.classes().unwrap_or_default();
-            let accepts = super::register_encoding::accepts_expr(slot, quote! { reg });
-            quote! { (&[#(#classes),*], |reg: Reg| #accepts) }
-        });
+        let mem_uses_lit = mem_use_idxs
+            .iter()
+            .map(|i| proc_macro2::Literal::u8_unsuffixed(*i));
+        let mut rewrite_slots: Vec<TokenStream> = reg_fields
+            .iter()
+            .map(|(_, _, slot)| {
+                let classes = slot.classes().unwrap_or_default();
+                let accepts = super::register_encoding::accepts_expr(slot, quote! { reg });
+                quote! { (&[#(#classes),*], |reg: Reg| #accepts) }
+            })
+            .collect();
+        for _ in 0..mem_fields.len() {
+            // MemRef 的 base / index 子槽均接受目标地址类寄存器。
+            rewrite_slots.push(quote! { (&[__ADDR_CLASS], |_reg: Reg| true) });
+            rewrite_slots.push(quote! { (&[__ADDR_CLASS], |_reg: Reg| true) });
+        }
         let n_regs_lit = proc_macro2::Literal::u8_unsuffixed(n_regs as u8);
         let eff_lit = proc_macro2::Literal::u8_unsuffixed(eff_idx);
+        let def_flag_groups: Vec<&str> = info
+            .inst
+            .flags
+            .as_ref()
+            .map(|f| f.defs.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let use_flag_groups: Vec<&str> = info
+            .inst
+            .flags
+            .as_ref()
+            .map(|f| f.uses.iter().map(String::as_str).collect())
+            .unwrap_or_default();
         shape_rows.push(quote! {
             __Shape {
                 uses: &[#(#uses_lit),*],
+                mem_uses: &[#(#mem_uses_lit),*],
                 defs: &[#(#defs_lit),*],
                 def_reuse: &[#(#reuse_lit),*],
                 n_regs: #n_regs_lit,
                 classes: &[#(#cls_lit),*],
                 rewrite_slots: &[#(#rewrite_slots),*],
                 effects: #eff_lit,
+                def_flag_groups: &[#(#def_flag_groups),*],
+                use_flag_groups: &[#(#use_flag_groups),*],
             }
         });
         let row_idx = shape_rows.len() - 1;
         shape_index_arms.push(quote! { Inst::#vn { .. } => #row_idx });
-        if reg_fields.is_empty() {
+        if reg_fields.is_empty() && mem_fields.is_empty() {
             reg_slot_arms.push(quote! { Inst::#vn { .. } => None });
             set_reg_slot_arms.push(quote! { Inst::#vn { .. } => false });
-        } else {
+        } else if mem_fields.is_empty() {
             // 字段名来自用户，局部绑定单独命名，避免 reg/i 等字段遮蔽参数。
             let locals: Vec<_> = (0..fids.len())
                 .map(|n| format_ident!("__field_{n}"))
@@ -396,6 +461,41 @@ pub(crate) fn gen_machine_inst(
                     None => false,
                 } },
             );
+        } else {
+            // 同时包含 Reg 字段与 MemRef 字段：前 `n_plain_regs` 为普通 Reg，
+            // 其后每对 `(base, index)` 对应一个 MemRef 字段的基址与变址寄存器。
+            let locals: Vec<_> = (0..fids.len())
+                .map(|n| format_ident!("__field_{n}"))
+                .collect();
+            let mem_locals: Vec<_> = (0..mem_fields.len())
+                .map(|n| format_ident!("__mem_{n}"))
+                .collect();
+            let mut get_arms: Vec<TokenStream> = Vec::new();
+            let mut set_arms: Vec<TokenStream> = Vec::new();
+            for (idx, loc) in locals.iter().enumerate() {
+                get_arms.push(quote! { #idx => Some(*#loc) });
+                set_arms.push(quote! { #idx => { *#loc = reg; true } });
+            }
+            for (k, mloc) in mem_locals.iter().enumerate() {
+                let base_i = n_plain_regs + k * 2;
+                let index_i = base_i + 1;
+                get_arms.push(quote! { #base_i => #mloc.base });
+                get_arms.push(quote! { #index_i => #mloc.index });
+                set_arms.push(quote! { #base_i => { #mloc.base = Some(reg); true } });
+                set_arms.push(quote! { #index_i => { #mloc.index = Some(reg); true } });
+            }
+            reg_slot_arms.push(quote! {
+                Inst::#vn { #(#fids: #locals,)* #(#mem_fields: #mem_locals,)* .. } => match i {
+                    #(#get_arms,)*
+                    _ => None,
+                }
+            });
+            set_reg_slot_arms.push(quote! {
+                Inst::#vn { #(#fids: #locals,)* #(#mem_fields: #mem_locals,)* .. } => match i {
+                    #(#set_arms,)*
+                    _ => false,
+                }
+            });
         }
 
         // effect → is_branch/is_call/is_ret/effects
@@ -444,7 +544,8 @@ pub(crate) fn gen_machine_inst(
     // `Inst::Raw` 用一行空形状（表尾）。
     shape_rows.push(quote! {
         __Shape {
-            uses: &[], defs: &[], def_reuse: &[], n_regs: 0, classes: &[], rewrite_slots: &[], effects: 0xFF,
+            uses: &[], mem_uses: &[], defs: &[], def_reuse: &[], n_regs: 0, classes: &[], rewrite_slots: &[], effects: 0xFF,
+                def_flag_groups: &[], use_flag_groups: &[],
         }
     });
     let raw_row = shape_rows.len() - 1;
@@ -468,6 +569,8 @@ pub(crate) fn gen_machine_inst(
         pub(crate) struct __Shape {
             /// Reg 字段序号（use 角色），按字段序。
             pub uses: &'static [u8],
+            /// MemRef 的 `(base, index)` 子槽序号（运行期非 None 时作为 Use 暴露）。
+            pub mem_uses: &'static [u8],
             /// Reg 字段序号（def 角色），按字段序。
             pub defs: &'static [u8],
             /// 与 `defs` 等长：0xFF = `OperandConstraint::Any`，否则 = 复用的 use 位置。
@@ -482,6 +585,10 @@ pub(crate) fn gen_machine_inst(
             pub rewrite_slots: &'static [(&'static [forge_ir::RegClass], fn(Reg) -> bool)],
             /// `__EFFECT_SETS` 下标（0xFF = 无 effect）。
             pub effects: u8,
+            /// 指令隐式写入的条件标志组列表（如 `["EFLAGS"]` / `["CR0"]`）。
+            pub def_flag_groups: &'static [&'static str],
+            /// 指令隐式读取的条件标志组列表（如 `["EFLAGS"]` / `["CR1"]`）。
+            pub use_flag_groups: &'static [&'static str],
         }
         static __SHAPES: &[__Shape] = &[ #(#shape_rows),* ];
         static __SLOT_CLASSES: &[forge_ir::RegClass] = &[ #(#slot_classes),* ];
@@ -549,6 +656,24 @@ pub(crate) fn gen_machine_inst(
             fn is_move(&self) -> Option<(u32, u32)> {
                 match self { #(#move_arms,)* _ => None }
             }
+            fn def_flag_groups(&self) -> &'static [&'static str] {
+                self.__shape().def_flag_groups
+            }
+            fn use_flag_groups(&self) -> &'static [&'static str] {
+                self.__shape().use_flag_groups
+            }
+            fn defs_flags(&self) -> bool {
+                if let Inst::FixedSequence(sequence) = self {
+                    return sequence.instructions().iter().any(|i| i.defs_flags());
+                }
+                !self.__shape().def_flag_groups.is_empty()
+            }
+            fn uses_flags(&self) -> bool {
+                if let Inst::FixedSequence(sequence) = self {
+                    return sequence.instructions().iter().any(|i| i.uses_flags());
+                }
+                !self.__shape().use_flag_groups.is_empty()
+            }
             /// 按请求能力、物理拓扑及实际编码选择搬运；虚拟落点不要求编号从零开始。
             fn make_reg_move(
                 dst: crate::machine::inst::MoveOperand,
@@ -592,6 +717,17 @@ pub(crate) fn gen_machine_inst(
                         crate::machine::inst::OperandConstraint::Any,
                         crate::machine::inst::OperandRole::Use,
                     ));
+                }
+                for &f in sh.mem_uses {
+                    if let Some(r) = self.__reg_slot(usize::from(f)) {
+                        out.push(__op(
+                            sh,
+                            f,
+                            Some(r.to_index()),
+                            crate::machine::inst::OperandConstraint::Any,
+                            crate::machine::inst::OperandRole::Use,
+                        ));
+                    }
                 }
                 for (k, &f) in sh.defs.iter().enumerate() {
                     let code = sh.def_reuse.get(k).copied().unwrap_or(0xFF);

@@ -1,0 +1,536 @@
+{
+  "schema_version": 1,
+  "run": {
+    "id": "20261224T145231Z-446091251841",
+    "utc": "2026-12-24T14:52:32.000037+00:00",
+    "git_sha": "446091251841467bc1ac952ef28be8a2de707873",
+    "dirty": true,
+    "host": "windows-amd64-Intel64 Family 6 Model 154 Stepping 3, GenuineIntel",
+    "os": "windows",
+    "arch": "amd64",
+    "cpu": "Intel64 Family 6 Model 154 Stepping 3, GenuineIntel",
+    "memory_bytes": 16890978304,
+    "cargo_lock_sha256": "f4e78989e1f1d456a2a101e03ff71bc5cd1b6a1da63e0479431787b3c46166ec",
+    "rustc_identity_sha256": "4adfd4bbb4babd275139dd98d5f486b3fdd0f329aaf12d865007488004237a6e"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.102.0-nightly (8eb778d04 2026-11-12)",
+    "rustc_llvm": "23.1.5",
+    "clang": "clang version 20.1.8",
+    "gcc": "gcc.EXE (GCC) 15.2.0",
+    "gnu_as": "GNU assembler (GNU Binutils) 2.45",
+    "cranelift": "…",
+    "llvm_objdump": "LLVM version 20.1.8",
+    "ld_lld": "LLD 20.1.8 (compatible with GNU linkers)",
+    "python": "3.14.4"
+  },
+  "method": {
+    "warmup": 5,
+    "samples": 31,
+    "statistic": "median",
+    "comparison_statistic": "paired median of ratios",
+    "noise_floor_pct": 5,
+    "interleaved": true,
+    "notes": "S3 kernels: 编译为 rustc/gcc 进程墙钟(warmup 1/samples 9,forge/llvm 交错);runtime 为内核自计时 time_ns(排除进程启动噪声);checksum 跨实现逐位一致后记 stdout_sha256"
+  },
+  "cases": [
+    {
+      "family": "forge",
+      "case": "kernel:simple_add",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 341787.9000044195,
+          "p10": 335931.2999964459,
+          "p90": 344850.6999993697,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 20379100.0,
+          "p10": 20062700.0,
+          "p90": 20825900.0,
+          "n": 31
+        },
+        "artifact_bytes": 221696,
+        "text_bytes": 166392,
+        "instructions": 41699,
+        "branches": 6163,
+        "spills": 203,
+        "edits": 1758,
+        "peak_live": 13
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\simple_add\\O0\\forge.exe",
+      "stdout_sha256": "f3a1ebf00deadc117e0ac6ac3d39e203b9b0951f61ee8467b6d88abe0660e63b"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:simple_add",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 246375.00000244472,
+          "p10": 243810.60000450816,
+          "p90": 248847.80000138562,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 3775700.0,
+          "p10": 3605600.0,
+          "p90": 4035300.0,
+          "n": 31
+        },
+        "artifact_bytes": 155136,
+        "text_bytes": 105544,
+        "instructions": 31265,
+        "branches": 5847
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\simple_add\\O0\\llvm.exe",
+      "stdout_sha256": "f3a1ebf00deadc117e0ac6ac3d39e203b9b0951f61ee8467b6d88abe0660e63b"
+    },
+    {
+      "family": "forge",
+      "case": "kernel:simple_add",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 350574.0999971749,
+          "p10": 349302.4999916088,
+          "p90": 352968.5999965295,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 1574700.0,
+          "p10": 1358200.0,
+          "p90": 1652400.0,
+          "n": 31
+        },
+        "artifact_bytes": 168960,
+        "text_bytes": 120024,
+        "instructions": 33818,
+        "branches": 5975,
+        "spills": 140,
+        "edits": 1119,
+        "peak_live": 14
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\simple_add\\O2\\forge.exe",
+      "stdout_sha256": "f3a1ebf00deadc117e0ac6ac3d39e203b9b0951f61ee8467b6d88abe0660e63b"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:simple_add",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 279581.59999980126,
+          "p10": 276867.0999939786,
+          "p90": 281773.3000119915,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 1245900.0,
+          "p10": 1182200.0,
+          "p90": 1290700.0,
+          "n": 31
+        },
+        "artifact_bytes": 142848,
+        "text_bytes": 99752,
+        "instructions": 29447,
+        "branches": 5588
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\simple_add\\O2\\llvm.exe",
+      "stdout_sha256": "f3a1ebf00deadc117e0ac6ac3d39e203b9b0951f61ee8467b6d88abe0660e63b"
+    },
+    {
+      "family": "forge",
+      "case": "kernel:many_ops",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 345349.6999864001,
+          "p10": 343127.000000095,
+          "p90": 352057.7000017511,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 50519500.0,
+          "p10": 49106700.0,
+          "p90": 53564200.0,
+          "n": 31
+        },
+        "artifact_bytes": 226304,
+        "text_bytes": 170424,
+        "instructions": 42393,
+        "branches": 6172,
+        "spills": 209,
+        "edits": 1793,
+        "peak_live": 13
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\many_ops\\O0\\forge.exe",
+      "stdout_sha256": "cde1108619a2f1306e4d2bed063bb95da700e38699190fa38d856776d4c5fd39"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:many_ops",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 249138.40000226628,
+          "p10": 247819.39999957103,
+          "p90": 263673.800000106,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 5147700.0,
+          "p10": 4977600.0,
+          "p90": 5377600.0,
+          "n": 31
+        },
+        "artifact_bytes": 155136,
+        "text_bytes": 105656,
+        "instructions": 31287,
+        "branches": 5847
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\many_ops\\O0\\llvm.exe",
+      "stdout_sha256": "cde1108619a2f1306e4d2bed063bb95da700e38699190fa38d856776d4c5fd39"
+    },
+    {
+      "family": "forge",
+      "case": "kernel:many_ops",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 356788.99999766145,
+          "p10": 350354.1999962181,
+          "p90": 371889.7999933688,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 4754800.0,
+          "p10": 4708100.0,
+          "p90": 4811300.0,
+          "n": 31
+        },
+        "artifact_bytes": 168960,
+        "text_bytes": 120216,
+        "instructions": 33846,
+        "branches": 5975,
+        "spills": 141,
+        "edits": 1113,
+        "peak_live": 14
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\many_ops\\O2\\forge.exe",
+      "stdout_sha256": "cde1108619a2f1306e4d2bed063bb95da700e38699190fa38d856776d4c5fd39"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:many_ops",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 281539.6999940276,
+          "p10": 277807.4999951059,
+          "p90": 284316.7000100948,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 4598700.0,
+          "p10": 4533000.0,
+          "p90": 4671100.0,
+          "n": 31
+        },
+        "artifact_bytes": 143360,
+        "text_bytes": 99864,
+        "instructions": 29476,
+        "branches": 5588
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\many_ops\\O2\\llvm.exe",
+      "stdout_sha256": "cde1108619a2f1306e4d2bed063bb95da700e38699190fa38d856776d4c5fd39"
+    },
+    {
+      "family": "forge",
+      "case": "kernel:loop",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 337738.1000027526,
+          "p10": 337099.8999889707,
+          "p90": 347334.6000100719,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 18824000.0,
+          "p10": 18542300.0,
+          "p90": 19201000.0,
+          "n": 31
+        },
+        "artifact_bytes": 222720,
+        "text_bytes": 166904,
+        "instructions": 41804,
+        "branches": 6169,
+        "spills": 205,
+        "edits": 1768,
+        "peak_live": 13
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\loop\\O0\\forge.exe",
+      "stdout_sha256": "09c024aa3edbdef2fc513230de3ee60d27650c88aaa5072cfe8591982ad67191"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:loop",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 247323.00000323448,
+          "p10": 247003.60000133514,
+          "p90": 248561.90000718925,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 6095000.0,
+          "p10": 5878600.0,
+          "p90": 6161800.0,
+          "n": 31
+        },
+        "artifact_bytes": 155136,
+        "text_bytes": 105624,
+        "instructions": 31274,
+        "branches": 5849
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\loop\\O0\\llvm.exe",
+      "stdout_sha256": "09c024aa3edbdef2fc513230de3ee60d27650c88aaa5072cfe8591982ad67191"
+    },
+    {
+      "family": "forge",
+      "case": "kernel:loop",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 350025.89999930933,
+          "p10": 348362.6000088407,
+          "p90": 353109.4999925699,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 4677200.0,
+          "p10": 4606700.0,
+          "p90": 4834300.0,
+          "n": 31
+        },
+        "artifact_bytes": 168960,
+        "text_bytes": 120216,
+        "instructions": 33836,
+        "branches": 5978,
+        "spills": 141,
+        "edits": 1124,
+        "peak_live": 14
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\loop\\O2\\forge.exe",
+      "stdout_sha256": "09c024aa3edbdef2fc513230de3ee60d27650c88aaa5072cfe8591982ad67191"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:loop",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 282176.0999941034,
+          "p10": 279328.09999038,
+          "p90": 283303.9999968605,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 4641500.0,
+          "p10": 4594700.0,
+          "p90": 4765400.0,
+          "n": 31
+        },
+        "artifact_bytes": 143360,
+        "text_bytes": 99848,
+        "instructions": 29472,
+        "branches": 5589
+      },
+      "artifact": "D:\\Program\\rust_main\\code_forge\\target\\perf\\kernels\\loop\\O2\\llvm.exe",
+      "stdout_sha256": "09c024aa3edbdef2fc513230de3ee60d27650c88aaa5072cfe8591982ad67191"
+    }
+  ],
+  "comparisons": [
+    {
+      "a": "forge/simple_add/O0",
+      "b": "llvm/simple_add/O0",
+      "metric": "compile_us",
+      "ratio": 1.3857896272237469,
+      "ci95": [
+        1.356520991188399,
+        1.4157355782447225
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/simple_add/O0",
+      "b": "llvm/simple_add/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 5.375829908314891,
+      "ci95": [
+        5.2820404163466375,
+        5.542138364779874
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/simple_add/O2",
+      "b": "llvm/simple_add/O2",
+      "metric": "compile_us",
+      "ratio": 1.255979727295668,
+      "ci95": [
+        1.24252475300814,
+        1.2621084724499012
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/simple_add/O2",
+      "b": "llvm/simple_add/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.2679990557872374,
+      "ci95": [
+        1.2194932982102735,
+        1.293683281162212
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/many_ops/O0",
+      "b": "llvm/many_ops/O0",
+      "metric": "compile_us",
+      "ratio": 1.3835436956121838,
+      "ci95": [
+        1.3013314178350563,
+        1.4170380800489355
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/many_ops/O0",
+      "b": "llvm/many_ops/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 9.866340952713314,
+      "ci95": [
+        9.676285708759647,
+        9.962511678604796
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/many_ops/O2",
+      "b": "llvm/many_ops/O2",
+      "metric": "compile_us",
+      "ratio": 1.2668724974884638,
+      "ci95": [
+        1.2439840633866381,
+        1.3318521202300084
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/many_ops/O2",
+      "b": "llvm/many_ops/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.0336528925619834,
+      "ci95": [
+        1.027717853173825,
+        1.039314799213704
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/loop/O0",
+      "b": "llvm/loop/O0",
+      "metric": "compile_us",
+      "ratio": 1.3673407998949287,
+      "ci95": [
+        1.352747142625498,
+        1.3988004457668188
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/loop/O0",
+      "b": "llvm/loop/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 3.1021346683844033,
+      "ci95": [
+        3.0605570001144744,
+        3.1364336413552967
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/loop/O2",
+      "b": "llvm/loop/O2",
+      "metric": "compile_us",
+      "ratio": 1.2403504333288176,
+      "ci95": [
+        1.2296423630188813,
+        1.26217841618944
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/loop/O2",
+      "b": "llvm/loop/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.0042742460403558,
+      "ci95": [
+        0.9961454340717643,
+        1.013586780429852
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    }
+  ],
+  "unavailable": [
+    {
+      "tool": "qemu_system_aarch64",
+      "reason": "qemu-system-aarch64 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "qemu_system_riscv64",
+      "reason": "qemu-system-riscv64 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    }
+  ]
+}

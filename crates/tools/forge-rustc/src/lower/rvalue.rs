@@ -588,11 +588,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
             // WA-22：访存严格是一字节，SSA 内再恢复 i1。
             return super::storage::load_bool(&mut self.builder, addr);
         }
-        if ty.is_float() {
-            self.builder.fload(addr, ty)
-        } else {
-            self.builder.load(addr, ty)
-        }
+        self.builder.load(addr, ty)
     }
     pub(crate) fn store_ty(&mut self, val: Value, addr: Value, ty: TypeId) {
         // **零尺寸类型（ZST）不产生 Store**（v27 M6-116）：`()` 等类型 `map_type` 给
@@ -606,7 +602,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         if ty == TypeId::BOOL {
             super::storage::store_bool(&mut self.builder, val, addr);
         } else if ty.is_float() {
-            self.builder.fstore(val, addr)
+            self.builder.store(val, addr)
         } else {
             // Direct 聚合返回值仍可能使用 PTR ABI 载体；Store 的宽度由值类型
             // 决定，必须先恢复目标内存类型，否则窄局部槽会被整指针宽写穿。

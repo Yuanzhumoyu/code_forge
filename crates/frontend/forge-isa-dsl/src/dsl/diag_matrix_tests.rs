@@ -232,7 +232,7 @@ fn diagnostic_matrix_has_codes_and_exact_lines() {
             "lowering 未知属性",
             plus(
                 "[[lower.Isub]]\ninsts = [\"add {out}, {0}, {1}\"]\n\
-                 when = { eq = [\"rd_width\", 32] }",
+                 when = \"rd_width == 32\"",
             ),
             "DSL-LOWER",
             "rd_width",
@@ -247,9 +247,9 @@ fn diagnostic_matrix_has_codes_and_exact_lines() {
             "lowering 死规则",
             plus(
                 "[[lower.Iand]]\ninsts = [\"add {out}, {0}, {1}\"]\n\
-                 when = { in = [\"rs1_width\", [32, 64]] }\n\
+                 when = \"rs1_width in [32, 64]\"\n\
                  [[lower.Iand]]\ninsts = [\"add {out}, {0}, {1}\"]\n\
-                 when = { eq = [\"rs1_width\", 32] }",
+                 when = \"rs1_width == 32\"",
             ),
             "DSL-LOWER",
             "死规则",
@@ -257,7 +257,7 @@ fn diagnostic_matrix_has_codes_and_exact_lines() {
         (
             "pattern 未知属性",
             plus(
-                "[[lower.PATY1]]\nmatch = \"Fadd(Fmul(a, b), c)\"\nwhen = { eq = [\"nope\", 1] }\n\
+                "[[lower.PATY1]]\nmatch = \"Fadd(Fmul(a, b), c)\"\nwhen = \"nope == 1\"\n\
                  insts = [\"add {out}, {a}, {b}\"]",
             ),
             "DSL-LOWER",
@@ -407,7 +407,7 @@ fn headline_positions_are_exact() {
     // lowering：未知属性落在该 `[[lower.<op>]]` 节（`op = "..."` 行）。
     let lw = plus(
         "[[lower.Isub]]\ninsts = [\"add {out}, {0}, {1}\"]\n\
-         when = { eq = [\"rd_width\", 32] }",
+         when = \"rd_width == 32\"",
     );
     let d = errs(&lw)
         .into_iter()
@@ -416,7 +416,7 @@ fn headline_positions_are_exact() {
     // 精准到出错的键行（`when = ...`），而不是只到 `op = "..."` 声明行。
     assert_eq!(
         d.line,
-        line_of(&lw, "when = { eq = [\"rd_width\""),
+        line_of(&lw, "when = \"rd_width == 32\""),
         "消息：{}",
         d.msg
     );
@@ -447,7 +447,7 @@ asm = "add {dst:nope:out}"
 
 [[lower.Isub]]
 insts = ["add {out}, {0}, {1}"]
-when = { eq = ["rd_width", 32] }
+when = "rd_width == 32"
 "#;
     let diags = errs(&doc);
     assert!(

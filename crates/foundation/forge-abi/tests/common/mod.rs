@@ -349,6 +349,7 @@ impl AbiTarget for TestTarget {
             forge_ir::RegClass::FPR(_) => forge_ir::RegClass::FPR(bits),
             forge_ir::RegClass::VEC(_) => forge_ir::RegClass::VEC(bits),
             forge_ir::RegClass::KReg(_) => forge_ir::RegClass::KReg(bits),
+            forge_ir::RegClass::Custom { id, .. } => forge_ir::RegClass::Custom { id, bits },
         }
     }
 

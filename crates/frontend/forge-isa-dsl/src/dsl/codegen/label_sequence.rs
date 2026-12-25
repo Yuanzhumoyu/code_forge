@@ -240,7 +240,7 @@ fn parse(
         {
             return Err(bad("不能在条件分支内隐藏函数调用及其ABI破坏集"));
         }
-        for name in child.inst.implicit_regs.as_deref().unwrap_or(&[]) {
+        for name in child.inst.clobbers.as_deref().unwrap_or(&[]) {
             let reg = register_alloc::named(model, name)?;
             if !clobbers.contains(&reg) {
                 clobbers.push(reg);

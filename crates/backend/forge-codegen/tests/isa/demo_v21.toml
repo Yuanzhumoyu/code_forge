@@ -95,7 +95,7 @@ rows = [
 
 # v21 W10：命名谓词（表头即属性名）；`imm0` 是核心属性 ⇒ 合法。
 [pred.is_zero]
-expr = { eq = ["imm0", 0] }
+expr = "imm0 == 0"
 
 # v21 W7：伪指令（表头即名字）；书写规范 `asm` 的 `{名字}` 就是参数，`emit` 行首必须是本谱的
 # 指令助记符（或别的伪指令名）。
@@ -123,7 +123,7 @@ insts = ["ADD {out}, {0}, {1}"]
 # 命名谓词进 `when`：优先级更高、命中时走立即数形态。
 [[lower.Iadd]]
 priority = 1
-when = { eq = ["is_zero", 1] }
+when = "is_zero == 1"
 insts = ["ADDI {out}, {0}, 0"]
 
 [[lower.Isub]]

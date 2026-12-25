@@ -82,23 +82,42 @@ pub(crate) struct LowerCtxt<'tcx, 'f> {
     pub(crate) inline_copy: bool,
 }
 
+/// 跨函数共享的降级环境（不可变编译上下文 + 类型库 + 符号与被调引用表），
+/// 消除 `LowerCtxt::new` 的长参数列表。
+pub(crate) struct LowerEnv<'tcx, 'f> {
+    pub(crate) tcx: TyCtxt<'tcx>,
+    pub(crate) compilation: &'f crate::compile::Compilation,
+    pub(crate) types: TypeContext,
+    pub(crate) func_refs: &'f mut FuncRefTable,
+    pub(crate) referenced: &'f mut Vec<(String, Instance<'tcx>)>,
+}
+
+/// 单函数降级模式选项。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LowerOptions {
+    /// `#[unsafe(naked)]`：不建栈槽、不做入口收参。
+    pub(crate) naked: bool,
+    /// 仅产出内联副本（不写入 DWARF 行号/调试信息表）。
+    pub(crate) inline_copy: bool,
+}
+
 impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
     /// `naked = true`（`#[unsafe(naked)]`）：**一个栈槽都不建**——裸函数不许有栈帧，
     /// 它的函数体只有汇编（参数直接落 ABI 寄存器、由汇编自己读）。
-    #[allow(clippy::too_many_arguments)] // 降级上下文：查询、实例、类型库、符号表、调试模式各自独立
     pub(crate) fn new(
-        tcx: TyCtxt<'tcx>,
+        env: LowerEnv<'tcx, 'f>,
         instance: &Instance<'tcx>,
         body: &'tcx Body<'tcx>,
-        // 类型库由调用方提供：同一编译任务里的内联副本必须与调用者共享同一
-        // `TypeContext`（`TypeId` 只在同一 store 里有意义），不能各自新建。
-        types: TypeContext,
-        func_refs: &'f mut FuncRefTable,
-        referenced: &'f mut Vec<(String, Instance<'tcx>)>,
-        naked: bool,
-        inline_copy: bool,
-        compilation: &'f crate::compile::Compilation,
+        opts: LowerOptions,
     ) -> Result<Self, ForgeError> {
+        let LowerEnv {
+            tcx,
+            compilation,
+            types,
+            func_refs,
+            referenced,
+        } = env;
+        let LowerOptions { naked, inline_copy } = opts;
         types.borrow_mut().data_layout = crate::types::ir_data_layout(tcx);
         let own_boundary = crate::abi::params::definition(tcx, compilation, instance, &types)?;
         let own_sret = matches!(

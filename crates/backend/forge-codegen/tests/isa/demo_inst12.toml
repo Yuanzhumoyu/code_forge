@@ -96,7 +96,6 @@ kind = "imm"
 signed = true
 bits = 6
 unit = 4
-encode = "slice"
 fields = ["olo", "ohi"]
 
 [form.RI]

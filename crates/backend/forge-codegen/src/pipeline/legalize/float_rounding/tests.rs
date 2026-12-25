@@ -16,9 +16,9 @@ fn build(word: u32, endian: Endianness, fmt: FloatFmt, op: Opcode) -> Function {
     layout.pointer_layout.insert(0, (word / 8, word / 8));
     b.set_data_layout(layout);
     let (_, p) = b.create_entry_block();
-    let x = b.fload(p[0], ty);
+    let x = b.load(p[0], ty);
     let r = b.emit1(op, vec![x], vec![], ty, InstFlags::NONE);
-    b.fstore(r, p[1]);
+    b.store(r, p[1]);
     b.ret(&[]);
     b.finish().unwrap()
 }

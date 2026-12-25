@@ -2,6 +2,7 @@
 #[cfg(target_arch = "x86_64")]
 use code_forge::backend::x86;
 use code_forge::backend::{CompileOptions, CompileSession, TargetMachine, arm64, riscv64};
+use code_forge::ir::{Immediate, ValueDef};
 use code_forge::prelude::*;
 use forge_test_model::{CaseResult, MatrixReport, Outcome};
 #[cfg(target_arch = "x86_64")]

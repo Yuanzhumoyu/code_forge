@@ -68,6 +68,9 @@ impl BacktrackingAllocator {
         // 1. 计算 LiveInterval（XReg → 微指令字段映射驱动）
         contract::validate(vcode, config, clobber_map)?;
         let d_validate = t_validate.elapsed();
+        if config.fast_mode {
+            return fast::allocate_fast(func_name, vcode, config, inst_ops, clobber_map);
+        }
         let t_live = std::time::Instant::now();
         let intervals = liverange::compute_live_intervals(
             vcode,
@@ -78,83 +81,16 @@ impl BacktrackingAllocator {
         );
         let d_live = t_live.elapsed();
 
-        // 2. 构建状态
+        // 2. 构建 Ion 预分析与分配状态
         let t_pre = std::time::Instant::now();
         let mut state = BtState::new(config, intervals);
-
-        // 3. 预分配前 param_reg_count 个参数 XReg，确保它们在函数入口处有
-        // 不同的寄存器。序言 (gen_move_args) 在函数体执行之前批量复制 ABI
-        // 参数寄存器 → 参数 XReg。如果两个参数共享同一物理寄存器，第二个
-        // MOV 会覆盖第一个参数的值。通过在此处（早于任何指令处理）分配
-        // 这些参数，分配器将它们视为在 ProgPoint(0,0) 同时活跃，从而分配
-        // 不同寄存器。
-        // 注意：dead 参数（函数体无 use 的 XReg）区间为 [0,0]，与活参数的重叠
-        // 判定（end > start）不成立，会被复用活参数的寄存器——但 @move_args
-        // 的收参 mov 实际写入该寄存器，在活参数 store 前覆盖其值（混合参数
-        // 场景：f(i32, f64) 的 b 覆盖 a → a=0）。因此 dead 参数不预分配，
-        // gen_move_args 依 assignments 跳过其收参 mov。
-        // 栈参数（下标 ≥ param_reg_count，Windows x64 第 5+）不预分配寄存器：
-        // 直接 spill 到栈槽（gen_move_args 从 ABI 栈槽 load 到 spill 槽），
-        // 避免参数占满寄存器 → 函数体无寄存器可驱逐（grow_impl_runtime
-        // 7 参数 regalloc 失败）。AllocResult.spill_slot 可查其槽偏移。
-        for (pi, &vreg) in config.param_xregs.iter().enumerate() {
-            if pi >= config.param_reg_count {
-                // 栈参数：强制 spill（分配槽 + 不占寄存器）
-                if !state.spill_slots.contains_key(&vreg) {
-                    state.spill_vreg(vreg)?;
-                }
-                continue;
-            }
-            if !state.assignments.contains_key(&vreg) {
-                let live = state.intervals.get(&vreg);
-                let is_dead = live
-                    .map(|iv| iv.uses.is_empty() && iv.defs.is_empty())
-                    .unwrap_or(false);
-                if is_dead {
-                    continue;
-                }
-                let class = state.vreg_class(vreg);
-                // **形参 home 回避入口实参寄存器**（2026-11-01）：收参是
-                // `mov home, abi_src` 一串直线 mov，home 是运行期值，生成期排不出
-                // 安全顺序；把入口实参寄存器当约束就消除了顺序依赖。
-                // 回避不开（池里只剩这些号）⇒ **这个形参直接走 spill**：它的槽是权威
-                // 副本，入口写槽由 `move_args` 的 spilled-slot 初始化负责（M1）；
-                // 绝不能退回"随便挑一个号"——那正好会踩掉后面形参还没收的源寄存器。
-                //
-                // 整张入口源表交给拓扑判断，类别和编码号都不决定共享存储关系。
-                let preg = match state.pop_free_avoiding(class, &config.entry_arg_srcs) {
-                    Some(p) => {
-                        state.assignments.insert(vreg, p);
-                        state.set_reg_owner(p, vreg);
-                        p
-                    }
-                    None => {
-                        // **可见性**（2026-11-01）：这是"正确但慢"的取舍——形参数
-                        // ≥ 可分配寄存器数时形参一律溢出。事件化而不是报错：它不是
-                        // 能力缺口，但用户应该能看见"我的函数为什么全是 ld/st"。
-                        crate::pipeline::events::emit(
-                            "PARAM-SPILLED",
-                            config.diagnostics.options(),
-                            &[
-                                ("fn", crate::pipeline::events::Field::Str(func_name)),
-                                ("param", crate::pipeline::events::Field::Usize(pi)),
-                                (
-                                    "reason",
-                                    crate::pipeline::events::Field::Str("entry-src-reserved"),
-                                ),
-                            ],
-                        );
-                        state.spill_vreg(vreg)?;
-                        continue;
-                    }
-                };
-                state.active.insert(vreg, preg); // 将预分配的参数 XReg 添加到 active 列表中
-                state.peak_active = state.peak_active.max(state.active.len());
-                if config.diagnostics.enabled(crate::Trace::RegAlloc) {
-                    eprintln!("[pre] v{} class={class:?} -> {preg:?}", vreg.index());
-                }
-            }
-        }
+        state.ion = Some(ion::IonContext::build(
+            vcode,
+            inst_ops,
+            clobber_map,
+            &state.intervals,
+        ));
+        state.preallocate_params(func_name)?;
 
         let d_pre = t_pre.elapsed();
         let t_proc = std::time::Instant::now();
@@ -227,7 +163,9 @@ impl Default for BacktrackingAllocator {
 mod contract;
 mod dense;
 mod dump;
+mod fast;
 mod freepool;
+mod ion;
 mod reload;
 mod reserve;
 mod spill;

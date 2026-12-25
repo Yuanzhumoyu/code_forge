@@ -1,0 +1,810 @@
+# ════════════════════════════════════════════════════════════
+# 迭代 10（Phase 7 收尾）——缺口补齐
+# ════════════════════════════════════════════════════════════
+
+# ── Ptrtoint / Inttoptr：x86 指针 = i64，直拷 ──
+
+[[lower.Undef]]
+insts = ["xor {out}, {out}"]
+
+[[lower.Poison]]
+insts = ["xor {out}, {out}"]
+
+# 模型由 IR 明确选择；这里只声明 ELF LP64，不让窄指针或其他对象格式误选此序列。
+# 辅助调用用实际被调方 SysV64，输入 RDI、输出 RAX；结果搬运留在连续片段外。
+[[lower.TlsAddr]]
+when = "rd == 64 && format == \"elf\" && tls_model == \"general_dynamic\""
+insts = ['TLS_GD_INDEX RDI, {global}', 'TLS_GD_CALL RDI, RAX, {runtime("__tls_get_addr")}', 'mov {out}, RAX']
+fixed_sequence = { range = [0, 2], call = { abi = "sysv64" } }
+
+[[lower.TlsAddr]]
+when = "rd == 64 && format == \"elf\" && tls_model == \"local_dynamic\""
+insts = ['TLS_LD_INDEX RDI, {global}', 'TLS_LD_CALL RDI, RAX, {runtime("__tls_get_addr")}', 'TLS_MODULE_OFFSET RAX, {global}', 'mov {out}, RAX']
+fixed_sequence = { range = [0, 3], call = { abi = "sysv64" } }
+
+[[lower.TlsAddr]]
+when = "rd == 64 && format == \"elf\" && tls_model == \"initial_exec\""
+insts = ['TLS_THREAD_POINTER RAX, 0', 'TLS_ADD_GOT_OFFSET RAX, {global}', 'mov {out}, RAX']
+fixed_sequence = { range = [0, 2] }
+
+[[lower.TlsAddr]]
+when = "rd == 64 && format == \"elf\" && tls_model == \"local_exec\""
+insts = ['TLS_THREAD_POINTER RAX, 0', 'TLS_THREAD_OFFSET RAX, {global}', 'mov {out}, RAX']
+fixed_sequence = { range = [0, 2] }
+
+[[lower.GlobalAddr]]
+when = "relocation == \"static\" || format == \"coff\""
+insts = ["MOVABS_GLOBAL {out}, {global}"]
+
+[[lower.GlobalAddr]]
+when = "relocation == \"pic\" && format in [\"none\", \"elf\"]"
+insts = ["MOV_GOT_ADDR {out}, {global}"]
+
+# ── 原子（Phase 7）：AtomicRmw 的 op 判别值 = immediates[0]（imm0 谓词：
+#    Xchg=0、Add=1、Sub=2；And/Or/Xor/Nand/Max/Min/Umax/Umin/Fadd/Fsub 需
+#    CMPXCHG 循环或软件序列 → 编译期 Unsupported）。
+#    XADD/XCHG 均返回旧值（dest 寄存器 ← 旧内存值），正好是 AtomicRmw 语义。
+#    v14：dest 用结果 {out} 而非 DSL 临时 {g1}——{g1} 恒 64 位池（xadd/xchg
+#    对 i32 原子 8 字节越界，v13 单 static 侥幸）；{out} 是 IR 结果（类型 =
+#    val 类型登记 xreg_types → 回填 gprx 按类型宽度，i32→32 位 xadd/xchg 无
+#    越界）。val 先拷到 out（val 不被覆盖），指令后 out = 旧内存值 = 返回
+#    语义（无需末次 mov）。规则仅接纳精确的 16/32/64 位整数/指针访问；
+#    当前编译管线统一在 IR 层展开 CAS 循环；这些原生规则保留作目标
+#    指令选择定义，待原子能力选择接入后才恢复快路径，前端不再按宽度分派。
+
+[[lower.AtomicRmw]]
+when = "imm0 == 0 && atomic_width in [16, 32, 64]"
+insts = ["mov {out}, {1}", "XCHG_MEM_R {out}, [{0}]"]
+
+[[lower.AtomicRmw]]
+when = "imm0 == 1 && atomic_width in [16, 32, 64]"
+insts = ["mov {out}, {1}", "xadd {out}, [{0}]"]
+
+[[lower.AtomicRmw]]
+when = "imm0 == 2 && atomic_width in [16, 32, 64]"
+insts = ["mov {out}, {1}", "NEG_RM {out}", "xadd {out}, [{0}]"]
+
+# ── Cmpxchg：RAX = 期望值（隐式累加器）→ LOCK CMPXCHG [ptr], new →
+#    RAX = 旧值（不相等时写回 RAX）。IR 单结果为旧值；强 CAS 的成功位
+#    可由调用者比较 old == expected 恢复，不存在第二个隐式结果。
+#    v14：16/32/64 数据宽度经 gprx 槽 auto（66/REX.W）；8 位独立 opcode
+#    0F B0（隐式 AL）按 rs2_width==8 分派。
+
+[[lower.Cmpxchg]]
+when = "atomic_width == 8"
+insts = ["mov RAX, {1}", "CMPXCHG_MEM_R_8 {2}, {0}", "mov {out}, RAX"]
+
+[[lower.Cmpxchg]]
+when = "atomic_width in [16, 32, 64]"
+insts = ["mov RAX, {1}", "CMPXCHG_MEM_R {2}, {0}", "mov {out}, RAX"]
+
+# ── Nop：无操作（GetElementPtr 已在编译期 expand_geps 展开为 Copy+mul+add，
+#    无需 TOML 规则——见 compiler.rs expand_geps）──
+
+[[lower.Nop]]
+insts = ["NOP"]
+
+# ── AddrSpaceCast：平坦地址空间同宽指针直拷 ──
+[[lower.AddrSpaceCast]]
+when = "rd == 64 && rs1_width == 64"
+insts = ["mov {out}, {0}"]
+
+# ═══════════════════ 参数化模板（v18 S2c：movzx/movsx 的 R8/R16 对）═══════════════════
+# 4 条指令结构完全相同（同 form、同 fields 形状、同 ops 形状），只差 opcode/prefix/
+# 源槽/助记符；行里的 `ref` 顺带取代原先手写的 movzx/movsx 引用名（同引用名 = 多态）。
+[family.MOVZX_R8_RM_FAM]
+form = "MRR_0F_NOOS"
+opcode = "${opcode}"
+match = { prefix = "${pfx}", w = 1 }
+asm = "${mn} {dst:gpr:out}, {src:${slot}}"
+rows = [
+  { inst = "MOVZX_R8_RM", mn = "movzx", opcode = 0xB6, pfx = 0, slot = "gpr8b" },
+  { inst = "MOVZX_R16_RM", mn = "movzx", opcode = 0xB7, pfx = 0x66, slot = "gpr16" },
+  { inst = "MOVSX_R8_RM", mn = "movsx", opcode = 0xBE, pfx = 0, slot = "gpr8b" },
+  { inst = "MOVSX_R16_RM", mn = "movsx", opcode = 0xBF, pfx = 0x66, slot = "gpr16" },
+]
+
+# ── 谱内测试向量（v19 V3））────────────────────────────────────────────
+#
+# 迁移来源：`crates/backend/forge-codegen/tests/x86_tests.rs` 的 oracle 表
+# （2026-09-23 迁移，v19 V3b）。迁移前后字节集合的规范化 sha256 相同。
+#
+# 每条 = `asm` + `bytes`：`assemble → encode` 必须**逐字节等于** `bytes`。断言由生成物里的
+# `__spec_tests::spec_vector_*` 执行（`cargo test -p forge-codegen --lib`），
+# 也可单跑 `cargo run -p forge-isa -- test isa/x86.toml`。
+
+[[vectors]]
+asm = "mov EAX, EBX"
+bytes = [0x89, 0xD8]
+
+[[vectors]]
+asm = "add eax, [eax]"
+bytes = [0x67, 0x03, 0x00]
+
+[[vectors]]
+asm = "add rax, [ebx+eax*4]"
+bytes = [0x67, 0x48, 0x03, 0x04, 0x83]
+
+[[vectors]]
+asm = "mov R8D, R9D"
+bytes = [0x45, 0x89, 0xC8]
+
+[[vectors]]
+asm = "mov RAX, RBX"
+bytes = [0x48, 0x89, 0xD8]
+
+[[vectors]]
+asm = "mov R8, R9"
+bytes = [0x4D, 0x89, 0xC8]
+
+[[vectors]]
+asm = "movsxd RAX, RBX"
+bytes = [0x48, 0x63, 0xC3]
+
+[[vectors]]
+asm = "add RAX, RBX"
+bytes = [0x48, 0x01, 0xD8]
+
+[[vectors]]
+asm = "sub RAX, RBX"
+bytes = [0x48, 0x29, 0xD8]
+
+[[vectors]]
+asm = "imul RAX, RBX"
+bytes = [0x48, 0x0F, 0xAF, 0xC3]
+
+[[vectors]]
+asm = "xor RAX, RBX"
+bytes = [0x48, 0x31, 0xD8]
+
+[[vectors]]
+asm = "and RAX, RBX"
+bytes = [0x48, 0x21, 0xD8]
+
+[[vectors]]
+asm = "or RAX, RBX"
+bytes = [0x48, 0x09, 0xD8]
+
+[[vectors]]
+asm = "cmp RAX, RBX"
+bytes = [0x48, 0x39, 0xD8]
+
+[[vectors]]
+asm = "test RAX, RBX"
+bytes = [0x48, 0x85, 0xD8]
+
+[[vectors]]
+asm = "cmpxchg RAX, RBX"
+bytes = [0x48, 0x0F, 0xB1, 0xD8]
+
+[[vectors]]
+asm = "xadd RAX, RBX"
+bytes = [0x48, 0x0F, 0xC1, 0xD8]
+
+[[vectors]]
+asm = "bt RAX, RBX"
+bytes = [0x48, 0x0F, 0xA3, 0xD8]
+
+[[vectors]]
+asm = "bts RAX, RBX"
+bytes = [0x48, 0x0F, 0xAB, 0xD8]
+
+[[vectors]]
+asm = "btr RAX, RBX"
+bytes = [0x48, 0x0F, 0xB3, 0xD8]
+
+[[vectors]]
+asm = "btc RAX, RBX"
+bytes = [0x48, 0x0F, 0xBB, 0xD8]
+
+[[vectors]]
+asm = "mov RAX, RBX"
+bytes = [0x48, 0x89, 0xD8]
+
+[[vectors]]
+asm = "add RAX, 42"
+bytes = [0x48, 0x83, 0xC0, 0x2A]
+
+# `wrap`：字面量给的是**无符号读数**（`0x90909090` > `i32::MAX`），规范化后编出 32 位位模式。
+[[vectors]]
+asm = "add EAX, 0x90909090"
+bytes = [0x81, 0xC0, 0x90, 0x90, 0x90, 0x90]
+
+[[vectors]]
+asm = "sub RAX, 42"
+bytes = [0x48, 0x83, 0xE8, 0x2A]
+
+[[vectors]]
+asm = "and RAX, 42"
+bytes = [0x48, 0x83, 0xE0, 0x2A]
+
+[[vectors]]
+asm = "or RAX, 42"
+bytes = [0x48, 0x83, 0xC8, 0x2A]
+
+[[vectors]]
+asm = "xor RAX, 42"
+bytes = [0x48, 0x83, 0xF0, 0x2A]
+
+[[vectors]]
+asm = "cmp RAX, 42"
+bytes = [0x48, 0x83, 0xF8, 0x2A]
+
+[[vectors]]
+asm = "add R8, 42"
+bytes = [0x49, 0x83, 0xC0, 0x2A]
+
+[[vectors]]
+asm = "xadd [RAX], RBX"
+bytes = [0xF0, 0x48, 0x0F, 0xC1, 0x18]
+
+[[vectors]]
+asm = "xadd [R8], R9"
+bytes = [0xF0, 0x4D, 0x0F, 0xC1, 0x08]
+
+[[vectors]]
+asm = "xchg [RAX], RBX"
+bytes = [0x48, 0x87, 0x18]
+
+[[vectors]]
+asm = "xchg [RSP], RBX"
+bytes = [0x48, 0x87, 0x1C, 0x24]
+
+[[vectors]]
+asm = "mov RAX, [RBX]"
+bytes = [0x48, 0x8B, 0x03]
+
+[[vectors]]
+asm = "mov [RAX], RBX"
+bytes = [0x48, 0x89, 0x18]
+
+[[vectors]]
+asm = "push RAX"
+bytes = [0x50]
+
+[[vectors]]
+asm = "push R8"
+bytes = [0x41, 0x50]
+
+[[vectors]]
+asm = "pop RBX"
+bytes = [0x5B]
+
+[[vectors]]
+asm = "pop R9"
+bytes = [0x41, 0x59]
+
+[[vectors]]
+asm = "bswap RAX"
+bytes = [0x48, 0x0F, 0xC8]
+
+[[vectors]]
+asm = "bswap R12"
+bytes = [0x49, 0x0F, 0xCC]
+
+[[vectors]]
+asm = "mov RAX, 0x1234"
+bytes = [0x48, 0xB8, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+
+[[vectors]]
+asm = "mov R8, -1"
+bytes = [0x49, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+
+[[vectors]]
+asm = "ret"
+bytes = [0xC3]
+
+[[vectors]]
+asm = "jmp 0"
+bytes = [0xE9, 0x00, 0x00, 0x00, 0x00]
+
+[[vectors]]
+asm = "jmp 42"
+bytes = [0xE9, 0x2A, 0x00, 0x00, 0x00]
+
+[[vectors]]
+asm = "call 0"
+bytes = [0xE8, 0x00, 0x00, 0x00, 0x00]
+
+[[vectors]]
+asm = "call -1"
+bytes = [0xE8, 0xFF, 0xFF, 0xFF, 0xFF]
+
+[[vectors]]
+asm = "sqrtsd XMM0, XMM1"
+bytes = [0xF2, 0x0F, 0x51, 0xC1]
+
+[[vectors]]
+asm = "sqrtss XMM0, XMM1"
+bytes = [0x0F, 0x51, 0xC1]
+
+[[vectors]]
+asm = "cvtsi2sd XMM0, RAX"
+bytes = [0xF2, 0x48, 0x0F, 0x2A, 0xC0]
+
+[[vectors]]
+asm = "cvtsd2si RAX, XMM0"
+bytes = [0xF2, 0x48, 0x0F, 0x2D, 0xC0]
+
+[[vectors]]
+asm = "cvttsd2si RAX, XMM0"
+bytes = [0xF2, 0x48, 0x0F, 0x2C, 0xC0]
+
+[[vectors]]
+asm = "cvtsd2ss XMM0, XMM1"
+bytes = [0xF2, 0x0F, 0x5A, 0xC1]
+
+[[vectors]]
+asm = "cvtss2sd XMM0, XMM1"
+bytes = [0xF3, 0x0F, 0x5A, 0xC1]
+
+[[vectors]]
+asm = "andpd XMM0, XMM1"
+bytes = [0x66, 0x0F, 0x54, 0xC1]
+
+[[vectors]]
+asm = "xorpd XMM0, XMM1"
+bytes = [0x66, 0x0F, 0x57, 0xC1]
+
+[[vectors]]
+asm = "comisd XMM0, XMM1"
+bytes = [0x66, 0x0F, 0x2F, 0xC1]
+
+[[vectors]]
+asm = "comiss XMM0, XMM1"
+bytes = [0x0F, 0x2F, 0xC1]
+
+[[vectors]]
+asm = "cvtsi2ss XMM0, RAX"
+bytes = [0xF3, 0x48, 0x0F, 0x2A, 0xC0]
+
+[[vectors]]
+asm = "cvtsi2sd XMM0, EAX"
+bytes = [0xF2, 0x0F, 0x2A, 0xC0]
+
+[[vectors]]
+asm = "cvtsi2ss XMM0, EAX"
+bytes = [0xF3, 0x0F, 0x2A, 0xC0]
+
+[[vectors]]
+asm = "cvtsd2si EAX, XMM0"
+bytes = [0xF2, 0x0F, 0x2D, 0xC0]
+
+[[vectors]]
+asm = "cvttsd2si EAX, XMM0"
+bytes = [0xF2, 0x0F, 0x2C, 0xC0]
+
+[[vectors]]
+asm = "movd XMM0, RAX"
+bytes = [0x66, 0x0F, 0x6E, 0xC0]
+
+[[vectors]]
+asm = "movd RAX, XMM0"
+bytes = [0x66, 0x0F, 0x7E, 0xC0]
+
+[[vectors]]
+asm = "punpckldq XMM0, XMM1"
+bytes = [0x66, 0x0F, 0x62, 0xC1]
+
+[[vectors]]
+asm = "punpcklqdq XMM0, XMM1"
+bytes = [0x66, 0x0F, 0x6C, 0xC1]
+
+[[vectors]]
+asm = "punpckhdq XMM0, XMM1"
+bytes = [0x66, 0x0F, 0x6A, 0xC1]
+
+[[vectors]]
+asm = "movss XMM0, XMM1"
+bytes = [0xF3, 0x0F, 0x10, 0xC1]
+
+[[vectors]]
+asm = "movsd XMM0, XMM1"
+bytes = [0xF2, 0x0F, 0x10, 0xC1]
+
+[[vectors]]
+asm = "sqrtsd XMM8, XMM9"
+bytes = [0xF2, 0x45, 0x0F, 0x51, 0xC1]
+
+[[vectors]]
+asm = "movzx RAX, AL"
+bytes = [0x48, 0x0F, 0xB6, 0xC0]
+
+[[vectors]]
+asm = "movzx RAX, AX"
+bytes = [0x66, 0x48, 0x0F, 0xB7, 0xC0]
+
+[[vectors]]
+asm = "xchg [RAX], RBX"
+bytes = [0x48, 0x87, 0x18]
+
+[[vectors]]
+asm = "xchg [RSP], RBX"
+bytes = [0x48, 0x87, 0x1C, 0x24]
+
+[[vectors]]
+asm = "xadd [RAX], RBX"
+bytes = [0xF0, 0x48, 0x0F, 0xC1, 0x18]
+
+[[vectors]]
+asm = "lock sub [RAX], RBX"
+bytes = [0xF0, 0x48, 0x29, 0x18]
+
+[[vectors]]
+asm = "mov RAX, [RBX]"
+bytes = [0x48, 0x8B, 0x03]
+
+[[vectors]]
+asm = "mov [RAX], RBX"
+bytes = [0x48, 0x89, 0x18]
+
+[[vectors]]
+asm = "movsd XMM0, [RAX]"
+bytes = [0xF2, 0x0F, 0x10, 0x00]
+
+[[vectors]]
+asm = "mov RAX, RBX"
+bytes = [0x48, 0x89, 0xD8]
+
+[[vectors]]
+asm = "mov RAX, [RBP+8]"
+bytes = [0x48, 0x8B, 0x45, 0x08]
+
+[[vectors]]
+asm = "mov RAX, [RBX-8]"
+bytes = [0x48, 0x8B, 0x43, 0xF8]
+
+# 无基址（v20 V10）：模板里**没写 {base}** 就是"这条写法没有基址" ⇒ 绝对地址
+#（mod=00 + rm=100 + SIB.base=101 + disp32）。
+[[vectors]]
+asm = "mov RAX, [-8]"
+bytes = [0x48, 0x8B, 0x04, 0x25, 0xF8, 0xFF, 0xFF, 0xFF]
+
+[[vectors]]
+asm = "addsd XMM0, XMM1"
+bytes = [0xF2, 0x0F, 0x58, 0xC1]
+
+[[vectors]]
+asm = "minsd XMM0, XMM1"
+bytes = [0xF2, 0x0F, 0x5D, 0xC1]
+
+[[vectors]]
+asm = "maxsd XMM0, XMM1"
+bytes = [0xF2, 0x0F, 0x5F, 0xC1]
+
+[[vectors]]
+asm = "addss XMM0, XMM1"
+bytes = [0xF3, 0x0F, 0x58, 0xC1]
+
+[[vectors]]
+asm = "divss XMM0, XMM1"
+bytes = [0xF3, 0x0F, 0x5E, 0xC1]
+
+[[vectors]]
+asm = "movaps XMM0, XMM1"
+bytes = [0x0F, 0x28, 0xC1]
+
+[[vectors]]
+asm = "addps XMM0, XMM1"
+bytes = [0x0F, 0x58, 0xC1]
+
+[[vectors]]
+asm = "orps XMM0, XMM1"
+bytes = [0x0F, 0x56, 0xC1]
+
+[[vectors]]
+asm = "addpd XMM0, XMM1"
+bytes = [0x66, 0x0F, 0x58, 0xC1]
+
+[[vectors]]
+asm = "paddd XMM0, XMM1"
+bytes = [0x66, 0x0F, 0xFE, 0xC1]
+
+[[vectors]]
+asm = "psubq XMM0, XMM1"
+bytes = [0x66, 0x0F, 0xFB, 0xC1]
+
+[[vectors]]
+asm = "vaddps XMM0, XMM1, XMM2"
+bytes = [0xC4, 0xE1, 0x74, 0x58, 0xC2]
+
+[[vectors]]
+asm = "vsubps XMM0, XMM1, XMM2"
+bytes = [0xC4, 0xE1, 0x74, 0x5C, 0xC2]
+
+[[vectors]]
+asm = "vmovaps XMM1, XMM2"
+bytes = [0xC4, 0xE1, 0x7C, 0x28, 0xCA]
+
+[[vectors]]
+asm = "vaddpd XMM0, XMM1, XMM2"
+bytes = [0xC4, 0xE1, 0x75, 0x58, 0xC2]
+
+[[vectors]]
+asm = "vpxor XMM0, XMM1, XMM2"
+bytes = [0xC4, 0xE1, 0x75, 0xEF, 0xC2]
+
+[[vectors]]
+asm = "vbroadcastss XMM0, XMM1"
+bytes = [0xC4, 0xE2, 0x7D, 0x18, 0xC1]
+
+[[vectors]]
+asm = "vaddps XMM8, XMM9, XMM10"
+bytes = [0xC4, 0x41, 0x34, 0x58, 0xC2]
+
+[[vectors]]
+asm = "vextractf128 XMM1, XMM2, 0"
+bytes = [0xC4, 0xE3, 0x7D, 0x19, 0xD1, 0x00]
+
+[[vectors]]
+asm = "vinsertf128 XMM0, XMM1, XMM2, 1"
+bytes = [0xC4, 0xE3, 0x75, 0x18, 0xC2, 0x01]
+
+
+# ── 闭环向量（只给 `asm`；v19 V3c：从 Rust 往返清单迁入）──
+
+[[vectors]]
+asm = "mov RAX, RBX"
+
+[[vectors]]
+asm = "mov R8, R9"
+
+[[vectors]]
+asm = "mov EAX, EBX"
+
+[[vectors]]
+asm = "mov AX, BX"
+
+[[vectors]]
+asm = "add RAX, RBX"
+
+[[vectors]]
+asm = "add RAX, 42"
+
+[[vectors]]
+asm = "cmp R8, -1"
+
+[[vectors]]
+asm = "movzx RAX, AL"
+
+[[vectors]]
+asm = "movzx RAX, AX"
+
+[[vectors]]
+asm = "movsxd RAX, RBX"
+
+[[vectors]]
+asm = "imul RAX, RBX"
+
+[[vectors]]
+asm = "sqrtsd XMM0, XMM1"
+
+[[vectors]]
+asm = "cvtsi2sd XMM0, RAX"
+
+[[vectors]]
+asm = "andpd XMM0, XMM1"
+
+[[vectors]]
+asm = "comiss XMM0, XMM1"
+
+[[vectors]]
+asm = "movd XMM0, RAX"
+
+[[vectors]]
+asm = "punpcklqdq XMM0, XMM1"
+
+[[vectors]]
+asm = "addsd XMM0, XMM1"
+
+[[vectors]]
+asm = "addss XMM0, XMM1"
+
+[[vectors]]
+asm = "movaps XMM0, XMM1"
+
+[[vectors]]
+asm = "addpd XMM0, XMM1"
+
+[[vectors]]
+asm = "paddd XMM0, XMM1"
+
+[[vectors]]
+asm = "vaddps XMM0, XMM1, XMM2"
+
+[[vectors]]
+asm = "vaddpd XMM0, XMM1, XMM2"
+
+[[vectors]]
+asm = "vpxor XMM0, XMM1, XMM2"
+
+[[vectors]]
+asm = "vmovaps XMM0, XMM1"
+
+[[vectors]]
+asm = "vbroadcastss XMM0, XMM1"
+
+[[vectors]]
+asm = "vextractf128 XMM1, XMM2, 0"
+
+[[vectors]]
+asm = "vinsertf128 XMM0, XMM1, XMM2, 1"
+
+[[vectors]]
+asm = "push RAX"
+
+[[vectors]]
+asm = "push R8"
+
+[[vectors]]
+asm = "pop RBX"
+
+[[vectors]]
+asm = "pop R9"
+
+[[vectors]]
+asm = "bswap RAX"
+
+[[vectors]]
+asm = "bswap R12"
+
+[[vectors]]
+asm = "mov RAX, 0x1234"
+
+# ── APX（REX2）向量：字节取自上游 LLVM 语料 `apx-rex2-format-intel.s` 的 CHECK 注释。
+# 覆盖三条 REX2 发射路径：`+r`（B8+rd，寄存器进 **B4/B3**）、ModRM reg/rm（r16+ 在
+# reg 或 rm 字段）、内存形式（base/index 是 EGPR）与 mandatory prefix（popcnt 的 F3
+# 在 REX2 **之前**）。M0 位取代 `0F` 字节这一点由 popcnt / cmov / imul 三条覆盖。
+[[vectors]]
+asm = "mov r16d, 1"
+bytes = [0xD5, 0x10, 0xB8, 0x01, 0x00, 0x00, 0x00]
+
+[[vectors]]
+asm = "popcnt r17d, r16d"
+bytes = [0xF3, 0xD5, 0xD0, 0xB8, 0xC8]
+
+[[vectors]]
+asm = "mov dword ptr [r16 + rax], ebx"
+bytes = [0xD5, 0x10, 0x89, 0x1C, 0x00]
+
+[[vectors]]
+asm = "mov dword ptr [r16 + r17], r18d"
+bytes = [0xD5, 0x70, 0x89, 0x14, 0x08]
+
+[[vectors]]
+asm = "mov byte ptr [r16 + r14], bpl"
+bytes = [0xD5, 0x12, 0x88, 0x2C, 0x30]
+
+# 助记符条件后缀（`[[pseudo]]` 展开成通用形态）：字节取自上游同文件。
+[[vectors]]
+asm = "sete r16b"
+bytes = [0xD5, 0x90, 0x94, 0xC0]
+
+[[vectors]]
+asm = "sete byte ptr [r16 + r17]"
+bytes = [0xD5, 0xB0, 0x94, 0x04, 0x08]
+
+[[vectors]]
+asm = "cmovl r17d, r16d"
+bytes = [0xD5, 0xD0, 0x4C, 0xC8]
+
+# movzx / movsx 的内存源形态：源宽度只能由**尺寸关键字**给（模板字面量），
+# 目的宽度由寄存器驱动（16 位目的发 66、64 位目的发 REX.W）。
+[[vectors]]
+asm = "movzx eax, byte ptr [rbx]"
+bytes = [0x0F, 0xB6, 0x03]
+
+[[vectors]]
+asm = "movzx rax, word ptr [rbx]"
+bytes = [0x48, 0x0F, 0xB7, 0x03]
+
+[[vectors]]
+asm = "movsx eax, byte ptr [rbx]"
+bytes = [0x0F, 0xBE, 0x03]
+
+[[vectors]]
+asm = "movsx rax, word ptr [rsi + rcx*4]"
+bytes = [0x48, 0x0F, 0xBF, 0x04, 0x8E]
+
+# ── 向量区段结束
+
+[machine]
+# ── 原生整数位宽（v27 M5）──
+# legalize 的"最近位宽补位"依据：非原生位宽（i3/i7/i128…）会被升位到这里的最近宽度、
+# 或按最宽者分字处理。x86-64 的 GPR 有 8/16/32/64 四种宽度形态。
+int_widths = [8, 16, 32, 64]
+# 有原生进位/借位指令（ADC/SBB）⇒ 宽加/宽减优先用进位链。
+multiword_carry = true
+# ── 寄存器类指针（v21 W1）：宽度只在 `[reg.<名>]` 表头里，这里只指"哪一组" ──
+gpr = "gpr64"       # 主 GPR 类（名字/索引锚点 + 整数值池）
+fpr = "fpr128"      # 主 FPR 类 = XMM（ABI/SSE 占位基准；ZMM 组不参与）
+addr = "gpr64"      # 地址/指针类
+value_gpr = "gpr64" # 整数值池
+value_fpr = "fpr64" # XMM 的低 64 位值视图，由 reg.fpr128.views 提供
+# 机器事实（v20 A5）：溢出与栈参数收参用的 scratch（emission 的 spill load/store 也用它）。
+# 各文件独立声明；XMM4/5 属于平台调用约定的易失区，不借用 R10/11 的同号 XMM。
+scratch = ["R10", "R11", "XMM4", "XMM5"]
+# callee-saved 不再由谱面声明（v21 W9 删除 `callee_saved_gpr`/`callee_save_slots`）：
+# "必须保住哪些"唯一来源 = 约定数据（AbiPlan/绑定）；序言按 plan 的**整张表**推。
+# 位置计数规则（机器事实，v20 A5-3，原 `[abi].arg_slot`）：Windows x64 的 int/float
+# **共享位置游标**——参数 i 用 GPR{i}/XMM{i}（第 2 个参数即使第 1 个是整数也进 XMM1）。
+# 约定侧的正式位置是 AbiRules::position（win64 规则写 by_position，进 plan 后优先）。
+arg_place = "by-position"
+# 向量 by-ref 阈值（字节，机器事实，v20 A5-3，原 [[abi.arg_class]] strategy/by-ref limit=128 位）：
+# 超过 16 字节的向量参数/返回按引用传（调用方栈上副本 + 传指针）。
+byref_bytes = 16
+
+# 帧形状：栈/帧指针寄存器名 + 帧指针保存槽字节数（x86 用硬件 push 保存 fp，故
+# 布局模式是缺省 fp-outside、alloc 立即数由 SUB 自带减号语义）。
+[machine.frame]
+call_push_bytes = 8 # CALL 压入返回地址；最终帧填充结合实际保存集计算。
+sp = "RSP"
+fp = "RBP"
+saved = ["RBP"]
+
+# DWARF 编号属于此后端；公共层不按目标名称推算。
+[machine.frame.unwind]
+return_register = 16
+return_bytes = 8
+cfa_offset = 8
+return_offset = -8
+[machine.frame.unwind.registers.gpr64]
+columns = { RAX = 0, RCX = 2, RDX = 1, RBX = 3, RSP = 7, RBP = 6, RSI = 4, RDI = 5, R8 = 8, R9 = 9, R10 = 10, R11 = 11, R12 = 12, R13 = 13, R14 = 14, R15 = 15, R16 = 130, R17 = 131, R18 = 132, R19 = 133, R20 = 134, R21 = 135, R22 = 136, R23 = 137, R24 = 138, R25 = 139, R26 = 140, R27 = 141, R28 = 142, R29 = 143, R30 = 144, R31 = 145 }
+register_bytes = 8
+[machine.frame.unwind.registers.fpr128]
+columns = { XMM0 = 17, XMM1 = 18, XMM2 = 19, XMM3 = 20, XMM4 = 21, XMM5 = 22, XMM6 = 23, XMM7 = 24, XMM8 = 25, XMM9 = 26, XMM10 = 27, XMM11 = 28, XMM12 = 29, XMM13 = 30, XMM14 = 31, XMM15 = 32 }
+register_bytes = 16
+
+# 帧超过一页时先逐页触及保护页，避免一次减栈跳过未提交的页面。
+[machine.frame.stack_probe]
+threshold = 4096
+# 探测保持 SP；完整深度含外置保存。只读取单字节，最后精确触及目标 SP。
+# 内联程序同时用于 JIT 与 AOT；标签属于当前发射事务，不依赖平台辅助符号。
+setup = ["MOV_REG_IMM64 RAX, {size}", "MOV_R_RM R11, RSP"]
+inline = [
+  "next_page:",
+  "CMP_R_IMM32 RAX, 4096",
+  "JCC_REL32 IntCC::Ule, last_page",
+  "SUB_R_IMM32 R11, 4096",
+  "CMP_R_MEM_8 AL, [R11]",
+  "SUB_R_IMM32 RAX, 4096",
+  "JMP_REL32 next_page",
+  "last_page:",
+  "SUB_RM_R R11, RAX",
+  "CMP_R_MEM_8 AL, [R11]",
+]
+
+# v21 W6：终结层谱面——跳转序列（原硬编码在编译器里 ✗）。
+[[lower.Jmp]]
+insts = ["JMP_REL32 {target}"]
+
+# v21 W6：终结层谱面——条件分支（cond, then, else）。`test` 置 ZF ⇒ 条件码 = 本 ISA 的 eq。
+[[lower.Br]]
+insts = [
+  "TEST_RM_R {cond}, {cond}",
+  "JCC_REL32 {cc}, {false}",
+  "JMP_REL32 {true}",
+]
+
+# 比较+条件分支融合（Icmp 单 use 时）：CMP 直接决定 JCC，逆条件跳 false。
+# 比较分支 + 右操作数可编码 i32 常量：直接 cmp reg, imm32，不先物化常量寄存器。
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width >= 32 && iconst in -128..=127"
+insts = ["CMP_R_IMM8S {lhs}, {iconst}", "JCC_REL32 {cc_inv}, {false}", "JMP_REL32 {true}"]
+
+[[lower.BrCmp]]
+when = "rs1_width >= 32 && iconst in -2147483648..=2147483647"
+insts = ["CMP_R_IMM32 {lhs}, {iconst}", "JCC_REL32 {cc_inv}, {false}", "JMP_REL32 {true}"]
+
+[[lower.BrCmp]]
+insts = ["cmp {rhs}, {lhs}", "JCC_REL32 {cc_inv}, {false}", "JMP_REL32 {true}"]
+
+# 返回值按 ABI 物理落点使用本谱已有的搬运能力；不另列单值／多值模板。
+
+# 调用序列由目标声明，参数与结果仍消费实际调用点 ABI。
+[[lower.Call]]
+insts = ["CALL_RIP_REL {callee}"]
+
+[[lower.CallIndirect]]
+insts = ["CALL_RM {0}"]

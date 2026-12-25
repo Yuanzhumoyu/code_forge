@@ -1,0 +1,999 @@
+# ─────────────────────────── 寄存器组 ───────────────────────────
+# GPR 四宽度视图共用物理编号 0-31（base_index=0）：同一物理寄存器的
+# 8/16/32/64 位视图。opsize 由操作数寄存器宽度自动推导（Phase 2 起）。
+# gpr64 不含 AH/CH/DH/BH（byte_reg 强制 REX，索引 4-7 恒为 SPL/BPL/SIL/DIL）。
+# 索引 16-31 = **APX 的 EGPR**（r16..r31 四个宽度视图）：只有 REX2 前缀能编码，
+# 编码器见到 ≥16 就改发 REX2（见 codegen/vlen.rs 的 `__rex2` 分支）。
+[encoding]
+kind = "prefix_scan"
+max_len = 15
+
+[reg.gpr64]
+storage = { file = "integer", write = [0, 64] }
+names = [
+  "RAX",
+  "RCX",
+  "RDX",
+  "RBX",
+  "RSP",
+  "RBP",
+  "RSI",
+  "RDI",
+  "R8",
+  "R9",
+  "R10",
+  "R11",
+  "R12",
+  "R13",
+  "R14",
+  "R15",
+  "R16",
+  "R17",
+  "R18",
+  "R19",
+  "R20",
+  "R21",
+  "R22",
+  "R23",
+  "R24",
+  "R25",
+  "R26",
+  "R27",
+  "R28",
+  "R29",
+  "R30",
+  "R31",
+]
+# 分配池只到 r15：EGPR（r16..r31）**能编码不能分配**——本后端不假设跑它的 CPU 支持
+# APX，ABI 也不认它们；分配器一用，JIT 产物在没有 APX 的机器上就是非法指令。
+alloc_count = 16
+# v27 M2.5/S2b：rustc 对 x86 传统寄存器的**规范名是短名**（`out("rax")` 的
+# `InlineAsmReg::name()` 给 `ax`）⇒ 用解析别名映射到 64 位组索引。
+# 别名**解析认、渲染不认**（反汇编仍出 `RAX`），不污染输出。
+aliases = { ax = 0, cx = 1, dx = 2, bx = 3, sp = 4, bp = 5, si = 6, di = 7 }
+
+# Rust 汇编约束的载体与文本视图分开；字节约束只接受低八位，但通过整数值池搬运。
+[machine.asm.reg]
+carrier = "gpr64"
+spelling = "gpr64"
+# rustc 的 x86-64 约束不分配 RBX：stdarch 的 CPUID 序列以此保存原 RBX。
+# 声明源语言可选子集，不能将这一限制施加到普通机器寄存器或其他架构。
+registers = ["RAX", "RCX", "RDX", "RSI", "RDI", "R8", "R9", "R12", "R13", "R14", "R15"]
+modifiers = { l = "gpr8", x = "gpr16", e = "gpr32", r = "gpr64" }
+
+[machine.asm.reg_byte]
+carrier = "gpr64"
+spelling = "gpr8"
+max_bits = 8
+registers = ["RAX", "RCX", "RDX", "RSI", "RDI", "R8", "R9", "R12", "R13", "R14", "R15"]
+
+[machine.asm.reg_abcd]
+carrier = "gpr64"
+spelling = "gpr64"
+registers = ["RAX", "RCX", "RDX"]
+modifiers = { l = "gpr8", x = "gpr16", e = "gpr32", r = "gpr64" }
+
+[machine.asm.xmm_reg]
+carrier = "vec128"
+spelling = "fpr128"
+modifiers = { x = "fpr128" }
+
+[reg.gpr32]
+alloc_count = 16
+storage = { file = "integer", write = [0, 64] }
+base_index = 0
+names = [
+  "EAX",
+  "ECX",
+  "EDX",
+  "EBX",
+  "ESP",
+  "EBP",
+  "ESI",
+  "EDI",
+  "R8D",
+  "R9D",
+  "R10D",
+  "R11D",
+  "R12D",
+  "R13D",
+  "R14D",
+  "R15D",
+  "R16D",
+  "R17D",
+  "R18D",
+  "R19D",
+  "R20D",
+  "R21D",
+  "R22D",
+  "R23D",
+  "R24D",
+  "R25D",
+  "R26D",
+  "R27D",
+  "R28D",
+  "R29D",
+  "R30D",
+  "R31D",
+]
+
+[reg.gpr16]
+alloc_count = 16
+storage = { file = "integer" }
+base_index = 0
+names = [
+  "AX",
+  "CX",
+  "DX",
+  "BX",
+  "SP",
+  "BP",
+  "SI",
+  "DI",
+  "R8W",
+  "R9W",
+  "R10W",
+  "R11W",
+  "R12W",
+  "R13W",
+  "R14W",
+  "R15W",
+  "R16W",
+  "R17W",
+  "R18W",
+  "R19W",
+  "R20W",
+  "R21W",
+  "R22W",
+  "R23W",
+  "R24W",
+  "R25W",
+  "R26W",
+  "R27W",
+  "R28W",
+  "R29W",
+  "R30W",
+  "R31W",
+]
+
+[reg.gpr8]
+alloc_count = 16
+storage = { file = "integer" }
+base_index = 0
+names = [
+  "AL",
+  "CL",
+  "DL",
+  "BL",
+  "SPL",
+  "BPL",
+  "SIL",
+  "DIL",
+  "R8B",
+  "R9B",
+  "R10B",
+  "R11B",
+  "R12B",
+  "R13B",
+  "R14B",
+  "R15B",
+  "R16B",
+  "R17B",
+  "R18B",
+  "R19B",
+  "R20B",
+  "R21B",
+  "R22B",
+  "R23B",
+  "R24B",
+  "R25B",
+  "R26B",
+  "R27B",
+  "R28B",
+  "R29B",
+  "R30B",
+  "R31B",
+]
+
+[reg.fpr128]
+views = ["fpr64", "vec128", "vec256", "vec512"]
+storage = { file = "vector", write = [0, 512] }
+names = [
+  "XMM0",
+  "XMM1",
+  "XMM2",
+  "XMM3",
+  "XMM4",
+  "XMM5",
+  "XMM6",
+  "XMM7",
+  "XMM8",
+  "XMM9",
+  "XMM10",
+  "XMM11",
+  "XMM12",
+  "XMM13",
+  "XMM14",
+  "XMM15",
+]
+
+# ModRM 约定：RBP(5)/R13(13) 作为基址在 mod=00 时是 RIP-rel/无基址——
+# 强制 disp8=0 编码（与 v11 一致）
+
+[reg.fpr256]
+alloc_count = 0
+storage = { file = "vector", write = [0, 512] }
+names = [
+  "ZMM0",
+  "ZMM1",
+  "ZMM2",
+  "ZMM3",
+  "ZMM4",
+  "ZMM5",
+  "ZMM6",
+  "ZMM7",
+  "ZMM8",
+  "ZMM9",
+  "ZMM10",
+  "ZMM11",
+  "ZMM12",
+  "ZMM13",
+  "ZMM14",
+  "ZMM15",
+  "ZMM16",
+  "ZMM17",
+  "ZMM18",
+  "ZMM19",
+  "ZMM20",
+  "ZMM21",
+  "ZMM22",
+  "ZMM23",
+  "ZMM24",
+  "ZMM25",
+  "ZMM26",
+  "ZMM27",
+  "ZMM28",
+  "ZMM29",
+  "ZMM30",
+  "ZMM31",
+]
+
+# AVX-512 掩码寄存器（opmask，k0-k7；EVEX P2 aaa 位）
+[reg.kreg64]
+alloc_count = 0
+names = ["K0", "K1", "K2", "K3", "K4", "K5", "K6", "K7"]
+[conventions.modrm]
+force_disp_base = [5, 13]
+
+# v20 V10：内存操作数文本模板**列表**。第 0 条用于反汇编渲染（渲染必须唯一），
+# 其余只在汇编解析时按列表序兜底——同一份 MemRef 的几种合法写法各写一条，
+# 不必硬塞进同一条模板。
+#   * {size} = 解析专用的尺寸前缀（QWORD PTR 之类），值不进 MemRef：宽度由操作数槽
+#     /opsize 决定，前缀只是给人读的冗余提示；渲染时输出空串，所以
+#     disassemble -> assemble 仍然闭合。关键字表见 size_keywords，大小写按
+#     [meta].mnemonic_case（x86 = insensitive，qword ptr / QWORD PTR 都认）。
+#   * GAS 的 Intel 方言把位移写在下标**前**（0x90909090[eax]），与 Intel 语法的
+#     [eax+0x90909090] 是同一份数据的两种写法 → 单列第 1 条（{size} 可选，故它同时
+#     覆盖带不带尺寸前缀两种写法）。
+#   * **没写 {base} 的模板 = 无基址写法**（第 2 条）：x86 用它表示绝对地址
+#     （movsd XMM5, [-8] → mod=00 + SIB.base=101 + disp32）。
+[enum.cond]
+o = { code = 0 }
+no = { code = 1 }
+b = { code = 2, ir = "ult" }
+c = { code = 2 }
+nae = { code = 2 }
+ae = { code = 3, ir = "uge" }
+nb = { code = 3 }
+nc = { code = 3 }
+e = { code = 4, ir = "eq" }
+z = { code = 4 }
+ne = { code = 5, ir = "ne" }
+nz = { code = 5 }
+be = { code = 6, ir = "ule" }
+na = { code = 6 }
+a = { code = 7, ir = "ugt" }
+nbe = { code = 7 }
+s = { code = 8 }
+ns = { code = 9 }
+p = { code = 10 }
+pe = { code = 10 }
+np = { code = 11 }
+po = { code = 11 }
+l = { code = 12, ir = "slt" }
+nge = { code = 12 }
+ge = { code = 13, ir = "sge" }
+nl = { code = 13 }
+le = { code = 14, ir = "sle" }
+ng = { code = 14 }
+g = { code = 15, ir = "sgt" }
+nle = { code = 15 }
+
+# 浮点谓词表（v21 W6+）：FP 比较（`COMISS`/`COMISD` + `setcc`）用的那 8 个编码。
+# `ir` = 对应的 IR `FloatCC` 助记符（枚举变体名与它同名）；`p`/`np` 是**奇偶位**——
+# PF=1 表示有 NaN（unordered）、PF=0 表示有序。
+[enum.fcond]
+p = { code = 10, ir = "uno" }
+np = { code = 11, ir = "ord" }
+b = { code = 2, ir = "ult" }
+ae = { code = 3, ir = "uge" }
+e = { code = 4, ir = "oeq" }
+ne = { code = 5, ir = "une" }
+be = { code = 6, ir = "ule" }
+a = { code = 7, ir = "ugt" }
+
+# 标志位表（v21 W6+ 甲）：溢出/进位/符号——`IntCC`/`FloatCC` 表达不了的机器条件。
+# `ir` = 对应的 IR `FlagCC` 助记符（变体名同名）。
+[enum.flagcond]
+o = { code = 0, ir = "o" }    # OF：有符号溢出
+no = { code = 1, ir = "no" }
+c = { code = 2, ir = "c" }    # CF：无符号溢出/借位
+nc = { code = 3, ir = "nc" }
+s = { code = 8, ir = "s" }    # SF：结果为负
+ns = { code = 9, ir = "ns" }
+p = { code = 10, ir = "p" }   # PF：奇偶（浮点比较后即"有 NaN"，但作为**标志位**读也合法）
+np = { code = 11, ir = "np" } # PF 清零
+
+# 前缀字节与效果由后端声明。LOCK/REP 是指令选择标记，无公共助记符枚举。
+[[conventions.prefix_scan]]
+byte = 0x66
+effects = ["opsize16"]
+[[conventions.prefix_scan]]
+byte = 0xF0
+effects = ["marker"]
+[[conventions.prefix_scan]]
+byte = 0xF2
+effects = ["marker"]
+[[conventions.prefix_scan]]
+byte = 0xF3
+effects = ["marker"]
+
+# FS 段覆盖是目标前缀，扫描后仍由具体指令守卫消费；不能把它当 opcode 的字节。
+[[conventions.prefix_scan]]
+byte = 0x64
+effects = ["marker"]
+[[conventions.prefix_scan]]
+byte = 0x67
+effects = ["addr32"]
+[[conventions.prefix_scan]]
+range = "0x40..=0x4F"
+effects = ["rex"]
+# APX 的 REX2（`0xD5` + 1 字节 payload）：**吃两个字节**——payload 低 4 位是 REX
+# 的低 4 位（W/R3/X3/B3），高位是 5 位寄存器字段的第 4 位（R4/X4/B4）+ M0。M0 取代
+# `0F` escape 字节（M0=1 = 0F 映射），所以译码有两条 M0 分支（见 vlen.rs 的 `__m0`）。
+# 64 位模式下 `0xD5` 没有别的含义（32 位模式的 `aad` 在长模式已删）。
+[[conventions.prefix_scan]]
+byte = 0xD5
+effects = ["rex2"]
+
+# ─────────────────────────── 操作数槽 ───────────────────────────
+
+[operand.gpr]
+kind = "reg"
+class = "gpr64"
+roles = "inout"
+
+[operand.gprx]
+kind = "reg"
+# 多宽度视图（16/32/64 位）——类型签名分发的核心：一个槽接纳宽度集合，
+# 实际宽度由操作数寄存器决定（opsize auto 推导 66/REX.W 前缀）。
+# 显式排除 8 位（gpr8）：8 位 mov 是不同 opcode（88 vs 8B），应声明为
+# 独立 form 而非经由 gprx 误编码（garbage 防护）。
+class = ["gpr16", "gpr32", "gpr64"]
+roles = "inout"
+
+# 16/32 位（2/4 字节）——**不含 64 位**：64 位的内存 mov 是 ABI 的
+# `MOV64_RM`/`MOV64_MR`（`opsize = 64` 固定，带 `stack_arg_*` 角色），
+# 再收 64 位就是同一批字节的第二条候选（无冗余）。
+[operand.gpr192]
+kind = "reg"
+class = ["gpr16", "gpr32"]
+roles = "inout"
+
+# 「8 位**字段**、64 位**名字**」的槽（v20 V10 加注）：SETCC 的 rm 是 8 位寄存器，
+# 但 lowering 用的是承接布尔结果的 64 位 vreg（`xor {out}, {out}` 先清零，故低字节
+# 即结果）——`SETCC_RM8 {out}, …` 的文本里必须是 `RAX` 这类 64 位名，改成 `gpr8`
+# 会让所有 Cmp/Fcmp 降级当场汇编失败。真正的 8 位名字槽是下面的 `gpr8b`。
+[operand.gpr64]
+kind = "reg"
+class = "gpr64"
+byte = true
+roles = "inout"
+
+# 16 位寄存器操作数（movzx/movsx 16 位源等）
+[operand.gpr16]
+kind = "reg"
+class = "gpr16"
+roles = "inout"
+
+
+[operand.gpr8b]
+kind = "reg"
+# 8 位寄存器操作数（SETCC 目标等）：索引 4-7（spl/bpl/sil/dil）无 REX 前缀
+# 会被解码为 ah/ch/dh/bh，必须强制 REX（见 codegen REX 条件）。
+class = "gpr8"
+byte = true
+# `inout` = 8 位 ALU 的读改写（`add al, imm8` / `add byte ptr […], dl`）。
+roles = "inout"
+[operand.fpr]
+kind = "reg"
+class = "fpr128"
+roles = "inout"
+
+
+[operand.fpr256]
+kind = "reg"
+class = "fpr256"
+roles = "inout"
+
+[operand.kreg]
+kind = "reg"
+class = "kreg64"
+roles = "inout"
+
+[operand.imm32]
+kind = "imm"
+signed = true
+bits = 32
+# 32 位立即数字段是**位模式**：`0x90909090` 与 `-1869574000` 是同一批字节，GAS/LLVM
+# 两种写法都收。`wrap` 让汇编器额外接受无符号读数并规范化到有符号读数；解码/反汇编
+# 渲染/边界检查仍用规范域（`-2^31..2^31-1`），所以 `add rax, -12` 的文本与字节不变。
+literal = "bits"
+
+[operand.mem]
+text = [
+  "{size}[{base}+{index}*{scale}+{disp}]", # 第 0 条 = 渲染形态
+  "{size}{disp}[{base}]",                  # GAS Intel 的 disp[base]
+  "{size}[{disp}]",                        # **无基址**：只写地址（绝对寻址）
+]
+size_words = ["byte ptr", "word ptr", "dword ptr", "qword ptr", "xmmword ptr"]
+kind = "mem"
+class = "gpr64"
+
+[operand.imm8]
+kind = "imm"
+signed = false
+bits = 8
+
+# 符号扩展的 8 位立即数（`83 /n ib`）：**必须有符号**——CPU 把它符号扩展到操作数宽度，
+# 所以 `0x80..0xff` 在这里是负数。`imm8`（无符号 8 位）是给位域类立即数用的
+# （SSE `imm8` lane 索引、VEXTRACT 等），不能混用。
+[operand.imm8s]
+kind = "imm"
+signed = true
+bits = 8
+
+# 无符号 16 位立即数（`ret imm16` / `retf imm16`）。
+[operand.imm16]
+kind = "imm"
+signed = false
+bits = 16
+
+[operand.imm64]
+kind = "imm"
+signed = false
+bits = 64
+
+# 32 位寄存器操作数（`mov r32, imm32` 的 `B8+r id`：16/64 位的立即数宽度不同，
+# 不能共用一个多宽度槽）。
+[operand.gpr32]
+kind = "reg"
+class = "gpr32"
+roles = "inout"
+
+[operand.rel]
+kind = "label"
+signed = true
+bits = 32
+
+[operand.cond]
+kind = "cond"
+bits = 8
+
+# 浮点谓词槽（v21 W6+）：**同一编码字段**，但银行是**浮点** ⇒ 生成物字段类型是
+# `forge_ir::FloatCC`。FP 比较（`COMISS`/`COMISD` 之后的 `setcc`）走 `SETCC_F` 这条。
+[operand.fcc]
+kind = "cond"
+bits = 8
+cond_bank = "float"
+
+# 标志位槽（v21 W6+ 甲）：溢出/进位/符号——IR 的 `IntCC`/`FloatCC` 都没有它们，
+# 由 `forge_ir::FlagCC` 承接。溢出/饱和 lowering 走 `SETCC_FLAG`/`CMOVCC_FLAG`。
+[operand.flag]
+kind = "cond"
+bits = 8
+cond_bank = "flag"
+
+# ─────────────────────────── 编码形式 ───────────────────────────
+[form.RR_SEG]
+# v21 W4：段形态（opcode + modrm），语义同 MRR
+segments = [
+  { kind = "opsize", width = "out" },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.MRR_FIX64_SEG]
+segments = [
+  { kind = "opsize", width = 64 },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.MRR_0F_SEG]
+# v21 W4：段形态（0F escape + opcode + modrm）
+segments = [
+  { kind = "opsize", width = "auto" },
+  { kind = "escape", bytes = [
+    "0x0F",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.MRR_0F_NOOS]
+# @modrm + 0F escape + 无 opsize（movzx/movsx：dest/src
+# 宽度不同合法——8/16 位源零/符号扩展到 64，不做一致性检查）
+segments = [{ kind = "prefix", fields = ["prefix[7:0]"] }, { kind = "rex", mode = "field" }, { kind = "escape", bytes = ["0x0F"] }, { kind = "modrm" }]
+
+[form.MRR_0F_F64_PFX_SEG]
+# v21 W4：段形态（prefix 字段 + 0F escape + opcode + modrm，opsize 64）
+segments = [
+  { kind = "opsize", width = 64 },
+  { kind = "prefix", fields = [
+    "prefix[7:0]",
+  ] },
+  { kind = "escape", bytes = [
+    "0x0F",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.MRR_0F_PFX_SEG]
+segments = [
+  { kind = "opsize", width = "auto" },
+  { kind = "prefix", fields = [
+    "prefix[7:0]",
+  ] },
+  { kind = "escape", bytes = [
+    "0x0F",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.MRR_EXT_IMM32_SEG]
+# v21 W4：段形态（opcode + modrm(/ext) + imm32）
+segments = [
+  { kind = "opsize", width = "auto" },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+  { kind = "imm", fields = [
+    "imm32[31:0]",
+  ] },
+]
+
+[form.MRR_EXT_IMM8_SEG]
+# v21 W4：段形态（opcode + modrm(/ext) + imm8）
+segments = [
+  { kind = "opsize", width = "auto" },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+  { kind = "imm", fields = [
+    "imm8[7:0]",
+  ] },
+]
+
+[form.SSE_RR_SEG]
+# v21 W4：段形态（prefix 字段 + 0F escape + rex.W 字段 + opcode + modrm）
+segments = [
+  { kind = "prefix", fields = [
+    "prefix[7:0]",
+  ] },
+  { kind = "escape", bytes = [
+    "0x0F",
+  ] },
+  { kind = "rex", fields = [
+    "w[7]",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.EVEX_RRV_SEG]
+segments = [
+  { kind = "evex", map = "field", pp = "field", w = "field", l = "field", disp_scale = "field" },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.VEX_RRV_SEG]
+segments = [
+  { kind = "vex", map = "field", pp = "field", w = "field", l = "field" },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.MRR_MEM_PRE_SEG]
+segments = [
+  { kind = "opsize", width = "auto" },
+  { kind = "prefix", fields = [
+    "prefix[7:0]",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.MRR_MEM_0F_PFX32_SEG]
+segments = [
+  { kind = "opsize", width = 32 },
+  { kind = "prefix", fields = [
+    "prefix[7:0]",
+  ] },
+  { kind = "escape", bytes = [
+    "0x0F",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.MRR_MEM_XREL_SEG]
+segments = [
+  { kind = "opsize", width = "auto" },
+  { kind = "prefix", bytes = [
+    "0xF3",
+    "0xF0",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.MRR_MEM_XACQ_SEG]
+segments = [
+  { kind = "opsize", width = "auto" },
+  { kind = "prefix", bytes = [
+    "0xF2",
+    "0xF0",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.MRR_MEM_SEG]
+# v21 W4：段形态（opcode + modrm，MemRef 内存）
+segments = [
+  { kind = "opsize", width = "auto" },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+]
+
+[form.SSE_IMM_0F3A_SEG]
+# v21 W4：段形态（由无 form 指令的骨架自动归组）
+segments = [
+  { kind = "prefix", fields = [
+    "prefix[7:0]",
+  ] },
+  { kind = "escape", bytes = [
+    "0x0F",
+    "0x3A",
+  ] },
+  { kind = "rex", fields = [
+    "w[7]",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+  { kind = "imm", fields = [
+    "imm8[7:0]",
+  ] },
+]
+
+[form.SSE_IMM_0F_SEG]
+# v21 W4：段形态（由无 form 指令的骨架自动归组）
+segments = [
+  { kind = "prefix", fields = [
+    "prefix[7:0]",
+  ] },
+  { kind = "escape", bytes = [
+    "0x0F",
+  ] },
+  { kind = "rex", fields = [
+    "w[7]",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+  { kind = "imm", fields = [
+    "imm8[7:0]",
+  ] },
+]
+
+[form.JCC_REL32_SEG]
+# v21 W4：段形态（由无 form 指令的骨架自动归组）
+segments = [
+  { kind = "escape", bytes = [
+    "0x0F",
+  ] },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "imm", fields = [
+    "imm32[31:0]",
+  ] },
+]
+
+[form.VEX_IMM_SEG]
+# v21 W4：段形态（由无 form 指令的骨架自动归组）
+segments = [
+  { kind = "vex", map = "field", pp = "field", w = "field", l = "field" },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+  { kind = "imm", fields = [
+    "imm8[7:0]",
+  ] },
+]
+
+[form.EVEX_IMM_SEG]
+# v21 W4：段形态（由无 form 指令的骨架自动归组）
+segments = [
+  { kind = "evex", map = "field", pp = "field", w = "field", l = "field" },
+  { kind = "opcode", fields = [
+    "opcode[7:0]",
+  ] },
+  { kind = "modrm", fields = [
+    "mod[7:6]",
+    "reg[5:3]",
+    "rm[2:0]",
+  ] },
+  { kind = "imm", fields = [
+    "imm8[7:0]",
+  ] },
+]
+
+[inst.MOV_R_RM]
+group = "mov"
+# 16/32 位搬运按实际视图编码，必须进入搬运候选；不能用 64 位写入覆盖窄分配。
+data_width = 32
+form = "RR_SEG"
+match = { opcode = 0x8B }
+# v13-：与 MOV_RM_R/MOV64_RR 合并为同一助记符 `mov`——16/32/64 位寄存器
+# 版本按实际类型自动分发（mov EAX,EBX → 8B 32 位无前缀、mov RAX,RBX →
+# 89 D8、mov AX,BX → 66 8B）。gprx 显式排除 8 位（见槽声明）。
+# v14：DSL 回填修复后 32 位值（I32）回填 GPR(4) 视图 → auto 32 位；固定
+# 32 位变体 MOV_R_RM_32（mov32，FIX32 form）已删——32 位 lowering 统一走本指令。
+asm = "mov {dst:gprx:out}, {src:gprx}"
+effect = ["Move"]
+
+[inst.MOV_R8_RM8]
+group = "mov"
+data_width = 8
+opcode = 0x8A
+# v13：8 位 mov——gpr8b 槽（byte_reg 强制 REX：spl/bpl/sil/dil）。与 16/32/64 位
+# 共享助记符 `mov`（`mov al, bl` → 8A C3）。gprx 显式排除 gpr8（防 8B 误编码）。
+asm = "mov {dst:gpr8b:out}, {src:gpr8b}"
+effect = ["Move"]
+
+[inst.MOV_RM_R]
+group = "mov"
+form = "RR_SEG"
+match = { opcode = 0x89 }
+asm = "mov {dst:gpr:inout#1}, {src:gpr#0}"
+effect = ["Move"]
+
+# 16/32 位的 **MR 形态**（`89 /r`）：`mov r/m16(r/m32), r16(r32)`。
+#
+# 汇编器**不选**它（16/32 位的 reg-reg 走上面的 `MOV_R_RM`/`8B`，与上游 LLVM 选的
+# 形态不同但同义），声明它的理由是**解码**：上游编出的 `mov r16d, eax` 是
+# `d5 10 89 c0`（EGPR 在 rm 字段），我们的解码器必须解得回来——否则语料对拍只能把
+# 这条**合法编码**记成"字节差异"。与 64 位那对（`MOV_RM_R` / `MOV64_RR`）同一格局：
+# 每条合法编码都要有人认领，认领方式就是把形态建全。
+[inst.MOV_RM_R_24]
+group = "mov"
+form = "RR_SEG"
+match = { opcode = 0x89 }
+asm = "mov {dst:gpr192:inout#1}, {src:gpr192#0}"
+effect = ["Move"]
+
+[inst.MOVSXD_R_RM]
+group = "movsxd"
+form = "MRR_FIX64_SEG"
+match = { opcode = 0x63 }
+# 源槽用 `gpr`（64 位）：lowering 的 `movsxd {out}, {0}` 送来的是 I32 **值**，而它住在
+# 64 位值池寄存器里（`movsxd RAX, RBX` 是既有向量）。
+asm = "movsxd {dst:gpr:out}, {src:gpr}"
+
+# 同一编码的第二个真实形态：`movsxd r64, r/m32` 在**真实汇编**里写 32 位名
+# （`movsxd rax, r16d`、`movsxd r16, eax`）。与上面那条的差别只有源槽的类
+# （`gpr32` vs `gpr`）——文本里的寄存器名不同，所以两条各自命中、互不歧义；
+# 解码按声明序（先 64 位源那条），编码字节完全相同（`MRR_FIX64`）。
+# 为什么不用一个多类槽收两边：`opsize = r64`（= 固定宽度要求）会对**多类** GPR 槽
+# 过滤宽度 ⇒ `ecx`/`r16d` 全被拒；换成 `opsize = "auto"` 又会要求两个操作数同宽 ⇒
+# `movsxd rax, ecx` 这种"64←32"的真实写法同样被拒。两条同编码指令是既有格局
+# （`MOV_R_RM`/`MOV_RM_R`、`MOV64_RR` 那几对）。
+[inst.MOVSXD_R_RM32]
+group = "movsxd"
+form = "MRR_FIX64_SEG"
+match = { opcode = 0x63 }
+asm = "movsxd {dst:gpr:out}, {src:gpr32}"
+
+# RM_R 两地址算术/逻辑（ADD/SUB/XOR/AND/OR）：opsize 必须取 **inout 目的槽
+# （s1）**，不能用 form MRR 缺省的 s0。s0 是 modrm.reg = 源操作数——lowering
+# `add {1}, {out}` 把源绑定到 IR 的第二个操作数，其类型可比结果窄（forge-ir
+# `TypeId::upcast` 允许混宽：`iadd(PTR, I32) -> PTR`）。取源宽度会发 32 位
+# ADD，把 64 位指针高半清零 → 栈槽地址算术全线 SEGV（mini_c alloc_slot =
+# `iadd(stack_addr, iconst_i32(-4))` 实证）。目的槽 = IR 结果值 XReg，其
+# 类型恒为 upcast 结果（≥ 两操作数），故 s1 == 结果宽度 == 正确编码宽度。
+[inst.ADD_RM_R]
+group = "add"
+form = "RR_SEG"
+match = { opcode = 0x01 }
+# v14：数据槽 gprx——宽度由 IR 类型 auto（I32→无 REX.W 32 位、I64→REX.W）。
+# 固定 _32 变体已删（DSL 回填修复后同 opcode 由 66/REX.W 前缀分发——WA-35）。
+asm = "add {dst:gprx:inout#1}, {src:gprx#0}"
+
+[inst.SUB_RM_R]
+group = "sub"
+form = "RR_SEG"
+match = { opcode = 0x29 }
+asm = "sub {dst:gprx:inout#1}, {src:gprx#0}"
+
+# IMUL 是 reg-form（目的 = op0 = modrm.reg）——form 缺省 s0 已是目的槽。
+[inst.IMUL_R_RM]
+form = "MRR_0F_SEG"
+match = { opcode = 0xAF }
+asm = "imul {dst:gprx:inout}, {src:gprx}"
+
+# 两操作数 `imul` 的**内存源**形态（`0F AF /r`，rm = 内存）。
+# 与 `IMUL_R_RM` 同编码、同模板，只是 rm 是 MemRef——宽度由目的寄存器（`s0`）驱动，
+# 所以 `imul ebx, dword ptr […]` 与 `imul rbx, qword ptr […]` 都成立。
+[inst.IMUL_R_MEM]
+form = "MRR_0F_SEG"
+
+match = { opcode = 0xAF }
+asm = "imul {dst:gprx:inout@reg}, {mem:mem@rm}"
+
+[inst.XOR_RM_R]
+group = "xor"
+form = "RR_SEG"
+match = { opcode = 0x31 }
+asm = "xor {dst:gprx:inout#1}, {src:gprx#0}"
+
+[inst.AND_RM_R]
+group = "and"
+form = "RR_SEG"
+match = { opcode = 0x21 }
+asm = "and {dst:gprx:inout#1}, {src:gprx#0}"
+
+[inst.OR_RM_R]
+group = "or"
+form = "RR_SEG"
+match = { opcode = 0x09 }
+asm = "or {dst:gprx:inout#1}, {src:gprx#0}"
+
+# CMP/TEST 只有两个源槽（没有 inout 目的槽可取宽度，IR 结果是 BOOL 不带操作数
+# 宽度）→ `opsize = "max"`：取两操作数宽度的宽者 = `TypeId::upcast` 结果宽度。
+# 取单槽（form MRR 缺省 s0 = modrm.reg）会按较窄者编码——`icmp(PTR, iconst_i32(0))`
+# 发 32 位 CMP 只比低半，高半非 0 的指针与 null 判等为真（空指针检查失效）。
+# 汇编文本仍要求两操作数同宽（`cmp RAX, EBX` 拒绝）——max 只放宽 IR 降级路径。
+[inst.CMP_RM_R]
+segments = [{ kind = "opsize", width = "max" }]
+group = "cmp"
+form = "RR_SEG"
+match = { opcode = 0x39 }
+asm = "cmp {src2:gprx#1}, {src:gprx#0}"
+
+# 字节比较使用独立 opcode 38 /r；39 /r 即使源值只有 8 位也会比较更宽的寄存器。
+# byte 槽同时保证 SPL/BPL/SIL/DIL 与高编号寄存器带正确 REX。
+[inst.CMP_RM8_R]
+segments = [{ kind = "opsize", width = 8 }]
+form = "RR_SEG"
+match = { opcode = 0x38 }
+asm = "cmp {src2:gpr8b#1}, {src:gpr8b#0}"
+

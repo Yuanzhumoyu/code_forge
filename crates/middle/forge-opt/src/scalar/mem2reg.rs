@@ -55,7 +55,10 @@ pub fn promote_to_ssa(func: &mut Function) -> Result<PassResult, IrError> {
             .inst_order
             .iter()
             .copied()
-            .filter(|id| func.dfg.inst_data(*id).opcode == Opcode::Alloca)
+            .filter(|id| {
+                let inst = func.dfg.inst_data(*id);
+                inst.opcode == Opcode::Alloca && !inst.flags.contains(InstFlags::SIDE_EFFECT)
+            })
             .collect();
         let mut progress = false;
         for allocation in candidates {

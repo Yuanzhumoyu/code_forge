@@ -1,6 +1,7 @@
 //! 常量链经原生／客体实际执行，分别验证三个独立 pass 和完整 O2 管线。
 //! 普通加乘保留逐条舍入边界，不能因传播高精度中间值意外变成融合运算。
 use code_forge::backend::{self, CompileOptions, CompileSession, TargetMachine};
+use code_forge::ir::{Big, FloatFormat, InstFlags, Verifier};
 use code_forge::prelude::*;
 use forge_test_model::{CaseResult, MatrixReport, Outcome};
 use forge_tests::exec::executor::{Executor, QemuAarch64Executor, QemuRiscv64Executor};
@@ -43,7 +44,7 @@ fn build(ty: TypeId, op: Opcode) -> (Function, u64) {
         )
     };
     let slot = b.alloca(ty, 1);
-    b.fstore(value, slot);
+    b.store(value, slot);
     let raw = b.load(
         slot,
         if ty == TypeId::F32 {
@@ -66,7 +67,7 @@ fn build(ty: TypeId, op: Opcode) -> (Function, u64) {
 
 fn run<M: TargetMachine>(name: &str, machine: fn() -> M, executor: &dyn Executor) {
     let mut cases = Vec::new();
-    for level in ["off", "const-fold", "sccp", "gvn", "O2"] {
+    for level in ["off", "const-fold", "sccp", "aegraph", "O2"] {
         let session = CompileSession::new(machine()).with_options(if level == "O2" {
             CompileOptions::speed(OptimizationLevel::O2)
         } else {
@@ -92,8 +93,8 @@ fn run<M: TargetMachine>(name: &str, machine: fn() -> M, executor: &dyn Executor
                             "sccp" => {
                                 code_forge::optimize::scalar::sccp::sccp(&mut f).unwrap();
                             }
-                            "gvn" => {
-                                code_forge::optimize::scalar::gvn::global_value_numbering(&mut f)
+                            "aegraph" => {
+                                code_forge::optimize::advanced::aegraph::run_aegraph(&mut f)
                                     .unwrap();
                             }
                             _ => {}

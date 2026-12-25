@@ -76,61 +76,50 @@ effects = ["rex"]
 byte = 0xD5
 effects = ["rex2"]
 [inst.MOVE]
+segments = [{ kind = "opsize", width = "dst" }, { kind = "modrm", reg = "src", rm = "dst" }]
 opcode = 0x89
-opsize = "dst"
-modrm = { reg = "src", rm = "dst" }
 asm = "move {dst:r:out}, {src:r}"
 [inst.SINGLE]
-opcode_reg = 0x50
+segments = [{ kind = "opcode_reg", value = 0x50 }]
 asm = "single {reg:single}"
 [inst.FIXED]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "[address]" }]
 opcode = 0x8D
-opsize = 32
-modrm = { reg = "dst", rm = "[address]" }
 asm = "fixed {dst:r:out}, [{address:r}]"
 [inst.FALLBACK]
-opcode_reg = 0x50
+segments = [{ kind = "opcode_reg", value = 0x50 }]
 asm = "fallback {reg:other}"
 [inst.BYTE]
+segments = [{ kind = "modrm", reg = "src", rm = "dst" }]
 opcode = 0x88
-modrm = { reg = "src", rm = "dst" }
 asm = "byte {dst:byte:out}, {src:byte}"
 [inst.LOAD]
+segments = [{ kind = "opsize", width = "dst" }, { kind = "modrm", reg = "dst", rm = "[address]" }]
 opcode = 0x8B
-opsize = "dst"
-modrm = { reg = "dst", rm = "[address]" }
 asm = "load {dst:r:out}, {address:mem}"
 [inst.VECTOR]
+segments = [{ kind = "vex", map = "1", pp = "0", w = "0", l = "0" }, { kind = "modrm", reg = "dst", rm = "rhs" }]
 opcode = 0x58
-vex = { map = "1", pp = "0", w = "0", l = "0" }
-modrm = { reg = "dst", rm = "rhs" }
 asm = "vector {dst:v:out}, {lhs:v}, {rhs:v}"
 [inst.VLOAD]
+segments = [{ kind = "vex", map = "1", pp = "0", w = "0", l = "0" }, { kind = "modrm", reg = "dst", rm = "[address]" }]
 opcode = 0x10
-vex = { map = "1", pp = "0", w = "0", l = "0" }
-modrm = { reg = "dst", rm = "[address]" }
 asm = "vload {dst:v:out}, {address:mem}"
 [inst.VMEM]
+segments = [{ kind = "vex", map = "1", pp = "0", w = "0", l = "0" }, { kind = "modrm", reg = "dst", rm = "[address]" }, { kind = "imm", value = 8 }]
 opcode = 0x59
-vex = { map = "1", pp = "0", w = "0", l = "0" }
-modrm = { reg = "dst", rm = "[address]" }
-imm = 8
 asm = "vmem {dst:v:out}, {lhs:v}, {address:mem}, {value:imm}"
 [inst.MEMIMM]
+segments = [{ kind = "modrm", reg = 1, rm = "[address]" }, { kind = "imm", value = 8 }]
 opcode = 0x80
-modrm = { reg = 1, rm = "[address]" }
-imm = 8
 asm = "memimm {address:mem}, {value:imm}"
 [inst.WIDE]
+segments = [{ kind = "evex", map = "1", pp = "0", w = "0", l = "2" }, { kind = "modrm", reg = "dst", rm = "rhs" }]
 opcode = 0x58
-evex = { map = "1", pp = "0", w = "0", l = "2" }
-modrm = { reg = "dst", rm = "rhs" }
 asm = "wide {dst:z:out}, {lhs:z}, {rhs:z}, {mask:mask}"
 [inst.WMEM]
+segments = [{ kind = "evex", map = "1", pp = "0", w = "0", l = "2" }, { kind = "modrm", reg = "dst", rm = "[address]" }, { kind = "imm", value = 8 }]
 opcode = 0x59
-evex = { map = "1", pp = "0", w = "0", l = "2" }
-modrm = { reg = "dst", rm = "[address]" }
-imm = 8
 asm = "wmem {dst:z:out}, {lhs:z}, {address:mem}, {mask:mask}, {value:imm}"
 [machine]
 int_widths = [8, 16, 32]

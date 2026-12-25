@@ -107,15 +107,19 @@ pub(crate) fn lower_and_compile<'tcx, 'f>(
         // 否则副本里的结果类型在调用者类型库里会被解释成别的类型。
         let types = TypeContext::new();
         let lctx = LowerCtxt::new(
-            tcx,
+            crate::lower::LowerEnv {
+                tcx,
+                compilation,
+                types: types.clone(),
+                func_refs,
+                referenced,
+            },
             instance,
             body,
-            types.clone(),
-            func_refs,
-            referenced,
-            naked,
-            false,
-            compilation,
+            crate::lower::LowerOptions {
+                naked,
+                inline_copy: false,
+            },
         )?;
         if crate::trace::trace_enabled("GLOBAL", compilation.traces()) {
             eprintln!(
@@ -128,6 +132,24 @@ pub(crate) fn lower_and_compile<'tcx, 'f>(
         // 由发射侧跳过序言/尾声（`pipeline/emission.rs` 里那条硬约束会兜住"naked 却要栈槽"）。
         if naked {
             func.attributes.set(FunctionAttributes::NO_FRAME);
+        }
+        // O0 极速路径：先做单趟局部寄存化，再按需展开极小 `#[inline(always)]` 原语
+        //（对齐 LLVM AlwaysInliner，消除 O0 下 `wrapping_add`/`wrapping_mul` 等标准库
+        // 算术原语的跨函数调用，同时完整调试信息模式 `DebugInfo::Full` 下保持原栈帧不变）。
+        if options.opt_level().is_none() {
+            let _ = code_forge::optimize::scalar::fast_local_reg::run_fast_local_reg(&mut func);
+            if !naked && tcx.sess.opts.debuginfo != rustc_session::config::DebugInfo::Full {
+                inline_always_o0(
+                    tcx,
+                    instance,
+                    &types,
+                    func_refs,
+                    referenced,
+                    options,
+                    compilation,
+                    &mut func,
+                );
+            }
         }
         // IR 层诊断（用户建议：先确认后端 IR 是否正确，再查字节码）：
         // FORGE_TRACE_IR=1 时 dump forge-ir（LLVM 风格）——确认 StackAddr/Store
@@ -194,6 +216,75 @@ pub(crate) fn lower_and_compile<'tcx, 'f>(
 /// 无 MIR（上游实例/外部声明）、naked、`#[link_section]`、C 变参一律跳过；
 /// 任何一步失败都退回普通调用，不改变主函数的编译结果。
 #[allow(clippy::too_many_arguments)] // 编译上下文：查询、实例、类型库与符号表各自独立
+/// O0 极轻量 `#[inline(always)]` 展开：仅对显式标注 `#[inline(always)]` 且规模极小
+///（可达块 ≤ 2、语句 ≤ 12）的直接被调方降级副本、跑单趟 `FastLocalRegPass` 后就地内联，
+/// 随后再补跑一次 `FastLocalRegPass` 消除内联引入的局部缓冲，零 O2 优化管线开销。
+#[allow(clippy::too_many_arguments)]
+fn inline_always_o0<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: &Instance<'tcx>,
+    types: &TypeContext,
+    func_refs: &mut FuncRefTable,
+    referenced: &mut Vec<(String, Instance<'tcx>)>,
+    options: &CompileOptions,
+    compilation: &crate::compile::Compilation,
+    func: &mut Function,
+) {
+    if options
+        .optimizer()
+        .disabled_passes()
+        .iter()
+        .any(|name| name == "inline")
+    {
+        return;
+    }
+    let own = crate::lower::symbol_name_for_instance(tcx, instance, compilation.traces());
+    let callees = referenced.clone();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut table = std::collections::HashMap::new();
+    const MAX_ALWAYS_O0: usize = 16;
+    for (sym, callee) in callees {
+        if table.len() >= MAX_ALWAYS_O0 {
+            break;
+        }
+        if sym == own || !seen.insert(sym.clone()) {
+            continue;
+        }
+        let attrs = tcx.codegen_fn_attrs(callee.def_id());
+        if !matches!(attrs.inline, rustc_attr_ir::InlineAttr::Always) {
+            continue;
+        }
+        if callee_disallow_reason(tcx, &callee).is_some() {
+            continue;
+        }
+        let body = tcx.instance_mir(callee.def);
+        let (blocks, statements) = reachable_mir_metrics(body);
+        if blocks > 8 || statements > 32 {
+            continue;
+        }
+        let Some(mut callee_func) =
+            lower_inline_copy(tcx, &callee, types, func_refs, referenced, compilation)
+        else {
+            continue;
+        };
+        let _ = code_forge::optimize::scalar::fast_local_reg::run_fast_local_reg(&mut callee_func);
+        if !copy_function_refs_safe(tcx, compilation, func_refs, referenced, &callee_func) {
+            continue;
+        }
+        let fr = FuncRef::new(func_refs.intern(&sym));
+        table.insert(fr, callee_func);
+    }
+    if table.is_empty() {
+        return;
+    }
+    let pass = code_forge::optimize::ipa::inline::InlinePass::new(table);
+    if let Ok(res) = code_forge::optimize::OptimizationPass::run_on_function(&pass, func)
+        && res.changed
+    {
+        let _ = code_forge::optimize::scalar::fast_local_reg::run_fast_local_reg(func);
+    }
+}
+
 fn inline_function_table<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: &Instance<'tcx>,
@@ -540,15 +631,19 @@ fn lower_inline_copy<'tcx>(
     let body = tcx.arena.alloc(monomorphized);
     func_refs.set_reference_only(true);
     let lowered = LowerCtxt::new(
-        tcx,
+        crate::lower::LowerEnv {
+            tcx,
+            compilation,
+            types: types.clone(),
+            func_refs,
+            referenced,
+        },
         callee,
         body,
-        types.clone(),
-        func_refs,
-        referenced,
-        false,
-        true,
-        compilation,
+        crate::lower::LowerOptions {
+            naked: false,
+            inline_copy: true,
+        },
     )
     .and_then(|lctx| lctx.lower_body(body));
     func_refs.set_reference_only(false);

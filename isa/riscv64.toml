@@ -168,7 +168,7 @@ base = "X8"
 
 [[lower.Iconst]]
 # i33..i63 的常量同样超出 LUI/ADDI 的低 32 位构造范围，使用完整两半物化。
-when = { gt = ["rd", 32] }
+when = "rd > 32"
 insts = [
   "LUI {g1}, {iconst_hi32_hi20}",
   "ADDI {g1}, {g1}, {iconst_hi32_lo12}",
@@ -1150,5 +1150,16 @@ lr = ["LR_W", "LR_W_AQ", "LR_W", "LR_W_AQ", "LR_W_AQ_RL", "LR_D", "LR_D_AQ", "LR
 sc = ["SC_W", "SC_W", "SC_W_RL", "SC_W_RL", "SC_W_RL", "SC_D", "SC_D", "SC_D_RL", "SC_D_RL", "SC_D_RL"]
 
 # ── Alloca：栈槽地址（current_alloca_offset；基准 X8 = fp 与 StackAddr 一致）──
+
+# ── RV64 64 位 AtomicRmw（A 扩展原生 AMO*.D.aqrl）──
+[[lower.AtomicRmw]]
+when = "atomic_width == 64"
+vary = { imm0 = [0, 1, 3, 5, 6, 7, 8, 9, 10], op = ["AMOSWAP_D_AQ_RL", "AMOADD_D_AQ_RL", "AMOAND_D_AQ_RL", "AMOOR_D_AQ_RL", "AMOXOR_D_AQ_RL", "AMOMAX_D_AQ_RL", "AMOMIN_D_AQ_RL", "AMOMAXU_D_AQ_RL", "AMOMINU_D_AQ_RL"] }
+insts = ["{op} {out}, {1}, {0}"]
+
+[[lower.AtomicRmw]]
+when = "atomic_width == 64 && imm0 == 2"
+temps = ["g1:gpr"]
+insts = ["SUB {g1}, X0, {1}", "AMOADD_D_AQ_RL {out}, {g1}, {0}"]
 
 

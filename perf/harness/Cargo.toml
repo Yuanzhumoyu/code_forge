@@ -1,0 +1,19 @@
+[package]
+name = "perf-harness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "S3 后端级对比 harness：Cranelift JIT 编译与运行计时（独立 workspace，不进根 workspace）"
+
+# 独立 workspace：父目录的根清单声明了显式 members，不声明这一节会被当成
+# “误以为自己在 workspace 里”。重依赖（Cranelift）因此不进常规门禁。
+[workspace]
+
+# 版本精确钉住：`perf/tool_identity.py` 从这里的 `cranelift-codegen = "…"`
+# 读取 Cranelift 身份并写入 run-v1 的 toolchain.cranelift。
+[dependencies]
+cranelift-codegen = "=0.138.0"
+cranelift-frontend = "=0.138.0"
+cranelift-module = "=0.138.0"
+cranelift-jit = "=0.138.0"
+cranelift-native = "=0.138.0"

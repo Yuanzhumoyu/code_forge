@@ -24,9 +24,9 @@ fn build(word: u32, endian: Endianness, fmt: FloatFmt) -> Function {
     layout.pointer_layout.insert(0, (word / 8, word / 8));
     b.set_data_layout(layout);
     let (_, p) = b.create_entry_block();
-    let [x, y, z] = [p[0], p[1], p[2]].map(|p| b.fload(p, ty));
+    let [x, y, z] = [p[0], p[1], p[2]].map(|p| b.load(p, ty));
     let result = b.fma(x, y, z);
-    b.fstore(result, p[3]);
+    b.store(result, p[3]);
     b.ret(&[]);
     b.finish().unwrap()
 }

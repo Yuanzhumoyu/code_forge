@@ -1229,6 +1229,40 @@ impl FunctionSignature {
         }
     }
 
+    /// 从纯类型切片构造无名参数的函数签名（适合链式或无参数名场景）。
+    pub fn of(params: &[TypeId], returns: &[TypeId]) -> Self {
+        Self {
+            params: params.iter().map(|t| (*t, ImmStr::from(""))).collect(),
+            returns: returns.to_vec(),
+            calling_convention: CallConvId::default(),
+            variadic: false,
+        }
+    }
+
+    /// 追加一个无名参数（链式 builder）。
+    pub fn param(mut self, ty: TypeId) -> Self {
+        self.params.push((ty, ImmStr::from("")));
+        self
+    }
+
+    /// 追加一个具名参数（链式 builder）。
+    pub fn named_param(mut self, ty: TypeId, name: impl Into<ImmStr>) -> Self {
+        self.params.push((ty, name.into()));
+        self
+    }
+
+    /// 追加一个返回值类型（链式 builder）。
+    pub fn ret(mut self, ty: TypeId) -> Self {
+        self.returns.push(ty);
+        self
+    }
+
+    /// 追加多个返回值类型（链式 builder）。
+    pub fn returns(mut self, tys: &[TypeId]) -> Self {
+        self.returns.extend_from_slice(tys);
+        self
+    }
+
     /// 标记可变参数签名（LLVM `...`）。
     pub fn with_variadic(mut self, variadic: bool) -> Self {
         self.variadic = variadic;
@@ -1237,6 +1271,12 @@ impl FunctionSignature {
 
     /// 链式设置调用约定（builder 风格，返回自身）。
     pub fn with_calling_convention(mut self, cc: CallConvId) -> Self {
+        self.calling_convention = cc;
+        self
+    }
+
+    /// `with_calling_convention` 的短别名（链式 builder）。
+    pub fn call_conv(mut self, cc: CallConvId) -> Self {
         self.calling_convention = cc;
         self
     }

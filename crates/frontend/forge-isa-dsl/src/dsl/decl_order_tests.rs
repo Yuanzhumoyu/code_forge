@@ -64,25 +64,24 @@ fn lowering_order_comes_from_real_headers_not_from_mentions() {
 fn repeated_lower_blocks_pair_with_real_headers() {
     let doc = base(
         "# [[lower.DUP]]\n[[lower.Solo]]\ninsts = [\"MOV {out}, {0}\"]\n\n\
-         [[lower.DUP]]\nwhen = { eq = [\"rd\", 16] }\ninsts = [\"MOV {out}, {0}\"]\n\n\
-         [[lower.DUP]]\nwhen = { eq = [\"rd\", 32] }\ninsts = [\"MOV {out}, {0}\"]",
+         [[lower.DUP]]\nwhen = \"rd == 16\"\ninsts = [\"MOV {out}, {0}\"]\n\n\
+         [[lower.DUP]]\nwhen = \"rd == 32\"\ninsts = [\"MOV {out}, {0}\"]",
     );
     let m = parse_and_validate(&doc).expect("谱合法");
-    // (op, when 里 `eq = ["rd", N]` 的 N)：头序 = Solo、DUP(rd=16)、DUP(rd=32)。
-    let seen: Vec<(&str, Option<i64>)> = m
+    // (op, when 表达式)：头序 = Solo、DUP(rd == 16)、DUP(rd == 32)。
+    let seen: Vec<(&str, Option<&str>)> = m
         .lowering
         .iter()
-        .map(|r| {
-            let rd = r
-                .when
-                .as_ref()
-                .and_then(|w| w.get("eq"))
-                .and_then(|e| e.get(1))
-                .and_then(|v| v.as_integer());
-            (r.op.as_str(), rd)
-        })
+        .map(|r| (r.op.as_str(), r.when.as_ref().and_then(|w| w.as_str())))
         .collect();
-    assert_eq!(seen, [("Solo", None), ("DUP", Some(16)), ("DUP", Some(32))]);
+    assert_eq!(
+        seen,
+        [
+            ("Solo", None),
+            ("DUP", Some("rd == 16")),
+            ("DUP", Some("rd == 32")),
+        ]
+    );
 }
 
 #[test]
@@ -105,8 +104,8 @@ fn form_order_comes_from_real_headers_not_from_mentions() {
 #[test]
 fn pred_order_comes_from_real_headers_not_from_mentions() {
     let doc = base(
-        "# [pred.r]\n[pred.p]\nexpr = { eq = [\"rd\", 32] }\n\
-         [pred.s]\nexpr = { eq = [\"rd\", 16] }\n[pred.r]\nexpr = { eq = [\"rd\", 8] }",
+        "# [pred.r]\n[pred.p]\nexpr = \"rd == 32\"\n\
+         [pred.s]\nexpr = \"rd == 16\"\n[pred.r]\nexpr = \"rd == 8\"",
     );
     let m = parse_and_validate(&doc).expect("谱合法");
     let names: Vec<&str> = m.derive.iter().map(|d| d.name.as_str()).collect();

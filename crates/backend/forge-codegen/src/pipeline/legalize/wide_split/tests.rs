@@ -33,6 +33,7 @@ fn tombstoned_wide_results_do_not_reject_live_scalar_code() {
                 &mut Vec::new(),
                 inst,
                 w,
+                false,
                 &types,
             )
             .unwrap()

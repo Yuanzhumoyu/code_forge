@@ -439,7 +439,12 @@ impl ExecutableMemory {
     /// 调用后，GDB 可以识别 JIT 编译的函数名和代码范围，
     /// 支持反汇编和回溯。
     pub fn register_with_gdb(&self, name: &str) {
-        register_jit_code(self.ptr, self.size, name);
+        register_jit_code(self.ptr, self.size, name, JitElfMeta::host_default());
+    }
+
+    /// 使用显式目标 ELF 元数据（指针字节宽、端序与 `e_machine`）向 GDB JIT 接口注册。
+    pub fn register_with_gdb_meta(&self, name: &str, meta: JitElfMeta) {
+        register_jit_code(self.ptr, self.size, name, meta);
     }
 
     /// 从可执行内存中获取函数指针。
@@ -904,13 +909,35 @@ extern "C" fn __jit_debug_register_code() {
     // 此处仅作为占位符号存在
 }
 
+/// 目标无关的 JIT 调试 ELF 头元数据（消除运行时具体架构白名单）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JitElfMeta {
+    /// 目标指针字节宽（`4` = ELF32，`8` = ELF64）。
+    pub ptr_bytes: u8,
+    /// 是否大端序（`true` = ELFDATA2MSB，`false` = ELFDATA2LSB）。
+    pub big_endian: bool,
+    /// ELF `e_machine` 编号（如未知可传 `0` 即 `EM_NONE`）。
+    pub e_machine: u16,
+}
+
+impl JitElfMeta {
+    /// 从当前宿主指针宽度与端序派生通用默认元数据（不包含具体 ISA 名称白名单）。
+    pub const fn host_default() -> Self {
+        Self {
+            ptr_bytes: core::mem::size_of::<usize>() as u8,
+            big_endian: cfg!(target_endian = "big"),
+            e_machine: 0,
+        }
+    }
+}
+
 /// 向 GDB JIT 接口注册一段 JIT 编译的代码。
 ///
 /// 分配一个 `JitCodeEntry` 并将其加入链表。
 /// 注意：当前简化实现使用泄漏分配器（永远不会释放 entry）。
-fn register_jit_code(ptr: *mut u8, size: usize, name: &str) {
+fn register_jit_code(ptr: *mut u8, size: usize, name: &str, meta: JitElfMeta) {
     // 创建简单的符号文件内容（ELF 格式的 symbol-only 文件）
-    let symfile = create_jit_symfile(ptr, size, name);
+    let symfile = create_jit_symfile(ptr, size, name, meta);
 
     // 分配 JIT code entry（使用 Box::leak 使其生命周期与进程一致）
     let entry = Box::into_raw(Box::new(JitCodeEntry {
@@ -936,49 +963,73 @@ fn register_jit_code(ptr: *mut u8, size: usize, name: &str) {
 }
 
 /// 创建最小的 JIT 符号文件（ELF 格式）。
-/// 包含一个 FUNC 符号，使 GDB 能显示函数名。
-fn create_jit_symfile(ptr: *mut u8, size: usize, name: &str) -> Vec<u8> {
+/// 按 [`JitElfMeta`] 生成对应位宽（32/64 位）与端序（大/小端）的 ELF 头，零架构名硬编码。
+fn create_jit_symfile(ptr: *mut u8, size: usize, name: &str, meta: JitElfMeta) -> Vec<u8> {
     use std::io::Write;
     let mut buf = Vec::new();
+    let is_64 = meta.ptr_bytes >= 8;
+    let ehdr_size: u16 = if is_64 { 64 } else { 52 };
+    let push_u16 = |b: &mut Vec<u8>, v: u16| {
+        let bytes = if meta.big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        };
+        b.extend_from_slice(&bytes);
+    };
+    let push_u32 = |b: &mut Vec<u8>, v: u32| {
+        let bytes = if meta.big_endian {
+            v.to_be_bytes()
+        } else {
+            v.to_le_bytes()
+        };
+        b.extend_from_slice(&bytes);
+    };
+    let push_addr = |b: &mut Vec<u8>, v: u64| {
+        if is_64 {
+            let bytes = if meta.big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            };
+            b.extend_from_slice(&bytes);
+        } else {
+            push_u32(b, v as u32);
+        }
+    };
 
-    // ELF 文件头：64 位、小端。
+    // ELF 标识区（e_ident[0..16]）：类（1=ELF32, 2=ELF64）与数据序（1=LSB, 2=MSB）。
     let _ = write!(&mut buf, "\x7FELF"); // ELF magic
-    buf.push(2); // 64-bit
-    buf.push(1); // little-endian
+    buf.push(if is_64 { 2 } else { 1 });
+    buf.push(if meta.big_endian { 2 } else { 1 });
     buf.push(1); // ELF version
     buf.push(0); // OS/ABI (System V)
     buf.extend_from_slice(&[0u8; 8]); // padding
-    buf.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    // e_machine 按宿主架构（P4：原硬编码 EM_X86_64——aarch64 宿主上 GDB 无法解析）
-    let e_machine: u16 = match crate::cpu::host_arch_name() {
-        "aarch64" => 183, // EM_AARCH64
-        "riscv64" => 243, // EM_RISCV
-        _ => 62,          // EM_X86_64（含未知架构回退——x86_64 与 aarch64 之外默认）
-    };
-    buf.extend_from_slice(&e_machine.to_le_bytes()); // e_machine
-    buf.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    buf.extend_from_slice(&0u64.to_le_bytes()); // entry point
-    buf.extend_from_slice(&0u64.to_le_bytes()); // program header offset
-    buf.extend_from_slice(&0u64.to_le_bytes()); // section header offset
-    buf.extend_from_slice(&0u32.to_le_bytes()); // flags
-    buf.extend_from_slice(&64u16.to_le_bytes()); // ELF header size
-    buf.extend_from_slice(&0u16.to_le_bytes()); // program header entry size
-    buf.extend_from_slice(&0u16.to_le_bytes()); // program header count
-    buf.extend_from_slice(&0u16.to_le_bytes()); // section header entry size
-    buf.extend_from_slice(&0u16.to_le_bytes()); // section header count
-    buf.extend_from_slice(&0u16.to_le_bytes()); // section name string table index
+    push_u16(&mut buf, 2); // ET_EXEC
+    push_u16(&mut buf, meta.e_machine); // e_machine
+    push_u32(&mut buf, 1); // EV_CURRENT
+    push_addr(&mut buf, 0); // entry point
+    push_addr(&mut buf, 0); // program header offset
+    push_addr(&mut buf, 0); // section header offset
+    push_u32(&mut buf, 0); // flags
+    push_u16(&mut buf, ehdr_size); // ELF header size
+    push_u16(&mut buf, 0); // program header entry size
+    push_u16(&mut buf, 0); // program header count
+    push_u16(&mut buf, 0); // section header entry size
+    push_u16(&mut buf, 0); // section header count
+    push_u16(&mut buf, 0); // section name string table index
 
     // 符号名。
     let symname = format!("{name}\0");
     let symname_bytes = symname.as_bytes();
 
     // 基础字符串表。
-    let strtab_offset = 64u64 + size as u64;
+    let strtab_offset = u64::from(ehdr_size) + size as u64;
     let symbol_offset = strtab_offset;
     let name_in_strtab = 1u32; // starts at offset 1 (after initial \0)
 
     // 保留文件头之后的节空间。
-    while buf.len() < 64 {
+    while buf.len() < usize::from(ehdr_size) {
         buf.push(0);
     }
     // 附加代码内容供 GDB 读取。
@@ -999,48 +1050,70 @@ fn create_jit_symfile(ptr: *mut u8, size: usize, name: &str) -> Vec<u8> {
     let st_size: u64 = size as u64;
 
     let sym_pos = buf.len();
-    buf.extend_from_slice(&st_name.to_le_bytes());
-    buf.push(st_info);
-    buf.push(st_other);
-    buf.extend_from_slice(&st_shndx.to_le_bytes());
-    buf.extend_from_slice(&st_value.to_le_bytes());
-    buf.extend_from_slice(&st_size.to_le_bytes());
+    let sym_ent_size: u64 = if is_64 { 24 } else { 16 };
+    if is_64 {
+        push_u32(&mut buf, st_name);
+        buf.push(st_info);
+        buf.push(st_other);
+        push_u16(&mut buf, st_shndx);
+        push_addr(&mut buf, st_value);
+        push_addr(&mut buf, st_size);
+    } else {
+        push_u32(&mut buf, st_name);
+        push_addr(&mut buf, st_value);
+        push_addr(&mut buf, st_size);
+        buf.push(st_info);
+        buf.push(st_other);
+        push_u16(&mut buf, st_shndx);
+    }
 
     // 填充到16字节对齐。
     while buf.len() % 16 != 0 {
         buf.push(0);
     }
 
-    // 回填节头偏移。
+    // 回填节头偏移（ELF64: e_shoff 位于 [40..48]，ELF32: e_shoff 位于 [32..36]）。
     let shdr_offset = buf.len() as u64;
-    buf[40..48].copy_from_slice(&shdr_offset.to_le_bytes());
+    if is_64 {
+        let bytes = if meta.big_endian {
+            shdr_offset.to_be_bytes()
+        } else {
+            shdr_offset.to_le_bytes()
+        };
+        buf[40..48].copy_from_slice(&bytes);
+    } else {
+        let bytes = if meta.big_endian {
+            (shdr_offset as u32).to_be_bytes()
+        } else {
+            (shdr_offset as u32).to_le_bytes()
+        };
+        buf[32..36].copy_from_slice(&bytes);
+    }
 
     // 单个 SHT_SYMTAB 节头。
-    buf.extend_from_slice(&0u32.to_le_bytes()); // sh_name
-    buf.extend_from_slice(&2u32.to_le_bytes()); // SHT_SYMTAB
-    buf.extend_from_slice(&0u64.to_le_bytes()); // sh_flags
-    buf.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
-    buf.extend_from_slice(&symbol_offset.to_le_bytes()); // sh_offset
-    let sym_size = (sym_pos as u64) - symbol_offset + 24;
-    buf.extend_from_slice(&sym_size.to_le_bytes()); // sh_size
-    buf.extend_from_slice(&0u32.to_le_bytes()); // sh_link
-    buf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
-    buf.extend_from_slice(&8u64.to_le_bytes()); // sh_addralign
-    buf.extend_from_slice(&24u64.to_le_bytes()); // sh_entsize
+    push_u32(&mut buf, 0); // sh_name
+    push_u32(&mut buf, 2); // SHT_SYMTAB
+    push_addr(&mut buf, 0); // sh_flags
+    push_addr(&mut buf, 0); // sh_addr
+    push_addr(&mut buf, symbol_offset); // sh_offset
+    let sym_size = (sym_pos as u64) - symbol_offset + sym_ent_size;
+    push_addr(&mut buf, sym_size); // sh_size
+    push_u32(&mut buf, 0); // sh_link
+    push_u32(&mut buf, 0); // sh_info
+    push_addr(&mut buf, u64::from(meta.ptr_bytes.max(4))); // sh_addralign
+    push_addr(&mut buf, sym_ent_size); // sh_entsize
     // 节名字符串表的节头。
-    buf.extend_from_slice(&1u32.to_le_bytes()); // sh_name
-    buf.extend_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
-    buf.extend_from_slice(&0u64.to_le_bytes()); // sh_flags
-    buf.extend_from_slice(&0u64.to_le_bytes()); // sh_addr
-    buf.extend_from_slice(&strtab_offset.to_le_bytes()); // sh_offset
-    buf.extend_from_slice(&(symname_bytes.len() as u64 + 1).to_le_bytes()); // sh_size
-    buf.extend_from_slice(&0u32.to_le_bytes()); // sh_link
-    buf.extend_from_slice(&0u32.to_le_bytes()); // sh_info
-    buf.extend_from_slice(&1u64.to_le_bytes()); // sh_addralign
-    buf.extend_from_slice(&0u64.to_le_bytes()); // sh_entsize
+    push_u32(&mut buf, 1); // sh_name
+    push_u32(&mut buf, 3); // SHT_STRTAB
+    push_addr(&mut buf, 0); // sh_flags
+    push_addr(&mut buf, 0); // sh_addr
+    push_addr(&mut buf, strtab_offset); // sh_offset
+    push_addr(&mut buf, symname_bytes.len() as u64 + 1); // sh_size
+    push_u32(&mut buf, 0); // sh_link
+    push_u32(&mut buf, 0); // sh_info
+    push_addr(&mut buf, 1); // sh_addralign
+    push_addr(&mut buf, 0); // sh_entsize
     // 节名字符串表的内容。
-    let shstrtab_offset = buf.len() as u64;
-    buf[56..64].copy_from_slice(&shstrtab_offset.to_le_bytes());
     buf.push(0); // null name
     buf.extend_from_slice(b".symtab\0");
     buf.extend_from_slice(b".strtab\0");
@@ -1278,5 +1351,40 @@ mod tests {
 
         let get_answer: extern "C" fn() -> i32 = unsafe { mem.get_fn(0).unwrap() };
         assert_eq!(get_answer(), 42);
+    }
+
+    #[test]
+    fn jit_symfile_respects_32_64_bit_and_endianness_without_arch_whitelist() {
+        let code = [0x90u8; 4];
+        let le64 = create_jit_symfile(
+            code.as_ptr() as *mut u8,
+            code.len(),
+            "fn64",
+            JitElfMeta {
+                ptr_bytes: 8,
+                big_endian: false,
+                e_machine: 0x00B7,
+            },
+        );
+        assert_eq!(&le64[0..4], b"\x7FELF");
+        assert_eq!(le64[4], 2, "ELF64");
+        assert_eq!(le64[5], 1, "ELFDATA2LSB");
+        assert_eq!(u16::from_le_bytes([le64[18], le64[19]]), 0x00B7);
+        assert_eq!(u16::from_le_bytes([le64[52], le64[53]]), 64);
+
+        let be32 = create_jit_symfile(
+            code.as_ptr() as *mut u8,
+            code.len(),
+            "fn32",
+            JitElfMeta {
+                ptr_bytes: 4,
+                big_endian: true,
+                e_machine: 0x0014,
+            },
+        );
+        assert_eq!(be32[4], 1, "ELF32");
+        assert_eq!(be32[5], 2, "ELFDATA2MSB");
+        assert_eq!(u16::from_be_bytes([be32[18], be32[19]]), 0x0014);
+        assert_eq!(u16::from_be_bytes([be32[40], be32[41]]), 52);
     }
 }

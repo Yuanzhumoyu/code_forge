@@ -1,5 +1,6 @@
 //! 缺少原生向量寄存器时的真实执行：循环 PHI、动态索引、packed 快照及常量端序。
 use code_forge::backend::{CompileOptions, CompileSession, riscv64};
+use code_forge::ir::Endianness;
 use code_forge::ir::ir::mem_flags::MemFlags;
 use code_forge::prelude::*;
 use forge_test_model::{CaseResult, MatrixReport, Outcome};

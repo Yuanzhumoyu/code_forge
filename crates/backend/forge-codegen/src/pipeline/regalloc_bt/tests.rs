@@ -277,3 +277,222 @@ fn test_spill_slot_width_aware() {
         "Allocator should handle high register pressure"
     );
 }
+
+/// 验证两地址 `ReuseInput`（`tied`）绑定在源操作数本指令后死亡时复用其物理寄存器，
+/// 且 `defs_flags()`/`uses_flags()` 标志位元数据可被分配器无误消费。
+#[test]
+fn test_tied_reuse_input_and_flags_insts() {
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct TiedFlagInst {
+        id: u32,
+        tied: bool,
+        defs_f: bool,
+        uses_f: bool,
+    }
+    impl MachineInst for TiedFlagInst {
+        fn operands(&self) -> smallvec::SmallVec<[crate::machine::inst::InstOperand; 4]> {
+            use crate::machine::inst::{InstOperand, OperandConstraint, OperandRole};
+            let mut ops = smallvec::SmallVec::new();
+            if self.tied {
+                ops.push(InstOperand {
+                    field: 0,
+                    slot: Some(0),
+                    class: Some(RegClass::GPR64),
+                    constraint: OperandConstraint::Any,
+                    role: OperandRole::Use,
+                    settable: true,
+                });
+                ops.push(InstOperand {
+                    field: 1,
+                    slot: Some(1),
+                    class: Some(RegClass::GPR64),
+                    constraint: OperandConstraint::ReuseInput(0),
+                    role: OperandRole::Def,
+                    settable: true,
+                });
+            } else {
+                ops.push(InstOperand {
+                    field: 0,
+                    slot: Some(0),
+                    class: Some(RegClass::GPR64),
+                    constraint: OperandConstraint::Any,
+                    role: OperandRole::Def,
+                    settable: true,
+                });
+            }
+            ops
+        }
+        fn is_branch(&self) -> bool {
+            false
+        }
+        fn branch_targets(&self) -> smallvec::SmallVec<[Block; 2]> {
+            smallvec::SmallVec::new()
+        }
+        fn is_call(&self) -> bool {
+            false
+        }
+        fn is_ret(&self) -> bool {
+            false
+        }
+        fn defs_flags(&self) -> bool {
+            self.defs_f
+        }
+        fn uses_flags(&self) -> bool {
+            self.uses_f
+        }
+    }
+    use crate::machine::lowering::OperandBind;
+
+    let mut vcode = crate::VCode::<TiedFlagInst>::new();
+    let bid = vcode.create_block(Block::new(0));
+    vcode.switch_to_block(bid);
+    vcode.push_inst(TiedFlagInst {
+        id: 0,
+        tied: false,
+        defs_f: false,
+        uses_f: false,
+    });
+    vcode.push_inst(TiedFlagInst {
+        id: 1,
+        tied: true,
+        defs_f: true,
+        uses_f: false,
+    });
+    vcode.push_inst(TiedFlagInst {
+        id: 2,
+        tied: false,
+        defs_f: false,
+        uses_f: true,
+    });
+    let v0 = xgpr(0);
+    let v1 = xgpr(1);
+    let v2 = xgpr(2);
+    let inst_ops: Vec<smallvec::SmallVec<[OperandBind; 2]>> = vec![
+        smallvec::smallvec![OperandBind::def(v0, 0)],
+        smallvec::smallvec![OperandBind::use_(v0, 0), OperandBind::def(v1, 1)],
+        smallvec::smallvec![OperandBind::def(v2, 0)],
+    ];
+    let config = make_config(8, 8);
+    let alloc = BacktrackingAllocator::new();
+    let result = alloc.allocate(&vcode, &config, &inst_ops, &[]).unwrap();
+    assert_eq!(
+        result.preg(v0),
+        result.preg(v1),
+        "tied ReuseInput 应在源操作数死亡时复用同一物理寄存器"
+    );
+}
+
+#[test]
+fn ion_avoids_future_clobber_without_spilling() {
+    use crate::machine::lowering::OperandBind;
+    let mut vcode = crate::VCode::<DummyInst>::new();
+    let bid = vcode.create_block(Block::new(0));
+    vcode.switch_to_block(bid);
+    vcode.push_inst(DummyInst { id: 0 }); // def v0
+    vcode.push_inst(DummyInst { id: 1 }); // clobbers r7 (最高号，朴素分配器会先选 r7)
+    vcode.push_inst(DummyInst { id: 2 }); // use v0
+    let v0 = xgpr(0);
+    let inst_ops: Vec<smallvec::SmallVec<[OperandBind; 2]>> = vec![
+        smallvec::smallvec![OperandBind::def(v0, 0)],
+        smallvec::smallvec![],
+        smallvec::smallvec![OperandBind::use_(v0, 0)],
+    ];
+    let clobber_map = vec![
+        vec![],
+        vec![RegClobber::All(PReg::new(7, RegClass::GPR64))],
+        vec![],
+    ];
+    let config = make_config(8, 0);
+    let result = BacktrackingAllocator::new()
+        .allocate(&vcode, &config, &inst_ops, &clobber_map)
+        .unwrap();
+    assert!(
+        !result.is_spilled(v0),
+        "Ion 预知未来 clobber 后应避开 r7，实现零溢出"
+    );
+    assert_ne!(result.preg(v0), Some(PReg::new(7, RegClass::GPR64)));
+}
+
+#[test]
+fn ion_coalesces_move_bundle_to_same_preg() {
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct MoveInst {
+        id: u32,
+        is_mov: bool,
+    }
+    impl crate::machine::inst::MachineInst for MoveInst {
+        fn operands(&self) -> smallvec::SmallVec<[crate::machine::inst::InstOperand; 4]> {
+            smallvec::SmallVec::new()
+        }
+        fn is_branch(&self) -> bool {
+            false
+        }
+        fn branch_targets(&self) -> smallvec::SmallVec<[Block; 2]> {
+            smallvec::SmallVec::new()
+        }
+        fn is_call(&self) -> bool {
+            false
+        }
+        fn is_ret(&self) -> bool {
+            false
+        }
+        fn is_move(&self) -> Option<(u32, u32)> {
+            self.is_mov.then_some((0, 1))
+        }
+    }
+    use crate::machine::lowering::OperandBind;
+    let mut vcode = crate::VCode::<MoveInst>::new();
+    let bid = vcode.create_block(Block::new(0));
+    vcode.switch_to_block(bid);
+    vcode.push_inst(MoveInst {
+        id: 0,
+        is_mov: false,
+    }); // def v0
+    vcode.push_inst(MoveInst {
+        id: 1,
+        is_mov: true,
+    }); // mov v1, v0 (v0 在此处死亡)
+    vcode.push_inst(MoveInst {
+        id: 2,
+        is_mov: false,
+    }); // use v1
+    let v0 = xgpr(0);
+    let v1 = xgpr(1);
+    let inst_ops: Vec<smallvec::SmallVec<[OperandBind; 2]>> = vec![
+        smallvec::smallvec![OperandBind::def(v0, 0)],
+        smallvec::smallvec![OperandBind::def(v1, 0), OperandBind::use_(v0, 1)],
+        smallvec::smallvec![OperandBind::use_(v1, 0)],
+    ];
+    let config = make_config(8, 0);
+    let result = BacktrackingAllocator::new()
+        .allocate(&vcode, &config, &inst_ops, &[])
+        .unwrap();
+    assert_eq!(
+        result.preg(v0),
+        result.preg(v1),
+        "无冲突 move 的源与目标应被 Ion Bundle 合并到同一物理寄存器"
+    );
+}
+
+#[test]
+fn fast_alloc_mode_completes_without_ion_prepass() {
+    use crate::machine::lowering::OperandBind;
+    let mut vcode = crate::VCode::<DummyInst>::new();
+    let bid = vcode.create_block(Block::new(0));
+    vcode.switch_to_block(bid);
+    vcode.push_inst(DummyInst { id: 0 });
+    vcode.push_inst(DummyInst { id: 1 });
+    let v0 = xgpr(0);
+    let v1 = xgpr(1);
+    let inst_ops: Vec<smallvec::SmallVec<[OperandBind; 2]>> = vec![
+        smallvec::smallvec![OperandBind::def(v0, 0)],
+        smallvec::smallvec![OperandBind::use_(v0, 0), OperandBind::def(v1, 1)],
+    ];
+    let mut config = make_config(8, 0);
+    config.fast_mode = true;
+    let result = BacktrackingAllocator::new()
+        .allocate(&vcode, &config, &inst_ops, &[])
+        .unwrap();
+    assert!(result.preg(v0).is_some());
+    assert!(result.preg(v1).is_some());
+}

@@ -62,6 +62,8 @@ enum Cmd {
     Init(cmd::init::Args),
     /// 执行清单门禁（`--subset`、`--step`、`--guards`、`--list`、`--json`）
     Gate(cmd::gate::Args),
+    /// 单文件检视降级 IR、VCode 与目标汇编（免手拼 FORGE_TRACE_* 环境变量）
+    Inspect(cmd::inspect::Args),
 }
 
 fn main() {
@@ -69,7 +71,13 @@ fn main() {
     let code = match dispatch(&cli) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("错误: {e:#}");
+            let msg = format!("{e:#}");
+            eprintln!("错误: {msg}");
+            if msg.contains("[cap:") {
+                eprintln!(
+                    "提示: 该错误属于明确声明的后端能力边界，详见 docs/reference/backend-gaps.md"
+                );
+            }
             1
         }
     };
@@ -92,5 +100,6 @@ fn dispatch(cli: &Cli) -> anyhow::Result<i32> {
             Ok(0)
         }
         Cmd::Gate(a) => cmd::gate::run(a, cli.verbose),
+        Cmd::Inspect(a) => cmd::inspect::run(a, &env, cli.verbose),
     }
 }

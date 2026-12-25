@@ -240,7 +240,7 @@ fn mark_invariants(
                 // P1-5：load 在「地址不变 + 循环内无 may-alias 写」时可外提
                 // （每迭代读同一位置 → 提前到 preheader 只读一次等价）。
                 // volatile / 原子 load 保留可观察语义，不外提。
-                if crate::scalar::cse::is_load_op(&inst.opcode) {
+                if matches!(inst.opcode, Opcode::Load | Opcode::Fload) {
                     // 外提可能让零次迭代路径执行读取，必须有不陷阱保证：
                     // 显式 NOTRAP，或地址基于带 `dereferenceable` 保证的
                     // noalias 形参（rustc 的 &T，入口即保证可解引用）。

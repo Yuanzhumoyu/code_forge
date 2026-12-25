@@ -531,6 +531,9 @@ pub enum RegClass {
     VEC(u16),
     /// 掩码寄存器（如 x86 AVX-512 k0-k7），payload = **位宽**。
     KReg(u16),
+    /// 谱声明的开放式自定义寄存器类（如 PowerPC CR / SVE P-reg / m68k 地址寄存器 / DSP 累加器）。
+    /// `id` 为类名的确定性 16 位标识，`bits` 为该寄存器类的位宽，保持 `Copy` 零堆分配热路径。
+    Custom { id: u16, bits: u16 },
 }
 
 /// 向后兼容别名与便捷常量。
@@ -564,7 +567,11 @@ impl RegClass {
     /// 此类寄存器的**位宽**—— 由 payload 决定，支持任意 ISA 宽度。
     pub fn bits(self) -> u16 {
         match self {
-            Self::GPR(w) | Self::FPR(w) | Self::VEC(w) | Self::KReg(w) => w,
+            Self::GPR(w)
+            | Self::FPR(w)
+            | Self::VEC(w)
+            | Self::KReg(w)
+            | Self::Custom { bits: w, .. } => w,
         }
     }
 
@@ -582,6 +589,11 @@ impl RegClass {
     /// 是否为整数类（GPR 族）。
     pub fn is_int(self) -> bool {
         matches!(self, Self::GPR(_))
+    }
+
+    /// 是否为谱声明的开放式自定义寄存器类。
+    pub fn is_custom(self) -> bool {
+        matches!(self, Self::Custom { .. })
     }
 
     /// 从 `Debug` 形态的名字解析（`"GPR(8)"` = 8 **字节** → `GPR(64)` = 64 **位**）。
@@ -656,6 +668,7 @@ impl Display for RegClass {
             Self::FPR(w) => write!(f, "fpr{}", w),
             Self::VEC(w) => write!(f, "vec{}", w),
             Self::KReg(w) => write!(f, "kreg{}", w),
+            Self::Custom { id, bits } => write!(f, "custom_{id:04x}_{bits}"),
         }
     }
 }

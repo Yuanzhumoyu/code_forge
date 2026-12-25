@@ -37,10 +37,10 @@ fn check(word: u32, endian: Endianness, fmt: FloatFmt, op: Opcode) {
     layout.pointer_layout.insert(0, (word / 8, word / 8));
     builder.set_data_layout(layout);
     let (_, p) = builder.create_entry_block();
-    let a = builder.fload(p[0], ty);
-    let b = builder.fload(p[1], ty);
+    let a = builder.load(p[0], ty);
+    let b = builder.load(p[1], ty);
     let result = builder.emit1(op, vec![a, b], vec![], ty, InstFlags::NONE);
-    builder.fstore(result, p[2]);
+    builder.store(result, p[2]);
     builder.ret(&[]);
     let mut f = builder.finish().unwrap();
     expand(&mut f).unwrap();

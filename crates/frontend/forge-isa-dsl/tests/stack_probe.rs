@@ -56,11 +56,7 @@ fn setup_validates_dataflow_effects_operands_and_machine_preservation() {
             "opcode = 2\neffect = [\"Write\"]",
             "pure setup",
         ),
-        (
-            "opcode = 2",
-            "opcode = 2\nimplicit_regs = [\"P3\"]",
-            "writes SP",
-        ),
+        ("opcode = 2", "opcode = 2\nclobbers = [\"P3\"]", "writes SP"),
         ("stack_align = 1", "stack_align = 0", "stack congruence"),
         ("stack_residue = 0", "stack_residue = 1", "stack congruence"),
         ("threshold = 32", "threshold = 0", "positive threshold"),
@@ -101,7 +97,7 @@ fn alias_names_and_several_size_materialization_instructions_are_supported() {
         );
     expand_str(&spec, "probe", Path::new("probe.toml")).unwrap();
     // 链接／固定寄存器的写入交给入口保存计划，不再从声明层禁止这种后端。
-    let spec = SPEC.replace("opcode = 3", "opcode = 3\nimplicit_regs = [\"P2\"]");
+    let spec = SPEC.replace("opcode = 3", "opcode = 3\nclobbers = [\"P2\"]");
     expand_str(&spec, "probe", Path::new("probe.toml")).unwrap();
 }
 
@@ -118,7 +114,10 @@ fn legacy_probe_fields_are_not_accepted() {
 
 #[test]
 fn inline_program_rejects_bad_control_flow_and_entry_writes() {
-    let source = include_str!("../../../../isa/x86.toml");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../isa/x86.toml");
+    let source = forge_isa_dsl::loader::LoadedSpec::load(&path)
+        .expect("加载 x86 谱")
+        .text;
     for (before, after, expected) in [
         ("JMP_REL32 next_page", "JMP_REL32 absent", "undefined label"),
         ("last_page:", "next_page:", "duplicate label"),

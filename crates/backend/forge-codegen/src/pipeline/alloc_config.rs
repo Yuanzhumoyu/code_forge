@@ -76,9 +76,16 @@ pub struct RegAllocConfig {
     /// "号 + 类"这一对事实，比裸 `(u32, RegClass)` 元组更难用错。
     pub entry_arg_srcs: Vec<PReg>,
 
+    /// 与 `param_xregs` 按位对齐的直接寄存器入参源（`None` 表示间接/栈/隐藏参数）。
+    /// 叶子函数中若第 `i` 个形参在活跃期内无 clobber 冲突，可直接留在自身的 `param_entry_srcs[i]`
+    /// 中实现零入口拷贝，同时仍对所有其他参数屏蔽整张 `entry_arg_srcs`。
+    pub param_entry_srcs: Vec<Option<PReg>>,
+
     /// 按 `(类, 排序后的 callee-saved 集合)` 缓存的候选顺序（跨函数共享）。
     /// 顺序只取决于机器类表、保留寄存器与本约定的 callee-saved。
     pub ranked_candidates: Arc<RankedCandidateCache>,
+    /// O0 极速快分配开关（true 走 FastAlloc 单趟路径，false 走 Ion 全局预分析与合并着色）。
+    pub fast_mode: bool,
 }
 
 /// 候选顺序缓存：键含约定相关的 callee-saved 集合与叶子偏好（同一张机器表在
@@ -118,8 +125,9 @@ impl RegAllocMachineStatic {
     ) -> Result<Self, IrError> {
         let ri = machine.reg_info();
         let frame = machine.frame_lowering();
+        let reg_class_infos = ri.register_classes();
         let mut classes = HashMap::new();
-        for info in ri.register_classes() {
+        for info in &reg_class_infos {
             classes.insert(
                 info.reg_class,
                 ClassConfig {
@@ -128,8 +136,24 @@ impl RegAllocMachineStatic {
                 },
             );
         }
+        let mut topology = ri.register_topology();
+        // 消费 `[reg.<name>].pair_of` 声明：将配对寄存器与其两个相邻成员子寄存器加入物理冲突边。
+        for pair_info in &reg_class_infos {
+            if let Some(member_name) = pair_info.pair_of
+                && let Some(member_info) = reg_class_infos.iter().find(|c| c.name == member_name)
+            {
+                for &pair_idx in &pair_info.allocatable {
+                    let lo_idx = pair_idx.saturating_mul(2);
+                    let hi_idx = lo_idx.saturating_add(1);
+                    let pair_preg = PReg::new(pair_idx, pair_info.reg_class);
+                    let lo_preg = PReg::new(lo_idx, member_info.reg_class);
+                    let hi_preg = PReg::new(hi_idx, member_info.reg_class);
+                    topology.add_pair_conflict(pair_preg, lo_preg, hi_preg);
+                }
+            }
+        }
         Ok(Self {
-            topology: Arc::new(ri.register_topology()),
+            topology: Arc::new(topology),
             classes: Arc::new(classes),
             sp_reg: match ri.sp_reg() {
                 FrameAccess::Register(r) => Some(PReg::new(r.to_index(), r.class())),
@@ -177,7 +201,9 @@ impl RegAllocConfig {
             param_xregs: Vec::new(),
             param_reg_count: 0,
             entry_arg_srcs: Vec::new(),
+            param_entry_srcs: Vec::new(),
             ranked_candidates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            fast_mode: false,
         }
     }
 }

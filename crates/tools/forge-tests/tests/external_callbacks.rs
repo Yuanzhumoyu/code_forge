@@ -2,6 +2,7 @@
 use code_forge::backend::{
     CompileOptions, CompileSession, CompiledFunction, TargetMachine, arm64, riscv64,
 };
+use code_forge::ir::Endianness;
 use code_forge::prelude::*;
 use forge_test_model::{CaseResult, MatrixReport, Outcome};
 use forge_tests::exec::image::ImageFunction;

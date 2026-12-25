@@ -6,6 +6,7 @@ use code_forge::backend::{
 // 原生 x86 执行只在 Windows x86_64 宿主可用；其它宿主先不导入（避免未使用告警）。
 #[cfg(all(windows, target_arch = "x86_64"))]
 use code_forge::backend::x86;
+use code_forge::ir::Endianness;
 use code_forge::prelude::*;
 use code_forge::{RelocKind, Relocation, SymbolRef};
 #[cfg(all(windows, target_arch = "x86_64"))]

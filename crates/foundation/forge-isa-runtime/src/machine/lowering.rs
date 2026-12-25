@@ -235,10 +235,22 @@ pub trait TargetLowering: Send + Sync + 'static {
         ctx: &mut LowerCtx,
     ) -> Result<InstPacket<Self::Inst>, IrError>;
 
+    /// 该 ISA 的 `[lower.BrCmp]` 可安全融合的最小比较操作数位宽（`None` 表示不支持融合）。
+    /// 由 DSL 按 `[[lower.BrCmp]]` 中 `{lhs}` 寄存器槽的最小声明宽度自动派生，零架构硬编码。
+    fn fused_branch_compare_min_bits(&self) -> Option<u32> {
+        None
+    }
+
     /// 该 ISA 的 `[lower.BrCmp]` 序列可直接消费条件值定义处的整数比较
     /// （`icmp` + 条件分支融合）：为真时 lowering 驱动跳过 Icmp 指令的常规
     /// 降低，把比较操作数留给终结符序列比较并跳转。
     fn supports_fused_branch_compare(&self) -> bool {
+        self.fused_branch_compare_min_bits().is_some()
+    }
+
+    /// 该 ISA 是否在谱中声明了原生 `[lower.Rotl]` 与 `[lower.Rotr]` 规则；
+    /// 为真时宽整数合法化对原生位宽且计数合法的常量旋转直接透传给后端指令选择。
+    fn supports_native_rotate(&self) -> bool {
         false
     }
 

@@ -97,6 +97,9 @@ pub struct AllocResult {
     pub saved_registers: crate::machine::saved_registers::SavedRegisters,
     /// 序言固定保存区；坐标相对入口 SP，不能和建立 FP 后的 ABI 槽混用。
     pub fixed_saved_registers: crate::machine::saved_registers::SavedRegisters,
+    /// 纯叶子无帧快路径标记：为 `true` 时序言跳过栈探测/保存区/帧指针建立与栈分配，
+    /// 尾声仅发射返回指令。由管线在确认零调用、零保存寄存器、零局部槽、零 spill 与零栈参后置位。
+    pub omit_frame: bool,
     /// 帧布局信息
     pub frame_info: FrameInfo,
 }
@@ -133,16 +136,47 @@ impl FrameInfo {
         frame_size: u32,
         external_saves: i64,
     ) -> Result<crate::machine::frame::FrameAddress, IrError> {
+        self.spill_address_with_growth(
+            slot_offset,
+            frame_size,
+            external_saves,
+            crate::machine::frame::StackGrowth::Down,
+        )
+    }
+
+    /// 按目标栈增长方向计算 spill 槽的 SP/FP 坐标：
+    /// - `Down`：最终 SP 在帧底，spill 位于 `SP + spill_base + slot` / `FP - frame_size - external_saves + sp_off`；
+    /// - `Up`：最终 SP 在帧顶，spill 位于 `SP - (spill_base + slot)` / `FP + frame_size + external_saves - sp_off`。
+    pub fn spill_address_with_growth(
+        &self,
+        slot_offset: i32,
+        frame_size: u32,
+        external_saves: i64,
+        growth: crate::machine::frame::StackGrowth,
+    ) -> Result<crate::machine::frame::FrameAddress, IrError> {
         if slot_offset < 0 || external_saves < 0 {
             return Err(IrError::Semantic("invalid spill coordinate".into()));
         }
-        let sp_offset = i64::from(self.spill_base_offset) + i64::from(slot_offset);
-        let fp_offset = (sp_offset - i64::from(frame_size))
-            .checked_sub(external_saves)
+        let rel = i64::from(self.spill_base_offset) + i64::from(slot_offset);
+        let (sp_raw, fp_raw) = match growth {
+            crate::machine::frame::StackGrowth::Down => {
+                let fp = (rel - i64::from(frame_size)).checked_sub(external_saves);
+                (Some(rel), fp)
+            }
+            crate::machine::frame::StackGrowth::Up => {
+                let sp = rel.checked_neg();
+                let fp = i64::from(frame_size)
+                    .checked_add(external_saves)
+                    .and_then(|total| total.checked_sub(rel));
+                (sp, fp)
+            }
+        };
+        let fp_offset = fp_raw
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| IrError::Semantic("spill coordinate exceeds frame range".into()))?;
-        let sp_offset = i32::try_from(sp_offset)
-            .map_err(|_| IrError::Semantic("spill coordinate exceeds frame range".into()))?;
+        let sp_offset = sp_raw
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| IrError::Semantic("spill coordinate exceeds frame range".into()))?;
         Ok(crate::machine::frame::FrameAddress {
             sp: Some(i64::from(sp_offset)),
             fp: Some(i64::from(fp_offset)),
@@ -165,6 +199,7 @@ impl Default for AllocResult {
             param_bytes: Vec::new(),
             saved_registers: Default::default(),
             fixed_saved_registers: Default::default(),
+            omit_frame: false,
             frame_info: FrameInfo {
                 spill_area_size: 0,
                 spill_area_align: 1,

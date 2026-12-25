@@ -62,11 +62,30 @@ impl FrontendSlots {
         slot_bytes: u32,
         bounds: FrameBounds,
     ) -> Result<(u32, Vec<(Inst, i64)>), IrError> {
+        self.allocate_with_growth(
+            slot_bytes,
+            bounds,
+            forge_isa_runtime::machine::frame::StackGrowth::Down,
+        )
+    }
+
+    /// 按目标栈增长方向分配局部槽偏移：向下增长使用负偏移，向上增长使用正偏移。
+    pub(crate) fn allocate_with_growth(
+        &self,
+        slot_bytes: u32,
+        bounds: FrameBounds,
+        growth: forge_isa_runtime::machine::frame::StackGrowth,
+    ) -> Result<(u32, Vec<(Inst, i64)>), IrError> {
         let mut depth = bounds.value(self.stackaddr_depth as u64)?;
         let mut offsets = Vec::with_capacity(self.allocas.len());
         for &(inst, bytes) in &self.allocas {
+            let prev_depth = depth;
             depth = bounds.add(depth, bounds.align(bytes, slot_bytes)?)?;
-            offsets.push((inst, -i64::from(depth)));
+            let offset = match growth {
+                forge_isa_runtime::machine::frame::StackGrowth::Down => -i64::from(depth),
+                forge_isa_runtime::machine::frame::StackGrowth::Up => i64::from(prev_depth),
+            };
+            offsets.push((inst, offset));
         }
         // StackAddr 的保留槽契约仍含一个尾槽；所有消费者共享同一个结果。
         let footprint = bounds.add(depth, slot_bytes)?;
@@ -263,5 +282,32 @@ mod tests {
             assert_eq!(slots.allocas[0].1, 13);
             assert_eq!(slots.allocate(unit, bounds).unwrap().0, expected);
         }
+    }
+
+    /// 向上增长栈（`StackGrowth::Up`）应分配非负递增偏移，与向下增长对称。
+    #[test]
+    fn allocate_with_upward_stack_growth_assigns_non_negative_offsets() {
+        let bounds = FrameBounds::new(8).unwrap();
+        let slots = FrontendSlots {
+            stackaddr_depth: 8,
+            allocas: vec![(Inst::new(0), 8), (Inst::new(1), 16)],
+        };
+        let (down_depth, down_offsets) = slots
+            .allocate_with_growth(
+                8,
+                bounds,
+                forge_isa_runtime::machine::frame::StackGrowth::Down,
+            )
+            .unwrap();
+        let (up_depth, up_offsets) = slots
+            .allocate_with_growth(
+                8,
+                bounds,
+                forge_isa_runtime::machine::frame::StackGrowth::Up,
+            )
+            .unwrap();
+        assert_eq!(down_depth, up_depth);
+        assert_eq!(down_offsets, vec![(Inst::new(0), -16), (Inst::new(1), -32)]);
+        assert_eq!(up_offsets, vec![(Inst::new(0), 8), (Inst::new(1), 16)]);
     }
 }

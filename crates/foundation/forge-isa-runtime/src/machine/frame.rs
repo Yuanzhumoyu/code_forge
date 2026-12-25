@@ -6,6 +6,14 @@
 use crate::{AllocResult, CodeSink, IrError};
 use forge_ir::RegClass; // AllocResult = AllocResult (type alias)
 
+/// 栈增长方向：大多数架构向下（高地址 → 低地址），PA-RISC 等架构向上增长。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StackGrowth {
+    #[default]
+    Down,
+    Up,
+}
+
 /// 同一栈字节相对各个已建立基址的坐标。未知基址为 None，后端不能猜测它。
 /// 宿主 i64 只承载有符号字节距离，不代表目标的指针宽度。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +90,26 @@ pub trait TargetFrameLowering: Send + Sync + 'static {
     /// 同时约束 JIT 与对象输出。对象编码器不能表示时应拒绝，不能降低对齐。
     fn function_alignment(&self) -> u32 {
         1
+    }
+
+    /// 栈增长方向（默认向下增长）。
+    fn stack_growth(&self) -> StackGrowth {
+        StackGrowth::Down
+    }
+
+    /// 调用/分支指令后的延迟槽条数（默认 0）。
+    fn delay_slot(&self) -> u8 {
+        0
+    }
+
+    /// VLIW 指令包槽数（默认 1，表示常规逐条发射；> 1 时按基本块边界以 NOP 补齐至包宽整数倍）。
+    fn bundle_slots(&self) -> u32 {
+        1
+    }
+
+    /// 单条延迟槽填充 NOP 字节序列（默认复用 `text_align_fill()`）。
+    fn delay_slot_nop_bytes(&self) -> &'static [u8] {
+        self.text_align_fill()
     }
 
     /// **热循环对齐要求**（字节；0 = 不对齐，缺省）。发射侧对 CFG 回边识别出的

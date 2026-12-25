@@ -57,11 +57,7 @@ fn fixture(shape: Shape, fp: usize, receiver: bool) -> Module {
         // 输出分别写回独立对象；不能把向量值转成指针或用无序的 lane 求和代替。
         for (i, ty) in [hva, TypeId::F64, TypeId::I64].into_iter().enumerate() {
             let v = b.va_arg(ap, ty);
-            if ty == TypeId::F64 {
-                b.fstore(v, args[i]);
-            } else {
-                b.store(v, args[i]);
-            }
+            b.store(v, args[i]);
         }
         b.ret(&[]);
         m.add_function(b.finish().unwrap());

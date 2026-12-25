@@ -75,6 +75,27 @@ impl<M: TargetMachine> JitLoader<M> {
             CompileOptions::new(),
         )))
     }
+
+    /// 流式定义并立刻链接单个函数：
+    /// - 自动创建入口块并把入口参数切片传给构建闭包；
+    /// - 若签名未显式指定调用约定（仍为默认值），且本机存在宿主 ABI 参照，则自动绑定宿主 C 约定。
+    pub fn define_function(
+        &mut self,
+        name: &str,
+        signature: FunctionSignature,
+        build_fn: impl FnOnce(&mut FunctionBuilder, &[forge_ir::Value]),
+    ) -> Result<(), IrError> {
+        let mut sig = signature;
+        if sig.calling_convention == forge_ir::CallConvId::default()
+            && let Some(host) = self.host_abi.as_ref()
+        {
+            sig = sig.with_calling_convention(forge_ir::CallConvId::named(host.convention()));
+        }
+        self.add_function(name, &sig, |b| {
+            let (_entry, params) = b.create_entry_block();
+            build_fn(b, &params);
+        })
+    }
     /// 捕获请求与后端的独立宿主参照；不查询全局目录或从请求 ABI 反推执行能力。
     pub fn from_context(context: Arc<CompileContext<M>>) -> Self {
         let host_abi = context.machine().host_abi();

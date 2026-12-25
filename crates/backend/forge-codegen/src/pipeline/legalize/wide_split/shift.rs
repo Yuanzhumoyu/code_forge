@@ -10,11 +10,16 @@ pub(crate) fn handles(op: Opcode) -> bool {
 
 /// 只把原生宽度、已知合法的常量移位留给 ISA；本模块生成的基本移位也满足此条件。
 /// 以此收敛，而不是打上可被输入伪造的“已合法化”标志。
-pub(super) fn needs_expansion(f: &Function, inst: &Instruction, w: u32) -> bool {
+pub(super) fn needs_expansion(
+    f: &Function,
+    inst: &Instruction,
+    w: u32,
+    native_rotate: bool,
+) -> bool {
     if !handles(inst.opcode) || inst.is_tombstone() {
         return false;
     }
-    if matches!(inst.opcode, Opcode::Rotl | Opcode::Rotr) {
+    if matches!(inst.opcode, Opcode::Rotl | Opcode::Rotr) && !native_rotate {
         return true;
     }
     let width = inst

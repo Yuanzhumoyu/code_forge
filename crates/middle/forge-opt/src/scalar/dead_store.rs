@@ -36,64 +36,12 @@ impl OptimizationPass for DeadStoreElimPass {
     }
 }
 
-/// 对单个函数执行块内死 store 消除。
+/// 对单个函数执行死 store 消除：沿唯一后继/唯一前驱直线块链单趟扫描
+/// （单块即长度为 1 的链，避免单块与链扫描重复遍历），再补充未逃逸只写分配的死写清理。
 pub fn eliminate_dead_stores(func: &mut Function) -> Result<PassResult, IrError> {
     let mut result = PassResult::default();
     let alias = AliasAnalysis::new();
-    // 待删除的冗余 store（循环后统一 kill，避免借用冲突）
-    let mut to_kill: Vec<Inst> = Vec::new();
-
-    let block_count = func.dfg.block_count();
-    for bi in 0..block_count {
-        // 候选是尚未被观察的写入，而非“每个对象最后一次写”。同一对象可以有
-        // 多个互不相交候选；一个宽写入也可以同时覆盖多个较窄候选。
-        let mut last_store: Vec<(MemoryRegion, Inst)> = Vec::new();
-        let inst_ids = func.dfg.block(Block::new(bi as u32)).inst_order.clone();
-
-        for inst_id in inst_ids {
-            let inst = &func.dfg.inst_data(inst_id);
-            let effects = MemoryEffects::of(inst);
-            if effects.ordered {
-                // 即使屏障访问其他对象，也可能发布/观察此前写入，不能跨越删除。
-                last_store.clear();
-                continue;
-            }
-            if !effects.reads && !effects.writes {
-                continue;
-            }
-            let Some(access) = alias.access(func, inst) else {
-                last_store.clear();
-                continue;
-            };
-            if effects.reads {
-                last_store
-                    .retain(|(region, _)| region.alias(access.region) == AliasResult::NoAlias);
-            }
-            if effects.writes {
-                last_store.retain(|&(region, prev)| {
-                    // 覆盖方向必须是“当前写包含此前写”；同址的窄写也不能杀死宽写。
-                    // 字节范围证明不依赖两次写入的类型或值是否相同。
-                    if access.region.fully_covers(region) {
-                        to_kill.push(prev);
-                        false
-                    } else {
-                        // 重叠但未完整覆盖时，保守遗忘候选，不删除指令。
-                        region.alias(access.region) == AliasResult::NoAlias
-                    }
-                });
-                if access.region.address.object != MemoryObject::Unknown
-                    && access.region.address.offset.is_some()
-                    && access.region.size.is_some_and(|size| size > 0)
-                {
-                    last_store.push((access.region, inst_id));
-                }
-            }
-        }
-    }
-
-    for inst in dead_stores_across_chains(func, &alias) {
-        to_kill.push(inst);
-    }
+    let to_kill = dead_stores_across_chains(func, &alias);
 
     // 从未被读取、也未逃逸的分配：其全部写入都是死写（块内“后写覆盖”之外
     // 的另一类可证明死写；`(u64,u64)` 实参缓冲这类“只写不读”的对象靠它清理）。
@@ -135,6 +83,8 @@ fn dead_stores_across_chains(func: &Function, alias: &AliasAnalysis) -> Vec<Inst
             }
         }
         let mut block = start;
+        // 候选是尚未被观察的写入，而非“每个对象最后一次写”。同一对象可以有
+        // 多个互不相交候选；一个宽写入也可以同时覆盖多个较窄候选。
         let mut pending: Vec<(MemoryRegion, Inst)> = Vec::new();
         loop {
             visited.insert(block);
@@ -146,6 +96,7 @@ fn dead_stores_across_chains(func: &Function, alias: &AliasAnalysis) -> Vec<Inst
                 }
                 let effects = MemoryEffects::of(inst);
                 if effects.ordered {
+                    // 即使屏障访问其他对象，也可能发布/观察此前写入，不能跨越删除。
                     pending.clear();
                     continue;
                 }
@@ -162,10 +113,12 @@ fn dead_stores_across_chains(func: &Function, alias: &AliasAnalysis) -> Vec<Inst
                 }
                 if effects.writes {
                     pending.retain(|&(region, prev)| {
+                        // 覆盖方向必须是“当前写包含此前写”；同址的窄写也不能杀死宽写。
                         if access.region.fully_covers(region) {
                             kill.push(prev);
                             false
                         } else {
+                            // 重叠但未完整覆盖时，保守遗忘候选，不删除指令。
                             region.alias(access.region) == AliasResult::NoAlias
                         }
                     });
@@ -208,7 +161,7 @@ fn dead_stores_across_chains(func: &Function, alias: &AliasAnalysis) -> Vec<Inst
 fn dead_allocation_stores(func: &Function) -> Vec<Inst> {
     let mut kill = Vec::new();
     for (_, inst) in func.dfg.insts() {
-        if inst.opcode != Opcode::Alloca {
+        if inst.opcode != Opcode::Alloca || inst.flags.contains(InstFlags::SIDE_EFFECT) {
             continue;
         }
         let Some(&ptr) = inst.results.first() else {

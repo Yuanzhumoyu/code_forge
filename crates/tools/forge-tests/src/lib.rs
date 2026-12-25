@@ -316,9 +316,8 @@ pub fn parse_opcode_name(name: &str) -> code_forge::ir::Opcode {
 
 pub mod prelude {
     pub use code_forge::backend::{AllocResult, CodeSink, CompileSession, Registry};
-    pub use code_forge::prelude::{
-        Block, FunctionBuilder, FunctionSignature, TypeId, TypeStore, VReg,
-    };
+    pub use code_forge::ir::{TypeStore, VReg};
+    pub use code_forge::prelude::{Block, FunctionBuilder, FunctionSignature, TypeId};
     pub type Signature = FunctionSignature;
     pub use TypeId as Type;
 }

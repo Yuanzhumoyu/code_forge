@@ -3,6 +3,7 @@ use code_forge::SymbolRef;
 use code_forge::backend::{
     CompileOptions, CompileSession, CompiledModule, TargetMachine, arm64, riscv64, x86,
 };
+use code_forge::ir::Endianness;
 use code_forge::prelude::*;
 use forge_tests::exec::image::ImageInput;
 

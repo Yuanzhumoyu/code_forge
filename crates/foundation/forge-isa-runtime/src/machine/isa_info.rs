@@ -48,6 +48,17 @@ pub struct FieldInfo {
 // RegisterClassInfo — 寄存器类运行时信息
 // ============================================================
 
+/// 寄存器类能力标签（与 ISA-DSL `[reg.<name>].capabilities` 对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegCapability {
+    Allocatable,
+    Value,
+    Address,
+    Predicate,
+    Flags,
+    Special,
+}
+
 #[derive(Debug, Clone)]
 pub struct RegisterClassInfo {
     pub name: &'static str,
@@ -57,6 +68,10 @@ pub struct RegisterClassInfo {
     pub reg_class: forge_ir::RegClass,
     /// 可分配的物理寄存器编码号；空表示该类没有可分配资源。
     pub allocatable: Vec<u32>,
+    /// 声明的能力标签（为空时由历史默认规则解释）。
+    pub capabilities: &'static [RegCapability],
+    /// 若本类由相邻成员寄存器配对组成（如 8 位对组成 16 位），记录成员组名。
+    pub pair_of: Option<&'static str>,
 }
 
 // ============================================================
@@ -109,6 +124,8 @@ mod tests {
             prefix: "r",
             reg_class: forge_ir::RegClass::GPR64,
             allocatable: (0..16).collect(),
+            capabilities: &[RegCapability::Allocatable, RegCapability::Value],
+            pair_of: None,
         };
         assert_eq!(info.name, "GPR");
         assert_eq!(info.count, 16);

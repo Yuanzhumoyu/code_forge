@@ -362,6 +362,7 @@ dependencies = [
  "forge-dsl",
  "forge-grammar",
  "forge-ir",
+ "forge-ir-forge",
  "forge-ir-forge-text",
  "forge-ir-llvm",
  "forge-ir-llvm-text",

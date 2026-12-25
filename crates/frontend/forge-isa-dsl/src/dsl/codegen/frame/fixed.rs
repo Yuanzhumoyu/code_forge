@@ -187,7 +187,22 @@ pub(super) fn sequence(
             let (_, fid, slot, _) = info.operands.first().ok_or("push/pop needs a register")?;
             let class = slot.class.ok_or("push/pop needs a register class")?;
             let vn = &info.vn;
-            let sign = if load { 1i64 } else { -1i64 };
+            let sign = match frame.stack_growth {
+                crate::dsl::model::StackGrowth::Down => {
+                    if load {
+                        1i64
+                    } else {
+                        -1i64
+                    }
+                }
+                crate::dsl::model::StackGrowth::Up => {
+                    if load {
+                        -1i64
+                    } else {
+                        1i64
+                    }
+                }
+            };
             let sp_event = cfi::event(quote! { AdjustSp(#sign * __save_bytes) });
             body = quote! {
                 if __preg.class == #class && __frame_push_pop(__preg)
@@ -204,6 +219,8 @@ pub(super) fn sequence(
     }
     let offset = if outside {
         quote! { 0i64 }
+    } else if frame.stack_growth == crate::dsl::model::StackGrowth::Up {
+        quote! { i64::from(__slot.depth) - i64::from(__frame_size) }
     } else {
         quote! { i64::from(__frame_size) - i64::from(__slot.depth) }
     };

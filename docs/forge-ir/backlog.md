@@ -5,6 +5,12 @@
 > 下表为归档时（2026-08 基线：LLVM Assembler 452 全收敛、roundtrip 0 缺口、
 > workspace 全绿）**仍未关闭的待办**摘录，每项标注出处档供开工前回读全文。
 > ⚠️ 开工前请以代码现状复核（文档停更于 2026-08，仓库已继续演进）。
+>
+> **2026-12-24 台账收口说明**：下表中 #1、`agg_expand` 迁移、#3 嵌套常量折叠、
+> #4 fuzz/负向守卫/执行对照、#5 criterion 基准、#6 win64/sysv64 大聚合按值传参及返回、
+> #8 `register_external` 错误透传均已落地；#2 中的巨型文件拆解（`isa/arm64`、`isa/x86`、
+> `dsl/model`、`dsl/validate`、`forge-rustc/src/backend`）亦已完成。当前仅保留设计/长期项
+> （`isel_strategy` 语义、SjLj/SEH 异常、semantic 层产品决策）。
 
 | # | 待办 | 状态提示 | 出处（archive/forge-ir/） |
 | --- | --- | --- | --- |

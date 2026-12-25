@@ -55,6 +55,10 @@ pub(super) struct BtState<'a> {
     pub(super) starts: Vec<(ProgPoint, XReg)>,
     /// `starts` 的扫描游标（每条指令只前进，总代价 O(区间数)）。
     pub(super) next_start: usize,
+    /// 当前指令点架构条件标志位是否活跃（由 `defs_flags()` 置位、`uses_flags()` 消费）。
+    pub(super) flags_live: bool,
+    /// Ion 预分析数据（O1+ 开启，O0 FastAlloc 为 `None`）。
+    pub(super) ion: Option<super::ion::IonContext>,
 }
 
 impl<'a> BtState<'a> {
@@ -94,7 +98,64 @@ impl<'a> BtState<'a> {
             current_clobbers: smallvec::SmallVec::new(),
             starts,
             next_start: 0,
+            flags_live: false,
+            ion: None,
         }
+    }
+
+    /// 在函数入口预分配前 `param_reg_count` 个寄存器形参，超额栈形参直接归槽。
+    pub(super) fn preallocate_params(&mut self, func_name: &str) -> Result<(), IrError> {
+        let config = self.config;
+        for (pi, &vreg) in config.param_xregs.iter().enumerate() {
+            if pi >= config.param_reg_count {
+                if !self.spill_slots.contains_key(&vreg) {
+                    self.spill_vreg(vreg)?;
+                }
+                continue;
+            }
+            if !self.assignments.contains_key(&vreg) {
+                let live = self.intervals.get(&vreg);
+                let is_dead = live
+                    .map(|iv| iv.uses.is_empty() && iv.defs.is_empty())
+                    .unwrap_or(false);
+                if is_dead {
+                    continue;
+                }
+                let class = self.vreg_class(vreg);
+                let preg = match self
+                    .try_in_place_entry_param(vreg, pi, class)
+                    .or_else(|| self.pop_free_for_vreg(vreg, class, &config.entry_arg_srcs))
+                {
+                    Some(p) => {
+                        self.assignments.insert(vreg, p);
+                        self.set_reg_owner(p, vreg);
+                        p
+                    }
+                    None => {
+                        crate::pipeline::events::emit(
+                            "PARAM-SPILLED",
+                            config.diagnostics.options(),
+                            &[
+                                ("fn", crate::pipeline::events::Field::Str(func_name)),
+                                ("param", crate::pipeline::events::Field::Usize(pi)),
+                                (
+                                    "reason",
+                                    crate::pipeline::events::Field::Str("entry-src-reserved"),
+                                ),
+                            ],
+                        );
+                        self.spill_vreg(vreg)?;
+                        continue;
+                    }
+                };
+                self.active.insert(vreg, preg);
+                self.peak_active = self.peak_active.max(self.active.len());
+                if config.diagnostics.enabled(crate::Trace::RegAlloc) {
+                    eprintln!("[pre] v{} class={class:?} -> {preg:?}", vreg.index());
+                }
+            }
+        }
+        Ok(())
     }
 
     // ── 块处理 ──
@@ -245,6 +306,7 @@ impl<'a> BtState<'a> {
                 }
             }
             // def 字段（写新值）：后分配
+            let inst_operands = inst.operands();
             let move_src = if inst.is_move().is_some() && inst_defs.len() == 1 {
                 let mut uses = slot
                     .iter()
@@ -284,9 +346,51 @@ impl<'a> BtState<'a> {
                         coalesced = true;
                     }
                     if !coalesced {
-                        self.assign_reg(vreg, OperandConstraint::Any, class, inst_uses, true)?;
+                        // 消费指令声明的 `tied` / `ReuseInput` 约束：当对应输入在本指令后已死亡
+                        // 或与目的同 vreg 时，复用其物理寄存器以满足两地址破坏性绑定。
+                        let def_constraint = slot
+                            .iter()
+                            .find(|b| {
+                                b.vreg == vreg && b.role == crate::machine::inst::OperandRole::Def
+                            })
+                            .and_then(|b| {
+                                inst_operands.iter().find(|op| {
+                                    op.role == crate::machine::inst::OperandRole::Def
+                                        && op.field == b.field
+                                })
+                            })
+                            .map(|op| op.constraint)
+                            .unwrap_or(OperandConstraint::Any);
+                        let effective_constraint = match def_constraint {
+                            OperandConstraint::ReuseInput(input_idx) => {
+                                let can_reuse = inst_uses.get(input_idx).is_some_and(|&src| {
+                                    src == vreg
+                                        || (!self.is_spilled(src)
+                                            && self.intervals.get(&src).is_some_and(|iv| {
+                                                iv.end_point() <= use_point.after()
+                                            }))
+                                });
+                                if can_reuse {
+                                    OperandConstraint::ReuseInput(input_idx)
+                                } else {
+                                    OperandConstraint::Any
+                                }
+                            }
+                            other => other,
+                        };
+                        self.assign_reg(vreg, effective_constraint, class, inst_uses, true)?;
                     }
                 }
+            }
+            // 更新隐式标志位活跃状态：控制流终结/调用清除跨块残留，`defs_flags` 置位。
+            if inst.uses_flags() && !inst.defs_flags() {
+                self.flags_live = false;
+            }
+            if inst.defs_flags() {
+                self.flags_live = true;
+            }
+            if inst.is_call() || inst.is_terminator() {
+                self.flags_live = false;
             }
             let d_assign = t_assign.map(|t| t.elapsed()).unwrap_or_default();
             let t_tail = timing.then(std::time::Instant::now);
@@ -364,8 +468,8 @@ impl<'a> BtState<'a> {
 
         match constraint {
             OperandConstraint::Any => {
-                // 从空闲池获取
-                if let Some(preg) = self.pop_free(class) {
+                // 从空闲池获取（O1+ 结合 Ion 合并提示与未来 clobber 避让）
+                if let Some(preg) = self.pop_free_for_vreg(vreg, class, &[]) {
                     super::verify::trace_assign_free(
                         vreg,
                         preg,
@@ -500,11 +604,31 @@ impl<'a> BtState<'a> {
                     })
                     .min()
                     .unwrap();
-                candidates.push((next_use, candidate, owners));
+                let safe_for_vreg = self.ion.as_ref().is_none_or(|ion| {
+                    !ion.conflicts_with_future_clobber(vreg, candidate, &self.config.topology)
+                });
+                let owner_weight = self
+                    .ion
+                    .as_ref()
+                    .map(|ion| {
+                        owners
+                            .iter()
+                            .map(|v| ion.spill_weight(*v))
+                            .max()
+                            .unwrap_or(100)
+                    })
+                    .unwrap_or(100);
+                candidates.push((
+                    safe_for_vreg,
+                    std::cmp::Reverse(owner_weight),
+                    next_use,
+                    candidate,
+                    owners,
+                ));
             }
         }
-        candidates.sort_by_key(|(next, p, _)| (*next, p.num));
-        if let Some((_, candidate, owners)) = candidates.pop() {
+        candidates.sort_by_key(|(safe, rev_w, next, p, _)| (*safe, *rev_w, *next, p.num));
+        if let Some((_, _, _, candidate, owners)) = candidates.pop() {
             // 最终有槽的值由 def 写槽、use 重装，驱逐处不写入可能陈旧的寄存器副本。
             for owner in owners {
                 self.spill_vreg(owner)?;
@@ -810,6 +934,7 @@ impl<'a> BtState<'a> {
             param_bytes: Vec::new(),
             saved_registers: Default::default(),
             fixed_saved_registers: Default::default(),
+            omit_frame: false,
             frame_info: FrameInfo {
                 spill_area_size,
                 spill_area_align: requirements.align,

@@ -7,10 +7,14 @@
 
 pub mod alias;
 pub mod debug_info;
+pub mod known_bits;
 pub mod loop_info;
+pub mod memory_ssa;
 pub mod use_list;
 
+use crate::analysis::known_bits::KnownBitsMap;
 use crate::analysis::loop_info::LoopForest;
+use crate::analysis::memory_ssa::MemorySsa;
 use crate::entity::map::SecondaryMap;
 use crate::entity::*;
 use crate::ir::function::Function;
@@ -95,6 +99,8 @@ pub struct AnalysisManager {
     successors: AnalysisSlot<SecondaryMap<Block, Vec<Block>>>,
     dominator_tree: AnalysisSlot<DominatorTree>,
     loop_forest: AnalysisSlot<LoopForest>,
+    memory_ssa: AnalysisSlot<MemorySsa>,
+    known_bits: AnalysisSlot<KnownBitsMap>,
 }
 
 impl AnalysisManager {
@@ -112,6 +118,8 @@ impl AnalysisManager {
         self.successors.clear();
         self.dominator_tree.clear();
         self.loop_forest.clear();
+        self.memory_ssa.clear();
+        self.known_bits.clear();
     }
 
     /// 显式失效次数（构成 [`AnalysisRevision`] 的一半）。
@@ -157,6 +165,22 @@ impl AnalysisManager {
         compute: impl FnOnce() -> LoopForest,
     ) -> Arc<LoopForest> {
         self.loop_forest.get(rev, compute)
+    }
+
+    pub fn memory_ssa(
+        &self,
+        rev: AnalysisRevision,
+        compute: impl FnOnce() -> MemorySsa,
+    ) -> Arc<MemorySsa> {
+        self.memory_ssa.get(rev, compute)
+    }
+
+    pub fn known_bits(
+        &self,
+        rev: AnalysisRevision,
+        compute: impl FnOnce() -> KnownBitsMap,
+    ) -> Arc<KnownBitsMap> {
+        self.known_bits.get(rev, compute)
     }
 }
 

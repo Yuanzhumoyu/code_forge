@@ -20,11 +20,7 @@ fn adjust(
     };
     let info = inst_info_by_name(infos, &name).unwrap();
     if info.inst.effect.iter().any(|e| *e != Effect::Pure)
-        || info
-            .inst
-            .implicit_regs
-            .as_ref()
-            .is_some_and(|r| !r.is_empty())
+        || info.inst.clobbers.as_ref().is_some_and(|r| !r.is_empty())
     {
         return Ok(missing);
     }

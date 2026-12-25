@@ -1,6 +1,7 @@
 //! 相同常量运算分别经过关闭优化、三个传播 pass 和 O2 后实际执行。
 //! 宿主算术提供独立期望，重点覆盖精确乘积位于舍入中点附近的情形。
 use code_forge::backend::{self, CompileOptions, CompileSession, TargetMachine};
+use code_forge::ir::{InstFlags, Verifier};
 use code_forge::prelude::*;
 use forge_test_model::{CaseResult, MatrixReport, Outcome};
 use forge_tests::exec::executor::{Executor, QemuAarch64Executor, QemuRiscv64Executor};
@@ -89,7 +90,7 @@ fn build(ty: TypeId, op: Opcode, bits: [u64; 2]) -> Function {
         b.emit1(op, values.to_vec(), vec![], ty, InstFlags::NONE)
     };
     let slot = b.alloca(ty, 1);
-    b.fstore(value, slot);
+    b.store(value, slot);
     let raw = b.load(
         slot,
         if ty == TypeId::F32 {
@@ -136,7 +137,7 @@ fn expected(ty: TypeId, op: Opcode, bits: [u64; 2]) -> u64 {
 
 fn run<M: TargetMachine>(name: &str, machine: fn() -> M, executor: &dyn Executor) {
     let mut cases = Vec::new();
-    for level in ["off", "const-fold", "sccp", "gvn", "O2"] {
+    for level in ["off", "const-fold", "sccp", "aegraph", "O2"] {
         let session = CompileSession::new(machine()).with_options(if level == "O2" {
             CompileOptions::speed(OptimizationLevel::O2)
         } else {
@@ -159,8 +160,8 @@ fn run<M: TargetMachine>(name: &str, machine: fn() -> M, executor: &dyn Executor
                             "sccp" => {
                                 code_forge::optimize::scalar::sccp::sccp(&mut f).unwrap();
                             }
-                            "gvn" => {
-                                code_forge::optimize::scalar::gvn::global_value_numbering(&mut f)
+                            "aegraph" => {
+                                code_forge::optimize::advanced::aegraph::run_aegraph(&mut f)
                                     .unwrap();
                             }
                             _ => {}

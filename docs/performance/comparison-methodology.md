@@ -62,12 +62,16 @@
 - PR：`bench-check` 仍只编译基准；`perf-contract`/`perf-schema` 只校验脚本与基线格式。
 - 本机显式口径：`cargo forge gate --subset perf` 跑 `perf/run.py smoke`（只在该子集，
   不进 `all`/`quick`）。
-- nightly：跑 `perf-smoke`/`perf-full`，产物存 CI artifact。入口是
-  `.github/workflows/perf-nightly.yml`（每日 03:00 UTC + 手动触发），执行
-  `cargo forge gate --subset perf` 并上传 `target/perf/*.json`。
+- nightly：入口是 `.github/workflows/perf-nightly.yml`（每日 03:00 UTC + 手动触发）。
+  依次：`cargo forge gate --subset perf`（含 `perf-smoke`）→ `perf/run.py full
+  --reuse-criterion`（stdlib 双后端构建 + S3 内核对比；Criterion 复用 smoke 的报告）
+  → 结果落盘到 `perf/baselines/linux-x86_64/` → 棘轮 → 基线追加提交回仓库
+  （`[skip ci]`，已有文件不覆盖）→ 上传 `target/perf/*.json`。回归的那一夜同样留档。
 - 棘轮检查脚本：`python -B perf/ratchet.py --previous 3`（默认扫描
-  `perf/baselines/**/*.json`；只比较同机连续基线，最新一次 vs 前 N 次中位数）。
-- 棘轮（连续三次稳定 nightly 后启用）：
+  `perf/baselines/**/*.json`；按 `run.host` 分组，每台机器只与自己的历史比：最新一次
+  vs 前 N 次中位数；工具身份不同的旧基线不参与该用例）。
+- 棘轮启用：某台机器满 2 份基线才可比；nightly 用 `--min-runs 4`，前 4 份为观察期
+  （违规只报告 `PENDING`，不判红），此后：
   - 确定性指标：`.text`/指令数 +0.5% 即红；spills/edits +1% 或 +1 绝对即红；
   - 时间：同机中位数相对前三次回退 >8% 且复现才红；
   - 跨机/跨版本不比较；`unavailable` 行不参与阈值。

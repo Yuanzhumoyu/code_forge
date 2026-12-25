@@ -21,8 +21,8 @@ spec = "isa/x86.toml"
 targets = ["x86_64", "amd64"]
 alloc_shim = true
 host_abi = [
-  { when = 'all(target_arch = "x86_64", target_pointer_width = "64", target_os = "windows", any(target_env = "msvc", target_env = "gnu"))', convention = "win64", features = "isa/x86-features.rs" },
-  { when = 'all(target_arch = "x86_64", target_pointer_width = "64", any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly", target_os = "android"))', convention = "sysv64", features = "isa/x86-features.rs" },
+  { when = 'all(target_arch = "x86_64", target_pointer_width = "64", target_os = "windows", any(target_env = "msvc", target_env = "gnu"))', convention = "win64", features = "isa/x86-features.rs", wide_vector_limit = true },
+  { when = 'all(target_arch = "x86_64", target_pointer_width = "64", any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "macos", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly", target_os = "android"))', convention = "sysv64", features = "isa/x86-features.rs", wide_vector_limit = true },
 ]
 
 [[isa]]

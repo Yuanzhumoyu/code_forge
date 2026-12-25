@@ -32,6 +32,8 @@ pub(crate) mod template_macro;
 pub(crate) mod validate;
 
 #[cfg(test)]
+mod arbitrary_isa_tests;
+#[cfg(test)]
 mod decl_order_tests;
 #[cfg(test)]
 mod diag_matrix_tests;

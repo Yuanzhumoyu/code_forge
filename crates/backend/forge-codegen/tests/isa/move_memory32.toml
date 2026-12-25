@@ -26,29 +26,25 @@ kind = "mem"
 class = "gpr32"
 text = ["[{base}+{disp}]"]
 [inst.MOVE]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "src", rm = "dst" }]
 data_width = 32
 opcode = 0x89
-opsize = 32
-modrm = { reg = "src", rm = "dst" }
 asm = "move {dst:r:out}, {src:r}"
 [inst.FLOAT]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "src" }]
 data_width = 48
 opcode = 0x10
-opsize = 32
-modrm = { reg = "dst", rm = "src" }
 asm = "float {dst:f:out}, {src:f}"
 [inst.LOAD24]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "[address]" }]
 data_width = 24
 requires = ["memory24"]
 opcode = 0x11
-opsize = 32
-modrm = { reg = "dst", rm = "[address]" }
 asm = "load24 {dst:f:out}, {address:mem}"
 [inst.LOAD48]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "[address]" }]
 data_width = 48
 opcode = 0x12
-opsize = 32
-modrm = { reg = "dst", rm = "[address]" }
 asm = "load48 {dst:f:out}, {address:mem}"
 [inst.RET]
 roles = ["ret"]

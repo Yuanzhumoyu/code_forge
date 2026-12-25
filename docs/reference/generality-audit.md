@@ -34,7 +34,7 @@
   得到 66 行；新增一个分片占位符必须改这个文件。
 - **✅ 已修（2026-10-31，M1）**：`placeholder.rs` 改为表达式引擎（整数/位运算 +
   固定原语源/函数）；谱内 `[placeholder.<名>] expr = "…"` 即可定义新占位符。
-  旧 66 名迁到 `dsl/codegen/default_placeholders.toml`（数据文件），三份谱不改；
+  v23 起全局内置别名表（原 `default_placeholders.toml`）已彻底移除，改为各 ISA 谱按需就地声明 `[placeholder.<名>]`；
   未知名字/成环/覆盖原语在加载期报错。新增测试 `spec_defined_placeholder_generates_without_rust_change`
   与成环/未知名字负向用例；全门禁 54/54。
 

@@ -171,7 +171,7 @@ impl ExpandOptions {
 /// `path` 可以是相对路径（相对当前目录 → `CARGO_MANIFEST_DIR` → workspace 根，
 /// 见 [`read_isa_file`]）。错误已带 `路径:行:列: 错误码` 前缀（可点击）。
 pub fn expand_file(path: &str, opts: &ExpandOptions) -> Result<proc_macro2::TokenStream, String> {
-    let (_, resolved) = read_isa_file(path)?;
+    let resolved = resolve_isa_path(path)?;
     let spec = loader::LoadedSpec::load(&resolved)?;
     let mod_name = resolve_mod_name(path, opts);
     let ts = expand_loaded(&spec, &mod_name, opts)?;
@@ -196,7 +196,7 @@ pub fn expand_file_segmented(
     opts: &ExpandOptions,
     stem: &str,
 ) -> Result<SegmentedExpansion, String> {
-    let (_, resolved) = read_isa_file(path)?;
+    let resolved = resolve_isa_path(path)?;
     let spec = loader::LoadedSpec::load(&resolved)?;
     let mod_name = resolve_mod_name(path, opts);
     let (main, fragments) = expand_loaded_segmented(&spec, &mod_name, opts, stem)?;
@@ -272,14 +272,14 @@ pub fn validate_source(source: &str, isa_path: &std::path::Path) -> Result<(), V
 /// build script 用它给每份来源登记 `cargo:rerun-if-changed` —— 改任一 include 分片都要
 /// 触发重新生成，否则生成物会与谱不一致。
 pub fn spec_source_files(path: &str) -> Result<Vec<std::path::PathBuf>, String> {
-    let (_, resolved) = read_isa_file(path)?;
+    let resolved = resolve_isa_path(path)?;
     let spec = loader::LoadedSpec::load(&resolved)?;
     Ok(spec.sources.clone())
 }
 
 /// 校验一个谱文件（**支持 `include`**：多文件谱的诊断按来源文件渲染）。
 pub fn validate_file(path: &str) -> Result<(), Vec<String>> {
-    let (_, resolved) = match read_isa_file(path) {
+    let resolved = match resolve_isa_path(path) {
         Ok(v) => v,
         Err(e) => return Err(vec![e]),
     };
@@ -671,9 +671,8 @@ fn rewrite_path_roots(ts: proc_macro2::TokenStream) -> proc_macro2::TokenStream 
     out
 }
 
-/// 读取 ISA 文件：相对当前目录 → CARGO_MANIFEST_DIR → workspace 根（上 3 级）。
-/// 返回 (内容, **绝对**路径)——绝对路径供 `include_bytes!` 依赖跟踪与错误前缀用。
-pub fn read_isa_file(path: &str) -> Result<(String, std::path::PathBuf), String> {
+/// 解析 ISA 文件绝对路径：相对当前目录 → CARGO_MANIFEST_DIR → workspace 根（上 3 级）。
+fn resolve_isa_path(path: &str) -> Result<std::path::PathBuf, String> {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let candidates = [
         std::path::PathBuf::from(path),
@@ -686,8 +685,8 @@ pub fn read_isa_file(path: &str) -> Result<(String, std::path::PathBuf), String>
     ];
     let mut last = String::new();
     for cand in candidates {
-        match std::fs::read_to_string(&cand) {
-            Ok(s) => {
+        match std::fs::metadata(&cand) {
+            Ok(meta) if meta.is_file() => {
                 let abs = std::fs::canonicalize(&cand)
                     .map(|p| {
                         // Windows 的 canonicalize 返回 \\?\ 前缀，include_bytes! 不接受
@@ -695,12 +694,21 @@ pub fn read_isa_file(path: &str) -> Result<(String, std::path::PathBuf), String>
                         std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
                     })
                     .unwrap_or(cand);
-                return Ok((s, abs));
+                return Ok(abs);
             }
+            Ok(_) => last = format!("'{}' is not a file", cand.display()),
             Err(e) => last = e.to_string(),
         }
     }
     Err(format!("Cannot read ISA file '{path}': {last}"))
+}
+
+/// 读取 ISA 谱（自动展开多文件 `include`）：相对当前目录 → CARGO_MANIFEST_DIR → workspace 根（上 3 级）。
+/// 返回 (展开后的完整谱文本, 入口文件的**绝对**路径)。
+pub fn read_isa_file(path: &str) -> Result<(String, std::path::PathBuf), String> {
+    let abs = resolve_isa_path(path)?;
+    let loaded = loader::LoadedSpec::load(&abs)?;
+    Ok((loaded.text, abs))
 }
 
 /// 调试：FGE_DEBUG_GEN 时按文件 stem 导出生成代码。

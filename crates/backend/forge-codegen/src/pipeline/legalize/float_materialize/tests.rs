@@ -25,16 +25,12 @@ fn check(word: u32, endian: Endianness, bits: u16, raw: u64, direction: u8) {
             builder.bitcast(input, float)
         }
         2 => {
-            let input = builder.fload(parameters[0], float);
+            let input = builder.load(parameters[0], float);
             builder.bitcast(input, integer)
         }
         _ => unreachable!(),
     };
-    if direction == 2 {
-        builder.store(value, parameters[1]);
-    } else {
-        builder.fstore(value, parameters[1]);
-    }
+    builder.store(value, parameters[1]);
     builder.ret(&[]);
     let mut function = builder.finish().unwrap();
     assert!(needed(&function, word));

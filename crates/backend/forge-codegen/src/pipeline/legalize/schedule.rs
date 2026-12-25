@@ -262,6 +262,10 @@ pub(crate) fn run<M: TargetMachine>(
         }
     }
 
+    // 架构无关 Switch 终结符合法化：降级为平衡二分比较跳转树（先于 param_copies，
+    // 使 Switch 携带的块参数边统一由 param_copies 拆分规范化）。
+    super::switch_lower::lower_switches(func, &mut func_owned);
+
     // 所有 IR 展开结束后再规范化传参边，避免后续改写重新引入条件边上的并行拷贝。
     // 即使关闭优化也必须执行：这是 SSA 到机器代码的语义要求。
     if crate::pipeline::param_copies::split_param_edges(func, &mut func_owned) && verify {
@@ -277,12 +281,76 @@ pub(crate) fn run<M: TargetMachine>(
         }
     }
 
+    // 架构无关直落分支定向：当 BrCmp 可融合分支的 `else` 目标恰好紧邻下一布局块时，
+    // 翻转比较条件并交换 `(then, else)`，使 `{true}` 成为物理直落目标并由发射阶段消除冗余 `jmp`。
+    orient_fallthrough_branches(func, &mut func_owned);
+
     Ok(Output {
         stack_objects,
         abi,
         func: func_owned,
         abi_slots,
     })
+}
+
+fn orient_fallthrough_branches(func: &Function, func_owned: &mut Option<Function>) {
+    let view = func_owned.as_ref().unwrap_or(func);
+    // 仅收集入口可达块，与 `create_blocks` 的物理发射序列保持完全一致。
+    let mut reachable: std::collections::HashSet<forge_ir::Block> =
+        std::collections::HashSet::new();
+    let mut work = vec![view.entry()];
+    while let Some(blk) = work.pop() {
+        if !reachable.insert(blk) {
+            continue;
+        }
+        work.extend(view.dfg.block_successors(blk));
+    }
+    let ordered: Vec<forge_ir::Block> = view
+        .layout
+        .block_order
+        .iter()
+        .copied()
+        .filter(|b| reachable.contains(b))
+        .collect();
+    let mut flips: Vec<(forge_ir::Block, forge_ir::Inst, forge_ir::IntCC)> = Vec::new();
+    for pair in ordered.windows(2) {
+        let (blk, next_blk) = (pair[0], pair[1]);
+        let Some((cond, then_b, _, else_b, _)) = view.dfg.term_branch(blk) else {
+            continue;
+        };
+        if else_b != next_blk || then_b == next_blk {
+            continue;
+        }
+        if view.use_lists.use_count(cond) != 1 {
+            continue;
+        }
+        let Some(forge_ir::ValueDef::Inst(cmp_ii, 0)) = view.dfg.value_def(cond).copied() else {
+            continue;
+        };
+        let cmp = view.dfg.inst_data(cmp_ii);
+        if cmp.opcode == forge_ir::Opcode::Icmp
+            && cmp.block == blk
+            && cmp.operands.len() == 2
+            && let Some(forge_ir::Immediate::IntCC(cc)) = cmp.immediates.first().copied()
+        {
+            flips.push((blk, cmp_ii, cc.invert()));
+        }
+    }
+    if flips.is_empty() {
+        return;
+    }
+    let owned = func_owned.get_or_insert_with(|| func.clone());
+    for (blk, cmp_ii, inv_cc) in flips {
+        if let Some(imm) = owned.dfg.inst_mut(cmp_ii).immediates.first_mut() {
+            *imm = forge_ir::Immediate::IntCC(inv_cc);
+        }
+        let Some((cond, then_b, then_args, else_b, else_args)) = owned.dfg.term_branch(blk) else {
+            continue;
+        };
+        let then_args = then_args.to_vec();
+        let else_args = else_args.to_vec();
+        owned.branch(blk, cond, else_b, &else_args, then_b, &then_args);
+    }
 }
 
 /// Verifier 同时返回建议和错误；不可达死块是合法 IR，不能因本次是否恰好

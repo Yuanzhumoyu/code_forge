@@ -200,6 +200,8 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
         expanded.extend(rows);
     }
     model.lowering = expanded;
+    // 展开树型匹配的可交换标记（`@`）与常量捕获（`c:const`），使下游校验、决策树与生成统一处理标准树。
+    expand_patterns(&mut model).map_err(anchor_err)?;
     // `[family.<名>]` 展开（v18 S2）：实例拼进指令表，`ref` 合成别名——下游只见普通指令。
     // v21 W5：`[family.<名>]` 先降级成 `[family.<名>]`（族名兼作 `group`），**再**展开模板。
     crate::dsl::stream_decl::lower_families(&mut model, source).map_err(anchor_err)?;
@@ -381,4 +383,106 @@ pub fn parse(source: &str) -> Result<IsaModel, DslError> {
     // 命名立即数表同理（`kind = "imm"` + `names`）。
     model.resolve_imm_name_tables().map_err(anchor_err)?;
     Ok(model)
+}
+
+/// 展开树型匹配中的可交换节点 `@` 与有限域常量捕获 `c:const`。
+fn expand_patterns(model: &mut IsaModel) -> Result<(), String> {
+    use crate::dsl::match_tree;
+    use crate::dsl::pred;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if model.pattern.is_empty() {
+        return Ok(());
+    }
+    let old = std::mem::take(&mut model.pattern);
+    let mut out = Vec::with_capacity(old.len());
+    for pat in old {
+        let path = format!("[[lower.{}]]", pat.name.as_deref().unwrap_or("<pattern>"));
+        let Ok(tree) = match_tree::parse(&pat.r#match) else {
+            // 解析错误留给 validate 统一报告（保留原锚点与多错误收集）
+            out.push(pat);
+            continue;
+        };
+        if !match_tree::has_sugar(&tree) {
+            out.push(pat);
+            continue;
+        }
+        let mut cvars = Vec::new();
+        match_tree::const_vars(&tree, &mut cvars);
+        let mut seen = BTreeSet::new();
+        for c in &cvars {
+            if !seen.insert(c.clone()) {
+                return Err(format!("{path}.match: 常量捕获变量 `{c}` 重复声明"));
+            }
+        }
+        let mut lvars = Vec::new();
+        match_tree::leaf_vars(&tree, &mut lvars);
+        for c in &cvars {
+            if lvars.iter().any(|l| l == c) {
+                return Err(format!(
+                    "{path}.match: 常量捕获变量 `{c}:const` 不能与值变量 `{c}` 同名"
+                ));
+            }
+        }
+
+        // 1) 常量捕获展开：按 when 中的有限域约束枚举所有组合
+        let (envs, rest_when): (Vec<BTreeMap<String, i64>>, Option<toml::Value>) =
+            if cvars.is_empty() {
+                (vec![BTreeMap::new()], pat.when.clone())
+            } else {
+                let parsed_when = pat
+                    .when
+                    .as_ref()
+                    .map(pred::parse)
+                    .transpose()
+                    .map_err(|e| format!("{path}.when: {e}"))?;
+                let (domains, rest_pred) =
+                    pred::split_const_capture_domains(parsed_when.as_ref(), &cvars)
+                        .map_err(|e| format!("{path}: {e}"))?;
+                let mut combos: Vec<BTreeMap<String, i64>> = vec![BTreeMap::new()];
+                for name in &cvars {
+                    let vals = &domains[name];
+                    let mut next = Vec::with_capacity(combos.len() * vals.len());
+                    for env in &combos {
+                        for &v in vals {
+                            let mut e = env.clone();
+                            e.insert(name.clone(), v);
+                            next.push(e);
+                            if next.len() > 64 {
+                                return Err(format!("{path}: 常量捕获组合数超过上限 64"));
+                            }
+                        }
+                    }
+                    combos = next;
+                }
+                let rw = rest_pred.map(|p| toml::Value::String(pred::render_pred(&p)));
+                (combos, rw)
+            };
+
+        // 2) 对每组常量赋值，再展开可交换 `@` 节点并替换模板内联常量表达式
+        for env in envs {
+            let sub_tree = match_tree::subst_consts(&tree, &env);
+            let insts: Vec<String> = pat
+                .insts
+                .iter()
+                .map(|line| {
+                    match_tree::substitute_const_exprs_in_template(line, &env)
+                        .map_err(|e| format!("{path}.insts: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let variants = match_tree::expand_commutative(&sub_tree);
+            for variant in variants {
+                out.push(crate::dsl::model::Pattern {
+                    name: pat.name.clone(),
+                    r#match: match_tree::render(&variant),
+                    priority: pat.priority,
+                    when: rest_when.clone(),
+                    insts: insts.clone(),
+                    only_variants: pat.only_variants.clone(),
+                });
+            }
+        }
+    }
+    model.pattern = out;
+    Ok(())
 }

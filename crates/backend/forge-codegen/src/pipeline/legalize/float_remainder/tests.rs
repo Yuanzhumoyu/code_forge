@@ -19,11 +19,11 @@ fn build(word: u32, endian: Endianness, fmt: FloatFmt) -> Function {
     layout.pointer_layout.insert(0, (word / 8, word / 8));
     b.set_data_layout(layout);
     let (_, p) = b.create_entry_block();
-    let a = b.fload(p[0], ty);
-    let divisor = b.fload(p[1], ty);
+    let a = b.load(p[0], ty);
+    let divisor = b.load(p[1], ty);
     // 简便构造器只识别内建浮点 TypeId；自定义格式通过有类型的通用入口构造。
     let r = b.emit1(Opcode::Frem, vec![a, divisor], vec![], ty, InstFlags::NONE);
-    b.fstore(r, p[2]);
+    b.store(r, p[2]);
     b.ret(&[]);
     b.finish().unwrap()
 }

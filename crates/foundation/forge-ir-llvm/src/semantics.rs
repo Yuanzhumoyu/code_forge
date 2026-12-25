@@ -2464,12 +2464,8 @@ fn build_inst<'a>(
                 } else {
                     MemFlags::NONE
                 };
-                // LLVM 共用 load 拼写；IR 按值类别区分浮点寄存器读写，不能只看字节宽度。
-                if ctx.is_float(val_ty) {
-                    fb.fload_with_flags(addr, val_ty, flags)
-                } else {
-                    fb.load_with_flags(addr, val_ty, flags)
-                }
+                // FunctionBuilder::load_with_flags 已按 val_ty 自动分派 Fload / Load。
+                fb.load_with_flags(addr, val_ty, flags)
             };
             if !atomic && inst.align > 0 {
                 check_align_value(inst.align)?;
@@ -2516,12 +2512,8 @@ fn build_inst<'a>(
                 } else {
                     MemFlags::NONE
                 };
-                // Fstore 与 Fload 成对选择，保留 volatile/align 的独立内存语义。
-                if ctx.is_float(value_ty) {
-                    fb.fstore_with_flags(val, addr, flags);
-                } else {
-                    fb.store_with_flags(val, addr, flags);
-                }
+                // FunctionBuilder::store_with_flags 已按值类型自动分派 Fstore / Store。
+                fb.store_with_flags(val, addr, flags);
             }
             if !atomic && inst.align > 0 {
                 check_align_value(inst.align)?;

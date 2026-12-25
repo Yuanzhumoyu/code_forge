@@ -16,8 +16,7 @@ registers = { R = 17 }
 byte = 0xA5
 effects = ["rex2"]
 [inst.ESCAPE]
-opcode_reg = 0x50
-escape = [0x0F]
+segments = [{ kind = "opcode_reg", value = 0x50 }, { kind = "escape", bytes = ["0x0F"] }]
 asm = "escape {reg:r}"
 [machine]
 gpr = "gpr32"

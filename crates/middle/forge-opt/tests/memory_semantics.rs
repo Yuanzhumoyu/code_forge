@@ -5,7 +5,8 @@ use forge_ir::ir::mem_flags::MemFlags;
 use forge_ir::ir::opcode::{AtomicRmwOp, Ordering};
 use forge_ir::*;
 use forge_opt::OptimizationPass;
-use forge_opt::scalar::{cse::CsePass, dead_store::DeadStoreElimPass, gvn::GvnPass};
+use forge_opt::advanced::aegraph::AeGraphPass;
+use forge_opt::scalar::dead_store::DeadStoreElimPass;
 use std::collections::HashMap;
 
 fn builder(params: &[(TypeId, &str)]) -> (FunctionBuilder, Vec<Value>) {
@@ -191,6 +192,7 @@ fn barrier(b: &mut FunctionBuilder, ptr: Value, value: Value, kind: usize) {
 #[test]
 fn dse_and_load_reuse_respect_all_ordering_boundaries() {
     for kind in 0..7 {
+        // 1) DSE 不可跨越任何排序屏障消除前序 store。
         let (mut b, _) = builder(&[]);
         let ptr = b.alloca(TypeId::I32, 1);
         let separate = b.alloca(TypeId::I32, 1);
@@ -201,27 +203,34 @@ fn dse_and_load_reuse_respect_all_ordering_boundaries() {
         b.store(value, ptr);
         b.load(ptr, TypeId::I32);
         b.ret(&[]);
-        let func = b.finish().unwrap();
-        for pass in [
-            &DeadStoreElimPass::new() as &dyn OptimizationPass,
-            &CsePass::new(),
-            &GvnPass::new(),
-        ] {
-            let mut transformed = func.clone();
-            pass.run_on_function(&mut transformed).unwrap();
-            assert_eq!(
-                count(&transformed, Opcode::Store),
-                count(&func, Opcode::Store),
-                "{} barrier {kind}",
-                pass.name()
-            );
-            assert_eq!(
-                count(&transformed, Opcode::Load),
-                count(&func, Opcode::Load),
-                "{} barrier {kind}",
-                pass.name()
-            );
-        }
+        let mut dse_func = b.finish().unwrap();
+        let orig_stores = count(&dse_func, Opcode::Store);
+        DeadStoreElimPass::new()
+            .run_on_function(&mut dse_func)
+            .unwrap();
+        assert_eq!(
+            count(&dse_func, Opcode::Store),
+            orig_stores,
+            "dse barrier {kind}"
+        );
+
+        // 2) Load 复用不可跨越任何排序屏障（即便屏障操作的是不同对象 `separate`）。
+        let (mut lb, _) = builder(&[]);
+        let lptr = lb.alloca(TypeId::I32, 1);
+        let lsep = lb.alloca(TypeId::I32, 1);
+        let lval = lb.constant(7i32);
+        lb.load(lptr, TypeId::I32);
+        barrier(&mut lb, lsep, lval, kind);
+        lb.load(lptr, TypeId::I32);
+        lb.ret(&[]);
+        let mut load_func = lb.finish().unwrap();
+        let orig_loads = count(&load_func, Opcode::Load);
+        AeGraphPass::new().run_on_function(&mut load_func).unwrap();
+        assert_eq!(
+            count(&load_func, Opcode::Load),
+            orig_loads,
+            "aegraph barrier {kind}"
+        );
     }
 }
 
@@ -236,16 +245,15 @@ fn load_reuse_invalidates_returning_calls_and_atomics() {
         b.load(ptr, TypeId::I32);
         b.ret(&[]);
         let func = b.finish().unwrap();
-        for pass in [&CsePass::new() as &dyn OptimizationPass, &GvnPass::new()] {
-            let mut transformed = func.clone();
-            pass.run_on_function(&mut transformed).unwrap();
-            assert_eq!(
-                count(&transformed, Opcode::Load),
-                2,
-                "{} barrier {kind}",
-                pass.name()
-            );
-        }
+        let pass = AeGraphPass::new();
+        let mut transformed = func.clone();
+        pass.run_on_function(&mut transformed).unwrap();
+        assert_eq!(
+            count(&transformed, Opcode::Load),
+            2,
+            "{} barrier {kind}",
+            pass.name()
+        );
     }
 }
 
@@ -261,14 +269,13 @@ fn load_reuse_distinguishes_overlapping_frame_bytes() {
         b.load(ptr, TypeId::I64);
         b.ret(&[]);
         let func = b.finish().unwrap();
-        for pass in [&CsePass::new() as &dyn OptimizationPass, &GvnPass::new()] {
-            let mut transformed = func.clone();
-            pass.run_on_function(&mut transformed).unwrap();
-            assert_eq!(
-                count(&transformed, Opcode::Load),
-                if offset == 1 { 2 } else { 1 }
-            );
-        }
+        let pass = AeGraphPass::new();
+        let mut transformed = func.clone();
+        pass.run_on_function(&mut transformed).unwrap();
+        assert_eq!(
+            count(&transformed, Opcode::Load),
+            if offset == 1 { 2 } else { 1 }
+        );
     }
 }
 
@@ -280,11 +287,10 @@ fn load_reuse_preserves_endian_semantics() {
     b.load_with_flags(ptr, TypeId::I64, MemFlags::BIG_ENDIAN);
     b.ret(&[]);
     let func = b.finish().unwrap();
-    for pass in [&CsePass::new() as &dyn OptimizationPass, &GvnPass::new()] {
-        let mut transformed = func.clone();
-        pass.run_on_function(&mut transformed).unwrap();
-        assert_eq!(count(&transformed, Opcode::Load), 2);
-    }
+    let pass = AeGraphPass::new();
+    let mut transformed = func.clone();
+    pass.run_on_function(&mut transformed).unwrap();
+    assert_eq!(count(&transformed, Opcode::Load), 2);
 }
 
 #[test]
@@ -306,7 +312,7 @@ fn dse_does_not_cross_a_barrier_without_intervening_reads() {
 }
 
 #[test]
-fn gvn_merge_cannot_reuse_a_load_from_before_a_conditional_write() {
+fn aegraph_merge_cannot_reuse_a_load_from_before_a_conditional_write() {
     let (mut b, args) = builder(&[(TypeId::BOOL, "condition")]);
     let ptr = b.alloca(TypeId::I32, 1);
     let value = b.constant(7i32);
@@ -325,7 +331,7 @@ fn gvn_merge_cannot_reuse_a_load_from_before_a_conditional_write() {
     b.load(ptr, TypeId::I32);
     b.ret(&[]);
     let mut func = b.finish().unwrap();
-    GvnPass::new().run_on_function(&mut func).unwrap();
+    AeGraphPass::new().run_on_function(&mut func).unwrap();
     assert_eq!(count(&func, Opcode::Load), 2);
 }
 

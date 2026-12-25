@@ -206,7 +206,7 @@ fn incompatible_width_type_and_endian_remain_memory_accesses() {
             }
             1 => {
                 let float = b.constant(7.0f64);
-                b.fstore(float, addr);
+                b.store(float, addr);
             }
             _ => b.store_with_flags(input, addr, MemFlags::BIG_ENDIAN),
         }
@@ -492,11 +492,11 @@ fn independent_scalar_and_float_allocations_are_fully_removed() {
     let a = b.constant(7i64);
     let c = b.constant(3.5f64);
     b.store(a, integer);
-    b.fstore(c, float);
+    b.store(c, float);
     b.jump(next, &[]);
     b.switch_to_block(next);
     let x = b.load(integer, TypeId::I64);
-    let y = b.fload(float, TypeId::F64);
+    let y = b.load(float, TypeId::F64);
     b.ret(&[x, y]);
     let mut func = b.finish().unwrap();
     promote(&mut func);

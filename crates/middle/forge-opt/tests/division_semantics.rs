@@ -29,7 +29,7 @@ fn division_builders_do_not_mark_defined_inputs_as_undefined() {
 
 #[test]
 fn algebraic_pass_preserves_zero_divided_by_unknown() {
-    use forge_opt::{OptimizationPass, advanced::algebraic::EGraphPass};
+    use forge_opt::{OptimizationPass, advanced::aegraph::AeGraphPass};
     for op in [Opcode::Udiv, Opcode::Sdiv] {
         let mut b = FunctionBuilder::new(
             "zero_div",
@@ -41,7 +41,7 @@ fn algebraic_pass_preserves_zero_divided_by_unknown() {
         let result = b.emit1(op, vec![zero, p[0]], vec![], TypeId::I64, InstFlags::NONE);
         b.ret(&[result]);
         let mut f = b.finish().unwrap();
-        EGraphPass::new().run_on_function(&mut f).unwrap();
+        AeGraphPass::new().run_on_function(&mut f).unwrap();
         assert!(
             f.dfg.insts().any(|(_, d)| d.opcode == op),
             "zero/unknown cannot be constant: zero/zero is all ones"

@@ -17,19 +17,10 @@ fn caller(wide: bool) -> Function {
         ),
     );
     let (_, p) = b.create_entry_block();
-    // 标量浮点使用已有 Fload/Fstore 通道；向量仍使用通用向量访存。
-    // 普通整数 Load 选 GPR 指令，不能把浮点值分配到 FPR 后再借它回填。
-    let value = if wide {
-        b.load(p[0], value_ty)
-    } else {
-        b.fload(p[0], value_ty)
-    };
+    // 标量浮点自动分派至 Fload/Fstore 通道；向量使用通用向量访存。
+    let value = b.load(p[0], value_ty);
     b.call(FuncRef::new(1), &[], &[]);
-    if wide {
-        b.store(value, p[1]);
-    } else {
-        b.fstore(value, p[1]);
-    }
+    b.store(value, p[1]);
     let result = b.constant(1i64);
     b.ret(&[result]);
     b.finish().unwrap()

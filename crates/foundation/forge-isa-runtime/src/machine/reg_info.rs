@@ -64,6 +64,23 @@ pub trait TargetRegInfo: Send + Sync + 'static {
     /// 空表表示无可分配资源，编译器不得擅自补 GPR/FP 两区。
     fn register_classes(&self) -> Vec<super::isa_info::RegisterClassInfo>;
 
+    /// 查询具备指定能力标签的所有寄存器类（如地址/数据分离架构区分 `Address` 与 `Value`）。
+    fn classes_with_capability(&self, capability: super::isa_info::RegCapability) -> Vec<RegClass> {
+        self.register_classes()
+            .into_iter()
+            .filter(|info| info.capabilities.contains(&capability))
+            .map(|info| info.reg_class)
+            .collect()
+    }
+
+    /// 若指定寄存器类由相邻成员寄存器配对组成，返回其成员寄存器组名称。
+    fn pair_member_class(&self, class: RegClass) -> Option<&'static str> {
+        self.register_classes()
+            .into_iter()
+            .find(|info| info.reg_class == class)
+            .and_then(|info| info.pair_of)
+    }
+
     /// 普通 reg 消费目标整数值池；受限类和修饰符由后端追加声明。
     fn asm_register_classes(&self) -> Vec<super::inline_asm::AsmRegisterClass> {
         let carrier = self.value_gpr_class();
@@ -125,11 +142,11 @@ pub trait TargetRegInfo: Send + Sync + 'static {
     /// **>16 字节的宽向量档位**（升序；空 = 只用 ≤16B 的向量）。
     ///
     /// 本 ISA 谱申报能编的档位（`[meta].vector_tiers`）∩ **本机能执行**的上界
-    /// （[`host_wide_vector_limit`](crate::host_wide_vector_limit)）——由 ISA 后端答。
+    /// （由后端在 `HostAbi::with_wide_vector_limit` 中声明）——由 ISA 后端答。
     ///
     /// 为什么要有这一条（v23 M3）：通用管线里曾经**直接**写 `avx512_available()`
     /// （"64 字节向量需 AVX-512F"），等于让与 ISA 无关的管线认识 x86 的能力名。
-    /// 现在通用管线只问"这台机器能编/能跑多宽的定宽向量"，能力名留在宿主层。
+    /// 现在通用管线只问"这台机器能编/能跑多宽的定宽向量"，能力名留在各后端声明文件内。
     ///
     /// 缺省 `&[]`（不声明 ⇒ 通用管线对 >16B 定宽向量 fail-closed，不静默降级）。
     fn wide_vector_bytes(&self) -> &'static [u16] {
@@ -255,6 +272,7 @@ pub fn class_for_type_in_pool(
             Some(RegClass::VEC(tier.checked_mul(8)?))
         }
         RegClass::KReg(w) => Some(RegClass::KReg(w)),
+        RegClass::Custom { id, bits } => Some(RegClass::Custom { id, bits }),
     }
 }
 

@@ -1,6 +1,6 @@
 //! **可选的语法版本声明** `[meta].dsl`（v28 P1-6）。
 //!
-//! 谱可以声明它按哪一版 ISA-DSL 写（`dsl = "v22"`）。不写不报错；写了就给出两件事：
+//! 谱可以声明它按哪一版 ISA-DSL 写（`dsl = "v23"`）。不写不报错；写了就给出两件事：
 //! 声明得比本工具链**新** ⇒ 校验期直接拒绝（谱可能用了这里还不认识的语法）；
 //! 声明得**旧** ⇒ 合法，但遇到未知键时诊断带上"谱声明 vNN、现行 v22"的对照。
 
@@ -27,18 +27,18 @@ fn diags(src: &str) -> Vec<DiagLine> {
 
 #[test]
 fn version_strings_are_parsed() {
-    assert_eq!(parse_dsl_version("v22"), Some(22));
+    assert_eq!(parse_dsl_version("v23"), Some(23));
     assert_eq!(parse_dsl_version("v0"), Some(0));
     for bad in ["22", "v", "V22", "vv22", "v22a", "v2 2", ""] {
         assert_eq!(parse_dsl_version(bad), None, "{bad:?} 不该被当成版本号");
     }
-    assert_eq!(DSL_VERSION, 22, "现行语法版本；改它要同步文档与 CHANGELOG");
+    assert_eq!(DSL_VERSION, 23, "现行语法版本；改它要同步文档与 CHANGELOG");
 }
 
 /// 不写、写现行版本、写更旧的版本都合法——声明本身不改变任何判定。
 #[test]
 fn absent_current_and_older_declarations_are_legal() {
-    for declared in ["", "dsl = \"v22\"\n", "dsl = \"v18\"\n"] {
+    for declared in ["", "dsl = \"v23\"\n", "dsl = \"v18\"\n"] {
         let found = diags(&spec(declared, ""));
         assert!(found.is_empty(), "dsl {declared:?}：{found:?}");
     }
@@ -51,7 +51,7 @@ fn newer_declaration_is_rejected() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].code, "DSL-META");
     assert!(
-        found[0].msg.contains("比本工具链的 v22 新"),
+        found[0].msg.contains("比本工具链的 v23 新"),
         "要点明是版本更新：{}",
         found[0].msg
     );
@@ -79,11 +79,11 @@ fn older_declaration_annotates_unknown_keys() {
     assert!(
         older
             .iter()
-            .any(|d| d.msg.contains("谱声明 dsl = \"v18\"，本工具链现行 v22")),
+            .any(|d| d.msg.contains("谱声明 dsl = \"v18\"，本工具链现行 v23")),
         "要带上版本对照：{older:?}"
     );
 
-    for declared in ["", "dsl = \"v22\"\n"] {
+    for declared in ["", "dsl = \"v23\"\n"] {
         let found = diags(&spec(declared, UNKNOWN_KEY));
         assert!(
             found.iter().any(|d| d.msg.contains("unknown field `forn`")),

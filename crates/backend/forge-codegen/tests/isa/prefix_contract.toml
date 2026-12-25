@@ -57,57 +57,50 @@ effects = ["rex"]
 byte = 0xA5
 effects = ["rex2"]
 [inst.MOVE]
+segments = [{ kind = "opsize", width = "dst" }, { kind = "modrm", reg = "src", rm = "dst" }]
 opcode = 0x89
-opsize = "dst"
-modrm = { reg = "src", rm = "dst" }
 asm = "move {dst:r:out}, {src:r}"
 [inst.PLAIN]
+segments = [{ kind = "prefix", bytes = ["0"] }]
 opcode = 0x20
-prefix = "0"
 asm = "plain"
 [inst.WIDTH24]
+segments = [{ kind = "opsize", width = 24 }]
 opcode = 0x22
-opsize = 24
 asm = "width24"
 [inst.WIDTH32]
+segments = [{ kind = "opsize", width = 32 }]
 opcode = 0x22
-opsize = 32
 asm = "width32"
 [inst.FIRST]
+segments = [{ kind = "prefix", bytes = ["0xA3"] }]
 opcode = 0x20
-prefix = "0xA3"
 asm = "first"
 [inst.SECOND]
+segments = [{ kind = "prefix", bytes = ["0xA4"] }]
 opcode = 0x20
-prefix = "0xA4"
 asm = "second"
 [inst.PAIR]
+segments = [{ kind = "prefix", bytes = ["0xA4", "0xA3"] }]
 opcode = 0x21
-prefix = ["0xA4", "0xA3"]
 asm = "pair"
 [inst.LITERAL]
+segments = [{ kind = "prefix", bytes = ["0x70", "0x71"] }]
 opcode = 0x21
-prefix = ["0x70", "0x71"]
 asm = "literal"
 [inst.SINGLE]
-opcode_reg = 0x50
-opsize = "reg"
-prefix = "0xA3"
+segments = [{ kind = "opcode_reg", value = 0x50 }, { kind = "opsize", width = "reg" }, { kind = "prefix", bytes = ["0xA3"] }]
 asm = "single {reg:r}"
 [inst.ESCAPED]
-opcode_reg = 0x58
-escape = [0x0F]
+segments = [{ kind = "opcode_reg", value = 0x58 }, { kind = "escape", bytes = ["0x0F"] }]
 asm = "escaped {reg:single}"
 [inst.VECTOR]
+segments = [{ kind = "prefix", bytes = ["0xA4"] }, { kind = "vex", map = "1", pp = "0", w = "0", l = "0" }, { kind = "modrm", reg = "dst", rm = "rhs" }]
 opcode = 0x58
-prefix = "0xA4"
-vex = { map = "1", pp = "0", w = "0", l = "0" }
-modrm = { reg = "dst", rm = "rhs" }
 asm = "vector {dst:v:out}, {rhs:v}"
 [inst.LOAD]
+segments = [{ kind = "opsize", width = "dst" }, { kind = "modrm", reg = "dst", rm = "[address]" }]
 opcode = 0x8B
-opsize = "dst"
-modrm = { reg = "dst", rm = "[address]" }
 asm = "load {dst:r:out}, {address:mem}"
 [machine]
 int_widths = [16, 24, 32, 64]

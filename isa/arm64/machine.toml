@@ -1,0 +1,1040 @@
+# ── 浮点/向量寄存器组（AAPCS64：v0-v7 传参、v0 返回；宽度由指令决定）──
+[reg.fpr64]
+storage = { file = "vector", write = [0, 128] }
+names = [
+  "V0",
+  "V1",
+  "V2",
+  "V3",
+  "V4",
+  "V5",
+  "V6",
+  "V7",
+  "V8",
+  "V9",
+  "V10",
+  "V11",
+  "V12",
+  "V13",
+  "V14",
+  "V15",
+  "V16",
+  "V17",
+  "V18",
+  "V19",
+  "V20",
+  "V21",
+  "V22",
+  "V23",
+  "V24",
+  "V25",
+  "V26",
+  "V27",
+  "V28",
+  "V29",
+  "V30",
+  "V31",
+]
+
+# ── FP 的**宽度视图**：宽度必须由寄存器组承载 ──
+# 既有 `[reg.fpr64]`（V0..V31）就是 **D 视图**，下面给它挂 `D0..D31` 别名；
+# B/H/S/Q 各开一组。若共用一个组，`ldr s0,…` 与 `ldr d0,…` 的文本形状相同、分派只能取
+# 先声明的那条（实测把 S 编成了 D）——所以宽度不能只靠"名字在同一个池里"。
+aliases = { D0 = 0, D1 = 1, D2 = 2, D3 = 3, D4 = 4, D5 = 5, D6 = 6, D7 = 7, D8 = 8, D9 = 9, D10 = 10, D11 = 11, D12 = 12, D13 = 13, D14 = 14, D15 = 15, D16 = 16, D17 = 17, D18 = 18, D19 = 19, D20 = 20, D21 = 21, D22 = 22, D23 = 23, D24 = 24, D25 = 25, D26 = 26, D27 = 27, D28 = 28, D29 = 29, D30 = 30, D31 = 31 }
+[reg.fpr8]
+storage = { file = "vector", write = [0, 128] }
+prefix = "B"
+count = 32
+aliases = {}
+
+[reg.fpr16]
+storage = { file = "vector", write = [0, 128] }
+prefix = "H"
+count = 32
+aliases = {}
+
+[reg.fpr32]
+storage = { file = "vector", write = [0, 128] }
+prefix = "S"
+count = 32
+aliases = {}
+
+[reg.fpr128]
+views = ["vec128"]
+storage = { file = "vector", write = [0, 128] }
+prefix = "Q"
+count = 32
+aliases = {}
+[operand.fprb]
+kind = "reg"
+class = "fpr8"
+
+[operand.fprh]
+kind = "reg"
+class = "fpr16"
+
+[operand.fprs]
+kind = "reg"
+class = "fpr32"
+
+[operand.fprq]
+kind = "reg"
+class = "fpr128"
+
+[operand.fpr]
+kind = "reg"
+class = "fpr64"
+
+# FMOV (register) S/D = 0x1E204000 / 0x1E604000（与其它标量浮点同族）：
+#   opcode[31:21]=0xF1(S)/0xF3(D)、[23:16]=0x20(S)/0x60(D)、[15:10]=0、
+#   [9:5]=Rn、[4:0]=Rd。
+# **为什么不用 8 位 opcode 形式**（v27 M6-101）：解码 trie 要求同一节点上的固定
+# 位段两两不相交；8 位 `[31:24]=0x1E` 与 11 位 `[31:21]=0xF1` 在 [24,32) 上交叠
+# 且取值相同 ⇒ 会被判歧义。全部标量浮点统一成 **11 位 opcode 前缀**（同为
+# 0xF1/0xF3/0x4F1/0x4F3 的共享边），再用 opc8/op2d 区分。
+[inst.FMOV_S]
+data_width = 32
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x10 }
+asm = "fmov {dst:fpr:out}, {src:fpr}"
+
+[inst.FMOV_D]
+data_width = 64
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0x10 }
+asm = "fmov {dst:fpr:out}, {src:fpr}"
+
+# LDUR/STUR (SIMD&FP, unscaled imm9)：与 LDURX/STURX 同形，只是寄存器文件不同——
+#   D：**0xFC**… (size=11, V=1, [25:24]=00 unscaled)、S：**0xBC**… (size=10)；opc2 = 01 载 / 00 存。
+# **勘误（2026-10-07）**：这两条原先写成 0xFD/0xBD——那是**无符号偏移族**（imm12）的 op8，
+# 于是 `ldur d8, [sp, #8]` 会编出无符号族、imm9 落到 imm12 的错位（上游期望 `e8 83 40 fc`，
+# 我们出 `e8 83 40 fd`）。潜伏这么久是因为 FP 槽用 V 名、语料写的是 `d8`/`s7`，
+# 那批行从来没解析过 ⇒ 字节对拍档看不见它。带 callee_save/callee_load 角色的两条尤其要紧：
+# arm64 JIT 的 FPR 保存/恢复一直按错族发偏移。
+[inst.LDURD]
+form = "LSUN"
+opcode = 0xFC
+match = { opc2 = 1, mode = 0, zero21 = 0 }
+asm = "ldur {dst:fpr:out}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.STURD]
+form = "LSUN"
+opcode = 0xFC
+match = { opc2 = 0, mode = 0, zero21 = 0 }
+asm = "stur {src:fpr}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.LDURS]
+form = "LSUN"
+opcode = 0xBC
+match = { opc2 = 1, mode = 0, zero21 = 0 }
+asm = "ldur {dst:fpr:out}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.STURS]
+form = "LSUN"
+opcode = 0xBC
+match = { opc2 = 0, mode = 0, zero21 = 0 }
+asm = "stur {src:fpr}, [{base:rsp64}, #{off:imm9s}]"
+
+# FP 溢出（与 [spill.GPR] 同口径：base = X29、真字节 imm9 偏移）。
+# ── Q（128 位）单寄存器访存：size=00、opc 位型与 Q 的成对一致（[31:24] = 0x3C/0x3D）──
+
+[inst.LDRQ_FP]
+form = "FPLSUI"
+opcode = 0x3D
+match = { opc2 = 3 }
+asm = "ldr {dst:fprq:out}, [{base:rsp64}, #{imm:imm12fp16}]"
+
+# Q 无位移形态（`ldr q0,[x1]`）：Load rd=128 的 lowering 用它（基址已含偏移）。
+# 编码 oracle：0x3DC00020；STRQ 无位移：0x3D800020。
+[inst.LDRQ_ND]
+form = "LSUI"
+opcode = 0x3D
+match = { opc2 = 3, imm12s = 0 }
+asm = "ldr {dst:fprq:out}, [{base:rsp64}]"
+
+[inst.STRQ_ND]
+form = "LSUI"
+opcode = 0x3D
+match = { opc2 = 2, imm12s = 0 }
+asm = "str {src:fprq}, [{base:rsp64}]"
+
+[inst.LDURQ_FP]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 3, mode = 0, zero21 = 0 }
+asm = "ldur {dst:fprq:out}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.LDRQ_FP_PRE]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 3, mode = 3, zero21 = 0 }
+asm = "ldr {dst:fprq:out}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.LDRQ_FP_POST]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 3, mode = 1, zero21 = 0 }
+asm = "ldr {dst:fprq:out}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.STRQ_FP]
+form = "FPLSUI"
+opcode = 0x3D
+match = { opc2 = 2 }
+asm = "str {src:fprq}, [{base:rsp64}, #{imm:imm12fp16}]"
+
+[inst.STURQ_FP]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 2, mode = 0, zero21 = 0 }
+asm = "stur {src:fprq}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.STRQ_FP_PRE]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 2, mode = 3, zero21 = 0 }
+asm = "str {src:fprq}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.STRQ_FP_POST]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 2, mode = 1, zero21 = 0 }
+asm = "str {src:fprq}, [{base:rsp64}], #{off:imm9s}"
+
+[machine.spill.fpr]
+align = 8
+class = "fpr64"
+# 与 GPR 同口径：SP 基址 + scaled imm12（8 字节缩放）；见 [machine.spill.gpr]。
+offset_base = "sp"
+load = "LDRD_ND {0}, SP, {1}"
+store = "STRD_ND {0}, SP, {1}"
+base = "SP"
+
+# Q（128 位）视图的溢出：同口径（16 字节缩放）。
+[machine.spill.fpr16]
+align = 16
+class = "fpr128"
+offset_base = "sp"
+load = "LDRQ_FP {0}, SP, {1}"
+store = "STRQ_FP {0}, SP, {1}"
+base = "SP"
+
+[machine]
+int_widths = [8, 16, 32, 64]
+# ── 寄存器类指针（v21 W1）：宽度只在 `[reg.<名>]` 表头里，这里只指"哪一组" ──
+# 主 FPR 类基准：AAPCS64 的浮点值池是 8 字节（v8-v15 的低 64 位），FP 的宽度视图里
+# 最宽的是 Q（fpr128）——不钉住的话"主 FPR 类"会按最宽组取到 Q，ABI 拿它去找 `V0`
+# 就找不到（实测 aapcs64 计划报 `UnresolvedReg`）。显式声明 ⇒ 主类恒为 D 视图。
+gpr = "gpr64"
+fpr = "fpr64"
+addr = "gpr64"
+value_gpr = "gpr64"
+value_fpr = "fpr64"
+# 机器事实（v20 A5）：溢出与栈参数收参用的 scratch（emission 的 spill load/store 也用它）。
+# X18 属于平台：溢出编辑会直接改写 scratch，不能仅从普通分配池排除它。
+scratch = ["X15", "X16", "X17", "V16", "V17", "V18", "V19"]
+# callee-saved 不再由谱面声明（v21 W9）：唯一来源 = 约定数据（AbiPlan/绑定），
+# 序言按 plan 的整张表推。
+# regalloc 不可分配：X18 = 平台寄存器；X30 = lr（BL 返回地址/prologue
+# 保存）——不排除会被分配出垃圾值（覆盖返回地址 → ret 跳错）。
+# XZR/WZR 不承载可写状态；共享 storage 使固定 XZR 同时排除所有零值视图。
+# X14 专用于帧地址物化，不与 spill 暂存、平台寄存器或返回地址重合。
+fixed = ["X14", "X18", "X30", "XZR"]
+# 链接寄存器（BL 写 X30；P1 尚未有 Call lowering 规则）。
+link = "X30"
+# 帧形状：lr/fp 保存槽在帧内顶部（saved 声明 X30+X29 两个物理视图）；
+# 帧分配 = SUB SP, SP, #frame（SUB 自带减号语义 → 无需 alloc_neg）；
+# min_frame = 16 + Σcallee_saved×8 = 96 由运行期推导（frame_layout_info）。
+[machine.frame]
+sp = "SP"
+fp = "X29"
+alloc_neg = false
+layout = "fp-inside"
+saved = ["X30", "X29"]
+address_scratch = "X14"
+address_add = "ADDIMMX"
+address_sub = "SUBIMMX"
+
+[machine.frame.unwind]
+return_register = 30
+return_bytes = 8
+cfa_offset = 0
+[machine.frame.unwind.registers.gpr64]
+columns = { X0 = 0, X1 = 1, X2 = 2, X3 = 3, X4 = 4, X5 = 5, X6 = 6, X7 = 7, X8 = 8, X9 = 9, X10 = 10, X11 = 11, X12 = 12, X13 = 13, X14 = 14, X15 = 15, X16 = 16, X17 = 17, X18 = 18, X19 = 19, X20 = 20, X21 = 21, X22 = 22, X23 = 23, X24 = 24, X25 = 25, X26 = 26, X27 = 27, X28 = 28, X29 = 29, X30 = 30, SP = 31 }
+register_bytes = 8
+# D 与 Q 是同一列的不同保存视图；未保存的高半部分必须标为不可用。
+[machine.frame.unwind.registers.fpr64]
+columns = { V0 = 64, V1 = 65, V2 = 66, V3 = 67, V4 = 68, V5 = 69, V6 = 70, V7 = 71, V8 = 72, V9 = 73, V10 = 74, V11 = 75, V12 = 76, V13 = 77, V14 = 78, V15 = 79, V16 = 80, V17 = 81, V18 = 82, V19 = 83, V20 = 84, V21 = 85, V22 = 86, V23 = 87, V24 = 88, V25 = 89, V26 = 90, V27 = 91, V28 = 92, V29 = 93, V30 = 94, V31 = 95 }
+register_bytes = 16
+[machine.frame.unwind.registers.fpr128]
+columns = { Q0 = 64, Q1 = 65, Q2 = 66, Q3 = 67, Q4 = 68, Q5 = 69, Q6 = 70, Q7 = 71, Q8 = 72, Q9 = 73, Q10 = 74, Q11 = 75, Q12 = 76, Q13 = 77, Q14 = 78, Q15 = 79, Q16 = 80, Q17 = 81, Q18 = 82, Q19 = 83, Q20 = 84, Q21 = 85, Q22 = 86, Q23 = 87, Q24 = 88, Q25 = 89, Q26 = 90, Q27 = 91, Q28 = 92, Q29 = 93, Q30 = 94, Q31 = 95 }
+register_bytes = 16
+
+# ── 系统/异常族（`#` 是立即数前缀，模板里写 `#{imm}`）──
+[[vectors]]
+asm = "brk #1"
+bytes = [0x20, 0x00, 0x20, 0xD4]
+
+[[vectors]]
+asm = "svc #8"
+bytes = [0x01, 0x01, 0x00, 0xD4]
+
+[[vectors]]
+# imm16 取满：顶层 11 位（[31:21]）与 imm16（[20:5]）**不能重叠**——曾写成 b16
+# 导致大立即数"编得出、解不回"（派生日志守卫实测抓到）
+asm = "brk #65535"
+bytes = [0xE0, 0xFF, 0x3F, 0xD4]
+
+[[vectors]]
+asm = "eret"
+bytes = [0xE0, 0x03, 0x9F, 0xD6]
+
+# ── 逻辑（移位寄存器）族：移位种类是 2 位常量、移位量是操作数槽；`ands`/`bics` 带 N 位 ──
+[[vectors]]
+asm = "and x1, x2, x3, ror #2"
+bytes = [0x41, 0x08, 0xC3, 0x8A]
+
+[[vectors]]
+# `bics` 的 N 位在 [21,22)、移位在 [22,24)：两条边位区间不相交**却能同时命中一个字**，
+# 这条钉住"平铺 if 链"（写成 else if 链会变成死代码 → 编得出、解不回）
+asm = "bics x0, x1, x2"
+bytes = [0x20, 0x00, 0x22, 0xEA]
+
+[[vectors]]
+asm = "bics x1, x2, x3, asr #3"
+bytes = [0x41, 0x0C, 0xA3, 0xEA]
+
+[[vectors]]
+asm = "orn w1, w2, w3, lsl #7"
+bytes = [0x41, 0x1C, 0x23, 0x2A]
+
+# TBZ/TBNZ：位序号一个操作数摊到两个位域（`b40`[23:19] + `b5`[31]），目标按字节（unit = 4）
+[[vectors]]
+asm = "tbz w3, #5, #32764"
+bytes = [0xE3, 0xFF, 0x2B, 0x36]
+
+[[vectors]]
+asm = "tbnz x3, #8, #-32768"
+bytes = [0x03, 0x00, 0x44, 0x37]
+
+[[vectors]]
+# 位序号第 5 位（bit31）与 imm14 相邻但不同段——分开钉住
+asm = "tbnz x1, #63, #4"
+bytes = [0x21, 0x00, 0xF8, 0xB7]
+
+# 逻辑（立即数）族：值是"一段连续 1 循环填充"的位掩码 ⇒ N/immr/imms 三分量（字节取自上游注释）
+[[vectors]]
+asm = "and w0, w0, #1"
+bytes = [0x00, 0x00, 0x00, 0x12]
+
+[[vectors]]
+asm = "and x0, x0, #1"
+bytes = [0x00, 0x00, 0x40, 0x92]
+
+[[vectors]]
+asm = "ands x1, x2, #15"
+bytes = [0x41, 0x0C, 0x40, 0xF2]
+
+[[vectors]]
+# X 形式：immr = 60、imms = 59（~15 的 64 位位模式是"4 个 0 后 60 个 1"）
+asm = "and sp, x5, #~15"
+bytes = [0xBF, 0xEC, 0x7C, 0x92]
+
+[[vectors]]
+# W 形式按位取反写出来的负数（wrap 收下，规范化到无符号位模式 0x1ffffff——
+# 与上游 CHECK 注释里的规范渲染 `and w0, w0, #0x1ffffff` 一致）
+asm = "and w0, w0, #~(0xfe<<24)"
+bytes = [0x00, 0x60, 0x00, 0x12]
+
+[[vectors]]
+asm = "orr w8, wzr, #0x1"
+bytes = [0xE8, 0x03, 0x00, 0x32]
+
+[[vectors]]
+asm = "eor x1, x2, #0x8000"
+bytes = [0x41, 0x00, 0x71, 0xD2]
+
+# `ret xN` / `ret lr`（LR 是 X30 的别名）与裸 `dcps1`（= `dcps1 #0`）：
+[[vectors]]
+asm = "ret x1"
+bytes = [0x20, 0x00, 0x5F, 0xD6]
+
+[[vectors]]
+asm = "ret lr"
+bytes = [0xC0, 0x03, 0x5F, 0xD6]
+
+[[vectors]]
+asm = "dcps1"
+bytes = [0x01, 0x00, 0xA0, 0xD4]
+
+[[vectors]]
+# `b.al`：A64 里是保留码，上游汇编器收（cond = 0b1110）
+asm = "b.al 0"
+bytes = [0x0E, 0x00, 0x00, 0x54]
+
+# NEON abs：字节取自语料 `arm64-advsimd.s` 的上游期望值（逐字节对拍）。
+[[vectors]]
+asm = "abs.8b v0, v0"
+bytes = [0x00, 0xB8, 0x20, 0x0E]
+
+[[vectors]]
+asm = "abs.16b v0, v0"
+bytes = [0x00, 0xB8, 0x20, 0x4E]
+
+[[vectors]]
+asm = "abs.4h v0, v0"
+bytes = [0x00, 0xB8, 0x60, 0x0E]
+
+[[vectors]]
+asm = "abs.8h v0, v0"
+bytes = [0x00, 0xB8, 0x60, 0x4E]
+
+[[vectors]]
+asm = "abs.2s v0, v0"
+bytes = [0x00, 0xB8, 0xA0, 0x0E]
+
+[[vectors]]
+asm = "abs.4s v0, v0"
+bytes = [0x00, 0xB8, 0xA0, 0x4E]
+
+# NEON neg：`neg.8b` 的上游字节取自语料；其余排列 = 同排列的 abs 字翻转 bit29（U 位）。
+[[vectors]]
+asm = "neg.8b v0, v0"
+bytes = [0x00, 0xB8, 0x20, 0x2E]
+
+[[vectors]]
+asm = "neg.16b v0, v0"
+bytes = [0x00, 0xB8, 0x20, 0x6E]
+
+[[vectors]]
+asm = "neg.4h v0, v0"
+bytes = [0x00, 0xB8, 0x60, 0x2E]
+
+[[vectors]]
+asm = "neg.8h v0, v0"
+bytes = [0x00, 0xB8, 0x60, 0x6E]
+
+[[vectors]]
+asm = "neg.2s v0, v0"
+bytes = [0x00, 0xB8, 0xA0, 0x2E]
+
+[[vectors]]
+asm = "neg.4s v0, v0"
+bytes = [0x00, 0xB8, 0xA0, 0x6E]
+
+[[vectors]]
+asm = "add v0.16b, v0.16b, v0.16b"
+bytes = [0x00, 0x84, 0x20, 0x4E]
+
+[[vectors]]
+asm = "add v0.8b, v0.8b, v0.8b"
+bytes = [0x00, 0x84, 0x20, 0x0E]
+
+[[vectors]]
+asm = "add v0.16b, v0.16b, v0.16b"
+bytes = [0x00, 0x84, 0x20, 0x4E]
+
+[[vectors]]
+asm = "add v0.4h, v0.4h, v0.4h"
+bytes = [0x00, 0x84, 0x60, 0x0E]
+
+[[vectors]]
+asm = "add v0.8h, v0.8h, v0.8h"
+bytes = [0x00, 0x84, 0x60, 0x4E]
+
+[[vectors]]
+asm = "add v0.2s, v0.2s, v0.2s"
+bytes = [0x00, 0x84, 0xA0, 0x0E]
+
+[[vectors]]
+asm = "add v0.4s, v0.4s, v0.4s"
+bytes = [0x00, 0x84, 0xA0, 0x4E]
+
+[[vectors]]
+asm = "and.8b v0, v0, v0"
+bytes = [0x00, 0x1C, 0x20, 0x0E]
+
+[[vectors]]
+asm = "and.16b v0, v0, v0"
+bytes = [0x00, 0x1C, 0x20, 0x4E]
+
+[[vectors]]
+asm = "bic.8b v0, v0, v0"
+bytes = [0x00, 0x1C, 0x60, 0x0E]
+
+[[vectors]]
+asm = "mla.8b v0, v0, v0"
+bytes = [0x00, 0x94, 0x20, 0x0E]
+
+[[vectors]]
+asm = "mul.8b v0, v0, v0"
+bytes = [0x00, 0x9C, 0x20, 0x0E]
+
+[[vectors]]
+asm = "smax.8b v0, v0, v0"
+bytes = [0x00, 0x64, 0x20, 0x0E]
+
+[[vectors]]
+asm = "smin.8b v0, v0, v0"
+bytes = [0x00, 0x6C, 0x20, 0x0E]
+
+[[vectors]]
+asm = "sub.8b v0, v0, v0"
+bytes = [0x00, 0x84, 0x20, 0x2E]
+
+[[vectors]]
+asm = "umax.8b v0, v0, v0"
+bytes = [0x00, 0x64, 0x20, 0x2E]
+
+[[vectors]]
+asm = "umin.8b v0, v0, v0"
+bytes = [0x00, 0x6C, 0x20, 0x2E]
+
+[[vectors]]
+asm = "eor.8b v0, v0, v0"
+bytes = [0x00, 0x1C, 0x20, 0x2E]
+
+[[vectors]]
+asm = "orn.8b v0, v0, v0"
+bytes = [0x00, 0x1C, 0xE0, 0x0E]
+
+[[vectors]]
+asm = "orr.8b v0, v0, v1"
+bytes = [0x00, 0x1C, 0xA1, 0x0E]
+
+[[vectors]]
+asm = "cnt.8b v0, v0"
+bytes = [0x00, 0x58, 0x20, 0x0E]
+
+[[vectors]]
+asm = "mvn.8b v0, v0"
+bytes = [0x00, 0x58, 0x20, 0x2E]
+
+[[vectors]]
+asm = "mvn.16b v0, v0"
+bytes = [0x00, 0x58, 0x20, 0x6E]
+
+[[vectors]]
+asm = "cls.8b v0, v0"
+bytes = [0x00, 0x48, 0x20, 0x0E]
+
+[[vectors]]
+asm = "clz.8b v0, v0"
+bytes = [0x00, 0x48, 0x20, 0x2E]
+
+[[vectors]]
+asm = "rev16.8b v0, v0"
+bytes = [0x00, 0x18, 0x20, 0x0E]
+
+[[vectors]]
+asm = "rev32.8b v0, v0"
+bytes = [0x00, 0x08, 0x20, 0x2E]
+
+[[vectors]]
+asm = "rev64.8b v0, v0"
+bytes = [0x00, 0x08, 0x20, 0x0E]
+
+[[vectors]]
+asm = "adr x0, #0"
+bytes = [0x00, 0x00, 0x00, 0x10]
+
+[[vectors]]
+asm = "adrp x0, #0"
+bytes = [0x00, 0x00, 0x00, 0x90]
+
+[[vectors]]
+asm = "adrp x0, #4096"
+bytes = [0x00, 0x00, 0x00, 0xB0]
+
+# v21 W6：终结层谱面——跳转序列。
+[[lower.Jmp]]
+insts = ["B {target}"]
+
+# v21 W6：终结层谱面——条件分支（arm64 用 cbz cond,false 再 b，条件码不参与）。
+[[lower.Br]]
+insts = ["CBZX {cond}, {false}", "B {true}"]
+
+# 比较+条件分支融合（32/64 位 Icmp 单 use 时）：省去 Icmp 的移位规范化 + CSEL 布尔物化，
+# 直接发射 CMP（12 位无符号立即数优先）+ 逆条件 B.cc {false} + B {true}，并激活直落消除。
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 64 && cond == 1 && iconst in 0..=4095"
+insts = ["CMPIMMX {lhs}, {iconst}", "B_NE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 64 && cond == 2 && iconst in 0..=4095"
+insts = ["CMPIMMX {lhs}, {iconst}", "B_EQ {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 64 && cond == 3 && iconst in 0..=4095"
+insts = ["CMPIMMX {lhs}, {iconst}", "B_GE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 64 && cond == 4 && iconst in 0..=4095"
+insts = ["CMPIMMX {lhs}, {iconst}", "B_GT {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 64 && cond == 5 && iconst in 0..=4095"
+insts = ["CMPIMMX {lhs}, {iconst}", "B_LE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 64 && cond == 6 && iconst in 0..=4095"
+insts = ["CMPIMMX {lhs}, {iconst}", "B_LT {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 64 && cond == 7 && iconst in 0..=4095"
+insts = ["CMPIMMX {lhs}, {iconst}", "B_HS {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 64 && cond == 8 && iconst in 0..=4095"
+insts = ["CMPIMMX {lhs}, {iconst}", "B_HI {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 64 && cond == 9 && iconst in 0..=4095"
+insts = ["CMPIMMX {lhs}, {iconst}", "B_LS {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 64 && cond == 10 && iconst in 0..=4095"
+insts = ["CMPIMMX {lhs}, {iconst}", "B_LO {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width == 64 && cond == 1"
+insts = ["CMPREGX {lhs}, {rhs}", "B_NE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width == 64 && cond == 2"
+insts = ["CMPREGX {lhs}, {rhs}", "B_EQ {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width == 64 && cond == 3"
+insts = ["CMPREGX {lhs}, {rhs}", "B_GE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width == 64 && cond == 4"
+insts = ["CMPREGX {lhs}, {rhs}", "B_GT {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width == 64 && cond == 5"
+insts = ["CMPREGX {lhs}, {rhs}", "B_LE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width == 64 && cond == 6"
+insts = ["CMPREGX {lhs}, {rhs}", "B_LT {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width == 64 && cond == 7"
+insts = ["CMPREGX {lhs}, {rhs}", "B_HS {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width == 64 && cond == 8"
+insts = ["CMPREGX {lhs}, {rhs}", "B_HI {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width == 64 && cond == 9"
+insts = ["CMPREGX {lhs}, {rhs}", "B_LS {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 1
+when = "rs1_width == 64 && cond == 10"
+insts = ["CMPREGX {lhs}, {rhs}", "B_LO {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 32 && cond == 1 && iconst in 0..=4095"
+insts = ["CMPIMMW {lhs}, {iconst}", "B_NE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 32 && cond == 2 && iconst in 0..=4095"
+insts = ["CMPIMMW {lhs}, {iconst}", "B_EQ {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 32 && cond == 3 && iconst in 0..=4095"
+insts = ["CMPIMMW {lhs}, {iconst}", "B_GE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 32 && cond == 4 && iconst in 0..=4095"
+insts = ["CMPIMMW {lhs}, {iconst}", "B_GT {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 32 && cond == 5 && iconst in 0..=4095"
+insts = ["CMPIMMW {lhs}, {iconst}", "B_LE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 32 && cond == 6 && iconst in 0..=4095"
+insts = ["CMPIMMW {lhs}, {iconst}", "B_LT {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 32 && cond == 7 && iconst in 0..=4095"
+insts = ["CMPIMMW {lhs}, {iconst}", "B_HS {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 32 && cond == 8 && iconst in 0..=4095"
+insts = ["CMPIMMW {lhs}, {iconst}", "B_HI {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 32 && cond == 9 && iconst in 0..=4095"
+insts = ["CMPIMMW {lhs}, {iconst}", "B_LS {false}", "B {true}"]
+
+[[lower.BrCmp]]
+priority = 2
+when = "rs1_width == 32 && cond == 10 && iconst in 0..=4095"
+insts = ["CMPIMMW {lhs}, {iconst}", "B_LO {false}", "B {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 1"
+insts = ["CMPREGW {lhs}, {rhs}", "B_NE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 2"
+insts = ["CMPREGW {lhs}, {rhs}", "B_EQ {false}", "B {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 3"
+insts = ["CMPREGW {lhs}, {rhs}", "B_GE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 4"
+insts = ["CMPREGW {lhs}, {rhs}", "B_GT {false}", "B {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 5"
+insts = ["CMPREGW {lhs}, {rhs}", "B_LE {false}", "B {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 6"
+insts = ["CMPREGW {lhs}, {rhs}", "B_LT {false}", "B {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 7"
+insts = ["CMPREGW {lhs}, {rhs}", "B_HS {false}", "B {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 8"
+insts = ["CMPREGW {lhs}, {rhs}", "B_HI {false}", "B {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 9"
+insts = ["CMPREGW {lhs}, {rhs}", "B_LS {false}", "B {true}"]
+
+[[lower.BrCmp]]
+insts = ["CMPREGW {lhs}, {rhs}", "B_LO {false}", "B {true}"]
+# 返回值按实际对象宽度选择本谱搬运能力，不以 MOVX 固定代替所有整数返回。
+
+# ── rustc 后端首光（v27 M6-98）：栈槽地址 / 访存 / 指针 ↔ 整数 ──
+# StackAddr：偏移 `{off}` 可正可负可 0，A64 的 `add/sub #imm12` 收不了负数 ⇒
+# 用 `movz(hw3)+movk(hw2..hw0)` 造任意 64 位偏移，再 `add` 帧指针（X29）。
+[[lower.StackAddr]]
+insts = ["MOVZX3 {g}, {off_f3}", "MOVKX2 {g}, {off_f2}", "MOVKX1 {g}, {off_f1}", "MOVKX {g}, {off_f0}", "ADDREGX {out}, X29, {g}"]
+
+# ADD immediate 的寄存器 31 表示 SP；不能用逻辑寄存器搬移将其误读为 XZR。
+[[lower.OutgoingArgAddr]]
+insts = ["ADDIMMX {out}, SP, 0"]
+
+# Alloca 使用预扫描排定的帧偏移，不是指令的 Type/Uint immediate。
+# 与 StackAddr 一样拼完整有符号 64 位偏移；大帧不受 add/sub imm12 范围限制。
+[placeholder.alloca_f0]
+expr = "bits(alloca, 0, 16)"
+[placeholder.alloca_f1]
+expr = "bits(alloca, 16, 16)"
+[placeholder.alloca_f2]
+expr = "bits(alloca, 32, 16)"
+[placeholder.alloca_f3]
+expr = "bits(alloca, 48, 16)"
+
+[[lower.Alloca]]
+insts = ["MOVZX3 {g}, {alloca_f3}", "MOVKX2 {g}, {alloca_f2}", "MOVKX1 {g}, {alloca_f1}", "MOVKX {g}, {alloca_f0}", "ADDREGX {out}, X29, {g}"]
+
+# 访存按**宽度**分派（此谱只有 32/64 位的 ldr/str）：i8/i16 的 Load/Store 没有
+# 规则 ⇒ 明确 `[cap:SPEC_LOWERING_RULE_MISSING]`（不静默按 64 位读写）。
+[[lower.Load]]
+when = "rd == 32"
+insts = ["LDRW_ND {out}, [{0}]"]
+
+[[lower.Load]]
+when = "rd == 64"
+insts = ["LDRX_ND {out}, [{0}]"]
+
+[[lower.Store]]
+when = "rs1_width == 32"
+insts = ["STRW_ND {0}, [{1}]"]
+
+[[lower.Store]]
+when = "rs1_width == 64"
+insts = ["STRX_ND {0}, [{1}]"]
+
+[[lower.Inttoptr]]
+insts = ["MOVX {out}, {0}"]
+
+[[lower.Ptrtoint]]
+insts = ["MOVX {out}, {0}"]
+
+# ── 比较 / 选择 / 扩展（v27 M6-99）：变参展开（va_arg 游标比较/选择/扩展）与
+# rustc 的整数转换所需的 op。全部复用既有指令（`CMPREG`/`CMPIMM`/`CSELW`/
+# `ADD_*_EXTW`/`MOVW`），不新增编码。
+#
+# Icmp → 条件选择：先把 1/0 放进临时寄存器（`movz` 不动 NZCV），再 `cmp` 置标志，
+# 最后 `csel {out}, one, zero, {cc}`（`{cc}` = 当前 IR 条件在该槽银行里的条件码）。
+# 比较使用 X 指令，但符号位属于 IR 的源位宽；load、常量和算术产生的高位可能不同。
+# 两个操作数先按各自有效位图规范化；等值/无符号条件零扩展，有符号条件符号扩展。
+# extend_shift 取源类型，不从 i1 结果或宿主位宽推断。64 位时移位量为 0。
+[[lower.Icmp]]
+vary = { cond = [1, 2, 7, 8, 9, 10] }
+insts = [
+  "MOVZX {g2}, {extend_shift}",
+  "LSLVX {g}, {0}, {g2}", "LSRVX {g}, {g}, {g2}",
+  "LSLVX {g1}, {1}, {g2}", "LSRVX {g1}, {g1}, {g2}",
+  "CMPREGX {g}, {g1}",
+  "MOVZW {g}, 1", "MOVZW {g1}, 0", "CSELW {out}, {g}, {cc}, {g1}",
+]
+
+[[lower.Icmp]]
+vary = { cond = [3, 4, 5, 6] }
+insts = [
+  "MOVZX {g2}, {extend_shift}",
+  "LSLVX {g}, {0}, {g2}", "ASRVX {g}, {g}, {g2}",
+  "LSLVX {g1}, {1}, {g2}", "ASRVX {g1}, {g1}, {g2}",
+  "CMPREGX {g}, {g1}",
+  "MOVZW {g}, 1", "MOVZW {g1}, 0", "CSELW {out}, {g}, {cc}, {g1}",
+]
+
+# Select(cond, then, else)：i1 的 cond 与 0 比较 → `ne` 为真。
+# W 选择也保留 i1/i8/i16 的有效低位，不能要求前端先扩展到 i32。
+[[lower.Select]]
+when = "rd <= 32"
+insts = ["CMPIMMW {0}, 0", "CSELW {out}, {1}, 1, {2}"]
+
+[[lower.Select]]
+when = "rd == 64"
+insts = ["CMPIMMX {0}, 0", "CSELX {out}, {1}, 1, {2}"]
+
+# 标量转换统一按真实位宽移位规范化，包括 i1 和非 2 的幂宽度。
+# 64 是 A64 X 寄存器容量；源/结果宽度来自类型，不能从 elem 或宿主推断。
+[placeholder.extend_shift]
+expr = "64 - scalar_bits(arg(0))"
+[placeholder.reduce_shift]
+expr = "64 - scalar_bits(out)"
+
+[[lower.Sextend]]
+insts = ["MOVZX {g}, {extend_shift}", "LSLVX {out}, {0}, {g}", "ASRVX {out}, {out}, {g}"]
+
+[[lower.Uextend]]
+insts = ["MOVZX {g}, {extend_shift}", "LSLVX {out}, {0}, {g}", "LSRVX {out}, {out}, {g}"]
+
+# 截断按结果宽度清除高位，不能只列出 i8/i16/i32 而遗漏 i63 等载体。
+[[lower.Ireduce]]
+insts = ["MOVZX {g}, {reduce_shift}", "LSLVX {out}, {0}, {g}", "LSRVX {out}, {out}, {g}"]
+
+# ── 移位 / 除法 / 取余（v27 M6-100）──
+# 移位：A64 的 LSLV/LSRV/ASRV 是**寄存器计数**（`{0}`=值、`{1}`=位数），与 IR 的
+# `Ishl/Ushr/Sshr` 同序。取余没有单条指令：`q = a / b; rem = a - q*b`（MSUB）。
+#
+# 常量计数优先走位域立即数别名（`lsl/lsr/asr #k` == UBFM/SBFM）：一个 `k`
+# 派生 immr/imms 两个 6 位字段，通过声明式 `[codec.*]` 打包为 12 位按槽宽 32/64 计算。
+# `sf/opc/100110/N` 合在 `opcode[31:22]`（N = sf）；k 越界/非常量 → 回退上面的
+# LSLV/LSRV/ASRV 寄存器计数形式。
+[codec.shift_imm_lsl_64]
+bits = 12
+sample = 1
+guard = "val < 64"
+encode = "((((64 - val) & 63) << 6) | (63 - val))"
+decode_guard = "{ let immr = (raw >> 6) & 0x3F; let imms = raw & 0x3F; (immr == 0 && imms == 63) || (imms < 63 && immr == imms + 1) }"
+decode = "{ let immr = (raw >> 6) & 0x3F; let imms = raw & 0x3F; if immr == 0 && imms == 63 { 0 } else { 63 - imms } }"
+
+[codec.shift_imm_lsl_32]
+bits = 12
+sample = 1
+guard = "val < 32"
+encode = "((((32 - val) & 31) << 6) | (31 - val))"
+decode_guard = "{ let immr = (raw >> 6) & 0x3F; let imms = raw & 0x3F; (immr == 0 && imms == 31) || (imms < 31 && immr == imms + 1) }"
+decode = "{ let immr = (raw >> 6) & 0x3F; let imms = raw & 0x3F; if immr == 0 && imms == 31 { 0 } else { 31 - imms } }"
+
+[codec.shift_imm_lsr_64]
+bits = 12
+sample = 1
+guard = "val < 64"
+encode = "((val << 6) | 63)"
+decode_guard = "{ let immr = (raw >> 6) & 0x3F; let imms = raw & 0x3F; imms == 63 && immr > 0 && immr < 64 }"
+decode = "(raw >> 6) & 0x3F"
+
+[codec.shift_imm_lsr_32]
+bits = 12
+sample = 1
+guard = "val < 32"
+encode = "((val << 6) | 31)"
+decode_guard = "{ let immr = (raw >> 6) & 0x3F; let imms = raw & 0x3F; imms == 31 && immr > 0 && immr < 32 }"
+decode = "(raw >> 6) & 0x3F"
+
+[codec.shift_imm_asr_64]
+bits = 12
+sample = 1
+guard = "val < 64"
+encode = "((val << 6) | 63)"
+decode_guard = "{ let immr = (raw >> 6) & 0x3F; let imms = raw & 0x3F; imms == 63 && immr < 64 }"
+decode = "(raw >> 6) & 0x3F"
+
+[codec.shift_imm_asr_32]
+bits = 12
+sample = 1
+guard = "val < 32"
+encode = "((val << 6) | 31)"
+decode_guard = "{ let immr = (raw >> 6) & 0x3F; let imms = raw & 0x3F; imms == 31 && immr < 32 }"
+decode = "(raw >> 6) & 0x3F"
+
+[form.SHIFTBF]
+fields = [
+  "opcode[31:22]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "immr[21:16]",
+  "imms[15:10]",
+]
+
+[operand.shift_lsl_x]
+kind = "imm"
+signed = false
+bits = 64
+codec = "shift_imm_lsl_64"
+fields = ["immr", "imms"]
+
+[operand.shift_lsl_w]
+kind = "imm"
+signed = false
+bits = 32
+codec = "shift_imm_lsl_32"
+fields = ["immr", "imms"]
+
+[operand.shift_lsr_x]
+kind = "imm"
+signed = false
+bits = 64
+codec = "shift_imm_lsr_64"
+fields = ["immr", "imms"]
+
+[operand.shift_lsr_w]
+kind = "imm"
+signed = false
+bits = 32
+codec = "shift_imm_lsr_32"
+fields = ["immr", "imms"]
+
+[operand.shift_asr_x]
+kind = "imm"
+signed = false
+bits = 64
+codec = "shift_imm_asr_64"
+fields = ["immr", "imms"]
+
+[operand.shift_asr_w]
+kind = "imm"
+signed = false
+bits = 32
+codec = "shift_imm_asr_32"
+fields = ["immr", "imms"]
+
+# UBFM 64/32：sf=1/0、opc=10、N=sf。
+[inst.LSLI_X]
+form = "SHIFTBF"
+opcode = 0x34D
+asm = "lsl {dst:r64:out}, {src:r64}, #{k:shift_lsl_x}"
+
+[inst.LSLI_W]
+form = "SHIFTBF"
+opcode = 0x14C
+asm = "lsl {dst:r32:out}, {src:r32}, #{k:shift_lsl_w}"
+
+[inst.LSRI_X]
+form = "SHIFTBF"
+opcode = 0x34D
+asm = "lsr {dst:r64:out}, {src:r64}, #{k:shift_lsr_x}"
+
+[inst.LSRI_W]
+form = "SHIFTBF"
+opcode = 0x14C
+asm = "lsr {dst:r32:out}, {src:r32}, #{k:shift_lsr_w}"
+
+# SBFM 64/32：sf=1/0、opc=00、N=sf。
+[inst.ASRI_X]
+form = "SHIFTBF"
+opcode = 0x24D
+asm = "asr {dst:r64:out}, {src:r64}, #{k:shift_asr_x}"
+
+[inst.ASRI_W]
+form = "SHIFTBF"
+opcode = 0x04C
+asm = "asr {dst:r32:out}, {src:r32}, #{k:shift_asr_w}"
+
+[[lower.Ishl]]
+when = "rd == 64 && imm0 < 64"
+insts = ["LSLI_X {out}, {0}, {imm0}"]
+
+[[lower.Ishl]]
+when = "rd == 32 && imm0 < 32"
+insts = ["LSLI_W {out}, {0}, {imm0}"]
+
+[[lower.Ushr]]
+when = "rd == 64 && imm0 < 64"
+insts = ["LSRI_X {out}, {0}, {imm0}"]
+
+[[lower.Ushr]]
+when = "rd == 32 && imm0 < 32"
+insts = ["LSRI_W {out}, {0}, {imm0}"]
+
+[[lower.Sshr]]
+when = "rd == 64 && imm0 < 64"
+insts = ["ASRI_X {out}, {0}, {imm0}"]
+
+[[lower.Sshr]]
+when = "rd == 32 && imm0 < 32"
+insts = ["ASRI_W {out}, {0}, {imm0}"]
+[[lower.Ishl]]
+when = "rd == 64"
+insts = ["LSLVX {out}, {0}, {1}"]
+
+[[lower.Ishl]]
+insts = ["LSLVW {out}, {0}, {1}"]
+
+[[lower.Ushr]]
+when = "rd == 64"
+insts = ["LSRVX {out}, {0}, {1}"]
+
+[[lower.Ushr]]
+insts = ["LSRVW {out}, {0}, {1}"]
+
+[[lower.Sshr]]
+when = "rd == 64"
+insts = ["ASRVX {out}, {0}, {1}"]
+
+[[lower.Sshr]]
+insts = ["ASRVW {out}, {0}, {1}"]
+
+# 整数除法的除零／溢出契约由通用循环实现，不继承 SDIV/UDIV 的目标特例。
+
+
+

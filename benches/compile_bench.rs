@@ -540,16 +540,6 @@ fn bench_opt_copy_prop(c: &mut Criterion) {
     bench_function_pass(c, "opt_copy_prop", build_many_ops, Box::new(pass));
 }
 
-fn bench_opt_cse(c: &mut Criterion) {
-    let pass = forge_opt::scalar::cse::CsePass::new();
-    bench_function_pass(c, "opt_cse", build_many_ops, Box::new(pass));
-}
-
-fn bench_opt_gvn(c: &mut Criterion) {
-    let pass = forge_opt::scalar::gvn::GvnPass::new();
-    bench_function_pass(c, "opt_gvn", build_many_ops, Box::new(pass));
-}
-
 fn bench_opt_sccp(c: &mut Criterion) {
     let pass = forge_opt::scalar::sccp::SccpPass::new();
     bench_function_pass(c, "opt_sccp", build_many_ops, Box::new(pass));
@@ -580,11 +570,11 @@ fn bench_opt_block_param_coalesce(c: &mut Criterion) {
     );
 }
 
-fn bench_opt_ind_var_simplify(c: &mut Criterion) {
-    let pass = forge_opt::loops::ind_var_simplify::IndVarSimplifyPass::new();
+fn bench_opt_scev_strength_reduce(c: &mut Criterion) {
+    let pass = forge_opt::loops::scev::ScevStrengthReducePass::new();
     bench_function_pass(
         c,
-        "opt_ind_var_simplify",
+        "opt_scev_strength_reduce",
         build_multi_block_function,
         Box::new(pass),
     );
@@ -600,23 +590,13 @@ fn bench_opt_loop_unroll(c: &mut Criterion) {
     );
 }
 
-fn bench_opt_gvn_pre(c: &mut Criterion) {
-    let pass = forge_opt::scalar::gvn_pre::PrePass;
-    bench_function_pass(c, "opt_gvn_pre", build_many_ops, Box::new(pass));
-}
-
 fn bench_opt_egraph(c: &mut Criterion) {
-    let pass = forge_opt::advanced::algebraic::EGraphPass::new();
+    let pass = forge_opt::advanced::aegraph::AeGraphPass::new();
     bench_function_pass(c, "opt_egraph", build_many_ops, Box::new(pass));
 }
 
-fn bench_opt_pgo(c: &mut Criterion) {
-    let pass = forge_opt::advanced::pgo::PgoInstrumentPass::new();
-    bench_function_pass(c, "opt_pgo", build_many_ops, Box::new(pass));
-}
-
 fn bench_opt_isel(c: &mut Criterion) {
-    let pass = forge_opt::advanced::algebraic::EGraphPass::new();
+    let pass = forge_opt::advanced::aegraph::AeGraphPass::new();
     bench_function_pass(c, "opt_isel", build_many_ops, Box::new(pass));
 }
 
@@ -639,34 +619,6 @@ fn bench_opt_tail_call(c: &mut Criterion) {
         build_many_ops,
         Box::new(pass),
     );
-}
-
-fn bench_opt_func_specialize(c: &mut Criterion) {
-    let pass =
-        forge_opt::ipa::func_specialize::FuncSpecializePass::new(std::collections::HashMap::new());
-    bench_function_pass(
-        c,
-        "opt_func_specialize_empty_table",
-        build_many_ops,
-        Box::new(pass),
-    );
-}
-
-/// Run a module-level pass (e.g. LTO) on an empty module.
-fn bench_module_pass(c: &mut Criterion, name: &str, pass: Box<dyn OptimizationPass>) {
-    c.bench_function(name, |b| {
-        b.iter(|| {
-            let mut m = forge_ir::Module::new();
-            pass.run_on_module(&mut m).unwrap();
-            black_box(m);
-        });
-    });
-}
-
-fn bench_opt_lto(c: &mut Criterion) {
-    let context = forge_opt::ipa::lto::LtoContext::new();
-    let pass = forge_opt::ipa::lto::LtoPass::new(context);
-    bench_module_pass(c, "opt_lto_empty_module", Box::new(pass));
 }
 
 /// Full pipeline benchmark: build excluded from measurement.
@@ -780,8 +732,8 @@ fn bench_pipeline_breakdown(c: &mut Criterion) {
             build_many_ops,
         ),
         (
-            "o1/cse",
-            || Box::new(forge_opt::scalar::cse::CsePass::new()),
+            "o1/aegraph",
+            || Box::new(forge_opt::advanced::aegraph::AeGraphPass::new()),
             build_many_ops,
         ),
         (
@@ -795,16 +747,6 @@ fn bench_pipeline_breakdown(c: &mut Criterion) {
             build_complex_function,
         ),
         // O2 (on top of O1)
-        (
-            "o2/gvn",
-            || Box::new(forge_opt::scalar::gvn::GvnPass::new()),
-            build_many_ops,
-        ),
-        (
-            "o2/gvn_pre",
-            || Box::new(forge_opt::scalar::gvn_pre::PrePass),
-            build_many_ops,
-        ),
         (
             "o2/sccp",
             || Box::new(forge_opt::scalar::sccp::SccpPass::new()),
@@ -831,7 +773,7 @@ fn bench_pipeline_breakdown(c: &mut Criterion) {
         ),
         (
             "o2/algebraic",
-            || Box::new(forge_opt::advanced::algebraic::EGraphPass::new()),
+            || Box::new(forge_opt::advanced::aegraph::AeGraphPass::new()),
             build_many_ops,
         ),
         // O3 (on top of O2)
@@ -850,8 +792,8 @@ fn bench_pipeline_breakdown(c: &mut Criterion) {
             build_mem_func,
         ),
         (
-            "o3/ind_var_simplify",
-            || Box::new(forge_opt::loops::ind_var_simplify::IndVarSimplifyPass::new()),
+            "o3/scev_strength_reduce",
+            || Box::new(forge_opt::loops::scev::ScevStrengthReducePass::new()),
             build_multi_block_function,
         ),
         (
@@ -1431,23 +1373,17 @@ criterion_group!(
         bench_opt_const_fold_float,
         bench_opt_dce,
         bench_opt_copy_prop,
-        bench_opt_cse,
-        bench_opt_gvn,
-        bench_opt_gvn_pre,
         bench_opt_sccp,
         bench_opt_jump_thread,
         bench_opt_mem2reg,
         bench_opt_licm,
-        bench_opt_ind_var_simplify,
+        bench_opt_scev_strength_reduce,
         bench_opt_loop_unroll,
         bench_opt_block_param_coalesce,
         bench_opt_egraph,
-        bench_opt_pgo,
         bench_opt_isel,
         bench_opt_inline,
         bench_opt_tail_call,
-        bench_opt_func_specialize,
-        bench_opt_lto,
         bench_opt_pipeline_o0,
         bench_opt_pipeline_o1,
         bench_opt_pipeline_o2,

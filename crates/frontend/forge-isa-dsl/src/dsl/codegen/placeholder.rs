@@ -17,8 +17,8 @@
 //! expr = "(iconst + 0x800) >> 12 & 0xFFFFF"
 //! ```
 //!
-//! 旧 66 个占位符名由 [`default_placeholders.toml`](default_placeholders.toml)
-//! 以同一语法提供（数据，不是代码）；谱内同名定义可覆盖（但不得覆盖原语名）。
+//! v23 彻底移除全局内置旧占位符表（`default_placeholders.toml`），
+//! 各 ISA 谱按需就地声明 `[placeholder.<名>]`，不再暗含 x86/ARM64/RISC-V 历史别名。
 //! 表达式只能引用已知原语/定义；未知名字、循环定义、把 Mem/Cond 参与算术都会
 //! 在生成期报错，**绝不回退字面量 0**。
 
@@ -316,22 +316,11 @@ pub(crate) struct PlaceholderTable {
 }
 
 impl PlaceholderTable {
-    /// 只含内置旧名（测试/无谱校验用）。
+    /// 空占位符表（只含最小正交原语源与纯位函数，无内置 ISA 别名）。
     pub fn default_table() -> Self {
-        let text = include_str!("default_placeholders.toml");
-        #[derive(serde::Deserialize)]
-        struct File {
-            #[serde(default)]
-            placeholder: BTreeMap<String, super::super::model::PlaceholderDecl>,
+        Self {
+            defs: BTreeMap::new(),
         }
-        let f: File = toml::from_str(text).expect("default_placeholders.toml 必须是合法 TOML");
-        let mut defs = BTreeMap::new();
-        for (name, d) in f.placeholder {
-            let expr = parse_expr(&d.expr)
-                .unwrap_or_else(|e| panic!("default_placeholders.toml `{name}`: {e}"));
-            defs.insert(name, expr);
-        }
-        Self { defs }
     }
 
     /// 谱内定义 + 内置旧名。谱定义可覆盖旧名，但**不得覆盖原语名**。

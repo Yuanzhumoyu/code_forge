@@ -3,6 +3,7 @@ use code_forge::backend::{
     CompileContext, CompileOptions, CompileSession, CompiledModule, RelocationCapability,
     TargetMachine, arm64, riscv64,
 };
+use code_forge::ir::Endianness;
 use code_forge::prelude::*;
 use code_forge::{CompiledFunction, RelocKind, RelocPatcher, Relocation, SymbolRef};
 use forge_tests::exec::image::{ImageFunction, ImageInput};

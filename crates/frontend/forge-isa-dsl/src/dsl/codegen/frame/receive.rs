@@ -76,8 +76,12 @@ pub(super) fn generate(infos: &[InstInfo]) -> Result<TokenStream, String> {
             let __source = __arg.place.as_reg().ok_or_else(||
                 crate::IrError::Unsupported("indirect spilled entry must be materialized in IR".into()))?.preg();
             let __slot = __rm.spill_slot(__pv);
-            let __address = __rm.frame_info.spill_address(
-                __slot.offset, __frame_size, __rm.callee_saved_bytes)?;
+            let __address = __rm.frame_info.spill_address_with_growth(
+                __slot.offset,
+                __frame_size,
+                __rm.callee_saved_bytes,
+                <FrameLowering as crate::machine::frame::TargetFrameLowering>::stack_growth(&FrameLowering),
+            )?;
             let __class = __pv.class();
             let __value_bytes = __rm.param_bytes.get(__i).copied().filter(|bytes| *bytes != 0)
                 .ok_or_else(|| crate::IrError::Unsupported("entry spill value width missing".into()))?;
@@ -152,6 +156,10 @@ pub(super) fn generate(infos: &[InstInfo]) -> Result<TokenStream, String> {
                 let __bits = __rm.param_bytes.get(__i).copied()
                     .and_then(|bytes| bytes.checked_mul(8)).filter(|bits| *bits != 0)
                     .ok_or_else(|| crate::IrError::Unsupported("entry value width missing or out of range".into()))?;
+                // 满宽同物理寄存器零拷贝直留原位：避免对已原地分配的形参发射冗余自拷贝。
+                if __dest == __source.preg() && __bits == __dest.class.bits() {
+                    continue;
+                }
                 let inst = <Inst as crate::machine::inst::MachineInst>::make_reg_move(
                     crate::machine::inst::MoveOperand::Physical(__dest),
                     crate::machine::inst::MoveOperand::Physical(__source.preg()),

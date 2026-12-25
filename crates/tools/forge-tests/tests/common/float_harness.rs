@@ -31,7 +31,7 @@ fn build(op: Opcode, source: TypeId, target: TypeId) -> Function {
             b.ireduce(param, source_raw)
         };
         b.store(bits, slot);
-        values.push(b.fload(slot, source));
+        values.push(b.load(slot, source));
     }
     let a = values[0];
     let c = values[1];
@@ -52,7 +52,7 @@ fn build(op: Opcode, source: TypeId, target: TypeId) -> Function {
         _ => unreachable!(),
     };
     let slot = b.alloca(target, 1);
-    b.fstore(value, slot);
+    b.store(value, slot);
     let raw = b.load(slot, target_raw);
     let raw = if target_raw == TypeId::I64 {
         raw

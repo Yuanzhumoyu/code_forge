@@ -11,7 +11,7 @@ fn implicit_writes_resolve_all_declared_register_classes() {
         "reg = { fpr32 = { names = [\"F0\"] }, kreg8 = { names = [\"K0\"] }, gpr32",
     );
     assert_ne!(spec, base);
-    let declaration = "implicit_regs = [\"A0\", \"F0\", \"K0\"]";
+    let declaration = "clobbers = [\"A0\", \"F0\", \"K0\"]";
     let spec = spec.replace("[inst.RET]", &format!("[inst.RET]\n{declaration}"));
     let generated = expand_str(&spec, "probe", Path::new("implicit.toml")).unwrap();
     syn::parse2::<syn::File>(generated.clone()).expect("生成物必须是合法 Rust");
@@ -25,11 +25,11 @@ fn implicit_writes_resolve_all_declared_register_classes() {
         let expected = format!("RegClobber::all(0u32,__RC::{class})");
         assert!(text.contains(&expected), "未发射隐式写：{expected}");
     }
-    let invalid = spec.replace(declaration, "implicit_regs = [\"missing\"]");
+    let invalid = spec.replace(declaration, "clobbers = [\"missing\"]");
     assert_ne!(invalid, spec);
     let error = expand_str(&invalid, "probe", Path::new("implicit.toml")).unwrap_err();
     assert!(
-        error.contains("implicit_regs") && error.contains("\"missing\""),
+        error.contains("clobbers") && error.contains("\"missing\""),
         "{error}"
     );
 }

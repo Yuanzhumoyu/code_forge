@@ -253,7 +253,9 @@ fn external_files_reach_the_allocator_without_builtin_registration() {
         param_xregs: vec![],
         param_reg_count: 0,
         entry_arg_srcs: vec![],
+        param_entry_srcs: vec![],
         ranked_candidates: Default::default(),
+        fast_mode: false,
     };
     let classes = [RegClass::FPR(32), RegClass::VEC(256), RegClass::KReg(8)];
     let values: Vec<_> = classes

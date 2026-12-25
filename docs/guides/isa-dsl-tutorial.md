@@ -1,6 +1,6 @@
 # ISA-DSL 教程：30 分钟接入一个小 ISA
 
-> 状态：[active]（2026-09-21 起；2026-12-05 与 v22 规范对齐）。对应语法：[`docs/reference/isa-dsl.md`](../reference/isa-dsl.md)（v22）；
+> 状态：[active]（2026-09-21 起；2026-12-25 与 v23 规范对齐）。对应语法：[`docs/reference/isa-dsl.md`](../reference/isa-dsl.md)（v23）；
 > 错误码速查：[`docs/reference/isa-dsl-errors.md`](../reference/isa-dsl-errors.md)；
 > 旧语法历史：[`docs/archive/isa-dsl-v12-v17.md`](../archive/isa-dsl-v12-v17.md)。
 

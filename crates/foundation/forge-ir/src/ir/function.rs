@@ -485,6 +485,21 @@ impl Function {
         })
     }
 
+    /// 惰性获取函数级 MemorySSA 快照（修订号变化自动重算）。
+    pub fn memory_ssa(&self) -> Arc<crate::analysis::memory_ssa::MemorySsa> {
+        let rev = self.analysis_revision();
+        self.analysis
+            .memory_ssa(rev, || crate::analysis::memory_ssa::MemorySsa::build(self))
+    }
+
+    /// 惰性获取函数级 KnownBits 位级数据流快照。
+    pub fn known_bits(&self) -> Arc<crate::analysis::known_bits::KnownBitsMap> {
+        let rev = self.analysis_revision();
+        self.analysis.known_bits(rev, || {
+            crate::analysis::known_bits::KnownBitsMap::compute(self)
+        })
+    }
+
     // ============================================================
     // 原子 IR 修改原语（保持 use_lists 新鲜）
     // ============================================================
@@ -1573,6 +1588,38 @@ impl Module {
         self.func_names.insert(name, func_ref);
         self.functions.push(func);
         func_ref
+    }
+
+    /// 声明一个外部或待补全函数（无函数体/入口块），共享模块的类型上下文。
+    ///
+    /// 适用于外部导入函数、或互递归场景下预先获取 `FuncRef`。
+    pub fn declare_function(
+        &mut self,
+        name: impl Into<ImmStr>,
+        signature: FunctionSignature,
+    ) -> FuncRef {
+        let cc = signature.calling_convention.clone();
+        let sig_ref = self.types.register_signature(signature);
+        let func = Function::new(name, self.types.clone(), sig_ref, cc);
+        self.add_function(func)
+    }
+
+    /// 在模块内直接定义函数并自动进入入口块（共享模块 `TypeContext`）。
+    ///
+    /// 自动创建入口块并按签名绑定入口参数，将其切片传给构建闭包；
+    /// 闭包返回后由 `FunctionBuilder::finish` 统一检查累积的构建错误与终结符完整性。
+    pub fn define_function(
+        &mut self,
+        name: impl Into<ImmStr>,
+        signature: FunctionSignature,
+        build_fn: impl FnOnce(&mut crate::ir::builder::FunctionBuilder, &[Value]),
+    ) -> Result<FuncRef, IrError> {
+        let mut builder =
+            crate::ir::builder::FunctionBuilder::new(name, self.types.clone(), signature);
+        let (_entry, params) = builder.create_entry_block();
+        build_fn(&mut builder, &params);
+        let func = builder.finish()?;
+        Ok(self.add_function(func))
     }
 
     /// 按 FuncRef 替换函数体（保留名称/索引——预注册占位后填真实体用；

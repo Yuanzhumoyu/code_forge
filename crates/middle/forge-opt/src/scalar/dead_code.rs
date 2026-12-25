@@ -88,7 +88,7 @@ fn eliminate_dead_instructions(func: &mut Function) -> usize {
             }
 
             // 有副作用的指令不可消除
-            if has_side_effects(&inst.opcode) {
+            if has_side_effects(&inst.opcode) || inst.flags.contains(InstFlags::SIDE_EFFECT) {
                 continue;
             }
 

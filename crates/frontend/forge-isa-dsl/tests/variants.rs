@@ -137,7 +137,7 @@ fn riscv_rv32_projection_snapshot() {
     let (_, rows, p) = insts("riscv64.toml", &["xlen=32"]);
     assert_eq!(
         p.dropped_insts.len(),
-        45,
+        61,
         "仅排除 RV64 的宽整数、GPR 双精度位搬移和双字原子，RV32D 浮点必须保留"
     );
     for name in [
@@ -256,12 +256,12 @@ fn riscv_rv32_projection_snapshot() {
     // 当前完整组合还包含此前新增的十四条浮点／原子规则；两种调用各增加一条。
     // 2026-12-20 复核：当前组合实测 115 条（此前硬编码 109 未随新增规则同步）。
     assert_eq!(
-        p.lowering_count, 115,
+        p.lowering_count, 128,
         "保留 RV32D、W 原子及两种声明调用规则"
     );
     let dropped: usize = p.dropped_decls.iter().map(|(_, n)| n).sum();
     assert_eq!(
-        dropped, 16,
+        dropped, 26,
         "逐节丢弃 GPR spill 一项及十五条引用 RV64 专属指令的规则：{:#?}",
         p.dropped_decls
     );
@@ -278,7 +278,7 @@ fn riscv_rv32_projection_snapshot() {
     assert_eq!(def_rows.len(), pin_usize("projection.native.riscv64"));
     // 新增的符号、平方根和精度转换共十条；它们都属于 F/D，RV32D 同样保留。
     // 当前默认档与 RV32 相差四条普通／原子 LD/SD 规则。
-    assert_eq!(def_p.lowering_count, 130);
+    assert_eq!(def_p.lowering_count, 153);
 }
 
 /// ④ 级联的**边界**：未被投影的指令其 lowering 规则必须留下（不许多丢）。
@@ -290,7 +290,7 @@ fn cascade_keeps_unrelated_lowering() {
     // 仅删除引用 RV64 专属指令的十四条规则；窄原子及 F/D 规则不能被 XLEN 误删。
     assert_eq!(
         native.lowering_count - p.lowering_count,
-        15,
+        25,
         "只删除依赖 RV64 专属指令的规则：{:#?}",
         p.dropped_decls
     );
@@ -306,7 +306,7 @@ fn only_supplied_params_gate() {
         "xlen=64 是原生视角，一条都不该丢"
     );
     assert!(p.dropped_insts.is_empty());
-    assert_eq!(p.lowering_count, 130);
+    assert_eq!(p.lowering_count, 153);
 }
 
 /// ⑥ `{参数名}` 替换：`asm` 与 `[[lower.<op>]].insts` 里的 `{参数名}` 换成本次取值。

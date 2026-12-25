@@ -2,6 +2,7 @@
 #[cfg(target_arch = "x86_64")]
 use code_forge::backend::x86;
 use code_forge::backend::{CompileOptions, CompileSession, TargetMachine, arm64, riscv64};
+use code_forge::ir::InstFlags;
 use code_forge::prelude::*;
 #[cfg(target_arch = "x86_64")]
 use forge_tests::exec::executor::NativeExecutor;

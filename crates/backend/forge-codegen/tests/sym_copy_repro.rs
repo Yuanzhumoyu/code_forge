@@ -319,7 +319,7 @@ fn each_return_emits_its_own_epilogue() {
     }
 }
 
-/// **溢出路径的端到端守卫**：9 个可分配寄存器、8 个派生值同时活着 ⇒ 必然溢出。
+/// **溢出路径的端到端守卫**：9 个可分配寄存器、12 个派生值同时活着 ⇒ 必然溢出。
 ///
 /// 这条与上一条分开，因为两件事要分开证：① 两阶段拷贝在**不溢出**时算对；
 /// ② 真溢出时 `[machine.spill.<名>]` 的 ld/st 真的把值搬进/搬出槽——没有它，
@@ -334,12 +334,12 @@ fn spill_pressure_round_trip_computes_correctly() {
     ensure_convention();
     let i = TypeId::I32;
     let sig = FunctionSignature::new(&[(i, "n")], &[i]);
-    let mut b = FunctionBuilder::new("spill8", TypeContext::new(), sig);
+    let mut b = FunctionBuilder::new("spill12", TypeContext::new(), sig);
     let (entry, args) = b.create_block_with_params(&[(i, "n")]);
     b.switch_to_block(entry);
-    // 先把 8 个派生值都算出来（全部活到后面的求和）⇒ 峰值远超 9 个可分配寄存器。
+    // 先把 12 个派生值都算出来（全部活到后面的求和）⇒ 峰值必然超过 9 个可分配寄存器。
     let mut vals = Vec::new();
-    for k in 1..=8u64 {
+    for k in 1..=12u64 {
         let c = b.const_int(k, i);
         vals.push(b.iadd(args[0], c));
     }
@@ -348,7 +348,7 @@ fn spill_pressure_round_trip_computes_correctly() {
         sum = b.iadd(sum, *v);
     }
     b.ret(&[sum]);
-    let func = b.finish().expect("build spill8");
+    let func = b.finish().expect("build spill12");
 
     let cf = CompileSession::new(TargetMachine::new())
         .compile(&func)
@@ -368,8 +368,8 @@ fn spill_pressure_round_trip_computes_correctly() {
     m.set(1, 5); // ABI：唯一的 int 形参 n = 5
     m.set(12, ret_pc);
     let got = m.run(&insts);
-    // 8*5 + (1+2+…+8) = 40 + 36
-    assert_eq!(got, 76, "溢出往返后结果错了：{got}\n{}", lines.join("\n"));
+    // 12*5 + (1+2+…+12) = 60 + 78
+    assert_eq!(got, 138, "溢出往返后结果错了：{got}\n{}", lines.join("\n"));
 }
 
 /// 从 `st rX, r13, OFF` / `ld rX, r13, OFF` 里取槽偏移。

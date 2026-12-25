@@ -42,11 +42,11 @@ fn build(
         } else {
             b.uitofp(input, float)
         };
-        b.fstore(result, slot);
+        b.store(result, slot);
         b.load(slot, raw_ty)
     } else {
         b.store(input, slot);
-        let value = b.fload(slot, float);
+        let value = b.load(slot, float);
         if signed {
             b.fptosi_sat(value, integer)
         } else {

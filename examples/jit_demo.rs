@@ -2,15 +2,10 @@
 //!
 //! 每个测试编译一个 IR 函数 → 生成 x86 机器码 → JIT 执行 → 验证结果。
 
-use code_forge::backend::arch::x86::{self, ensure_registered};
-use code_forge::backend::{CompileSession, Registry};
-use code_forge::mem::ExecutableMemory;
 use code_forge::prelude::*;
 
 fn main() {
-    ensure_registered();
-    assert!(Registry::global().contains("x86_64"));
-    println!("=== x86_64 JIT Integration Demo ===\n");
+    println!("=== Host JIT Integration Demo ===\n");
 
     let mut passed = 0u32;
     let mut failed = 0u32;
@@ -96,14 +91,14 @@ fn main() {
 
     // ═══ 移位 ═══
     t!("ishl (21<<1)", 42, |b| {
-        let a = b.constant(21i32);
-        let s = b.constant(1i32);
+        let a = b.constant(21i64);
+        let s = b.constant(1i64);
         let r = b.ishl(a, s);
         b.ret(&[r]);
     });
     t!("ushr (168>>2)", 42, |b| {
-        let a = b.constant(168i32);
-        let s = b.constant(2i32);
+        let a = b.constant(168i64);
+        let s = b.constant(2i64);
         let r = b.ushr(a, s);
         b.ret(&[r]);
     });
@@ -131,16 +126,12 @@ fn main() {
 }
 
 fn run_test(build: fn(&mut FunctionBuilder)) -> Result<i64, String> {
-    let sig = FunctionSignature::new(&[], &[TypeId::I64]);
-    let mut b = FunctionBuilder::new("test", TypeContext::new(), sig);
-    b.create_block_here();
-    build(&mut b);
-    let func = b.finish().expect("build");
-    let compiled = CompileSession::new(x86::TargetMachine::new())
-        .compile(&func)
-        .map_err(|e| format!("{}", e))?;
-    let mem =
-        ExecutableMemory::new(&compiled.function.code).map_err(|e| format!("alloc: {}", e))?;
-    let f: extern "C" fn() -> i64 = unsafe { mem.get_fn(0).unwrap() };
-    Ok(f())
+    let mut jit = JitLoader::host();
+    let sig = FunctionSignature::void().ret(TypeId::I64);
+    jit.define_function("test", sig, |b, _| build(b))
+        .map_err(|e| format!("{e}"))?;
+    let func = jit
+        .bind::<extern "C" fn() -> i64>("test")
+        .map_err(|e| format!("{e}"))?;
+    Ok(unsafe { func.call() })
 }

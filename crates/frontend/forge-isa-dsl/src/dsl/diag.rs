@@ -786,7 +786,7 @@ insts = ["ADD {out}, {0}, {1}"]
             [7],
             "`[inst.A]` 不被 `[[lower.A]]` 顶替"
         );
-        assert_eq!(idx.header_lines("inst", " Nope"), []);
+        assert!(idx.header_lines("inst", " Nope").is_empty());
         assert_eq!(
             idx.first_header_line("pred", "p"),
             usize::MAX,

@@ -65,11 +65,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
 
 fn load_scalar(b: &mut FunctionBuilder, addr: Value, ty: TypeId) -> Value {
     let memory_ty = if ty == TypeId::BOOL { TypeId::I8 } else { ty };
-    let value = if ty.is_float() {
-        b.fload_with_flags(addr, memory_ty, MemFlags::VOLATILE)
-    } else {
-        b.load_with_flags(addr, memory_ty, MemFlags::VOLATILE)
-    };
+    let value = b.load_with_flags(addr, memory_ty, MemFlags::VOLATILE);
     if ty == TypeId::BOOL {
         b.ireduce(value, ty)
     } else {
@@ -83,11 +79,7 @@ fn store_scalar(b: &mut FunctionBuilder, value: Value, addr: Value, ty: TypeId) 
     } else {
         value
     };
-    if ty.is_float() {
-        b.fstore_with_flags(value, addr, MemFlags::VOLATILE);
-    } else {
-        b.store_with_flags(value, addr, MemFlags::VOLATILE);
-    }
+    b.store_with_flags(value, addr, MemFlags::VOLATILE);
 }
 
 /// 每次恰好访问一字节，偏移运算使用目标 usize；零大小不发射任何访存。

@@ -3,7 +3,6 @@
 //! `ConstValue` represents a value known at compile time, used by:
 //! - `scalar::const_fold` — constant folding
 //! - `scalar::sccp` — sparse conditional constant propagation
-//! - `ipa::func_specialize` — function specialization
 
 use forge_ir::Big;
 use forge_ir::TypeId;

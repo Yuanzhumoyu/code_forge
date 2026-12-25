@@ -40,11 +40,8 @@ pub const MAX_FIXED_POINT_ROUNDS: usize = 256;
 ///
 /// S6 修复记录（打开严格校验后逐条暴露并修掉，见
 /// `docs/archive/forge-ir-v3-plan.md` §6）：
-/// - 多个 pass 直接 `dfg.make_inst` 建指令而不登记 use-lists
-///   （`gvn_pre`/`pgo`/`inline`/`lto`/`func_specialize` 与 forge-codegen 的聚合展开）
-///   → 统一改用 `Function::{make_inst, make_inst_with_meta_and_loc}`；
-/// - `gvn_pre` 往"操作数尚未定义"的前驱块插入表达式（`DominanceViolation`）
-///   → 插入前检查操作数定义块是否支配该前驱；
+/// - 多个 pass 直接 `dfg.make_inst` 建指令而不登记 use-lists（如 `inline` 与
+///   forge-codegen 的聚合展开）→ 统一改用 `Function::{make_inst, make_inst_with_meta_and_loc}`；
 /// - `tail_call` 把**跨函数**尾调用改写成"跳到被调方入口块编号"
 ///   （`BlockParamCountMismatch`：块编号空间不同）→ 只处理自递归尾调用，并用
 ///   `kill_inst` 做原子删除；
@@ -230,13 +227,6 @@ impl PassManager {
     /// function table. Use [`for_level_with_table`] to provide a pre-built
     /// function table for cross-function optimization.
     pub fn for_level(level: OptimizationLevel) -> Self {
-        // 空函数表时 Inline/TailCall 实际不生效（静默 no-op）——显式告警（P1）
-        if level >= OptimizationLevel::O2 {
-            eprintln!(
-                "forge-opt: for_level({level:?}) 使用空函数表——Inline/TailCall IPA pass 将是 no-op；\
-                 跨函数优化请用 for_level_with_table"
-            );
-        }
         Self::for_level_with_table(level, std::collections::HashMap::new())
     }
 
@@ -273,7 +263,7 @@ impl PassManager {
             PassRunMode::UntilFixedPoint,
         );
         pm.add_pass(
-            Box::new(crate::scalar::cse::CsePass::new()),
+            Box::new(crate::advanced::aegraph::AeGraphPass::new()),
             PassRunMode::Once,
         );
         // 仅在后写完整覆盖前写的字节范围，且中间无观察/排序屏障时消除。
@@ -331,22 +321,10 @@ impl PassManager {
                 PassRunMode::Once,
             );
             pm.add_pass(
-                Box::new(crate::scalar::gvn::GvnPass::new()),
-                PassRunMode::Once,
-            );
-            pm.add_pass(Box::new(crate::scalar::gvn_pre::PrePass), PassRunMode::Once);
-            pm.add_pass(
                 Box::new(crate::scalar::sccp::SccpPass::new()),
                 PassRunMode::Once,
             );
-            // SCCP/内联会留下新的 copy 与常量条件分支：再传播一次并折叠
-            // 常量分支/空块，避免循环体里残留多余的 mov 与恒真跳转块。
-            pm.add_pass(
-                Box::new(crate::scalar::copy_prop::CopyPropPass::new()),
-                PassRunMode::UntilFixedPoint,
-            );
-            // 窥孔需要先看到 copy-prop 后的真实来源（`icmp eq (copy (icmp ..)), 0`
-            // 要合并成反转谓词）；窥孔恒等分支会生成 Copy，再传播一次清掉。
+            // 窥孔处理恒等/反转谓词并由紧随的 CopyPropPass 统一清掉冗余 Copy。
             pm.add_pass(
                 Box::new(crate::scalar::peephole::PeepholePass::new()),
                 PassRunMode::Once,
@@ -391,33 +369,19 @@ impl PassManager {
                 )),
                 PassRunMode::Once,
             );
+            // Phase 2：轻量 SCEV 归纳变量强度削减 + 单趟 Acyclic E-Graph
+            //（融合 Scoped GVN、KnownBits 位级化简、代数重写与 MemorySSA 跨块 Load 优化），
+            // 替代原有 EGraph → CopyProp → Peephole → CopyProp → 二次 GVN 的五趟串行链。
             pm.add_pass(
-                Box::new(crate::advanced::algebraic::EGraphPass::new()),
+                Box::new(crate::loops::scev::ScevStrengthReducePass::new()),
                 PassRunMode::Once,
-            );
-            // egraph 把 x+0 / x*1 改成 Copy：先 copy-prop 露出真实来源，再做
-            // 标量窥孔，最后再传播一次清理窥孔产生的 Copy。
-            pm.add_pass(
-                Box::new(crate::scalar::copy_prop::CopyPropPass::new()),
-                PassRunMode::UntilFixedPoint,
-            );
-            pm.add_pass(
-                Box::new(crate::scalar::peephole::PeepholePass::new()),
-                PassRunMode::Once,
-            );
-            pm.add_pass(
-                Box::new(crate::scalar::copy_prop::CopyPropPass::new()),
-                PassRunMode::UntilFixedPoint,
             );
             pm.add_pass(
                 Box::new(crate::scalar::block_param_affine::BlockParamAffinePass::new()),
                 PassRunMode::Once,
             );
-            // 块参数合并/二次 mem2reg 把指针关系显式化后，后段再做一次 GVN：
-            // 可消除「合并前地址来自两个块参数、合并后变成同一块参数 + 常量偏移」
-            // 的冗余 load，也清理前段干净化留下的重复纯计算。
             pm.add_pass(
-                Box::new(crate::scalar::gvn::GvnPass::new()),
+                Box::new(crate::advanced::aegraph::AeGraphPass::new()),
                 PassRunMode::Once,
             );
             // 中后段遍（SCCP/EGraph/窥孔）会删掉某个 alloca 的最后一次读，留下
@@ -472,10 +436,11 @@ impl PassManager {
                 Box::new(crate::scalar::loop_layout::LoopExitLayoutPass::new()),
                 PassRunMode::Once,
             );
-            // 排序网络/交换代码在一串唯一后继块里 store 后立刻 load 同一地址：
-            // 沿唯一前驱直线链转发为 SSA 值，后续 DSE 才能删掉中间死写。
+            // BlockMerge / IfConvert / LoadSelect 合并直线块链后，可能新暴露
+            // store→load 转发与冗余计算；在终态 DSE 之前再跑一次单趟 AeGraph，
+            // 让转发后的死写能够被紧随的 DeadStoreElimPass 彻底清掉。
             pm.add_pass(
-                Box::new(crate::scalar::store_load_forward::StoreLoadForwardPass::new()),
+                Box::new(crate::advanced::aegraph::AeGraphPass::new()),
                 PassRunMode::Once,
             );
             pm.add_pass(
@@ -505,15 +470,10 @@ impl PassManager {
                 PassRunMode::Once,
             );
             pm.add_pass(
-                Box::new(crate::loops::ind_var_simplify::IndVarSimplifyPass::new()),
-                PassRunMode::Once,
-            );
-            pm.add_pass(
                 Box::new(crate::loops::loop_unroll::LoopUnrollPass::new()),
                 PassRunMode::Once,
             );
-            // Trailing DCE (see O2 note): loop transformations (ind-var
-            // simplify / unroll) are the heaviest Nop/dead-code producers.
+            // Trailing DCE (see O2 note): loop unrolling is a heavy Nop/dead-code producer.
             pm.add_pass(
                 Box::new(crate::scalar::dead_code::DeadCodeElimPass::new()),
                 PassRunMode::UntilFixedPoint,
@@ -776,9 +736,8 @@ mod pipeline_tests {
     ///
     /// 2026-09-14 打开"pass 后严格校验"时首次暴露两笔欠账：
     /// ① 多个 pass 直接 `dfg.make_inst` 建指令而**不登记 use-lists**
-    ///    （`gvn_pre`/`pgo`/`inline`/`lto`/`func_specialize`，以及 forge-codegen 的
-    ///    聚合展开路径）；② `gvn_pre` 会往"操作数尚未定义"的前驱块插入表达式
-    ///    （`DominanceViolation`）。
+    ///    （如 `inline` 以及 forge-codegen 的聚合展开路径）；
+    /// ② 历史 PRE 曾往"操作数尚未定义"的前驱块插入表达式（`DominanceViolation`）。
     /// 两处都已修（改用 `Function::make_inst` 系列 + PRE 的先决条件检查），
     /// 本测试把"严格模式全绿"固定下来：任何 pass 再制造不变量破坏都会在此变成
     /// 失败用例，而不是继续被 `Warn` 静默吞掉。

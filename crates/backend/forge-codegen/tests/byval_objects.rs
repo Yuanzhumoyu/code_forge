@@ -39,7 +39,7 @@ fn byval_float_entry_and_call_match_independent_scalar_abi() {
             ),
         );
         let (_, params) = b.create_entry_block();
-        let value = b.fload(params[0], TypeId::F64);
+        let value = b.load(params[0], TypeId::F64);
         let result = b.fsub(value, params[1]);
         b.ret(&[result]);
         let mut function = b.finish().unwrap();

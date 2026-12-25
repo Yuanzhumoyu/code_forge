@@ -489,6 +489,7 @@ pub fn class_name(c: RegClass) -> String {
         RegClass::FPR(w) => format!("fpr{w}"),
         RegClass::VEC(w) => format!("vec{w}"),
         RegClass::KReg(w) => format!("kreg{w}"),
+        RegClass::Custom { id, bits } => format!("custom_{id:04x}_{bits}"),
     }
 }
 

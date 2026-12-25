@@ -64,7 +64,7 @@ const BUDGETS: &[(&str, usize, &str)] = &[
         "12 个测试辅助函数各取一次（不影响生产路径）",
     ),
     (
-        "crates/foundation/forge-ir/src/verify.rs",
+        "crates/foundation/forge-ir/src/verify/mod.rs",
         1,
         "只剩 verify() 入口",
     ),

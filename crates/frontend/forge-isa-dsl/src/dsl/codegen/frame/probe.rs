@@ -279,7 +279,7 @@ impl Sequence<'_> {
             return Err("stack_probe call target does not depend on symbol".into());
         }
         // 隐式写不能缺席，例如链接寄存器。这里先使其旧值失效，再登记显式输出。
-        for name in info.inst.implicit_regs.iter().flatten() {
+        for name in info.inst.clobbers.iter().flatten() {
             let view = register_alloc::named_storage(self.model, &self.topology, name)?;
             self.writes.insert((view.class, view.slot));
             if !inline {

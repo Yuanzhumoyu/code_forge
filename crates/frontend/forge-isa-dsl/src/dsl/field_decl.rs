@@ -400,7 +400,38 @@ pub fn lower_field_syntax(m: &mut super::model::IsaModel) -> Result<(), String> 
     let mut own: Vec<(String, BTreeMap<String, Bitfield>)> = Vec::new();
     for form in &m.forms {
         if let Some(decls) = &form.fields {
-            own.push((form.name.clone(), lower_bitfields(decls)?));
+            let mut bfs = lower_bitfields(decls)?;
+            if m.encoding.bit_order == super::model::BitOrder::Msb0
+                && let Some(word_bits) = m.encoding.bits
+            {
+                for bf in bfs.values_mut() {
+                    if let (Some(off), Some(w)) = (bf.offset, bf.width) {
+                        if off + w > word_bits {
+                            return Err(format!(
+                                "[form.{}]: msb0 字段位区间 [{}..{}) 超出指令字宽 {word_bits} 位",
+                                form.name,
+                                off,
+                                off + w
+                            ));
+                        }
+                        bf.offset = Some(word_bits - (off + w));
+                    }
+                    if let Some(ps) = &mut bf.pieces {
+                        for p in ps.iter_mut() {
+                            if p.offset + p.width > word_bits {
+                                return Err(format!(
+                                    "[form.{}]: msb0 散布位段 [{}..{}) 超出指令字宽 {word_bits} 位",
+                                    form.name,
+                                    p.offset,
+                                    p.offset + p.width
+                                ));
+                            }
+                            p.offset = word_bits - (p.offset + p.width);
+                        }
+                    }
+                }
+            }
+            own.push((form.name.clone(), bfs));
         }
     }
     if own.is_empty() {

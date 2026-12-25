@@ -33,10 +33,8 @@ pub mod relocation;
 pub mod vcode;
 
 pub use alloc_result::{AllocResult, FrameInfo, SpillSlot};
-pub use cpu::{
-    AVX512_ENV_LOCK, avx_available, avx2_available, avx512_available, avx512_hardware_available,
-};
-pub use ctx::{LowerCtx, MemRef};
+pub use cpu::{default_wide_vector_limit, host_arch_name};
+pub use ctx::{AddrMode, LowerCtx, MemRef};
 pub use emit::{CodeSink, LabelRef};
 pub use machine::encoder::EncodeError;
 pub use machine::inst::{EffectKind, MachineInst};

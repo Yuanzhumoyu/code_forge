@@ -3,14 +3,15 @@
 use forge_ir::*;
 use forge_opt::{
     PassResult,
-    scalar::{const_fold::fold_function, gvn::global_value_numbering, sccp::sccp},
+    advanced::aegraph::run_aegraph,
+    scalar::{const_fold::fold_function, sccp::sccp},
 };
 
 type Pass = fn(&mut Function) -> Result<PassResult, IrError>;
 const PASSES: [(&str, Pass); 3] = [
     ("fold", fold_function),
     ("sccp", sccp),
-    ("gvn", global_value_numbering),
+    ("aegraph", run_aegraph),
 ];
 
 fn constant_result(f: &Function, value: Value, ty: TypeId) -> u128 {

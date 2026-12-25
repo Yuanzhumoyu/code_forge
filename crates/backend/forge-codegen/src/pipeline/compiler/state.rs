@@ -14,6 +14,8 @@ pub(crate) struct CompileState<I: MachineInst> {
     pub(crate) saved_registers: forge_isa_runtime::machine::saved_registers::SavedRegisters,
     pub(crate) fixed_saved_registers: forge_isa_runtime::machine::saved_registers::SavedRegisters,
     pub(crate) frame_base: forge_isa_runtime::machine::stack::StackBase,
+    /// 目标帧栈增长方向（从 `TargetFrameLowering::stack_growth()` 捕获，供局部槽与 spill 坐标共享）。
+    pub(crate) stack_growth: forge_isa_runtime::machine::frame::StackGrowth,
     pub(crate) diagnostics: crate::pipeline::trace::FunctionDiagnostics,
     pub(crate) vcode: VCode<I>,
     /// XReg → 微指令寄存器字段映射（与 vcode 的指令序列平行）。
@@ -72,128 +74,6 @@ impl<I: MachineInst + 'static> CompileState<I> {
     /// - `effects()` 只含 `Pure`（Read/Write/Custom/Trap 一律保留）；
     /// - 至少一个 `Def` 绑定，且每个 Def 字段 `settable`（写死物理字段可能被后续指令
     ///   隐式读取，不能删）；
-    /// - 这些 Def 的 vreg 在**任何**指令里都没有被读（Use；形状表同字段同时有 Use 的
-    ///   InOut 也按读算）。
-    ///
-    /// 迭代到不动点：删掉一个定义可能让它的操作数定义也变死。旁表
-    /// （`inst_ops`/`inst_clobbers`）与 `inst_locations` 同步重建，保持逐指令对齐。
-    pub(super) fn eliminate_dead_pure_defs(&mut self) -> usize {
-        use crate::machine::inst::OperandRole;
-        use std::collections::HashSet;
-
-        // 旁表必须与指令逐条对齐；不一致就不做（不拿不确定的索引关系冒险）。
-        if self.inst_ops.len() != self.vcode.num_insts()
-            || self.inst_clobbers.len() != self.vcode.num_insts()
-        {
-            return 0;
-        }
-        let mut removed_total = 0usize;
-        loop {
-            // ① 收集被读的 vreg（Use + 形状表标记为读的 InOut Def）。
-            let mut used: HashSet<XReg> = HashSet::new();
-            {
-                let mut gi = 0usize;
-                for block in self.vcode.blocks() {
-                    for inst in &block.instructions {
-                        if let Some(binds) = self.inst_ops.get(gi) {
-                            let shape = inst.operands();
-                            for b in binds {
-                                let inbound = b.role == OperandRole::Def
-                                    && shape
-                                        .iter()
-                                        .any(|o| o.field == b.field && o.role == OperandRole::Use);
-                                if b.role == OperandRole::Use || inbound {
-                                    used.insert(b.vreg);
-                                }
-                            }
-                        }
-                        gi += 1;
-                    }
-                }
-            }
-
-            // ② 逐指令判定保留/删除。
-            let mut keep: Vec<bool> = Vec::with_capacity(self.inst_ops.len());
-            {
-                let mut gi = 0usize;
-                for block in self.vcode.blocks() {
-                    for inst in &block.instructions {
-                        keep.push(!self.is_dead_pure_def(inst, gi, &used));
-                        gi += 1;
-                    }
-                }
-            }
-            let removed = keep.iter().filter(|k| !**k).count();
-            if removed == 0 {
-                return removed_total;
-            }
-
-            // ③ 同步重建 instructions / inst_locations / inst_ops / inst_clobbers。
-            let mut old_ops = std::mem::take(&mut self.inst_ops);
-            let mut old_clobbers = std::mem::take(&mut self.inst_clobbers);
-            let mut new_ops = Vec::with_capacity(old_ops.len());
-            let mut new_clobbers = Vec::with_capacity(old_clobbers.len());
-            let mut gi = 0usize;
-            for block in self.vcode.blocks_mut() {
-                let insts = std::mem::take(&mut block.instructions);
-                let locs = std::mem::take(&mut block.inst_locations);
-                let mut new_insts = Vec::with_capacity(insts.len());
-                let mut new_locs = Vec::with_capacity(locs.len());
-                for (idx, inst) in insts.into_iter().enumerate() {
-                    if keep[gi] {
-                        new_insts.push(inst);
-                        if let Some(loc) = locs.get(idx) {
-                            new_locs.push(loc.clone());
-                        }
-                        new_ops.push(std::mem::take(&mut old_ops[gi]));
-                        new_clobbers.push(std::mem::take(&mut old_clobbers[gi]));
-                    }
-                    gi += 1;
-                }
-                block.instructions = new_insts;
-                block.inst_locations = new_locs;
-            }
-            self.inst_ops = new_ops;
-            self.inst_clobbers = new_clobbers;
-            removed_total += removed;
-        }
-    }
-
-    /// 单条指令是否是"无人读的纯值定义"（判据见 [`Self::eliminate_dead_pure_defs`]）。
-    fn is_dead_pure_def(
-        &self,
-        inst: &I,
-        gi: usize,
-        used: &std::collections::HashSet<XReg>,
-    ) -> bool {
-        use crate::machine::inst::{EffectKind, OperandRole};
-        if inst.has_side_effects() || !inst.clobbers().is_empty() {
-            return false;
-        }
-        if !inst.effects().iter().all(|e| matches!(e, EffectKind::Pure)) {
-            return false;
-        }
-        let Some(binds) = self.inst_ops.get(gi) else {
-            return false;
-        };
-        let shape = inst.operands();
-        let mut defs = 0usize;
-        for b in binds {
-            if b.role != OperandRole::Def {
-                continue;
-            }
-            defs += 1;
-            let settable = shape.iter().any(|o| o.field == b.field && o.settable);
-            if !settable {
-                return false;
-            }
-            if used.contains(&b.vreg) {
-                return false;
-            }
-        }
-        defs > 0
-    }
-
     pub(super) fn new<M: TargetMachine<Inst = I>>(
         request: &crate::CompileContext<M>,
         func: &Function,
@@ -257,6 +137,29 @@ impl<I: MachineInst + 'static> CompileState<I> {
             ctx.value_gpr_class = ri.value_gpr_class();
             ctx.value_fpr_class = ri.value_fpr_class();
             ctx.addr_class = ri.addr_class();
+            // 消费 `[reg.<name>].capabilities`：当目标显式声明了相互分离的纯 `Address`
+            // 与纯 `Value` 可分配寄存器类（如 m68k `A0-A7` / `D0-D7`）时，自动将指针与
+            // 整型标量路由至各自能力类；传统统一 GPR 架构保持零开销直通。
+            let addr_caps =
+                ri.classes_with_capability(crate::machine::isa_info::RegCapability::Address);
+            let val_caps =
+                ri.classes_with_capability(crate::machine::isa_info::RegCapability::Value);
+            let alloc_caps =
+                ri.classes_with_capability(crate::machine::isa_info::RegCapability::Allocatable);
+            let addr_only = addr_caps
+                .iter()
+                .copied()
+                .filter(|c| alloc_caps.contains(c) && !val_caps.contains(c))
+                .max_by_key(|c| c.bits());
+            let val_only = val_caps
+                .iter()
+                .copied()
+                .filter(|c| alloc_caps.contains(c) && !addr_caps.contains(c))
+                .max_by_key(|c| c.bits());
+            if let (Some(addr_rc), Some(val_rc)) = (addr_only, val_only) {
+                ctx.addr_class = addr_rc;
+                ctx.value_gpr_class = val_rc;
+            }
             ctx.slot_bytes = ri.slot_bytes();
             ctx.vector_tiers = ri.vector_tiers().to_vec();
             ctx.type_map = ri.type_map().to_vec();
@@ -313,6 +216,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
             saved_registers: fl.saved_registers,
             fixed_saved_registers: fl.fixed_saved_registers,
             frame_base: fl.frame_base,
+            stack_growth: machine.frame_lowering().stack_growth(),
             diagnostics,
             fn_name: func.name.clone(),
             vcode: VCode::new(),
@@ -339,6 +243,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
         &mut self,
         allocator: &BacktrackingAllocator,
         machine: &M2,
+        fast_mode: bool,
     ) -> Result<AllocResult, IrError> {
         // 类表/拓扑/spill/scratch/SP/FP 是**机器**事实：生成器每次调用都会重建。
         // 复用请求（或 MachineCompiler 跨函数）缓存；逐函数只克隆 `Arc`，不做
@@ -367,17 +272,14 @@ impl<I: MachineInst + 'static> CompileState<I> {
             None => Vec::new(),
         };
 
-        // S2.3：叶子 = 函数体内没有调用。只有 fp-outside 才把"优先 caller-saved"
-        // 与"只保存实际用到的 callee-saved"配对——fp-inside 仍按整张表保存，
-        // 提前翻转偏好只会增加其它 ISA 的溢出/字节变化。
-        // S2.3 的“叶子优先 caller-saved”已**关闭**（2026-12-12）：它会把
-        // caller-saved 里的**入参载体寄存器**（RCX/RDX/R8/R9…）提前分给临时值，
-        // 而分配器不知道“入参尚未复制到局部”的时序，实测导致 `alloc_repro` 中
-        // size/align 互换（干净后端 16、叶子偏好 4）。在修正该时序前保持原排序。
-        // “只保存实际用到的 callee-saved”过滤不受影响，仍然保留（正确且是
-        // S2.3 字节收益的主要来源）。
-        let _ = machine;
-        let is_leaf = false;
+        // 全架构对称叶子判定：函数体内无调用即视为叶子函数，统一优先分配
+        // caller-saved 并启用入口参数零拷贝与按需 callee-saved 保存过滤。
+        // 下方 `entry_arg_srcs` 已完整涵盖直接寄存器参数、`Indirect` 指针参数及
+        // `sret`/`context`/`variadic` 隐藏入口源，避免收参前踩踏未消费的入参寄存器。
+        let is_leaf = !self
+            .vcode
+            .blocks()
+            .any(|block| block.instructions.iter().any(|inst| inst.is_call()));
 
         let reg_info = NewRegAllocConfig {
             topology: std::sync::Arc::clone(&static_config.topology),
@@ -390,6 +292,7 @@ impl<I: MachineInst + 'static> CompileState<I> {
             protected_regs: self.protected_regs.clone(),
             scratch_regs: std::sync::Arc::clone(&static_config.scratch_regs),
             ranked_candidates: std::sync::Arc::clone(&static_config.ranked_candidates),
+            fast_mode,
             param_xregs: self.param_xregs.clone(),
             // 寄存器参数数 = **布局里在寄存器里落一个值的形参个数**（v20 A5-3：谱面的
             // `[abi.arg_class]` 已删除，不再用"int 参数槽上限"这个生成期近似——
@@ -423,8 +326,13 @@ impl<I: MachineInst + 'static> CompileState<I> {
                 .map(|cl| {
                     cl.args
                         .iter()
-                        .filter_map(|a| a.place.as_reg().map(RegRef::preg))
-                        // 隐式结果指针在序言之后才捕获，收用户参数时也必须保护其源。
+                        .filter_map(|a| {
+                            a.place
+                                .as_reg()
+                                .or_else(|| a.place.indirect_ptr())
+                                .map(RegRef::preg)
+                        })
+                        // 隐式结果指针与隐藏入口源在序言之后才捕获，收用户参数时必须保护。
                         .chain(
                             cl.hidden
                                 .sret
@@ -432,6 +340,19 @@ impl<I: MachineInst + 'static> CompileState<I> {
                                 .filter_map(forge_abi::PointerLoc::as_reg)
                                 .map(RegRef::preg),
                         )
+                        .chain(cl.hidden.context.iter().map(RegRef::preg))
+                        .chain(cl.hidden.variadic.iter().map(|meta| meta.reg.preg()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            param_entry_srcs: self
+                .ctx
+                .conv
+                .layout()
+                .map(|cl| {
+                    cl.args
+                        .iter()
+                        .map(|a| a.place.as_reg().map(RegRef::preg))
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -551,26 +472,25 @@ impl<I: MachineInst + 'static> CompileState<I> {
             &self.inst_ops,
             &self.inst_clobbers,
         )?;
-        let mut alloc_result = super::regalloc_trial::release_gpr_scratch(
-            allocator,
-            self.fn_name.as_str(),
-            &self.vcode,
-            &reg_info,
-            &self.inst_ops,
-            &self.inst_clobbers,
-            alloc_result,
-        );
-        // **S2.3**：分配后只保存实际用到的 callee-saved。赋过值的物理视图（描述
-        // 类可能与保存视图不同宽）或规则级破坏集命中的保存义务才需要保存。
-        // fp-outside 的帧坐标仍按整张约定表计算（局部槽/溢出槽偏移在 lowering
-        // 期已固定），所以只缩小 `saved_registers`，`callee_saved_bytes` 保持不变，
-        // 由序言补足差额（见生成器的序言发射）。
-        if machine.abi().frame_layout().kind == crate::machine::abi::FrameLayoutKind::Outside {
-            let plan = self.ctx.conv.layout().ok_or_else(|| {
-                crate::pipeline::frame_bounds::invalid(
-                    "saved-register filtering requires an ABI plan",
-                )
-            })?;
+        // O0 FastAlloc 模式跳过二次 scratch 释放试分配以最大化编译吞吐。
+        let mut alloc_result = if reg_info.fast_mode {
+            alloc_result
+        } else {
+            super::regalloc_trial::release_gpr_scratch(
+                allocator,
+                self.fn_name.as_str(),
+                &self.vcode,
+                &reg_info,
+                &self.inst_ops,
+                &self.inst_clobbers,
+                alloc_result,
+            )
+        };
+        // 全架构对称按需保存：分配后只保存实际用到或被规则 clobber 命中的
+        // callee-saved 寄存器（Outside 由序言补齐 `callee_saved_bytes` 差额；
+        // Inside 的保存槽位于已分配帧顶 `prefix = fixed_saved_depth` 之下，
+        // 过滤后序言/尾声仅读写活跃保存槽，且纯叶子函数可直接命中 `omit_frame`）。
+        if let Some(plan) = self.ctx.conv.layout() {
             let topology = static_config.topology.as_ref();
             let filtered = {
                 let assignments = &alloc_result.assignments;
@@ -671,5 +591,91 @@ impl<I: MachineInst + 'static> CompileState<I> {
             )?;
         }
         Ok(alloc_result)
+    }
+
+    /// 判定本函数是否满足架构无关的「纯叶子无帧快路径」安全条件：
+    /// 零调用、零内联汇编、零保存寄存器、零局部槽/栈对象、零 spill、零变参、零栈参数，
+    /// 且 VCode 中无任何指令直接读写 FP/SP 物理寄存器。
+    pub(super) fn can_omit_frame(
+        &self,
+        func: &Function,
+        alloc_result: &AllocResult,
+        has_stack_objects: bool,
+    ) -> bool {
+        if func.attributes.contains(FunctionAttributes::NO_FRAME)
+            || has_stack_objects
+            || self.ctx.max_stack_bytes != 0
+            || self.ctx.max_stack_arg_bytes != 0
+            || self.ctx.va_save_off.is_some()
+            || alloc_result.saved_registers.bytes() != 0
+            || alloc_result.frame_info.spill_area_size != 0
+        {
+            return false;
+        }
+        let Some(cl) = self.ctx.conv.layout() else {
+            return false;
+        };
+        if cl.va_area.is_some() || !cl.hidden.variadic.is_empty() {
+            return false;
+        }
+        if !cl
+            .args
+            .iter()
+            .all(|a| a.place.as_reg().is_some() || a.place.indirect_ptr().is_some())
+        {
+            return false;
+        }
+        if !cl.hidden.sret.as_ref().is_none_or(|p| p.as_reg().is_some()) {
+            return false;
+        }
+        if func.dfg.blocks().any(|(_, b)| {
+            b.inst_order.iter().any(|&ii| {
+                matches!(
+                    func.dfg.inst_data(ii).opcode,
+                    Opcode::InlineAsm | Opcode::StackAddr
+                )
+            })
+        }) {
+            return false;
+        }
+        let topology = self.regalloc_static.topology.as_ref();
+        let sp_reg = self.regalloc_static.sp_reg;
+        let fp_reg = self.regalloc_static.fp_reg;
+        // 固定保存寄存器（如链接寄存器 LR/RA 或 FP）若被分配或被指令显式/隐式破坏，
+        // 则不可省略序言保存。
+        let fixed_regs: smallvec::SmallVec<[forge_ir::PReg; 4]> = self
+            .fixed_saved_registers
+            .slots()
+            .iter()
+            .map(|s| s.reg)
+            .collect();
+        if self.inst_clobbers.iter().flatten().any(|clobber| {
+            fixed_regs
+                .iter()
+                .any(|&fixed| topology.affects(*clobber, fixed))
+        }) {
+            return false;
+        }
+        for block in self.vcode.blocks() {
+            for inst in &block.instructions {
+                if inst.is_call() {
+                    return false;
+                }
+                for op in inst.operands() {
+                    if let (Some(slot), Some(class)) = (op.slot, op.class) {
+                        let preg = forge_ir::PReg::new(slot, class);
+                        if sp_reg.is_some_and(|sp| topology.conflicts(preg, sp))
+                            || fp_reg.is_some_and(|fp| topology.conflicts(preg, fp))
+                            || fixed_regs
+                                .iter()
+                                .any(|&fixed| topology.conflicts(preg, fixed))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 }

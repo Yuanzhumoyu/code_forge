@@ -55,6 +55,10 @@ smallvec = "1.16.4"
 # Optional tools crates
 forge-object = { path = "crates/tools/forge-object", optional = true }
 forge-plugin = { path = "crates/tools/forge-plugin", optional = true }
+forge-ir-forge-text = { path = "crates/foundation/forge-ir-forge-text", optional = true }
+forge-ir-forge = { path = "crates/foundation/forge-ir-forge", optional = true }
+forge-ir-llvm-text = { path = "crates/foundation/forge-ir-llvm-text", optional = true }
+forge-ir-llvm = { path = "crates/foundation/forge-ir-llvm", optional = true }
 
 [features]
 default = ["jit"]
@@ -62,6 +66,10 @@ default = ["jit"]
 jit = ["forge-codegen/jit"]
 object-file = ["dep:forge-object"]
 plugins = ["dep:forge-plugin"]
+# IR 文本打印/解析门面：底层保持与 forge-codegen 解耦以维持冷构建速度
+ir-text = ["dep:forge-ir-forge-text", "dep:forge-ir-llvm-text"]
+ir-parse = ["ir-text", "dep:forge-ir-forge"]
+llvm-ir = ["ir-text", "dep:forge-ir-llvm"]
 
 [dev-dependencies]
 forge-ir-llvm = { path = "crates/foundation/forge-ir-llvm" }

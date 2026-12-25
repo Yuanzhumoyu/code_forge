@@ -292,7 +292,7 @@ impl<'a> Transfer<'a> {
         if self
             .info
             .inst
-            .implicit_regs
+            .clobbers
             .as_ref()
             .is_some_and(|r| !r.is_empty())
             || self

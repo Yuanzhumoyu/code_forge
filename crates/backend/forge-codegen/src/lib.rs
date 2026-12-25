@@ -31,11 +31,30 @@ use forge_ir::*;
 /// 加载器要求精确相等，不做静默兼容。
 pub const PLUGIN_ABI_VERSION: u32 = 36;
 pub use forge_isa_runtime::{
-    AVX512_ENV_LOCK, AddressBase, AllocResult, CodeSink, CompiledFunction, LowerCtx, MemRef,
-    RelocKind, Relocation, RelocationTarget, StackObjectLocation, SymbolRef, alloc_result,
-    avx_available, avx2_available, avx512_available, avx512_hardware_available, emit, machine,
+    AddrMode, AddressBase, AllocResult, CodeSink, CompiledFunction, LowerCtx, MemRef, RelocKind,
+    Relocation, RelocationTarget, StackObjectLocation, SymbolRef, alloc_result, emit, machine,
     output_types, prelude, vcode,
 };
+
+#[cfg(test)]
+pub(crate) static AVX512_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(test, feature = "jit"))]
+pub(crate) fn avx_available() -> bool {
+    let required = forge_isa_runtime::TargetFeatures::from_names(["avx"]).expect("valid feature");
+    crate::arch::x86::TargetMachine::new()
+        .host_abi()
+        .is_some_and(|h| h.missing_features(&required).next().is_none())
+}
+
+#[cfg(test)]
+pub(crate) fn avx512_hardware_available() -> bool {
+    let required =
+        forge_isa_runtime::TargetFeatures::from_names(["avx512f"]).expect("valid feature");
+    crate::arch::x86::TargetMachine::new()
+        .host_abi()
+        .is_some_and(|h| h.missing_features(&required).next().is_none())
+}
 
 // ============================================================
 // Prelude — types needed by DSL-generated code (isa_from_file!)

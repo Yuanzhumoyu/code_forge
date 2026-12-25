@@ -42,6 +42,7 @@ mod scalar_select;
 /// 合法化批次编排（v30 M2：从 compiler 外提；只搬不改次序）。
 pub(crate) mod schedule;
 pub(crate) mod stack_objects;
+pub(crate) mod switch_lower;
 pub(crate) mod vector_scalarize;
 pub(crate) mod wide_split;
 

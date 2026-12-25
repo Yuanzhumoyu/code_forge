@@ -1,15 +1,5 @@
-//! 合法化 pass：**宽值的多寄存器表示**（v27 M5 · M-F）。
-//!
-//! 一个宽整数（`bits > int_widths().max()`）在 IR 里不再是一个值，而是 **n 个原生宽 SSA 值**
-//!（肢，`n = ceil(bits / W)`，下标 0 = 最低肢）。这样 isel 永远只看到原生宽度。
-//!
-//! 为什么不"拆半再递归"（LLVM 的 `ExpandIntegerResult` 做法）：本 IR 没有整数子区间
-//! 提取/拼接（`bitcast [i64;2] ↔ i128` 实测 `[cap:SPEC_LOWERING_RULE_MISSING]`），所以
-//! 只能**一次拆到位**。各操作按 n 肢处理；两肢表示 2W 位，不能假定为 i128。
-//!
-//! 不支持的宽值形态明确报错。ABI 先完成跨调用边界的物化，
-//! 本 pass 再拆分内部宽值，最后由 IntWidth 处理非原生窄整数。
-//! 指针与整数位图在目标位宽处转换；指针宽于计算肢时经私有对象交换位模式。
+//! 合法化 pass：**宽值的多寄存器表示**（将 `bits > int_widths().max()` 的宽整数一次拆为 n 个原生宽 SSA 肢）。
+//! ABI 先完成跨调用边界物化，本 pass 再拆分内部宽值，最后由 IntWidth 处理非原生窄整数。
 
 use super::*;
 
@@ -96,13 +86,19 @@ impl<M: TargetMachine> LegalizePass<M> for WideSplitPass {
             func,
             u32::from(ctx.machine.reg_info().value_gpr_class().bits()),
         )?;
-        changes.merge(split(func, caps.limb_bits())?);
+        let native_rotate = ctx.machine.lowering().supports_native_rotate();
+        changes.merge(split_with_caps(func, caps.limb_bits(), native_rotate)?);
         Ok(changes)
     }
 }
 
-/// 仅处理函数内部算术；ABI 边界须已变成有类型的载体与对象访存。
+/// 仅处理函数内部算术（单测默认入口）。
+#[cfg(test)]
 pub(super) fn split(func: &mut Function, w: u32) -> Result<ChangeSet, IrError> {
+    split_with_caps(func, w, false)
+}
+
+fn split_with_caps(func: &mut Function, w: u32, native_rotate: bool) -> Result<ChangeSet, IrError> {
     let mut changes = pointer::normalize(func, w);
     changes.merge(normalize_branch_conditions(func, w));
     let types_ctx = func.types.clone();
@@ -150,7 +146,7 @@ pub(super) fn split(func: &mut Function, w: u32) -> Result<ChangeSet, IrError> {
             && (is_checked(i.opcode)
                 || saturating::handles(i.opcode)
                 || bit_ops::handles(i.opcode)
-                || shift::needs_expansion(func, i, w))
+                || shift::needs_expansion(func, i, w, native_rotate))
     });
     if wide.is_empty() && wide_phis.is_empty() && !has_scalar_expansion {
         return Ok(changes);
@@ -225,7 +221,15 @@ pub(super) fn split(func: &mut Function, w: u32) -> Result<ChangeSet, IrError> {
                 if done.contains(&ii) {
                     continue;
                 }
-                if rewrite_one(&mut e, &mut parts, &mut kills, ii, w, &types_ctx)? {
+                if rewrite_one(
+                    &mut e,
+                    &mut parts,
+                    &mut kills,
+                    ii,
+                    w,
+                    native_rotate,
+                    &types_ctx,
+                )? {
                     done.insert(ii);
                     progress = true;
                 }
@@ -421,6 +425,7 @@ fn rewrite_one(
     kills: &mut Vec<Inst>,
     ii: Inst,
     w: u32,
+    native_rotate: bool,
     types_ctx: &forge_ir::ir::types::TypeContext,
 ) -> Result<bool, IrError> {
     if e.func.dfg.inst_data(ii).is_tombstone() {
@@ -446,7 +451,7 @@ fn rewrite_one(
         && !is_checked(d.opcode)
         && !saturating::handles(d.opcode)
         && !bit_ops::handles(d.opcode)
-        && !shift::needs_expansion(e.func, &d, w)
+        && !shift::needs_expansion(e.func, &d, w, native_rotate)
     {
         return Ok(false);
     }
@@ -463,7 +468,7 @@ fn rewrite_one(
         kills.push(ii);
         return Ok(true);
     }
-    if shift::needs_expansion(e.func, &d, w) {
+    if shift::needs_expansion(e.func, &d, w, native_rotate) {
         shift::rewrite(e, parts, ii, w)?;
         kills.push(ii);
         return Ok(true);

@@ -51,7 +51,7 @@ pub fn build(convention: &str, floating: TypeId, mode: Mode, forward: bool) -> F
     let result = match mode {
         Mode::FromFloat => {
             b.store(bits, slot);
-            let value = b.fload(slot, floating);
+            let value = b.load(slot, floating);
             let value = b.copy(value);
             b.bitcast(value, raw)
         }
@@ -62,7 +62,7 @@ pub fn build(convention: &str, floating: TypeId, mode: Mode, forward: bool) -> F
             }
             b.jump(use_block, &[]);
             b.switch_to_block(use_block);
-            b.fstore(value, slot);
+            b.store(value, slot);
             let loaded = b.load(slot, raw);
             let result = raw_result(&mut b, loaded, raw);
             b.ret(&[result]);

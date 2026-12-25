@@ -52,7 +52,7 @@ opcode = 3
 asm = "jump {target:long}"
 effect = ["Jump"]
 # 替代形式的隐式写必须提前进入原指令的分配契约。
-implicit_regs = ["R2"]
+clobbers = ["R2"]
 
 [machine]
 int_widths = [16]

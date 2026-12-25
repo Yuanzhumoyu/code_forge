@@ -182,13 +182,13 @@
   `#[serde(rename = "…")]` 为准（`reference`/`ref` 曾因此让编辑器把 `isa/x86.toml` 的
   35 处 `ref` 全部标红）；② `schema_guard.rs::shipped_specs_only_use_schema_keys` 直接拿
   `isa/*.toml` + 夹具当输入，任何"schema 与真实谱不符"都会红；③ 自由表（`fields = {…}`、
-  `[family.<名>].body`、`when = {…}`）在 schema 里没有子约束，守卫也**不**下钻它们。
+  `[family.<名>].body`、字符串表达式 `when = "…"`）在 schema 里没有子约束，守卫也**不**下钻它们。
 - **多文件谱（v18 S7d）**：`include = ["…"]` + `[[override]]` 由 `forge-isa-dsl::loader`
   消费（按块合并；数组节按 include 序追加、重复 `[表头]` 视为续写、同名标量冲突报错）；
   它是所有公开入口（`isa_from_file!`/`expand_file`/`validate_file`/CLI）的必经之路，
   诊断按来源文件映射，生成物对**每个来源**登记 `include_bytes!`。`include`/`[[override]]`
   是组合键（合并后不存在），裸文本入口带它们会明确报错。
-- **生成字段名 = 操作数声明的名字（v22：声明就写在 `asm` 里）**：
+- **生成字段名 = 操作数声明的名字（v22/v23：声明就写在 `asm` 里）**：
   `asm = "add {dst:r:out}, {src:r}"` ⇒ `Inst::Iadd { dst, src }`（更早的 `ops`/`bind` 两个键
   效果相同，v22 起**已删除**：写了报未知键并给出"你是不是想写 X"的建议）；
   `[form.<名字>].fields` 的字段名（`rd`/`rs1`）
@@ -196,17 +196,17 @@
   不是用户面键；另有 modrm 角色/立即数
   表），不得再泄漏成字段名。关键字 → `r#type`、数字开头 → `_8bit`（最小归一，不做语义改名）；
   守卫 `crates/frontend/forge-isa-dsl/tests/field_names.rs`。
-- **v22 现行面速查（2026-10 落地，照此写谱）**：`[reg.<名>]`（宽度只在名字里）、
+- **v23 现行面速查（2026-12 落地，照此写谱）**：`[reg.<名>]`（宽度只在名字里，支持开放自定义类与 `capabilities`）、
   `[operand.<名字>]`、`[enum.<表名>]`、`[form.<名>]`（表头即形式名，字段就地 `fields`）、
   `[inst.<名>]`（表头即指令名）、`[family.<名>]`（唯一复用机制）、
   `[pred.<名>]`（命名谓词）、`[asm.pseudo.<名>]` / `[asm.immfn.*]` /
   `[asm.reloc.<名>]`、`[machine.stack|text|classes|spill.<模板名>]`、`[lower.<名>]`。
-  **操作数声明与字段绑定就地写在 `asm` 里**（v22 核心人体工学改造）：`{名字:槽[:角色]}` 声明
+  **操作数声明与字段绑定就地写在 `asm` 里**（v22/v23 核心人体工学改造）：`{名字:槽[:角色]}` 声明
   一个操作数、`{@字段:槽[:角色]}` 额外把它绑到字段（`@[字段]` = 内存形态）；
   打印序 ≠ 编码序时用 `{名字:槽#序号}`（一条指令里**全标或全不标**）。
   旧键 `ops`/`bind` 与 v21 的占位修饰（`{n?}`/`{n:affix}`）**已删**：前者仍在解析器里兼容
   （`#[serde(skip)]` 内部载体，`INTERNAL_FIELDS` 守卫钉住"不进 schema"），后者连解析一起删了；
-  `modrm` 保留——扩展码（`/4` 这类**整数** `reg`）只能由它表达。
+  变长编码统一收口至 `segments = [...]` 通用段原语，谓词统一使用字符串表达式 `when = "..."`。
   **仍是数组节的**：`[[lower.<op>]]`（同名可多块）、`[[vectors]]`、`[[override]]`。**重名由 TOML 自身拒绝**
   （表头即名字的表）；未知键一律 `deny_unknown_fields` 报错（并给出"你是不是想写 X"的建议），
   没有兼容层。

@@ -135,7 +135,7 @@ signed = true
 bits = 32
 
 [form.RR]
-rex = "auto"
+segments = [{ kind = "rex", mode = "auto" }, { kind = "modrm" }]
 "#;
 
 #[test]
@@ -209,7 +209,7 @@ roles = "inout"
 [form.RM]
 [inst.ADD_RM_R]
 form = "RM"
-modrm = { reg = "src", rm = "dst" }
+segments = [{ kind = "modrm", reg = "src", rm = "dst" }]
 opcode = 0x01
 asm = "add {dst:rm:inout}, {src:rm}"
 "#;
@@ -945,7 +945,7 @@ opcode = 0x13
 /// 栈访问经过普通指令选择；不再要求序言为栈参数保留专用 scratch。
 #[test]
 fn typed_stack_args_do_not_require_prologue_scratch() {
-    let src = include_str!("../../../../../isa/x86.toml");
+    let src = crate::dsl::test_spec_source("x86.toml");
     let doc = src.replace(r#"scratch = ["R10", "R11", "XMM4", "XMM5"]"#, "");
     assert_ne!(doc, src);
     let model = parse_and_validate(&doc).unwrap();
@@ -1150,8 +1150,8 @@ fn cond_pure_asm_alias_has_no_ir_mapping() {
 #[test]
 fn derive_attr_is_usable_in_when() {
     let doc = lowering_doc(
-        "[pred.is_64]\nexpr = { eq = [\"rs1_width\", 64] }\n\
-         [[lower.Copy]]\nwhen = { eq = [\"is_64\", 1] }\ninsts = [\"MOV {out}, {0}\"]",
+        "[pred.is_64]\nexpr = \"rs1_width == 64\"\n\
+         [[lower.Copy]]\nwhen = \"is_64 == 1\"\ninsts = [\"MOV {out}, {0}\"]",
     );
     let m = parse_and_validate(&doc).expect("派生属性 + when 引用必须通过");
     assert!(
@@ -1176,9 +1176,8 @@ fn derive_attr_is_usable_in_when() {
 /// 核心属性谓词直接展开成属性助手调用（无 `__attr(name)` 字符串分派，v18 S8d）。
 #[test]
 fn core_attr_guard_uses_helper_directly() {
-    let doc = lowering_doc(
-        "[[lower.Copy]]\nwhen = { eq = [\"rs1_width\", 64] }\ninsts = [\"MOV {out}, {0}\"]",
-    );
+    let doc =
+        lowering_doc("[[lower.Copy]]\nwhen = \"rs1_width == 64\"\ninsts = [\"MOV {out}, {0}\"]");
     let m = parse_and_validate(&doc).expect("合法");
     let raw = super::codegen::generate(&m).unwrap().to_string();
     assert!(!raw.contains("__attr"), "不应再有 `__attr`：{raw}");
@@ -1222,7 +1221,7 @@ fn cc_binding_only_emitted_when_used() {
 #[test]
 fn derive_name_in_vary_is_a_predicate_attr() {
     let doc = lowering_doc(
-        "[pred.is_64]\nexpr = { eq = [\"rs1_width\", 64] }\n\
+        "[pred.is_64]\nexpr = \"rs1_width == 64\"\n\
          [[lower.Copy]]\nvary = { is_64 = [1, 0], m = [\"MOV\", \"MOV\"] }\ninsts = [\"{m} {out}, {0}\"]",
     );
     let m = parse_and_validate(&doc).expect("vary 用派生名必须通过");
@@ -1242,7 +1241,7 @@ fn derive_name_in_vary_is_a_predicate_attr() {
 /// 派生名与核心属性重名 ⇒ 解析期报错（否则静默遮蔽核心属性）。
 #[test]
 fn derive_name_must_not_shadow_core_attr() {
-    let doc = lowering_doc("[pred.rs1_width]\nexpr = { eq = [\"rd\", 64] }\n");
+    let doc = lowering_doc("[pred.rs1_width]\nexpr = \"rd == 64\"\n");
     let err = parse_and_validate(&doc).unwrap_err();
     let msg = format!("{err:?}");
     assert!(msg.contains("与核心谓词属性重名"), "msg: {msg}");
@@ -1252,8 +1251,8 @@ fn derive_name_must_not_shadow_core_attr() {
 #[test]
 fn derive_duplicate_name_rejected() {
     let doc = lowering_doc(
-        "[pred.d]\nexpr = { eq = [\"rd\", 1] }\n\
-         [pred.d]\nexpr = { eq = [\"rd\", 2] }\n",
+        "[pred.d]\nexpr = \"rd == 1\"\n\
+         [pred.d]\nexpr = \"rd == 2\"\n",
     );
     let err = parse_and_validate(&doc).unwrap_err();
     let msg = format!("{err:?}");
@@ -1266,11 +1265,11 @@ fn derive_duplicate_name_rejected() {
 /// `expr` 语法非法 / 类型不对 ⇒ 报错。
 #[test]
 fn derive_expr_must_be_valid_predicate() {
-    let doc = lowering_doc("[pred.d]\nexpr = { nope = [\"rd\", 1] }\n");
+    let doc = lowering_doc("[pred.d]\nexpr = \"nope(rd, 1)\"\n");
     let err = parse_and_validate(&doc).unwrap_err();
     assert!(format!("{err:?}").contains("nope"), "{err:?}");
 
-    let doc = lowering_doc("[pred.d]\nexpr = { eq = [\"rd\", \"x\"] }\n");
+    let doc = lowering_doc("[pred.d]\nexpr = \"rd == x\"\n");
     let err = parse_and_validate(&doc).unwrap_err();
     assert!(format!("{err:?}").contains("expr"), "{err:?}");
 }
@@ -1279,8 +1278,8 @@ fn derive_expr_must_be_valid_predicate() {
 #[test]
 fn derive_cannot_reference_another_derive() {
     let doc = lowering_doc(
-        "[pred.a]\nexpr = { eq = [\"rd\", 1] }\n\
-         [pred.b]\nexpr = { eq = [\"a\", 1] }\n",
+        "[pred.a]\nexpr = \"rd == 1\"\n\
+         [pred.b]\nexpr = \"a == 1\"\n",
     );
     let err = parse_and_validate(&doc).unwrap_err();
     let msg = format!("{err:?}");
@@ -2032,7 +2031,7 @@ fn placeholder_registry_lookup() {
             "{name} 旧样式必须不可按编号临时解析"
         );
     }
-    for name in ["{global}", "{fconst}", "{fconst_hi32_hi20}", "{iconst}"] {
+    for name in ["{global}", "{fconst}", "{iconst}"] {
         assert!(
             table.resolve(name, None).is_ok(),
             "{name} 必须可解析（原语或内置别名）"
@@ -2053,7 +2052,7 @@ fn placeholder_registry_lookup() {
         "reg"
     );
     assert_eq!(
-        super::codegen::placeholder::token_kind(&table, "{iconst_hi20}"),
+        super::codegen::placeholder::token_kind(&table, "{iconst}"),
         "imm"
     );
     assert_eq!(
@@ -2200,9 +2199,8 @@ fn lowering_rejects_unknown_placeholder() {
 #[test]
 fn lowering_rejects_unknown_when_attr() {
     // 未知属性 → pred::eval 恒假 → 规则永不命中（既不报错也不生效）
-    let msg = lowering_err(
-        "[[lower.Copy]]\nwhen = { eq = [\"rs1_widht\", 32] }\ninsts = [\"MOV {out}, {0}\"]",
-    );
+    let msg =
+        lowering_err("[[lower.Copy]]\nwhen = \"rs1_widht == 32\"\ninsts = [\"MOV {out}, {0}\"]");
     assert!(msg.contains("未知属性 'rs1_widht'"), "msg: {msg}");
     assert!(msg.contains("rs1_width"), "需列出可用属性: {msg}");
 }
@@ -2218,7 +2216,7 @@ fn lowering_rejects_exact_duplicate() {
 /// 同 op 同 insts 但 when 不同 → 合法（宽度/条件分派的正常形态）。
 #[test]
 fn lowering_allows_same_insts_with_different_when() {
-    let rule = "[[lower.Copy]]\nwhen = { eq = [\"rs1_width\", 32] }\ninsts = [\"MOV {out}, {0}\"]\n\
+    let rule = "[[lower.Copy]]\nwhen = \"rs1_width == 32\"\ninsts = [\"MOV {out}, {0}\"]\n\
                 [[lower.Copy]]\ninsts = [\"MOV {out}, {0}\"]";
     parse_and_validate(&lowering_doc(rule)).expect("when 不同不算重复");
 }
@@ -2324,7 +2322,7 @@ fn ref_rejects_empty() {
 fn vary_expands_rows_and_adds_predicates() {
     // elem 是谓词属性 → 每行追加 eq[elem, 值]；m 不是 → 纯替换
     let doc = lowering_doc(
-        "[[lower.Vadd]]\nwhen = { eq = [\"rd\", 256] }\n\
+        "[[lower.Vadd]]\nwhen = \"rd == 256\"\n\
          vary = { elem = [1, 2], m = [\"MOV\", \"MOV\"] }\ninsts = [\"{m} {out}, {0}\"]",
     );
     let m = parse_and_validate(&doc).expect("vary 必须展开");
@@ -2390,7 +2388,7 @@ fn legacy_lowering_section_is_rejected() {
 #[test]
 fn repeated_lower_blocks_keep_declaration_order() {
     let doc = lowering_doc(
-        "[[lower.A]]\nwhen = { eq = [\"rd\", 32] }\ninsts = [\"MOV {out}, {0}\"]\n\n\
+        "[[lower.A]]\nwhen = \"rd == 32\"\ninsts = [\"MOV {out}, {0}\"]\n\n\
          [[lower.A]]\ninsts = [\"MOV {out}, {0}\"]\n\n\
          [[lower.B]]\ninsts = [\"MOV {out}, {0}\"]",
     );
@@ -2417,7 +2415,7 @@ fn pattern_order_uses_priority_then_specificity() {
     let doc = pattern_doc(
         "[[lower.PATY1]]\nmatch = \"Fadd(a, b)\"\ninsts = [\"ADD {out}, {a}, {b}\"]\n\n\
          [[lower.PATY2]]\nmatch = \"Fadd(Fmul(a, b), c)\"\ninsts = [\"MOV {out}, {a}\", \"MUL {out}, {b}\", \"ADD {out}, {c}\"]\n\n\
-         [[lower.PATY3]]\nmatch = \"Fadd(a, b)\"\nwhen = { eq = [\"elem\", 1] }\npriority = 5\ninsts = [\"ADDSS {out}, {a}, {b}\"]",
+         [[lower.PATY3]]\nmatch = \"Fadd(a, b)\"\nwhen = \"elem == 1\"\npriority = 5\ninsts = [\"ADDSS {out}, {a}, {b}\"]",
     );
     let m = parse_and_validate(&doc).expect("pattern 必须通过");
     let order = m.pattern_order().expect("裁决序");
@@ -2494,8 +2492,8 @@ asm = "both {{dst:g:out}}, {{src:g}}"
 #[test]
 fn dead_pattern_is_rejected() {
     let doc = pattern_doc(
-        "[[lower.PATY4]]\nmatch = \"Fadd(a, b)\"\nwhen = { le = [\"elem\", 2] }\ninsts = [\"ADD {out}, {a}, {b}\"]\n\n\
-         [[lower.PATY5]]\nmatch = \"Fadd(a, b)\"\nwhen = { eq = [\"elem\", 1] }\ninsts = [\"ADDSS {out}, {a}, {b}\"]",
+        "[[lower.PATY4]]\nmatch = \"Fadd(a, b)\"\nwhen = \"elem <= 2\"\ninsts = [\"ADD {out}, {a}, {b}\"]\n\n\
+         [[lower.PATY5]]\nmatch = \"Fadd(a, b)\"\nwhen = \"elem == 1\"\ninsts = [\"ADDSS {out}, {a}, {b}\"]",
     );
     // `DslError` 只有 Parse/Validation 两个变体（死模式属校验期，但两种都接受）。
     let msg = match parse_and_validate(&doc).unwrap_err() {
@@ -2520,8 +2518,8 @@ fn duplicate_pattern_is_rejected() {
 #[test]
 fn different_trees_are_not_dead() {
     let doc = pattern_doc(
-        "[[lower.PATY7]]\nmatch = \"Fadd(a, b)\"\nwhen = { eq = [\"elem\", 1] }\ninsts = [\"ADDSS {out}, {a}, {b}\"]\n\n\
-         [[lower.PATY8]]\nmatch = \"Fsub(a, b)\"\nwhen = { eq = [\"elem\", 1] }\ninsts = [\"SUBSS {out}, {a}, {b}\"]",
+        "[[lower.PATY7]]\nmatch = \"Fadd(a, b)\"\nwhen = \"elem == 1\"\ninsts = [\"ADDSS {out}, {a}, {b}\"]\n\n\
+         [[lower.PATY8]]\nmatch = \"Fsub(a, b)\"\nwhen = \"elem == 1\"\ninsts = [\"SUBSS {out}, {a}, {b}\"]",
     );
     assert!(parse_and_validate(&doc).is_ok(), "不同树不应报死模式");
 }
@@ -2529,7 +2527,7 @@ fn different_trees_are_not_dead() {
 #[test]
 fn in_predicate_parses_and_evals() {
     use super::pred::{Pred, eval, parse as pparse};
-    let p = pparse(&toml::from_str(r#"in = ["elem", [1, 3]]"#).unwrap()).unwrap();
+    let p = pparse(&toml::Value::String("elem in [1, 3]".into())).unwrap();
     assert_eq!(p, Pred::In("elem".into(), vec![1, 3]));
     let ctx = |a: &str| match a {
         "elem" => Some(3),
@@ -2542,7 +2540,7 @@ fn in_predicate_parses_and_evals() {
     };
     assert!(!eval(&p, &ctx2));
     // 空集合恒假 → 拒绝
-    assert!(pparse(&toml::from_str(r#"in = ["elem", []]"#).unwrap()).is_err());
+    assert!(pparse(&toml::Value::String("elem in []".into())).is_err());
 }
 
 #[test]
@@ -2551,7 +2549,7 @@ fn lowering_order_is_specificity_then_priority() {
     // "兜底必须写最后"，写反了也不会静默改变分派。
     let doc = lowering_doc(
         "[[lower.Copy]]\ninsts = [\"MOV {out}, {0}\"]\n\
-         [[lower.Copy]]\nwhen = { eq = [\"rd\", 32] }\ninsts = [\"MOV {out}, {1}\"]",
+         [[lower.Copy]]\nwhen = \"rd == 32\"\ninsts = [\"MOV {out}, {1}\"]",
     );
     let m = parse_and_validate(&doc).expect("声明序颠倒不再是错误");
     let by_op = m.lowering_by_op();
@@ -2571,8 +2569,8 @@ fn lowering_order_is_specificity_then_priority() {
 fn priority_overrides_specificity() {
     // 更宽的规则（1 叶子）用 priority 压过更具体的（2 叶子）——Vextract lane0 形态
     let doc = lowering_doc(
-        "[[lower.Copy]]\npriority = 1\nwhen = { eq = [\"rd\", 32] }\ninsts = [\"MOV {out}, {0}\"]\n\
-         [[lower.Copy]]\nwhen = { and = [{ eq = [\"rd\", 32] }, { eq = [\"elem\", 1] }] }\ninsts = [\"MOV {out}, {1}\"]",
+        "[[lower.Copy]]\npriority = 1\nwhen = \"rd == 32\"\ninsts = [\"MOV {out}, {0}\"]\n\
+         [[lower.Copy]]\nwhen = \"rd == 32 && elem == 1\"\ninsts = [\"MOV {out}, {1}\"]",
     );
     // prio 1 的规则覆盖了 prio 0 那条的全部取值域 → 后者是死规则
     let msg = match parse_and_validate(&doc).unwrap_err() {
@@ -2582,8 +2580,8 @@ fn priority_overrides_specificity() {
     assert!(msg.contains("死规则"), "msg: {msg}");
     // 反过来（不加 priority）则合法：具体的自动排前
     let ok = lowering_doc(
-        "[[lower.Copy]]\nwhen = { eq = [\"rd\", 32] }\ninsts = [\"MOV {out}, {0}\"]\n\
-         [[lower.Copy]]\nwhen = { and = [{ eq = [\"rd\", 32] }, { eq = [\"elem\", 1] }] }\ninsts = [\"MOV {out}, {1}\"]",
+        "[[lower.Copy]]\nwhen = \"rd == 32\"\ninsts = [\"MOV {out}, {0}\"]\n\
+         [[lower.Copy]]\nwhen = \"rd == 32 && elem == 1\"\ninsts = [\"MOV {out}, {1}\"]",
     );
     parse_and_validate(&ok).expect("特异性自动裁决：2 叶子排前，1 叶子不再吃掉它");
 }
@@ -2591,8 +2589,8 @@ fn priority_overrides_specificity() {
 #[test]
 fn disjoint_rules_are_not_dead() {
     let doc = lowering_doc(
-        "[[lower.Copy]]\nwhen = { eq = [\"rd\", 32] }\ninsts = [\"MOV {out}, {0}\"]\n\
-         [[lower.Copy]]\nwhen = { eq = [\"rd\", 64] }\ninsts = [\"MOV {out}, {1}\"]",
+        "[[lower.Copy]]\nwhen = \"rd == 32\"\ninsts = [\"MOV {out}, {0}\"]\n\
+         [[lower.Copy]]\nwhen = \"rd == 64\"\ninsts = [\"MOV {out}, {1}\"]",
     );
     parse_and_validate(&doc).expect("互斥谓词不构成死规则");
 }
@@ -2601,8 +2599,8 @@ fn disjoint_rules_are_not_dead() {
 fn or_not_predicates_skip_dead_check() {
     // 含 or/not → RuleDomain::Opaque，放弃判定（保守，不误报）
     let doc = lowering_doc(
-        "[[lower.Copy]]\nwhen = { or = [{ eq = [\"rd\", 32] }, { eq = [\"rd\", 64] }] }\ninsts = [\"MOV {out}, {0}\"]\n\
-         [[lower.Copy]]\nwhen = { eq = [\"rd\", 32] }\ninsts = [\"MOV {out}, {1}\"]",
+        "[[lower.Copy]]\nwhen = \"rd == 32 || rd == 64\"\ninsts = [\"MOV {out}, {0}\"]\n\
+         [[lower.Copy]]\nwhen = \"rd == 32\"\ninsts = [\"MOV {out}, {1}\"]",
     );
     parse_and_validate(&doc).expect("Opaque 谓词不参与死规则判定");
 }
@@ -2625,10 +2623,12 @@ kind = "reg"
 class = "gpr64"
 roles = "inout"
 [inst.MOVQ_REV]
-modrm = { reg = "src", rm = "dst" }
-opsize = 64
-escape = [0x0F]
-prefix = "field"
+segments = [
+  { kind = "modrm", reg = "src", rm = "dst" },
+  { kind = "opsize", width = 64 },
+  { kind = "escape", bytes = ["0x0F"] },
+  { kind = "prefix", bytes = ["0x66"] },
+]
 opcode = 0x7E
 match = { prefix = 0x66, w = 1 }
 asm = "movq {dst:g:out}, {src:g}"
@@ -2655,12 +2655,14 @@ kind = "reg"
 class = "gpr64"
 roles = "inout"
 [form.MRR]
-modrm = { reg = "dst", rm = "src" }
-opsize = "auto"
-escape = [0x0F]
+segments = [
+  { kind = "modrm", reg = "dst", rm = "src" },
+  { kind = "opsize", width = "auto" },
+  { kind = "escape", bytes = ["0x0F"] },
+]
 [inst.I]
 form = "MRR"
-modrm = { reg = "src", rm = "dst" }
+segments = [{ kind = "modrm", reg = "src", rm = "dst" }]
 opcode = 1
 asm = "i {dst:g:out}, {src:g}"
 "#;
@@ -2753,8 +2755,10 @@ kind = "reg"
 class = "gpr64"
 roles = "inout"
 [inst.ADD_RM_R]
-modrm = { reg = "src", rm = "dst" }
-opsize = "dst"
+segments = [
+  { kind = "modrm", reg = "src", rm = "dst" },
+  { kind = "opsize", width = "dst" },
+]
 opcode = 0x01
 asm = "add {dst:gx:inout#1}, {src:gx#0}"
 "#;
@@ -2805,12 +2809,24 @@ fn inline_decl_allows_declared_but_unprinted() {
 
 #[test]
 fn opsize_named_must_reference_declared_op() {
-    let doc = ops_doc(
-        r#"opsize = "nope"
-asm = "i {a:gx}""#,
-    );
+    let doc = r#"
+[meta]
+name = "x"
+[encoding]
+kind = "prefix_scan"
+[reg.gpr64]
+count = 16
+[operand.gx]
+kind = "reg"
+class = "gpr64"
+roles = "inout"
+[inst.I]
+segments = [{ kind = "modrm", reg = "a", rm = "a" }, { kind = "opsize", width = "nope" }]
+opcode = 1
+asm = "i {a:gx}"
+"#;
     // opsize 名字解析在 codegen（collect_inst_infos）——校验期先过，生成期报错
-    let m = parse_and_validate(&doc).expect("模型层合法");
+    let m = parse_and_validate(doc).expect("模型层合法");
     let err = super::codegen::generate(&m).unwrap_err();
     assert!(err.contains("'nope'"), "err: {err}");
 }
@@ -2829,7 +2845,7 @@ kind = "reg"
 class = "gpr64"
 roles = "inout"
 [inst.I]
-modrm = {{ reg = "a", rm = "a" }}
+segments = [{{ kind = "modrm", reg = "a", rm = "a" }}]
 opcode = 1
 {body}
 "#
@@ -2850,7 +2866,7 @@ fn validation_msg(doc: &str) -> String {
 /// reg=目的，读者必须回查生成器才知道。
 #[test]
 fn modrm_map_declares_field_sources() {
-    let m = parse_and_validate(&modrm_doc(r#"modrm = { reg = "src", rm = "dst" }"#))
+    let m = parse_and_validate(&modrm_doc(r#"{ kind = "modrm", reg = "src", rm = "dst" }"#))
         .expect("映射形态必须合法");
     let mm = m.instructions[0].enc.modrm.as_ref().unwrap();
     assert_eq!(mm.reg, Some(crate::dsl::model::ModrmReg::Op("src".into())));
@@ -2860,7 +2876,8 @@ fn modrm_map_declares_field_sources() {
 /// `reg = <整数>` = 固定扩展码（取代 `"ext"` + `fields.ext` 两处声明）。
 #[test]
 fn modrm_map_reg_integer_is_ext_code() {
-    let m = parse_and_validate(&modrm_doc(r#"modrm = { reg = 3, rm = "dst" }"#)).expect("valid");
+    let m = parse_and_validate(&modrm_doc(r#"{ kind = "modrm", reg = 3, rm = "dst" }"#))
+        .expect("valid");
     let mm = m.instructions[0].enc.modrm.as_ref().unwrap();
     assert_eq!(mm.reg, Some(crate::dsl::model::ModrmReg::Ext(3)));
 }
@@ -2868,8 +2885,10 @@ fn modrm_map_reg_integer_is_ext_code() {
 /// `rm = "[名]"` = 内存形式（与 asm 里的 `[{base}]` 同形）。
 #[test]
 fn modrm_map_bracket_means_memory() {
-    let m =
-        parse_and_validate(&modrm_doc(r#"modrm = { reg = "src", rm = "[dst]" }"#)).expect("valid");
+    let m = parse_and_validate(&modrm_doc(
+        r#"{ kind = "modrm", reg = "src", rm = "[dst]" }"#,
+    ))
+    .expect("valid");
     let mm = m.instructions[0].enc.modrm.as_ref().unwrap();
     assert_eq!(mm.rm_operand(), (true, Some("dst")));
 }
@@ -2877,8 +2896,10 @@ fn modrm_map_bracket_means_memory() {
 /// 引用了没声明的操作数名 → 生成期报错（带 ops 清单）。
 #[test]
 fn modrm_map_rejects_unknown_operand_name() {
-    let m = parse_and_validate(&modrm_doc(r#"modrm = { reg = "nope", rm = "dst" }"#))
-        .expect("模型层合法");
+    let m = parse_and_validate(&modrm_doc(
+        r#"{ kind = "modrm", reg = "nope", rm = "dst" }"#,
+    ))
+    .expect("模型层合法");
     let err = super::codegen::generate(&m).unwrap_err();
     assert!(err.contains("'nope'"), "err: {err}");
     assert!(err.contains("dst, src"), "需列出已声明的名字: {err}");
@@ -2898,8 +2919,7 @@ kind = "reg"
 class = "gpr64"
 roles = "inout"
 [inst.I]
-{modrm}
-opsize = "dst"
+segments = [{modrm}, {{ kind = "opsize", width = "dst" }}]
 opcode = 1
 asm = "i {{dst:gx:inout}}, {{src:gx}}"
 "#
@@ -3002,8 +3022,7 @@ kind = "reg"
 class = "gpr64"
 roles = "inout"
 [inst.I]
-modrm = { reg = "dst", rm = "src" }
-opsize = "dst"
+segments = [{ kind = "modrm", reg = "dst", rm = "src" }, { kind = "opsize", width = "dst" }]
 opcode = 1
 asm = "i {dst:gx:inout}, {src:gx}"
 "#;
@@ -3297,6 +3316,7 @@ fn imm_slot_wrap_reads_the_bit_pattern() {
         unit: None,
         roles: None,
         encode: None,
+        codec: None,
         fields: None,
         table: None,
         names: None,
@@ -3468,7 +3488,6 @@ count = 8
 kind = "imm"
 signed = false
 bits = 6
-encode = "slice"
 fields = ["b40", "b5"]
 [operand.r]
 kind = "reg"
@@ -3496,7 +3515,7 @@ asm = "tbz {src:r}, #{bit:bitpos}, {target:off14}"
         .iter()
         .find(|s| s.name == "bitpos")
         .expect("槽存在");
-    assert_eq!(bit.encode, Some(super::model::SlotEncode::Slice));
+    assert!(bit.is_multi_field_slice());
     assert_eq!(
         bit.fields.as_deref(),
         Some(["b40".to_string(), "b5".to_string()].as_slice())
@@ -3504,20 +3523,16 @@ asm = "tbz {src:r}, #{bit:bitpos}, {target:off14}"
     // 槽宽 6 = 5 + 1（各字段宽度之和）——值域就是位序号 0..63。
     assert_eq!(bit.imm_range(), Some((0, 63)));
 
-    // 校验：`encode` 与 `fields` 必须成对；字段必须已声明；Σ宽度必须等于槽宽。
-    let err = parse_and_validate(&doc.replace("fields = [\"b40\", \"b5\"]\n", ""))
+    // 校验：旧 `encode = "slice"` 已被 v23 移除，必须报解析错；字段必须已声明；Σ宽度必须等于槽宽。
+    let err = parse_and_validate(&doc.replace("bits = 6\n", "bits = 6\nencode = \"slice\"\n"))
         .unwrap_err()
         .to_string();
-    assert!(err.contains("encode"), "err: {err}");
-    let err = parse_and_validate(&doc.replace("encode = \"slice\"\n", ""))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("fields"), "err: {err}");
+    assert!(err.contains("slice"), "err: {err}");
     let err = parse_and_validate(&doc.replace("\"b5\"]", "\"b7\"]"))
         .unwrap_err()
         .to_string();
     assert!(err.contains("b7"), "err: {err}");
-    let err = parse_and_validate(&doc.replace("bits = 6\nencode", "bits = 7\nencode"))
+    let err = parse_and_validate(&doc.replace("bits = 6\nfields", "bits = 7\nfields"))
         .unwrap_err()
         .to_string();
     assert!(err.contains("宽度之和"), "err: {err}");
@@ -3550,10 +3565,17 @@ kind = "fixed"
 bits = 8
 [reg.gpr8]
 count = 2
+[codec.rev_u3]
+bits = 3
+guard = "val >= 1 && val <= 8"
+encode = "(8 - val) & 0x7"
+decode = "8 - raw"
+sample = 1
 [operand.shift]
 kind = "imm"
 bits = 3
-encode = "reverse_unsigned"
+range = [1, 8]
+codec = "rev_u3"
 fields = ["lo", "hi"]
 [form.S]
 fields = ["op[7:4]", "lo[1:0]", "hi[3]"]
@@ -3569,19 +3591,12 @@ asm = "shift #{count:shift@lo}"
         .find(|s| s.name == "shift")
         .unwrap();
     assert_eq!(slot.imm_range(), Some((1, 8)));
-    for key in [
-        "bits = 4",
-        "bits = 3\nsigned = true",
-        "bits = 3\nrange = [1, 7]",
-        "bits = 3\nsymbol = { allow = true }",
-        "bits = 3\nunit = 2",
-        "bits = 3\nliteral = \"bits\"",
-    ] {
-        let err = parse_and_validate(&doc.replace("bits = 3", key))
+    // 旧 `encode = "reverse_unsigned"` 在 v23 必须直接拒绝。
+    let legacy_err =
+        parse_and_validate(&doc.replace("codec = \"rev_u3\"", "encode = \"reverse_unsigned\""))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("reverse_unsigned"), "{key}: {err}");
-    }
+    assert!(legacy_err.contains("reverse_unsigned"), "err: {legacy_err}");
 }
 
 /// 逻辑立即数方案的**声明侧契约**：三个位域（宽度依序 1/6/6）、槽宽 = 元素宽度（32|64）。
@@ -3590,7 +3605,7 @@ asm = "shift #{count:shift@lo}"
 /// 端到端由 `isa/arm64.toml` 的谱内向量与语料字节对拍守（上游注释里的
 /// `and w0, w0, #1`、`and sp, x5, #~15`、`eor x1, x2, #0x8000` 逐字节相同）。
 #[test]
-fn slot_fields_logical_imm_contract() {
+fn slot_fields_multi_field_codec_contract() {
     let doc = r#"
 [meta]
 name = "t"
@@ -3599,11 +3614,17 @@ kind = "fixed"
 bits = 32
 [reg.gpr32]
 count = 8
+[codec.bitmask13]
+bits = 13
+sample = 1
+guard = "val != 0"
+encode = "val & 0x1FFF"
+decode = "raw"
 [operand.logicimm]
 kind = "imm"
 signed = false
 bits = 32
-encode = "logical_imm"
+codec = "bitmask13"
 fields = ["nbit", "immr", "imms"]
 [operand.r]
 kind = "reg"
@@ -3622,79 +3643,22 @@ form = "LOGIMM"
 opcode = 0x24
 asm = "and {dst:r:out}, {src:r}, #{imm:logicimm}"
 "#;
-    let m = parse_and_validate(doc).expect("logical_imm 合法");
+    let m = parse_and_validate(doc).expect("多字段 codec 合法");
     let imm = m
         .operand_slots
         .iter()
         .find(|s| s.name == "logicimm")
         .expect("槽存在");
-    let enc = imm.encode.expect("方案");
-    assert_eq!(enc, super::model::SlotEncode::LogicalImm);
-    // 可编码集不是区间 ⇒ 不生成 lo/hi 边界风味；代表值由方案给（最低位单个 1 恒合法）。
-    assert!(!enc.wants_boundary_flavors());
-    assert_eq!(enc.sample_value(), 1);
+    assert_eq!(imm.codec.as_deref(), Some("bitmask13"));
+    assert_eq!(m.codecs["bitmask13"].sample, Some(1));
 
-    // 校验：字段个数/宽度不对 → 报错；槽宽不是 32/64 → 报错。
+    // 校验：fields 总位宽与 codec.bits 不一致 → 报错。
     let bad = doc.replace(
         "fields = [\"nbit\", \"immr\", \"imms\"]",
         "fields = [\"nbit\", \"immr\"]",
     );
     let err = parse_and_validate(&bad).unwrap_err().to_string();
-    assert!(err.contains("1/6/6"), "err: {err}");
-    let bad = doc.replace("bits = 32\nencode", "bits = 16\nencode");
-    let err = parse_and_validate(&bad).unwrap_err().to_string();
-    assert!(err.contains("32 或 64"), "err: {err}");
-}
-
-/// A64 立即数移位方案的**声明侧契约**：两个 6 位分量（immr、imms），槽宽 = 数据宽度（32|64）。
-///
-/// 算法本身（k ↔ immr/imms）由生成物里的 `__shift_imm_k`/`__decode_shift_imm_*` 实现；
-/// 端到端由 `isa/arm64.toml` 的 `[[vectors]]`（clang `--target=aarch64` 对拍字节）
-/// 与生成期编解码往返守（`lsl/lsr/asr x0,x1,#k`、`w0,w1,#k`）。
-#[test]
-fn slot_fields_shift_imm_contract() {
-    let doc = r#"
-[meta]
-name = "t"
-[encoding]
-kind = "fixed"
-bits = 32
-[reg.gpr64]
-count = 8
-[operand.shamt]
-kind = "imm"
-signed = false
-bits = 64
-encode = "shift_imm_lsl"
-fields = ["immr", "imms"]
-[operand.r]
-kind = "reg"
-class = "gpr64"
-[form.SHIFTBF]
-fields = ["opcode[31:22]", "rd[4:0]", "rn[9:5]", "immr[21:16]", "imms[15:10]"]
-[inst.LSLI]
-form = "SHIFTBF"
-opcode = 0x34D
-asm = "lsl {dst:r:out}, {src:r}, #{k:shamt}"
-"#;
-    let m = parse_and_validate(doc).expect("shift_imm_lsl 合法");
-    let imm = m
-        .operand_slots
-        .iter()
-        .find(|s| s.name == "shamt")
-        .expect("槽存在");
-    let enc = imm.encode.expect("方案");
-    assert_eq!(enc, super::model::SlotEncode::ShiftImmLsl);
-    assert!(!enc.wants_boundary_flavors());
-    assert_eq!(enc.sample_value(), 1);
-
-    // 校验：字段个数/宽度不对 → 报错；槽宽不是 32/64 → 报错。
-    let bad = doc.replace("fields = [\"immr\", \"imms\"]", "fields = [\"immr\"]");
-    let err = parse_and_validate(&bad).unwrap_err().to_string();
-    assert!(err.contains("两个 6 位"), "err: {err}");
-    let bad = doc.replace("bits = 64\nencode", "bits = 16\nencode");
-    let err = parse_and_validate(&bad).unwrap_err().to_string();
-    assert!(err.contains("32 或 64"), "err: {err}");
+    assert!(err.contains("总位宽"), "err: {err}");
 }
 
 // ─────────────── `kind = "bits"`：命名位集合（字母拼接） ───────────────
@@ -3929,7 +3893,7 @@ asm = "lui {dst:r:out}, {imm:sym20}"
 /// 栈参数不再有独立的固定宽度读写角色，旧声明应在解析时被拒绝。
 #[test]
 fn removed_stack_argument_roles_are_rejected() {
-    let src = include_str!("../../../../../isa/arm64.toml");
+    let src = crate::dsl::test_spec_source("arm64.toml");
     for role in ["stack_arg_load", "stack_arg_store"] {
         let doc = src.replacen(
             r#"roles = ["callee_load"]"#,
@@ -3944,7 +3908,7 @@ fn removed_stack_argument_roles_are_rejected() {
 #[test]
 fn bare_memory_role_cannot_cross_register_banks() {
     use crate::dsl::model::{Role, RoleClass};
-    let src = include_str!("../../../../../isa/arm64.toml");
+    let src = crate::dsl::test_spec_source("arm64.toml");
     let src = src.replace(r#"roles = [{ role = "callee_load", class = "fpr" }]"#, "");
     let model = parse_and_validate(&src).unwrap();
     let infos = crate::dsl::codegen::collect_inst_infos(&model).unwrap();
@@ -4227,7 +4191,7 @@ fp = "R2"
     crate::dsl::codegen::generate(&m).expect("生成成功");
 }
 
-/// R2：`[inst.<名>].implicit_regs` 里的名字解析不到 → 校验期/生成期报错
+/// R2：`[inst.<名>].clobbers` 里的名字解析不到 → 校验期/生成期报错
 /// （历史实现 `filter_map` 静默丢弃 ⇒ clobber 集缺失）。
 #[test]
 fn implicit_regs_unknown_name_is_error() {
@@ -4236,16 +4200,16 @@ fn implicit_regs_unknown_name_is_error() {
 [inst.CQO]
 form = "W"
 opcode = 1
-implicit_regs = ["NOPE"]
+clobbers = ["NOPE"]
 asm = "cqo"
 "#,
     ));
-    assert!(msg.contains("implicit_regs"), "msg: {msg}");
+    assert!(msg.contains("clobbers"), "msg: {msg}");
     assert!(msg.contains("NOPE"), "必须点名未知寄存器：{msg}");
     assert!(msg.contains("CQO"), "必须点名指令：{msg}");
 }
 
-/// R2 反例：`implicit_regs` 用主组内的名字 → 正常生成。
+/// R2 反例：`clobbers` 用主组内的名字 → 正常生成。
 #[test]
 fn implicit_regs_known_name_generates() {
     let m = parse_and_validate(&two_view_doc(
@@ -4253,7 +4217,7 @@ fn implicit_regs_known_name_generates() {
 [inst.CQO]
 form = "W"
 opcode = 1
-implicit_regs = ["R1"]
+clobbers = ["R1"]
 asm = "cqo"
 "#,
     ))
@@ -4717,7 +4681,7 @@ fn term_sequences_accept_when_and_priority() {
     let doc = gen_cond_doc(
         CC_ALL_FULL,
         "[inst.BRROLE]\nform = \"C\"\nopcode = 0x92\nasm = \"brrole {dst:g:out}, {cond:cc}\"\nroles = [\"branch\"]\n\
-         [[lower.BrCmp]]\nwhen = { ge = [\"rs1_width\", 32] }\npriority = 5\ninsts = [\"SETC {out}, {cc_inv}\"]\n\
+         [[lower.BrCmp]]\nwhen = \"rs1_width >= 32\"\npriority = 5\ninsts = [\"SETC {out}, {cc_inv}\"]\n\
          [[lower.BrCmp]]\ninsts = [\"SETC {out}, {cc}\"]\n\
          [[lower.Br]]\ninsts = [\"SETC {out}, {cc}\"]",
     );
@@ -4750,7 +4714,7 @@ fn term_sequence_validation_rejects_bad_when() {
     // BrCmp 必须保留无 when 兜底（融合时 Icmp 被跳过，不能回落普通 Br）。
     let doc = gen_cond_doc(
         CC_ALL_FULL,
-        "[[lower.BrCmp]]\nwhen = { ge = [\"rs1_width\", 32] }\ninsts = [\"SETC {out}, {cc}\" ]",
+        "[[lower.BrCmp]]\nwhen = \"rs1_width >= 32\"\ninsts = [\"SETC {out}, {cc}\" ]",
     );
     let err = super::parse_and_validate(&doc)
         .expect_err("缺兜底应报错")
@@ -4760,7 +4724,7 @@ fn term_sequence_validation_rejects_bad_when() {
     // 未知终结属性编译期拒绝。
     let doc = gen_cond_doc(
         CC_ALL_FULL,
-        "[[lower.BrCmp]]\nwhen = { eq = [\"rd\", 64] }\ninsts = [\"SETC {out}, {cc}\"]\n[[lower.BrCmp]]\ninsts = [\"SETC {out}, {cc_inv}\"]",
+        "[[lower.BrCmp]]\nwhen = \"rd == 64\"\ninsts = [\"SETC {out}, {cc}\"]\n[[lower.BrCmp]]\ninsts = [\"SETC {out}, {cc_inv}\"]",
     );
     let err = super::parse_and_validate(&doc)
         .expect_err("未知属性应报错")
@@ -4770,7 +4734,7 @@ fn term_sequence_validation_rejects_bad_when() {
     // Jmp 无分支条件，拒绝 when。
     let doc = gen_cond_doc(
         CC_ALL_FULL,
-        "[[lower.Jmp]]\nwhen = { eq = [\"cond\", 1] }\ninsts = [\"SETC {out}, {cc}\"]",
+        "[[lower.Jmp]]\nwhen = \"cond == 1\"\ninsts = [\"SETC {out}, {cc}\"]",
     );
     let err = super::parse_and_validate(&doc)
         .expect_err("Jmp when 应报错")

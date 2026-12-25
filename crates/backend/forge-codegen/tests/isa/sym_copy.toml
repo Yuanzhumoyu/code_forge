@@ -232,7 +232,7 @@ insts = ["MOVI {out}, {iconst}"]
 insts = ["MOV {out}, {0}"]
 
 [[lower.Icmp]]
-when = { eq = ["cond", 3] }
+when = "cond == 3"
 insts = ["CMP {0}, {1}", "MOV {out}, flags", "LSRI {out}, {out}, 2", "ANDI {out}, {out}, 1"]
 
 [[lower.Jmp]]

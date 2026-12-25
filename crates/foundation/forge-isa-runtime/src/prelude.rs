@@ -1,8 +1,8 @@
 //! 生成代码的 prelude：`isa_from_file!` 生成物里 `prelude::…` 的来源。
 
 pub use crate::{
-    AllocResult, CodeSink, EffectKind, EncodeError, InstPacket, IsaCapabilities, IsaInfo, LowerCtx,
-    MachineInst, MemRef, RegisterClassInfo, VBlockId, VCodeBlock, avx_available, avx2_available,
+    AddrMode, AllocResult, CodeSink, EffectKind, EncodeError, InstPacket, IsaCapabilities, IsaInfo,
+    LowerCtx, MachineInst, MemRef, RegisterClassInfo, VBlockId, VCodeBlock,
 };
 pub use forge_ir::entity::map::SecondaryMap;
 pub use forge_ir::{

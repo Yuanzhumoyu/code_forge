@@ -1,2 +1,1 @@
-pub mod algebraic;
-pub mod pgo;
+pub mod aegraph;

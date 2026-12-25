@@ -60,6 +60,26 @@ pub enum PatPred {
         attr: &'static str,
         vs: &'static [i64],
     },
+    /// `attr ∈ [lo, hi]`（闭区间）。
+    Range {
+        attr: &'static str,
+        lo: i64,
+        hi: i64,
+    },
+    /// `is_pow2(attr)`（严格正 2 的幂）。
+    IsPow2 {
+        attr: &'static str,
+    },
+    /// `fits_signed(attr, bits)`。
+    FitsSigned {
+        attr: &'static str,
+        bits: u32,
+    },
+    /// `fits_unsigned(attr, bits)`。
+    FitsUnsigned {
+        attr: &'static str,
+        bits: u32,
+    },
     /// and / or / not。
     All(&'static [PatPred]),
     Any(&'static [PatPred]),
@@ -70,7 +90,12 @@ impl PatPred {
     /// 比较子（叶子）个数——特异性排序用（多者优先）。
     pub fn leaf_count(&self) -> usize {
         match self {
-            PatPred::Cmp { .. } | PatPred::In { .. } => 1,
+            PatPred::Cmp { .. }
+            | PatPred::In { .. }
+            | PatPred::Range { .. }
+            | PatPred::IsPow2 { .. }
+            | PatPred::FitsSigned { .. }
+            | PatPred::FitsUnsigned { .. } => 1,
             PatPred::All(ps) | PatPred::Any(ps) => ps.iter().map(Self::leaf_count).sum(),
             PatPred::Not(p) => p.leaf_count(),
         }
@@ -86,6 +111,27 @@ pub fn eval_pat_pred(pred: &PatPred, attr: &dyn Fn(&str) -> Option<i64>) -> bool
     match pred {
         PatPred::Cmp { cmp, attr: name, v } => attr(name).is_some_and(|g| cmp.op(g, *v)),
         PatPred::In { attr: name, vs } => attr(name).is_some_and(|g| vs.contains(&g)),
+        PatPred::Range { attr: name, lo, hi } => attr(name).is_some_and(|g| g >= *lo && g <= *hi),
+        PatPred::IsPow2 { attr: name } => attr(name).is_some_and(|g| g > 0 && (g & (g - 1)) == 0),
+        PatPred::FitsSigned { attr: name, bits } => attr(name).is_some_and(|g| {
+            if *bits == 0 {
+                false
+            } else if *bits >= 64 {
+                true
+            } else {
+                let half = 1i64 << (*bits - 1);
+                g >= -half && g < half
+            }
+        }),
+        PatPred::FitsUnsigned { attr: name, bits } => attr(name).is_some_and(|g| {
+            if *bits == 0 {
+                false
+            } else if *bits >= 64 {
+                g >= 0
+            } else {
+                g >= 0 && g <= ((1i64 << *bits) - 1)
+            }
+        }),
         PatPred::All(ps) => ps.iter().all(|p| eval_pat_pred(p, attr)),
         PatPred::Any(ps) => ps.iter().any(|p| eval_pat_pred(p, attr)),
         PatPred::Not(p) => !eval_pat_pred(p, attr),
@@ -109,6 +155,11 @@ pub enum PatTerm {
     /// `u8` = 变量的树 DFS 序（从 0 起连续）——codegen 把模板 `{名字}` 改写为
     /// `{N}` 后，与运行期 `lower_pattern(name, leaves, …)` 收到的叶序一致。
     Var(u8),
+    /// 整数常量叶：要求该位置的值由取值为指定整数的 `Opcode::Iconst` 定义。
+    Const(i64),
+    /// 常量捕获叶（`c:const`）：要求该位置由 `Opcode::Iconst` 定义，
+    /// 将常量真值捕获至模式常量槽 `u8`（供 `when` 谓词和 `insts` 内联表达式使用）。
+    CaptureConst(u8),
 }
 
 /// 同一模板行的候选扩展条件；至少一个候选的全部扩展可用即可。

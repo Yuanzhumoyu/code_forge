@@ -153,7 +153,7 @@ fn the_receive_lands_after_the_saves_and_the_frame_alloc() {
     // 同一条减 SP 指令也用于收参前的保存区；应按调整量识别局部帧分配，
     // 不能把首条 SUB 当作局部帧的起点，也不能仅找收参之后的 SUB 放过错序。
     let frame_alloc = body
-        .find("let mut __sp_adj : i64 = __frame_size as i64")
+        .find("let __total_alloc = __gap + i64 :: from (__frame_size)")
         .expect("序言里没有按局部帧大小分配的栈调整");
     assert!(
         frame_alloc < recv,
@@ -243,7 +243,10 @@ fn the_store_to_frame_sequence_keeps_its_order() {
         assert!(a < s && s < r, "{name}: 序言必须是 分配 → 保存 → 收参");
         let l = seq(epi, "__frame_emit", "尾声");
         let f = seq(epi, free, "尾声");
-        let rt = seq(epi, ret, "尾声");
+        // `emit_epilogue` 首分支为 `omit_frame` 提前返回，正常路径的 `ret` 位于恢复与释放帧之后。
+        let rt = epi
+            .rfind(ret)
+            .unwrap_or_else(|| panic!("{name}: 尾声里没有 `{ret}`"));
         assert!(
             l < f && f < rt,
             "{name}: 尾声必须是 恢复 → 释放帧 → 返回（实际 {l} / {f} / {rt}）"

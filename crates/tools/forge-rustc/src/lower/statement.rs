@@ -133,7 +133,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                                     let addr = self.byte_offset(base, offset);
                                     self.store_operand(addr, field)?;
                                 }
-                                self.write_discriminant(base, ty, variant_idx)?;
+                                self.write_discriminant(place, base, ty, variant_idx)?;
                                 return Ok(());
                             }
                         }
@@ -233,7 +233,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
             } => {
                 let ty = place.ty(&self.body.local_decls, self.tcx).ty;
                 let addr = self.place_addr(place);
-                self.write_discriminant(addr, ty, *variant_index)?;
+                self.write_discriminant(place, addr, ty, *variant_index)?;
             }
             StatementKind::StorageLive(_) | StatementKind::StorageDead(_) => {}
             // rustc 把 intrinsics::copy_nonoverlapping 在 monomorphize 后展开

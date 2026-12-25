@@ -1,0 +1,533 @@
+# ════════════════════════════════════════════════════════════
+# 迭代 9（Phase 6）——向量全量（V64/V128/V256）
+# ════════════════════════════════════════════════════════════
+# 谓词：rd = 结果向量位宽（64/128/256）、elem = 元素类型 id（F32=1/F64=2/
+# I32=3/I64=4）、imm0 = Vextract/Vinsert/Vsplit 的 lane/片段索引。
+# V256 需 AVX/AVX2（avx_available 检查在 encode 侧）。
+
+# ── Vadd ──
+
+[[lower.Vadd]]
+when = "rd == 256"
+vary = { elem = [1, 2, 3, 4], m = ["vaddps", "vaddpd", "vpaddd", "vpaddq"] }
+insts = ["{m} {out}, {0}, {1}"]
+
+[[lower.Vadd]]
+when = "rd <= 128"
+vary = { elem = [1, 2, 3], m = ["ADDPS", "ADDPD", "PADDD"] }
+insts = ["MOVAPS {out}, {0}", "{m} {out}, {1}"]
+
+[[lower.Vadd]]
+when = "rd <= 128"
+insts = ["MOVAPS {out}, {0}", "PADDQ {out}, {1}"]
+
+# ── Vsub ──
+
+[[lower.Vsub]]
+when = "rd == 256"
+vary = { elem = [1, 2, 3, 4], m = ["vsubps", "vsubpd", "vpsubd", "vpsubq"] }
+insts = ["{m} {out}, {0}, {1}"]
+
+[[lower.Vsub]]
+when = "rd <= 128"
+vary = { elem = [1, 2, 3], m = ["SUBPS", "SUBPD", "PSUBD"] }
+insts = ["MOVAPS {out}, {0}", "{m} {out}, {1}"]
+
+[[lower.Vsub]]
+when = "rd <= 128"
+insts = ["MOVAPS {out}, {0}", "PSUBQ {out}, {1}"]
+
+# ── Vmul（浮点全宽度；i32 → PMULLD/VPMULLD；i64 无 SIMD 指令 → 兜底）──
+
+[[lower.Vmul]]
+when = "rd == 256"
+vary = { elem = [1, 2, 3], m = ["vmulps", "vmulpd", "VPMULLD"] }
+insts = ["{m} {out}, {0}, {1}"]
+
+[[lower.Vmul]]
+when = "rd <= 128"
+vary = { elem = [1, 2], m = ["MULPS", "MULPD"] }
+insts = ["MOVAPS {out}, {0}", "{m} {out}, {1}"]
+
+[[lower.Vmul]]
+when = "rd <= 128"
+insts = ["MOVAPS {out}, {0}", "PMULLD {out}, {1}"]
+
+# ── Vdiv（仅浮点）──
+
+[[lower.Vdiv]]
+when = "rd == 256"
+vary = { elem = [1, 2], m = ["vdivps", "vdivpd"] }
+insts = ["{m} {out}, {0}, {1}"]
+
+[[lower.Vdiv]]
+when = "rd <= 128"
+vary = { elem = [1], m = ["DIVPS"] }
+insts = ["MOVAPS {out}, {0}", "{m} {out}, {1}"]
+
+[[lower.Vdiv]]
+when = "rd <= 128"
+insts = ["MOVAPS {out}, {0}", "DIVPD {out}, {1}"]
+
+# ── Vneg（0 - x）──
+
+[[lower.Vneg]]
+when = "rd == 256"
+vary = { elem = [
+  1,
+  2,
+  3,
+  4,
+], x = [
+  "VXORPS",
+  "VXORPS",
+  "VPXOR",
+  "VPXOR",
+], m = [
+  "vsubps",
+  "vsubpd",
+  "vpsubd",
+  "vpsubq",
+] }
+insts = ["{x} {out}, {out}, {out}", "{m} {out}, {out}, {0}"]
+
+[[lower.Vneg]]
+when = "rd <= 128"
+vary = { elem = [1, 2, 3], m = ["SUBPS", "SUBPD", "PSUBD"] }
+insts = ["XORPS {out}, {out}", "{m} {out}, {0}"]
+
+[[lower.Vneg]]
+when = "rd <= 128"
+insts = ["XORPS {out}, {out}", "PSUBQ {out}, {0}"]
+
+# ── Vabs（清符号位掩码 0x7FFFFFFF×4/×8）──
+
+[[lower.Vabs]]
+when = "rd == 256"
+insts = [
+  "MOV_REG_IMM64 {g1}, 0x7FFFFFFF7FFFFFFF",
+  "MOVQ_XMM_R64 {f1}, {g1}",
+  "MOV_REG_IMM64 {g2}, 0x7FFFFFFF7FFFFFFF",
+  "MOVQ_XMM_R64 {f2}, {g2}",
+  "PUNPCKLDQ {f1}, {f2}",
+  "MOVAPS {f3}, {f1}",
+  "VINSERTF128 {f1}, {f1}, {f3}, 1",
+  "VANDPS {out}, {0}, {f1}",
+]
+
+[[lower.Vabs]]
+insts = [
+  "MOVAPS {out}, {0}",
+  "MOV_REG_IMM64 {g1}, 0x7FFFFFFF7FFFFFFF",
+  "MOVQ_XMM_R64 {f1}, {g1}",
+  "MOV_REG_IMM64 {g2}, 0x7FFFFFFF7FFFFFFF",
+  "MOVQ_XMM_R64 {f2}, {g2}",
+  "PUNPCKLDQ {f1}, {f2}",
+  "ANDPS {out}, {f1}",
+]
+
+# ── Vbitcast（同宽位重解释）──
+
+[[lower.Vbitcast]]
+when = "rd == 256"
+insts = ["vmovaps {out}, {0}"]
+
+[[lower.Vbitcast]]
+insts = ["MOVAPS {out}, {0}"]
+
+# ── Vextract（标量元素提取；imm0 = lane 索引）──
+
+[[lower.Vextract]]
+priority = 1                                                  # lane 0 快路径必须压过下面 V256 的三约束规则（特异性反了）
+when = "imm0 == 0 && elem == 1"
+insts = ["MOVSS {out}, {0}"]
+
+[[lower.Vextract]]
+priority = 1
+when = "imm0 == 0 && elem == 3"
+insts = ["MOVD_IREG_FREG {out}, {0}"]
+
+[[lower.Vextract]]
+priority = 1
+when = "imm0 == 0 && elem == 2"
+insts = ["MOVSD {out}, {0}"]
+
+[[lower.Vextract]]
+priority = 1
+when = "imm0 == 0 && elem == 4"
+insts = ["MOVQ_R64_XMM {out}, {0}"]
+
+[[lower.Vextract]]
+when = "rs1_width == 256 && elem == 1 && imm0 <= 3"
+insts = [
+  "VEXTRACTF128 {0}, {f1}, 0",
+  "PSHUFD {f1}, {f1}, {imm0}",
+  "MOVSS {out}, {f1}",
+]
+
+[[lower.Vextract]]
+when = "rs1_width == 256 && elem == 1 && imm0 >= 4"
+insts = [
+  "VEXTRACTF128 {0}, {f1}, 1",
+  "PSHUFD {f1}, {f1}, {imm0_sub4}",
+  "MOVSS {out}, {f1}",
+]
+
+[[lower.Vextract]]
+when = "rs1_width == 256 && elem == 3 && imm0 <= 3"
+insts = [
+  "VEXTRACTF128 {0}, {f1}, 0",
+  "PSHUFD {f1}, {f1}, {imm0}",
+  "MOVD_IREG_FREG {out}, {f1}",
+]
+
+[[lower.Vextract]]
+when = "rs1_width == 256 && elem == 3 && imm0 >= 4"
+insts = [
+  "VEXTRACTF128 {0}, {f1}, 1",
+  "PSHUFD {f1}, {f1}, {imm0_sub4}",
+  "MOVD_IREG_FREG {out}, {f1}",
+]
+
+[[lower.Vextract]]
+when = "rs1_width == 256 && elem == 2 && imm0 <= 1"
+insts = [
+  "VEXTRACTF128 {0}, {f1}, 0",
+  "PSHUFD {f1}, {f1}, 78",
+  "MOVSD {out}, {f1}",
+]
+
+[[lower.Vextract]]
+when = "rs1_width == 256 && elem == 2 && imm0 == 2"
+insts = ["VEXTRACTF128 {0}, {f1}, 1", "MOVSD {out}, {f1}"]
+
+[[lower.Vextract]]
+when = "rs1_width == 256 && elem == 2 && imm0 >= 3"
+insts = [
+  "VEXTRACTF128 {0}, {f1}, 1",
+  "PSHUFD {f1}, {f1}, 78",
+  "MOVSD {out}, {f1}",
+]
+
+[[lower.Vextract]]
+when = "rs1_width == 256 && elem == 4 && imm0 <= 1"
+insts = [
+  "VEXTRACTF128 {0}, {f1}, 0",
+  "PSHUFD {f1}, {f1}, 78",
+  "MOVQ_R64_XMM {out}, {f1}",
+]
+
+[[lower.Vextract]]
+when = "rs1_width == 256 && elem == 4 && imm0 == 2"
+insts = ["VEXTRACTF128 {0}, {f1}, 1", "MOVQ_R64_XMM {out}, {f1}"]
+
+[[lower.Vextract]]
+when = "rs1_width == 256 && elem == 4 && imm0 >= 3"
+insts = [
+  "VEXTRACTF128 {0}, {f1}, 1",
+  "PSHUFD {f1}, {f1}, 78",
+  "MOVQ_R64_XMM {out}, {f1}",
+]
+
+# ── V512（64B）按 lane 提取（2026-09-13 定位的真实缺陷）──
+# 缺 V512 规则时落到**下面的通用回退**（`PSHUFD {f1}, {0}, {imm0}`），而 PSHUFD 的
+# imm8 只用低 2 位选 dword ⇒ lane4..15 **全部错误地取到 lane(lane%4)**（lane0..3 恰好
+# 正确）。CI 上 `test_jit_v512_byref_param` 断言 lane15=16 而实测 4 即此因（只在
+# **有 AVX-512F 的 runner** 上真跑，故长期表现为"偶发红"，实为机型相关）。
+# 修法：先用 EVEX `VEXTRACTF32X4` 取第 seg = lane/4 个 128 位段，再段内 PSHUFD：
+# 段内 dword 偏移 ph = offset×0x55（0x00/0x55/0xAA/0xFF = 广播 dword 0/1/2/3）。
+[[lower.Vextract]]
+when = "rs1_width == 512 && elem == 1"
+vary = { imm0 = [
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+], seg = [
+  0,
+  0,
+  0,
+  1,
+  1,
+  1,
+  1,
+  2,
+  2,
+  2,
+  2,
+  3,
+  3,
+  3,
+  3,
+], ph = [
+  85,
+  170,
+  255,
+  0,
+  85,
+  170,
+  255,
+  0,
+  85,
+  170,
+  255,
+  0,
+  85,
+  170,
+  255,
+] }
+insts = [
+  "VEXTRACTF32X4 {0}, {f1}, {seg}",
+  "PSHUFD {f1}, {f1}, {ph}",
+  "MOVSS {out}, {f1}",
+]
+
+[[lower.Vextract]]
+when = "rs1_width == 512 && elem == 3"
+vary = { imm0 = [
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+  12,
+  13,
+  14,
+  15,
+], seg = [
+  0,
+  0,
+  0,
+  1,
+  1,
+  1,
+  1,
+  2,
+  2,
+  2,
+  2,
+  3,
+  3,
+  3,
+  3,
+], ph = [
+  85,
+  170,
+  255,
+  0,
+  85,
+  170,
+  255,
+  0,
+  85,
+  170,
+  255,
+  0,
+  85,
+  170,
+  255,
+] }
+insts = [
+  "VEXTRACTF32X4 {0}, {f1}, {seg}",
+  "PSHUFD {f1}, {f1}, {ph}",
+  "MOVD_IREG_FREG {out}, {f1}",
+]
+
+# f64（elem 2）：8 lane / 4 段 ⇒ seg = lane/2；偶 lane 段内 offset0（免 shuffle），
+# 奇 lane offset1（PSHUFD 78 = qword1→qword0）。
+[[lower.Vextract]]
+when = "rs1_width == 512 && elem == 2"
+vary = { imm0 = [2, 4, 6], seg = [1, 2, 3] }
+insts = ["VEXTRACTF32X4 {0}, {f1}, {seg}", "MOVSD {out}, {f1}"]
+
+[[lower.Vextract]]
+when = "rs1_width == 512 && elem == 2"
+vary = { imm0 = [1, 3, 5, 7], seg = [0, 1, 2, 3] }
+insts = [
+  "VEXTRACTF32X4 {0}, {f1}, {seg}",
+  "PSHUFD {f1}, {f1}, 78",
+  "MOVSD {out}, {f1}",
+]
+
+[[lower.Vextract]]
+when = "rs1_width == 512 && elem == 4"
+vary = { imm0 = [2, 4, 6], seg = [1, 2, 3] }
+insts = ["VEXTRACTF32X4 {0}, {f1}, {seg}", "MOVQ_R64_XMM {out}, {f1}"]
+
+[[lower.Vextract]]
+when = "rs1_width == 512 && elem == 4"
+vary = { imm0 = [1, 3, 5, 7], seg = [0, 1, 2, 3] }
+insts = [
+  "VEXTRACTF32X4 {0}, {f1}, {seg}",
+  "PSHUFD {f1}, {f1}, 78",
+  "MOVQ_R64_XMM {out}, {f1}",
+]
+
+[[lower.Vextract]]
+when = "elem == 1 && imm0 != 0"
+insts = ["PSHUFD {f1}, {0}, {imm0}", "MOVSS {out}, {f1}"]
+
+[[lower.Vextract]]
+when = "elem == 3 && imm0 != 0"
+insts = ["PSHUFD {f1}, {0}, {imm0}", "MOVD_IREG_FREG {out}, {f1}"]
+
+[[lower.Vextract]]
+when = "elem == 2 && imm0 != 0"
+insts = ["PSHUFD {f1}, {0}, 78", "MOVSD {out}, {f1}"]
+
+[[lower.Vextract]]
+when = "elem == 4"
+insts = ["PSHUFD {f1}, {0}, 78", "MOVQ_R64_XMM {out}, {f1}"]
+
+# ── Vinsert（标量写入 lane0；V256 拆低半修改后拼回）──
+
+[[lower.Vinsert]]
+when = "rd == 256 && elem in [1, 3]"
+insts = [
+  "VEXTRACTF128 {0}, {f1}, 0",
+  "MOVSS {f1}, {1}",
+  "VINSERTF128 {out}, {0}, {f1}, 0",
+]
+
+[[lower.Vinsert]]
+when = "rd <= 128 && elem in [1, 3]"
+insts = ["MOVAPS {out}, {0}", "MOVSS {out}, {1}"]
+
+[[lower.Vinsert]]
+when = "rd == 256 && elem in [2, 4]"
+insts = [
+  "VEXTRACTF128 {0}, {f1}, 0",
+  "MOVSD {f1}, {1}",
+  "VINSERTF128 {out}, {0}, {f1}, 0",
+]
+
+[[lower.Vinsert]]
+when = "rd <= 128"
+insts = ["MOVAPS {out}, {0}", "MOVSD {out}, {1}"]
+
+# ── Vbroadcast（标量广播）──
+
+[[lower.Vbroadcast]]
+when = "rd == 256 && elem == 1"
+insts = ["VBROADCASTSS {out}, {0}"]
+
+[[lower.Vbroadcast]]
+when = "rd <= 128 && elem == 1"
+insts = ["MOVSS {out}, {0}", "PUNPCKLDQ {out}, {out}", "PUNPCKLDQ {out}, {out}"]
+
+# **整数广播**（v27 M6-144）：源在 GPR，不能喂给 MOVSS/VBROADCASTSS（那是
+# XMM/m 形式，GPR 编码非法 ⇒ 运行期 #UD）。先用 MOVD/MOVQ 把位型搬进 XMM。
+[[lower.Vbroadcast]]
+when = "rd <= 128 && elem == 3"
+insts = ["MOVD_FREG_IREG {out}, {0}", "PUNPCKLDQ {out}, {out}", "PUNPCKLDQ {out}, {out}"]
+
+[[lower.Vbroadcast]]
+when = "rd <= 128 && elem == 4"
+insts = ["MOVQ_XMM_R64 {out}, {0}", "PUNPCKLQDQ {out}, {out}"]
+
+[[lower.Vbroadcast]]
+when = "rd == 256 && elem == 2"
+insts = ["VBROADCASTSD {out}, {0}"]
+
+[[lower.Vbroadcast]]
+when = "rd <= 128"
+insts = ["MOVSD {out}, {0}", "PUNPCKLQDQ {out}, {out}"]
+
+# ── Vsplit（宽向量 → 128 位片段）/ Vconcat（128×2 → 宽向量）──
+
+[[lower.Vsplit]]
+vary = { imm0 = [0, 1], sfx = ["0", "1"] }
+insts = ["VEXTRACTF128 {0}, {out}, {sfx}"]
+
+[[lower.Vconcat]]
+insts = ["VINSERTF128 {out}, {0}, {1}, 1"]
+
+# 固定向量混洗由共享合法化按完整掩码展开，不再截断两源索引到 SHUFPS imm8。
+
+# ── Vconst（连续对象字节 → XMM/YMM/ZMM，拼装不依赖元素类型）──
+
+[[lower.Vconst]]
+when = "rd == 64"
+insts = ["MOV_REG_IMM64 {g}, {vconst_lo2}", "MOVQ_XMM_R64 {out}, {g}"]
+
+[[lower.Vconst]]
+when = "rd == 128"
+insts = [
+  "MOV_REG_IMM64 {g1}, {vconst_lo}",
+  "MOVQ_XMM_R64 {f1}, {g1}",
+  "MOV_REG_IMM64 {g2}, {vconst_hi}",
+  "MOVQ_XMM_R64 {f2}, {g2}",
+  "PUNPCKLQDQ {f1}, {f2}",
+  "MOVAPS {out}, {f1}",
+]
+
+[[lower.Vconst]]
+when = "rd == 256"
+insts = [
+  "MOV_REG_IMM64 {g1}, {vconst_lo}",
+  "MOVQ_XMM_R64 {f1}, {g1}",
+  "MOV_REG_IMM64 {g2}, {vconst_hi}",
+  "MOVQ_XMM_R64 {f2}, {g2}",
+  "PUNPCKLQDQ {f1}, {f2}",
+  "MOV_REG_IMM64 {g3}, {vconst_lo_hi}",
+  "MOVQ_XMM_R64 {f3}, {g3}",
+  "MOV_REG_IMM64 {g4}, {vconst_hi_hi}",
+  "MOVQ_XMM_R64 {f4}, {g4}",
+  "PUNPCKLQDQ {f3}, {f4}",
+  "VINSERTF128 {out}, {f1}, {f3}, 1",
+]
+
+# ── V512（64 字节 = 4×128 位段）：每段按 128 位常量装好后 4 条 EVEX 插入 ──
+# 语义说明：`VINSERTF32X4 {out}, {out}, {f1}, k` 的 src1 与 dst 同为 {out}——
+# 即把结果寄存器自身当累加器。**初始值不影响结果**：4 条插入的 imm 覆盖
+# 0/1/2/3 全部 lane（见下方规则），每条只改自己那一段、其余段照抄 src1，
+# 因此 4 条执行完每个 128 位段都被显式写入。故无需先清零 ZMM（本 ISA 亦无
+# EVEX 异或/清零指令：`VPXOR` 是 VEX.256 上限）。
+
+# 按连续对象字节拼接，每片 64 位；字节／整数／浮点元素共用同一条规则。
+[[lower.Vconst]]
+when = "rd == 512"
+insts = [
+  "MOV_REG_IMM64 {g1}, {vconst_lo}",
+  "MOVQ_XMM_R64 {f1}, {g1}",
+  "MOV_REG_IMM64 {g2}, {vconst_hi}",
+  "MOVQ_XMM_R64 {f2}, {g2}",
+  "PUNPCKLQDQ {f1}, {f2}",
+  "VINSERTF32X4 {out}, {out}, {f1}, 0",
+  "MOV_REG_IMM64 {g1}, {vconst_lo_hi}",
+  "MOVQ_XMM_R64 {f1}, {g1}",
+  "MOV_REG_IMM64 {g2}, {vconst_hi_hi}",
+  "MOVQ_XMM_R64 {f2}, {g2}",
+  "PUNPCKLQDQ {f1}, {f2}",
+  "VINSERTF32X4 {out}, {out}, {f1}, 1",
+  "MOV_REG_IMM64 {g1}, {vconst_lo_h2}",
+  "MOVQ_XMM_R64 {f1}, {g1}",
+  "MOV_REG_IMM64 {g2}, {vconst_hi_h2}",
+  "MOVQ_XMM_R64 {f2}, {g2}",
+  "PUNPCKLQDQ {f1}, {f2}",
+  "VINSERTF32X4 {out}, {out}, {f1}, 2",
+  "MOV_REG_IMM64 {g1}, {vconst_lo_h3}",
+  "MOVQ_XMM_R64 {f1}, {g1}",
+  "MOV_REG_IMM64 {g2}, {vconst_hi_h3}",
+  "MOVQ_XMM_R64 {f2}, {g2}",
+  "PUNPCKLQDQ {f1}, {f2}",
+  "VINSERTF32X4 {out}, {out}, {f1}, 3",
+]
+

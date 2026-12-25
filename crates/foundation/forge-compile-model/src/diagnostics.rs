@@ -119,6 +119,7 @@ pub struct DiagnosticOptions {
     traces: Vec<Trace>,
     function_filter: Option<String>,
     event_path: Option<String>,
+    event_summary_only: bool,
     verify_registers: VerifyLevel,
     verify_fields: VerifyLevel,
     verify_spill_init: bool,
@@ -129,6 +130,7 @@ impl DiagnosticOptions {
             traces: Vec::new(),
             function_filter: None,
             event_path: None,
+            event_summary_only: false,
             verify_registers: VerifyLevel::Auto,
             verify_fields: VerifyLevel::Auto,
             verify_spill_init: false,
@@ -149,6 +151,11 @@ impl DiagnosticOptions {
     /// 追加 JSON 行；输出失败经日志报告，不改变编译结果。None 关闭输出。
     pub fn with_event_path(mut self, path: Option<String>) -> Self {
         self.event_path = path;
+        self
+    }
+    /// 仅写摘要事件（跳过逐值/逐指令海量事件），用于画像模式降低写盘干扰。
+    pub const fn with_event_summary_only(mut self, summary_only: bool) -> Self {
+        self.event_summary_only = summary_only;
         self
     }
     pub const fn with_verify_registers(mut self, verify: VerifyLevel) -> Self {
@@ -179,6 +186,9 @@ impl DiagnosticOptions {
     }
     pub fn event_path(&self) -> Option<&str> {
         self.event_path.as_deref()
+    }
+    pub const fn event_summary_only(&self) -> bool {
+        self.event_summary_only
     }
     pub const fn verify_registers(&self) -> VerifyLevel {
         self.verify_registers

@@ -13,6 +13,7 @@ pub struct HostAbi {
     layout: DataLayout,
     planner: Arc<dyn CallPlanner>,
     features: crate::TargetFeatures,
+    wide_vector_limit: Option<fn() -> u16>,
     environment: HostEnvironment,
 }
 
@@ -36,8 +37,20 @@ impl HostAbi {
             layout: native_layout(),
             planner,
             features,
+            wide_vector_limit: None,
             environment,
         }
+    }
+
+    /// 绑定当前后端在宿主上允许的宽向量字节上界探针（完全由后端声明，公共层不感知具体特性名）。
+    pub fn with_wide_vector_limit(mut self, probe: fn() -> u16) -> Self {
+        self.wide_vector_limit = Some(probe);
+        self
+    }
+
+    /// 查询当前宿主对本后端允许的宽向量字节上界；未配置则返回 `None`。
+    pub fn wide_vector_limit(&self) -> Option<u16> {
+        self.wide_vector_limit.map(|probe| probe())
     }
 
     pub fn convention(&self) -> &str {

@@ -135,6 +135,7 @@ fn decl_to_slot(name: &str, d: &OperandDecl) -> Result<OperandSlot, String> {
         unit: d.unit,
         roles: d.roles,
         encode: d.encode,
+        codec: d.codec.clone(),
         fields: d.fields.clone(),
         symbols,
         require_symbol,

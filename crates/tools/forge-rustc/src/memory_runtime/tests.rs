@@ -38,7 +38,9 @@ pub(crate) fn execute(
                 Opcode::Isub => args[0].wrapping_sub(args[1]),
                 Opcode::Ishl => args[0] << args[1],
                 Opcode::Ushr => args[0] >> args[1],
+                Opcode::Band => args[0] & args[1],
                 Opcode::Bor => args[0] | args[1],
+                Opcode::Bxor => args[0] ^ args[1],
                 Opcode::Ptrtoint | Opcode::Uextend | Opcode::Ireduce => args[0],
                 Opcode::Sextend => {
                     let bits = f
@@ -57,18 +59,44 @@ pub(crate) fn execute(
                         IntCC::Ne => args[0] != args[1],
                         IntCC::Ult => args[0] < args[1],
                         IntCC::Ule => args[0] <= args[1],
+                        IntCC::Ugt => args[0] > args[1],
+                        IntCC::Uge => args[0] >= args[1],
                         _ => panic!("unexpected condition {cc:?}"),
                     })
                 }
                 Opcode::Load => {
-                    assert_eq!(f.dfg.value_type(inst.results[0]), Some(TypeId::I8));
-                    reads.push(args[0]);
-                    u64::from(*memory.get(&args[0]).expect("out-of-bounds read"))
+                    let ty = f.dfg.value_type(inst.results[0]).unwrap();
+                    let (width, endian) = {
+                        let store = f.types.borrow();
+                        (store.size_bytes(ty) as usize, store.data_layout.endianness)
+                    };
+                    let mut acc = 0u64;
+                    for idx in 0..width {
+                        let addr = args[0].wrapping_add(idx as u64);
+                        reads.push(addr);
+                        let byte = u64::from(*memory.get(&addr).expect("out-of-bounds read"));
+                        match endian {
+                            Endianness::Little => acc |= byte << (idx * 8),
+                            Endianness::Big => acc = (acc << 8) | byte,
+                        }
+                    }
+                    acc
                 }
                 Opcode::Store => {
-                    assert_eq!(f.dfg.value_type(inst.operands[0]), Some(TypeId::I8));
-                    *memory.get_mut(&args[1]).expect("out-of-bounds write") = args[0] as u8;
-                    writes.push(args[1]);
+                    let ty = f.dfg.value_type(inst.operands[0]).unwrap();
+                    let (width, endian) = {
+                        let store = f.types.borrow();
+                        (store.size_bytes(ty) as usize, store.data_layout.endianness)
+                    };
+                    for idx in 0..width {
+                        let addr = args[1].wrapping_add(idx as u64);
+                        let byte = match endian {
+                            Endianness::Little => (args[0] >> (idx * 8)) as u8,
+                            Endianness::Big => (args[0] >> ((width - 1 - idx) * 8)) as u8,
+                        };
+                        *memory.get_mut(&addr).expect("out-of-bounds write") = byte;
+                        writes.push(addr);
+                    }
                     continue;
                 }
                 Opcode::Select => {

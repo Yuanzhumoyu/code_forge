@@ -86,7 +86,21 @@ pub struct Runner<M: TargetMachine> {
 
 /// 输出完整逐项证据后再断言，失败也能留下已完成的矩阵记录。
 pub fn report_execution(matrix: &str, cases: Vec<CaseResult>) {
-    let report = MatrixReport::new(matrix, cases).expect("valid matrix evidence");
+    // 将仅编译用例（如 trap_compile）与执行用例分矩阵上报，保持主执行矩阵纯 Executed 契约。
+    let (compiled_only, exec_cases): (Vec<_>, Vec<_>) = cases
+        .into_iter()
+        .partition(|case| matches!(case.outcome, Outcome::Compiled));
+    if !compiled_only.is_empty() {
+        let compile_report = MatrixReport::new(format!("{matrix}-compile"), compiled_only)
+            .expect("valid compile-only matrix evidence");
+        eprintln!(
+            "{}",
+            compile_report
+                .event_line()
+                .expect("encode compile-only matrix evidence")
+        );
+    }
+    let report = MatrixReport::new(matrix, exec_cases).expect("valid matrix evidence");
     eprintln!("{}", report.event_line().expect("encode matrix evidence"));
     let counts = report.counts();
     assert_eq!(counts.failed, 0, "{report:?}");
@@ -2362,8 +2376,8 @@ pub const CASES: &[Case] = &[
             |b| {
                 let ptr = b.alloca(TypeId::F64, 1);
                 let v = b.const_float(3.25f64.to_bits(), TypeId::F64);
-                b.fstore(v, ptr);
-                b.fload(ptr, TypeId::F64)
+                b.store(v, ptr);
+                b.load(ptr, TypeId::F64)
             },
             3.25,
         ),
@@ -2375,8 +2389,8 @@ pub const CASES: &[Case] = &[
             |b| {
                 let ptr = b.alloca(TypeId::F32, 1);
                 let v = b.const_float(3.25f32.to_bits() as u64, TypeId::F32);
-                b.fstore(v, ptr);
-                let s = b.fload(ptr, TypeId::F32);
+                b.store(v, ptr);
+                let s = b.load(ptr, TypeId::F32);
                 b.fpext(s, TypeId::F64)
             },
             3.25,

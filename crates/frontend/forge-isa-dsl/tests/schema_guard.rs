@@ -99,6 +99,16 @@ const INTERNAL_FIELDS: &[(&str, &str, &str)] = &[
         "内部载体（v21 W10）：由 [form.<名>] 的表头填，TOML 面已撤",
     ),
     (
+        "Form",
+        "keys",
+        "内部载体（v23）：由 segments 降级回填，TOML 面已移除平铺编码键",
+    ),
+    (
+        "Instruction",
+        "enc",
+        "内部载体（v23）：由 segments 降级回填，TOML 面已移除平铺编码键",
+    ),
+    (
         "IsaModel",
         "forms",
         "内部载体（v21 W10）：只由 [form.<名>] 写入，TOML 面已撤",
@@ -182,8 +192,6 @@ const INTERNAL_FIELDS: &[(&str, &str, &str)] = &[
 
 /// serde `#[serde(flatten)]` 字段 → 它展开出的键空间（`""` = 自由表，额外键由节声明）。
 const FLATTEN_FIELDS: &[(&str, &str, &str)] = &[
-    ("Form", "keys", "EncKeys"),
-    ("Instruction", "enc", "EncKeys"),
     ("TemplateRow", "fields", ""),
     ("FamilyDecl", "shared", "Instruction"),
 ];
@@ -201,9 +209,18 @@ const UNIT_TABLE_END: &str = "<!-- END: schema-units -->";
 /// 不处理 rename 就等于把"字段名"当成"用户写的键"，`reference`/`ref` 这类改名会被
 /// 误判为一致——编辑器却会对每一行 `group = …` 报未知键（2026-09-21 实测 S7e）。
 fn model_structs() -> Vec<(String, Vec<(String, bool)>)> {
-    let src =
-        std::fs::read_to_string(repo_root().join("crates/frontend/forge-isa-dsl/src/dsl/model.rs"))
-            .expect("读 model.rs");
+    let model_dir = repo_root().join("crates/frontend/forge-isa-dsl/src/dsl/model");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&model_dir)
+        .expect("读 dsl/model 目录")
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+    files.sort();
+    let mut src = String::new();
+    for file in files {
+        src.push_str(&std::fs::read_to_string(&file).expect("读 dsl/model/*.rs"));
+        src.push('\n');
+    }
     let lines: Vec<&str> = src.lines().collect();
     let mut out = Vec::new();
     let mut i = 0usize;

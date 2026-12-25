@@ -82,7 +82,7 @@ fn execute<M: TargetMachine + Clone>(name: &str, machine: M, executor: &dyn Exec
                     let value = builder.call(callee, &values, &[ty])[0];
                     let result = if ty == TypeId::F64 {
                         let slot = builder.alloca_aligned(ty, 1, 8);
-                        builder.fstore(value, slot);
+                        builder.store(value, slot);
                         builder.load(slot, TypeId::I64)
                     } else {
                         value

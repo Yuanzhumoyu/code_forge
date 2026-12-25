@@ -27,6 +27,10 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
     /// 使宽写指令和溢出暂存具有同一写入边界；向量及更宽的地址保留实际类。
     pub(crate) fn value_reg_class(&self, ty: TypeId) -> RegClass {
         let class = self.ctx.reg_class_for(&ty);
+        // 指针类型保持目标地址类路由，支持地址/数据分离架构（如 `Address`-only 与 `Value`-only 组）。
+        if ty == TypeId::PTR || self.ctx.type_store.as_ref().is_some_and(|s| s.is_ptr(ty)) {
+            return class;
+        }
         if self
             .ctx
             .type_store
@@ -140,8 +144,8 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 &mut roots,
             );
         }
-        if lowering.supports_fused_branch_compare() {
-            self.mark_fused_branch_compare(block, dfg, use_lists, &mut consumed);
+        if let Some(min_bits) = lowering.fused_branch_compare_min_bits() {
+            self.mark_fused_branch_compare(block, dfg, use_lists, min_bits, &mut consumed);
         }
 
         // block_inst_iter 返回借用迭代器，避免每块深克隆整块指令。
@@ -309,7 +313,9 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 let off = self.alloca_offsets.get(ii).copied().ok_or_else(|| {
                     IrError::Internal("alloca missing preallocated frame slot".into())
                 })?;
-                self.ctx.current_alloca_offset = off - self.ctx.stack_slot_shift as i64;
+                self.ctx.current_alloca_offset = self
+                    .shift_local_offset(off)
+                    .ok_or_else(|| IrError::Internal("alloca offset overflow".into()))?;
             }
 
             self.ctx.current_const_index = u32::MAX;
@@ -410,6 +416,8 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 Opcode::Ishl
                     | Opcode::Ushr
                     | Opcode::Sshr
+                    | Opcode::Rotl
+                    | Opcode::Rotr
                     | Opcode::Iadd
                     | Opcode::Isub
                     | Opcode::Band
@@ -454,12 +462,10 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                         .data_layout
                         .pointer_size(0),
                 )?;
-                self.ctx.current_offset = bounds.offset(
-                    v.checked_sub(i64::from(self.ctx.stack_slot_shift))
-                        .ok_or_else(|| {
-                            crate::pipeline::frame_bounds::invalid("stack address overflow")
-                        })?,
-                )?;
+                let shifted = self.shift_local_offset(*v).ok_or_else(|| {
+                    crate::pipeline::frame_bounds::invalid("stack address overflow")
+                })?;
+                self.ctx.current_offset = bounds.offset(shifted)?;
                 if self.diagnostics.enabled(crate::Trace::Stack) {
                     eprintln!(
                         "[forge] StackAddr v={v} shift={} -> fp{:+}",
@@ -507,7 +513,9 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     self.ctx.stack_slot_shift as u32,
                     self.frame_base,
                 )?;
-                self.ctx.current_offset = -i64::from(depth) - i64::from(self.ctx.stack_slot_shift);
+                self.ctx.current_offset = self.va_object_offset(depth, size).ok_or_else(|| {
+                    crate::pipeline::frame_bounds::invalid("va_start offset overflow")
+                })?;
                 self.ctx.max_stack_bytes = depth;
                 if self.diagnostics.enabled(crate::Trace::Stack) {
                     eprintln!(
@@ -726,6 +734,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     .all(|(&operand, term)| {
                         match_pat_term(
                             dfg,
+                            self.ctx.constant_pool.as_ref(),
                             use_lists,
                             block,
                             operand,

@@ -257,6 +257,20 @@ pub(crate) fn gen_frame_lowering(
     let transfer_helpers = transfer::helpers(model, infos)?;
     let saved_alignment = saved::alignment(model)?;
     let fixed_registers = fixed::declaration(model, infos)?;
+    let stack_growth_tok = match model
+        .machine_frame()
+        .map(|f| f.stack_growth)
+        .unwrap_or_default()
+    {
+        crate::dsl::model::StackGrowth::Down => {
+            quote! { crate::machine::frame::StackGrowth::Down }
+        }
+        crate::dsl::model::StackGrowth::Up => {
+            quote! { crate::machine::frame::StackGrowth::Up }
+        }
+    };
+    let delay_slot_lit = model.machine_frame().map(|f| f.delay_slot).unwrap_or(0);
+    let bundle_slots_lit = model.encoding.bundle_slots.unwrap_or(1);
 
     Ok(quote! {
         #transfer_helpers
@@ -274,6 +288,12 @@ pub(crate) fn gen_frame_lowering(
             fn needs_epilogue_label(&self) -> bool { #needs_epilogue_label }
 
             fn function_alignment(&self) -> u32 { #function_align }
+
+            fn stack_growth(&self) -> crate::machine::frame::StackGrowth { #stack_growth_tok }
+
+            fn delay_slot(&self) -> u8 { #delay_slot_lit }
+
+            fn bundle_slots(&self) -> u32 { #bundle_slots_lit }
 
             fn loop_alignment(&self) -> u32 { #loop_align }
 
@@ -383,14 +403,31 @@ fn gen_frame_sequence(
     pre.push(super::frame_address::plan_guard(model)?);
     pre.push(fixed::guard());
     if let Some(frame) = model.machine_frame() {
+        let mut frame_pre: Vec<TokenStream> = Vec::new();
         // 栈探测必须排在最前（在 callee-saved 保存与帧分配之前）。
         if is_prologue && let Some(stmt) = probe::generate(infos, model, frame)? {
-            pre.push(stmt);
+            frame_pre.push(stmt);
         }
         if frame.layout == LayoutMode::FpOutside {
-            gen_push_mechanism(infos, model, frame, is_prologue, &mut pre, &mut post)?;
+            gen_push_mechanism(infos, model, frame, is_prologue, &mut frame_pre, &mut post)?;
         } else {
-            gen_store_mechanism(infos, model, frame, is_prologue, &mut pre, &mut post)?;
+            gen_store_mechanism(infos, model, frame, is_prologue, &mut frame_pre, &mut post)?;
+        }
+        if is_prologue {
+            pre.push(quote! {
+                if !__rm.omit_frame {
+                    #(#frame_pre)*
+                }
+            });
+        } else {
+            let ret = ret_stmt(infos)?;
+            pre.push(quote! {
+                if __rm.omit_frame {
+                    #ret
+                } else {
+                    #(#frame_pre)*
+                }
+            });
         }
     }
     // 收参：序言里**无条件**发射（与 `[machine.frame]` 无关——只声明参数类的谱也收得到参）。
@@ -482,11 +519,25 @@ fn sp_adjust_stmt(
     } else {
         quote! { Inst::#vn { #(#binds),* } }
     };
-    // alloc_neg 描述指令立即数的符号；事件始终使用 SP 实际变化的字节数。
-    let sign = if role == Role::FrameAlloc && !frame.alloc_neg {
-        -1i64
-    } else {
-        1i64
+    // alloc_neg 描述指令立即数的符号；事件始终使用 SP 实际变化的字节数，
+    // 并遵循 `[machine.frame].stack_growth`（向上增长栈 alloc 增加 SP、free 减小 SP）。
+    let sign = match frame.stack_growth {
+        crate::dsl::model::StackGrowth::Down => {
+            if role == Role::FrameAlloc && !frame.alloc_neg {
+                -1i64
+            } else {
+                1i64
+            }
+        }
+        crate::dsl::model::StackGrowth::Up => {
+            if (role == Role::FrameFree && !frame.alloc_neg)
+                || (role == Role::FrameAlloc && frame.alloc_neg)
+            {
+                -1i64
+            } else {
+                1i64
+            }
+        }
     };
     let cfi_adjust = cfi::event(quote! { AdjustSp(#sign * __sp_chunk) });
     let body = quote! {
@@ -651,18 +702,28 @@ fn frame_set_stmt(
         }
     }
     let ctor_next = quote! { Inst::#vn { #(#binds_next),* } };
-    let distance = if frame.layout == LayoutMode::FpInside {
-        quote! { i64::from(__frame_size) }
-    } else {
-        quote! { 0i64 }
+    let distance = match (frame.layout, frame.stack_growth) {
+        (LayoutMode::FpInside, crate::dsl::model::StackGrowth::Down) => {
+            quote! { i64::from(__frame_size) }
+        }
+        (LayoutMode::FpInside, crate::dsl::model::StackGrowth::Up) => {
+            quote! { -i64::from(__frame_size) }
+        }
+        (LayoutMode::FpOutside, _) => quote! { 0i64 },
     };
     let event = cfi::event(quote! { SetFp(#distance) });
     Ok(Some(quote! {
         let mut __fs_adj: i64 = #distance;
         let mut __fs_first = true;
         // 零距离也必须复制 SP 到 FP；外置布局不能因使用带立即数的加法而漏建帧。
-        while __fs_first || __fs_adj > 0 {
-            let __fs_chunk = if __fs_adj > #hi_lit { #hi_lit } else { __fs_adj };
+        while __fs_first || __fs_adj != 0 {
+            let __fs_chunk = if __fs_adj > #hi_lit {
+                #hi_lit
+            } else if __fs_adj < -(#hi_lit) {
+                -(#hi_lit)
+            } else {
+                __fs_adj
+            };
             let __bytes = if __fs_first {
                 __encode_for_sink(&#ctor_first, __sink)
             } else {
@@ -684,6 +745,9 @@ fn callee_saved_loop(
     model: &IsaModel,
     is_store: bool,
 ) -> Result<TokenStream, String> {
+    let stack_up = model
+        .machine_frame()
+        .is_some_and(|f| f.stack_growth == crate::dsl::model::StackGrowth::Up);
     let transfer = saved::transfer(infos, model, !is_store)?;
     let iter = if is_store {
         quote! { __rm.saved_registers.slots().iter() }
@@ -695,11 +759,22 @@ fn callee_saved_loop(
     } else {
         quote! { Restore(__preg) }
     });
+    let (disp_tok, sp_disp_tok) = if stack_up {
+        (
+            quote! { i64::from(__slot.depth) },
+            quote! { i64::from(__frame_size) },
+        )
+    } else {
+        (
+            quote! { -i64::from(__slot.depth) },
+            quote! { -i64::from(__frame_size) },
+        )
+    };
     Ok(quote! {
         for __slot in #iter {
             let __preg = __slot.reg;
-            let __disp = -i64::from(__slot.depth);
-            let __sp_disp = -i64::from(__frame_size);
+            let __disp = #disp_tok;
+            let __sp_disp = #sp_disp_tok;
             #transfer
             #event
         }
@@ -754,48 +829,36 @@ fn gen_push_mechanism(
             pre.push(set);
         }
         pre.push(saved);
-        // S2.3：分配后 `saved_registers` 只保留实际用到的 callee-saved。帧坐标
-        // （局部槽基准、spill 的 FP 口径）仍按约定整张表计算，所以这里补足
-        // `callee_saved_bytes - saved_registers.bytes()` 的差额；差额为零时不发指令。
-        // 保存区本身仍紧接 FP（尾声只恢复这片子集），差额位于保存区与局部帧之间。
-        let reserved = if frame.alloc_neg {
-            quote! { -( __rm.callee_saved_bytes - i64::from(__rm.saved_registers.bytes()) ) }
+        // 将未保存 callee-saved 差额与局部帧大小合并为单次 `Role::FrameAlloc` 发射，
+        // 消除序言中相邻的两条 `sub sp` 指令；差额 > 0 且无 `frame_alloc` 时仍 fail-closed。
+        let total_imm = if frame.alloc_neg {
+            quote! { -__total_alloc }
         } else {
-            quote! { __rm.callee_saved_bytes - i64::from(__rm.saved_registers.bytes()) }
+            quote! { __total_alloc }
         };
-        let reserve = sp_adjust_stmt(
-            infos,
-            model,
-            frame,
-            Role::FrameAlloc,
-            &reserved,
-            false,
-            false,
-        )?
-        .unwrap_or_else(|| {
-            // 没有 frame_alloc 的谱：整表保存时 `fixed::sequence` 会 fail-closed；
-            // 过滤后保存集为空时它不会再报错，这里必须自己保持同一张网。
-            quote! {
-                return Err(crate::IrError::capability("SPEC_FRAME_OP_MISSING",
-                    "saved-register gap needs a frame_alloc instruction"));
-            }
-        });
-        pre.push(quote! {
-            if __rm.callee_saved_bytes > i64::from(__rm.saved_registers.bytes()) {
-                #reserve
-            }
-        });
         if let Some(alloc) = sp_adjust_stmt(
             infos,
             model,
             frame,
             Role::FrameAlloc,
-            &frame_size_imm(frame),
-            true,
+            &total_imm,
+            false,
             true,
         )? {
-            // 收参可能写入 SP 相对 spill 或变参保存槽，必须先分配实际局部帧。
-            pre.push(alloc);
+            pre.push(quote! {
+                let __gap = (__rm.callee_saved_bytes - i64::from(__rm.saved_registers.bytes())).max(0);
+                let __total_alloc = __gap + i64::from(__frame_size);
+                if __total_alloc > 0 {
+                    #alloc
+                }
+            });
+        } else {
+            pre.push(quote! {
+                if __rm.callee_saved_bytes > i64::from(__rm.saved_registers.bytes()) {
+                    return Err(crate::IrError::capability("SPEC_FRAME_OP_MISSING",
+                        "saved-register gap needs a frame_alloc instruction"));
+                }
+            });
         }
     } else {
         if let Some(set) = frame_set_stmt(infos, model, frame, false)? {
@@ -822,24 +885,17 @@ fn gen_push_mechanism(
             model,
             frame,
             Role::FrameFree,
-            &quote! { i64::from(__frame_size) },
-            true,
+            &quote! { __total_free },
+            false,
             true,
         )? {
-            pre.push(free);
-            // 没有 frame_set 时尾声无法用 FP 直接跳到保存区，只能逐段加回：
-            // 序言补过的 `callee_saved_bytes - saved_registers.bytes()` 差额也要还。
-            let release =
-                quote! { __rm.callee_saved_bytes - i64::from(__rm.saved_registers.bytes()) };
-            if let Some(release) =
-                sp_adjust_stmt(infos, model, frame, Role::FrameFree, &release, false, false)?
-            {
-                pre.push(quote! {
-                    if __rm.callee_saved_bytes > i64::from(__rm.saved_registers.bytes()) {
-                        #release
-                    }
-                });
-            }
+            pre.push(quote! {
+                let __gap = (__rm.callee_saved_bytes - i64::from(__rm.saved_registers.bytes())).max(0);
+                let __total_free = __gap + i64::from(__frame_size);
+                if __total_free > 0 {
+                    #free
+                }
+            });
         }
         pre.push(saved);
         pre.push(fixed);
@@ -906,7 +962,15 @@ fn gen_store_mechanism(
 /// 放入较宽私有槽；ABI 保存区不允许这种覆盖，因为相邻槽属于另一个参数。
 /// 不从指针宽度或寄存器池默认视图推导宽度：SysV 的 XMM 槽是 16 字节，
 /// 非 64 位目标也可以有独立的地址宽度、GPR 宽度和向量宽度。
-fn gen_va_save(_infos: &[InstInfo], _model: &IsaModel) -> Result<TokenStream, String> {
+fn gen_va_save(_infos: &[InstInfo], model: &IsaModel) -> Result<TokenStream, String> {
+    let sp_expr = if model
+        .machine_frame()
+        .is_some_and(|f| f.stack_growth == crate::dsl::model::StackGrowth::Up)
+    {
+        quote! { __disp - i64::from(__frame_size) - i64::from(__rm.callee_saved_bytes) }
+    } else {
+        quote! { __disp + i64::from(__frame_size) + i64::from(__rm.callee_saved_bytes) }
+    };
     Ok(quote! {
         if let Some(__base_off) = __rm.va_save_off
             && let Some(__save) = __rm.call_layout.as_ref()
@@ -929,7 +993,7 @@ fn gen_va_save(_infos: &[InstInfo], _model: &IsaModel) -> Result<TokenStream, St
                 __base.require_alignment(__disp, __layout.align)?;
                 let __address = crate::machine::frame::FrameAddress {
                     fp: Some(__disp),
-                    sp: Some(__disp + i64::from(__frame_size) + i64::from(__rm.callee_saved_bytes)),
+                    sp: Some(#sp_expr),
                 };
                 __frame_emit(__preg, __width, __width, __address, false, false, __sink)?;
             }

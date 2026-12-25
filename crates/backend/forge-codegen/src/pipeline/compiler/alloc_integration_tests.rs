@@ -722,11 +722,9 @@ fn spill_width_and_class_are_independent() {
     assert_eq!(&s16[..2], &[0x0F, 0x11], "16B 同族值换宽度档");
 }
 
-/// S2.3：只保存分配后**实际用到**的 callee-saved。叶子偏好（caller-saved 优先）
-/// 已于 2026-12-12 关闭（它会提前复用入参载体寄存器，见 `alloc_repro`），因此
-/// 叶子函数现在也可能使用并保存 callee-saved；这里钉住的是“过滤”仍然生效：
-/// 每个保存槽都必须有对应的分配，未使用的 callee-saved 不得保存。帧坐标仍按
-/// 约定整张表计算，序言用等量 SP 调整补足差额。
+/// S2.3：叶子函数在 `entry_arg_srcs` 完整保护直接/间接/隐藏入参源后，优先分配
+/// caller-saved 并只保存实际用到的 callee-saved；简单双参数叶子函数应实现零
+/// callee-saved 保存。帧坐标仍按约定整张表计算，序言用等量 SP 调整补足差额。
 #[test]
 fn leaf_function_saves_only_used_callee_saved() {
     x86::ensure_registered();
@@ -749,6 +747,11 @@ fn leaf_function_saves_only_used_callee_saved() {
             slot
         );
     }
+    assert!(
+        alloc.saved_registers.slots().is_empty(),
+        "双参数叶子函数应优先使用 caller-saved，保存 0 个 callee-saved：{:?}",
+        alloc.saved_registers.slots()
+    );
     // Win64 的 RBX/RBP/RSI/RDI/R12 在本函数里未被分配 ⇒ 不得进入保存表。
     for unused in [3u32, 5, 6, 7, 12] {
         assert!(

@@ -31,20 +31,8 @@ pub struct Section {
     pub doc: &'static str,
 }
 
-/// `EncKeys` 的键（v15 起 form 预设与指令**共用**同一组编码键）。
-const ENC_KEYS: &[&str] = &[
-    "modrm",
-    "modrm_fixed",
-    "rex",
-    "vex",
-    "evex",
-    "prefix",
-    "opsize",
-    "rex_w",
-    "opcode_reg",
-    "imm",
-    "escape",
-];
+/// v23 破坏性移除所有平铺编码键：变长编码统一通过 `segments = [...]` 声明。
+const ENC_KEYS: &[&str] = &[];
 
 /// 指令与族共享同一套属性键，宏参数分类也使用这里，避免三份清单漂移。
 const INST_OPTIONAL: &[&str] = &[
@@ -61,7 +49,7 @@ const INST_OPTIONAL: &[&str] = &[
     "roles",
     "data_width",
     "word_size",
-    "implicit_regs",
+    "clobbers",
     "reloc",
     "label_sequence",
     "width",
@@ -73,6 +61,8 @@ const INST_OPTIONAL: &[&str] = &[
     // 实际写的那个键**——写字段名会让编辑器对每一行 `group = …` 报未知键
     // （2026-09-21 实测：`isa/x86.toml` 的 35 处 `ref` 全部被 Taplo 标红）。
     "group",
+    "tied",
+    "flags",
 ];
 
 pub(crate) fn is_instruction_key(key: &str) -> bool {
@@ -97,6 +87,13 @@ pub const KEY_UNITS: &[(&str, &str, &str, &str)] = &[
     ("[encoding]", "widths", "位", "列表各元素"),
     ("[encoding]", "max_len", "字节", "prefix_scan 的最长指令"),
     ("[encoding]", "default_opsize", "位", "生成代码里换算成字节"),
+    (
+        "[encoding]",
+        "parcel_bits",
+        "位",
+        "混合宽分片单元位宽（如 Thumb-2 为 16）",
+    ),
+    ("[codec.<名字>]", "bits", "位", "编解码器编码后的位宽"),
     ("[reg.<name>.storage]", "offset", "位", "值最低有效位的位置"),
     ("[reg.<name>.storage]", "write", "位", "半开区间"),
     ("[machine.stack]", "slot", "位", "解析期 ÷8 成字节"),
@@ -173,14 +170,10 @@ pub const KEY_UNITS: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// 指令 / 族 / form 三节共用的编码键与属性键里带单位的：`(键, 单位, 易错点)`。
-/// 这三节 `flatten` 同一组 `ENC_KEYS`，键空间一致，所以不逐节重复列。
 const INST_KEY_UNITS: &[(&str, &str, &str)] = &[
     ("width", "位", "指令字长"),
     ("data_width", "位", "数据宽度"),
     ("word_size", "位", "降级重载的分派宽度"),
-    ("opsize", "位", "整数写法；也可写操作数名"),
-    ("imm", "位", "变长尾部立即数宽度"),
 ];
 
 /// 键的 `(单位, 易错点)`；没有单位的键返回 `None`。
@@ -191,10 +184,7 @@ pub fn key_unit(path: &str, key: &str) -> Option<(&'static str, &'static str)> {
     {
         return Some((unit, note));
     }
-    // 共享 `ENC_KEYS` 的三节（form / 指令 / 族）才认 `INST_KEY_UNITS`。
-    if SECTIONS
-        .iter()
-        .any(|s| s.path == path && s.flatten == ENC_KEYS)
+    if matches!(path, "[form.<名字>]" | "[inst.<名字>]" | "[family.<名>]")
         && let Some((_, unit, note)) = INST_KEY_UNITS.iter().find(|(k, _, _)| *k == key)
     {
         return Some((unit, note));
@@ -216,7 +206,7 @@ fn key_description(s: &Section, key: &str, suffix: &str) -> String {
 }
 
 /// 现行 ISA-DSL 语法版本：`[meta].dsl` 的对照基准，schema 标题也从它来（两处不会漂移）。
-pub const DSL_VERSION: u32 = 22;
+pub const DSL_VERSION: u32 = 23;
 
 /// `[meta].dsl` 的取值：`v` + 版本号（如 `"v22"`）；别的写法返回 `None`。
 pub fn parse_dsl_version(declared: &str) -> Option<u32> {
@@ -240,6 +230,7 @@ pub const SECTIONS: &[Section] = &[
             "reg",
             "conventions",
             "operand",
+            "codec",
             "placeholder",
             "enum",
             "form",
@@ -282,10 +273,19 @@ pub const SECTIONS: &[Section] = &[
         path: "[encoding]",
         model: "Encoding",
         required: &["kind"],
-        optional: &["bits", "widths", "max_len", "default_opsize"],
+        optional: &[
+            "bits",
+            "widths",
+            "max_len",
+            "default_opsize",
+            "bit_order",
+            "inst_endian",
+            "parcel_bits",
+            "bundle_slots",
+        ],
         flatten: &[],
         additional: false,
-        doc: "指令宽度三态：fixed | mixed | prefix_scan",
+        doc: "指令宽度与位序：fixed | mixed | prefix_scan；支持 bit_order（lsb0/msb0）、inst_endian、parcel_bits 与 bundle_slots",
     },
     Section {
         path: "[reg.<name>]",
@@ -300,6 +300,8 @@ pub const SECTIONS: &[Section] = &[
             "aliases",
             "storage",
             "views",
+            "capabilities",
+            "pair_of",
         ],
         flatten: &[],
         additional: false,
@@ -389,6 +391,15 @@ pub const SECTIONS: &[Section] = &[
         doc: "占位符表达式（v28 M1）：`{名字}` 在生成期求值，引用固定原语/函数",
     },
     Section {
+        path: "[codec.<名字>]",
+        model: "CodecDecl",
+        required: &["bits", "encode", "decode"],
+        optional: &["guard", "decode_guard", "sample"],
+        flatten: &[],
+        additional: false,
+        doc: "声明式可逆操作数编解码器：以位运算表达式表达非线性立即数/掩码编码",
+    },
+    Section {
         // v21 W3：操作数声明是**表**（键名即槽名）——`[operand.<名字>]`。
         path: "[operand.<名字>]",
         model: "OperandDecl",
@@ -412,6 +423,7 @@ pub const SECTIONS: &[Section] = &[
             "roles",
             "class",
             "cond_bank",
+            "codec",
         ],
         flatten: &[],
         additional: false,
@@ -569,6 +581,8 @@ pub const SECTIONS: &[Section] = &[
             "address_add",
             "address_sub",
             "stack_probe",
+            "stack_growth",
+            "delay_slot",
         ],
         flatten: &[],
         additional: false,
@@ -678,6 +692,10 @@ pub const SECTIONS: &[Section] = &[
             "fields",
             "bytes",
             "value",
+            "width",
+            "mode",
+            "reg",
+            "rm",
             "map",
             "pp",
             "w",
@@ -1048,6 +1066,7 @@ pub fn schema_json() -> String {
         ("conventions", "", "closed"),
         ("placeholder", "[placeholder.<名字>]", "named"),
         ("operand", "[operand.<名字>]", "named"),
+        ("codec", "[codec.<名字>]", "named"),
         ("enum", "[enum.<表名>]", "named"),
         ("form", "[form.<名字>]", "named"),
         ("inst", "[inst.<名字>]", "named"),
@@ -1320,7 +1339,7 @@ mod tests {
         );
         assert!(
             json.contains(
-                r#""imm":{"description":"[inst.<名字>].imm（编码键，可与 form 预设混用）（单位：位——变长尾部立即数宽度）"}"#
+                r#""data_width":{"description":"[inst.<名字>].data_width（单位：位——数据宽度）"}"#
             ),
             "{json}"
         );

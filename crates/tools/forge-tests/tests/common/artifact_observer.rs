@@ -1,6 +1,6 @@
 //! 观察真实编译字段的实例编码器，不用人工重定位代替编译器输出。
 use code_forge::backend::{CompiledArtifact, RelocationCapability};
-use code_forge::prelude::{Endianness, IrError};
+use code_forge::ir::{Endianness, IrError};
 use code_forge::{RelocKind, RelocPatcher};
 use std::sync::{
     Arc,

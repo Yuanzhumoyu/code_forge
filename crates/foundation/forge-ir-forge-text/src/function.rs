@@ -334,7 +334,7 @@ pub(crate) fn inst_text(
 pub(crate) fn term_text(
     func: &Function,
     store: &TypeStore,
-    _module: Option<&Module>,
+    module: Option<&Module>,
     b: Block,
     values: &SecondaryMap<Value, String>,
     blocks: &SecondaryMap<Block, String>,
@@ -406,8 +406,71 @@ pub(crate) fn term_text(
             ))
         }
         TermKind::Unreachable => Some("unreachable".to_string()),
-        TermKind::Invoke => Some("invoke # TODO".to_string()),
-        TermKind::AsmBr => Some("asm_br # TODO".to_string()),
-        TermKind::Resume => Some("resume # TODO".to_string()),
+        TermKind::Invoke => {
+            let (callee, call_args, ret_ty, normal_b, normal_args, unwind_b, unwind_args) =
+                func.dfg.term_invoke(b)?;
+            let callee_name = module
+                .map(|m| format!("@{}", m.get_function(callee).name))
+                .unwrap_or_else(|| format!("@f{}", callee.index()));
+            let inst = func.dfg.inst_data(func.dfg.block_terminator(b)?);
+            let prefix = if inst.results.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<String> = inst
+                    .results
+                    .iter()
+                    .map(|v| {
+                        values
+                            .get(*v)
+                            .cloned()
+                            .unwrap_or_else(|| format!("%v{}", v.index()))
+                    })
+                    .collect();
+                format!("{} = ", names.join(", "))
+            };
+            Some(format!(
+                "{prefix}invoke {callee_name}({}) -> {} to {}{} unwind {}{}",
+                ops(call_args).join(", "),
+                fmt_type(store, ret_ty),
+                block_name(blocks, normal_b),
+                args(normal_args),
+                block_name(blocks, unwind_b),
+                args(unwind_args)
+            ))
+        }
+        TermKind::AsmBr => {
+            let view = func.dfg.term_asm_br(b)?;
+            let mut edges = Vec::with_capacity(view.edges.len());
+            for (idx, edge) in view.edges.iter().enumerate() {
+                if view.fallthrough && idx == 0 {
+                    edges.push(format!(
+                        "fallthrough => {}{}",
+                        block_name(blocks, edge.target),
+                        args(edge.args)
+                    ));
+                } else {
+                    edges.push(format!(
+                        "{:?} => {}{}",
+                        store.lookup_str(edge.name),
+                        block_name(blocks, edge.target),
+                        args(edge.args)
+                    ));
+                }
+            }
+            Some(format!(
+                "asm_br {:?}, {:?} ({}) [{}]",
+                store.lookup_str(view.text),
+                store.lookup_str(view.constraints),
+                ops(view.inputs).join(", "),
+                edges.join(", ")
+            ))
+        }
+        TermKind::Resume => {
+            if let Some(val) = func.dfg.term_resume_value(b) {
+                Some(format!("resume {}", operand(func, store, val, values)))
+            } else {
+                Some("resume".to_string())
+            }
+        }
     }
 }

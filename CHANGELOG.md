@@ -11,6 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed (2026-12-25) — ISA-DSL v23、全谱 IR 映射零缺口、谱去重与文档全面对齐
+
+- ISA-DSL v23：谓词统一为字符串表达式（移除 TOML 表式 `when`/`expr`）；变长编码全面收口至通用 `segments` 段原语；引入开放 `[reg.*]` 能力类、多标志组 `flags = { defs, uses }`、`clobbers`、树模式可交换 `@` 与常量捕获 `c:const` + `{expr}` 内联求值；移除全局 `default_placeholders.toml` 别名表。
+- 官方标准核验与 IR 映射补完：在 `arbitrary_isa_tests.rs` 固化 Intel SDM/AMD APM、ARM ARM 与 RISC-V Unprivileged/Privileged Spec 全编码形态闭环验证；补齐四份发行谱全部 `LINT-OP-GAP` 真缺口（x86/arm64/riscv `AddrSpaceCast`、arm64 `Nop`/`Vconcat`/`Vsplit`、riscv A 扩展完整 `AMO*` 家族与 `AtomicRmw`/`TlsAddr` Local Exec，并将 `Resume`/`VaArg` 与无向量目标标量化向量 op 归入正确宿主管线分类），四谱真缺口均降至 **0**。
+- `isa/` 去重与精简：删除 x86 0 引用真重复指令（`LEA_RBP_OFF`/`MOVSD_XMM_FREG`/`MOVQ_XMM_FREG`/`MOVQ_FREG_XMM`，x86 文本歧义 36 → 30）；合并 x86 6 组与 arm64 7 组完全重复的 `[form.*]`；清理四谱全部未引用死 `group`（`lint.refs.*` 全部清零）；修复 `lint.rs` 识别 `dispatch` 隐式 `group` 引用并同步刷新 `pins.txt` 棘轮快照。
+- 文档对齐：全面同步 `docs/reference/isa-dsl.md` 至 v23 并补充官方标准全编码支持矩阵；更新 `docs/README.md`、`docs/guides/{isa-dsl-tutorial,testing-notes}.md`、`docs/reference/generality-audit.md`、`README.md` 及优化器架构说明（对齐 `AeGraphPass` + `MemorySSA` + `Ion`/`FastAlloc`）。
+
 ### Changed (2026-12-18) — 形参别名/生命周期精度、常量除法、字宽内存运行时与 sret 直写
 
 - 别名/属性：rustc ABI 形参属性映射到 IR（`noalias`/`readonly`/`nonnull`/`noundef` 与 `dereferenceable` 扩展）；`AliasAnalysis` 支持 noalias 形参对象、块参数公共基对象追溯（含回边环忽略）与同一 SSA 指针根上的相对常量偏移区间比较；LICM 可外提 `dereferenceable` noalias 形参 load，LICM 后补跑 GVN 合并重复 load。

@@ -37,11 +37,7 @@ fn build(
     layout.pointer_layout.insert(0, (w / 8, w / 8));
     b.set_data_layout(layout);
     let (_, p) = b.create_entry_block();
-    let value = if b.type_ctx().is_float(from) {
-        b.fload(p[0], from)
-    } else {
-        b.load(p[0], from)
-    };
+    let value = b.load(p[0], from);
     let result = b.emit1(
         op,
         vec![value],
@@ -49,11 +45,7 @@ fn build(
         to,
         InstFlags::NONE,
     );
-    if b.type_ctx().is_float(to) {
-        b.fstore(result, p[1]);
-    } else {
-        b.store(result, p[1]);
-    }
+    b.store(result, p[1]);
     b.ret(&[]);
     let mut f = b.finish().unwrap();
     expand(&mut f).unwrap();

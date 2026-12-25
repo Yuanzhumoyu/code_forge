@@ -49,51 +49,43 @@ kind = "mem"
 class = "gpr32"
 text = ["[{base}+{disp}]"]
 [inst.FLOAT]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "src" }]
 data_width = 48
 opcode = 0x10
-opsize = 32
-modrm = { reg = "dst", rm = "src" }
 asm = "float {dst:f:out}, {src:f}"
 [inst.VECTOR]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "src" }]
 data_width = 48
 opcode = 0x11
-opsize = 32
-modrm = { reg = "dst", rm = "src" }
 asm = "vector {dst:v:out}, {src:v}"
 [inst.MASK]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "src" }]
 data_width = 16
 opcode = 0x12
-opsize = 32
-modrm = { reg = "dst", rm = "src" }
 asm = "mask {dst:k:out}, {src:k}"
 [inst.CROSS]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "src" }]
 data_width = 24
 requires = ["cross"]
 opcode = 0x13
-opsize = 32
-modrm = { reg = "dst", rm = "src" }
 asm = "cross {dst:f:out}, {src:r}"
 [inst.LOAD]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "[address]" }]
 opcode = 0x20
-opsize = 32
-modrm = { reg = "dst", rm = "[address]" }
 asm = "load {dst:storable:out}, {address:mem}"
 [inst.STORE]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "src", rm = "[address]" }]
 opcode = 0x21
-opsize = 32
-modrm = { reg = "src", rm = "[address]" }
 asm = "store {address:mem:out}, {src:storable}"
 [inst.FAST_LOAD]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "[address]" }]
 requires = ["fast.spill"]
 opcode = 0x22
-opsize = 32
-modrm = { reg = "dst", rm = "[address]" }
 asm = "fastload {dst:fast:out}, {address:mem}"
 [inst.FAST_STORE]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "src", rm = "[address]" }]
 requires = ["fast.spill"]
 opcode = 0x23
-opsize = 32
-modrm = { reg = "src", rm = "[address]" }
 asm = "faststore {address:mem:out}, {src:fast}"
 [inst.RET]
 roles = ["ret"]
@@ -101,10 +93,9 @@ effect = ["Ret"]
 opcode = 0xc3
 asm = "ret"
 [inst.VECTOR_LOAD24]
+segments = [{ kind = "opsize", width = 32 }, { kind = "modrm", reg = "dst", rm = "[address]" }]
 data_width = 24
 opcode = 0x30
-opsize = 32
-modrm = { reg = "dst", rm = "[address]" }
 asm = "vload24 {dst:v:out}, {address:mem}"
 [machine]
 int_widths = [32]

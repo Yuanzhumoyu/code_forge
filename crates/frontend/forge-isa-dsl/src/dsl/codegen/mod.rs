@@ -35,6 +35,8 @@ pub(crate) mod integration;
 pub(crate) mod label_sequence;
 /// TargetLowering 生成（integration.rs 拆分；依赖 integration 的工具函数）。
 pub(crate) mod lowering;
+/// ISLE 风格确定性决策树编译器（Phase 3）。
+pub(crate) mod lowering_dt;
 /// Reg 枚举 / MachineInst / Encoder / Decoder / Disasm / Assembler
 /// （integration.rs 拆分）。
 pub(crate) mod machine;
@@ -260,32 +262,6 @@ pub(crate) fn generate_segments(
     } else {
         gen_bit_helpers()
     };
-    // 逻辑立即数助手（`encode = "logical_imm"` 的槽才要）：值 ↔ (N, immr, imms)。
-    // 与位域助手一样**与 `parts` 无关**——encode/decode 哪天被切开，助手也还在。
-    let logic_imm_helpers = if !prefix_scan
-        && model
-            .operand_slots
-            .iter()
-            .any(|s| s.encode == Some(SlotEncode::LogicalImm))
-    {
-        gen_logic_imm_helpers()
-    } else {
-        quote! {}
-    };
-    // 立即数移位助手（`encode = "shift_imm_*"` 的槽才要）：k ↔ 两个派生字段。
-    let shift_imm_helpers = if !prefix_scan
-        && model.operand_slots.iter().any(|s| {
-            matches!(
-                s.encode,
-                Some(SlotEncode::ShiftImmLsl)
-                    | Some(SlotEncode::ShiftImmLsr)
-                    | Some(SlotEncode::ShiftImmAsr)
-            )
-        }) {
-        gen_shift_imm_helpers()
-    } else {
-        quote! {}
-    };
     // 命名位集合助手（`kind = "bits"` 的槽才要）：与 parts 无关（同位域助手）。
     let bitset_helpers = if !prefix_scan
         && model
@@ -383,8 +359,6 @@ pub(crate) fn generate_segments(
         #cond_ty
         #inst_enum
         #bit_helpers
-        #logic_imm_helpers
-        #shift_imm_helpers
         #bitset_helpers
         #imm_name_helpers
         #reg_enum
@@ -1045,23 +1019,120 @@ fn gen_inst_enum(infos: &[InstInfo], m: &IsaModel) -> TokenStream {
 
 // ─────────────────────────────── encode ───────────────────────────────
 
+/// 将逻辑小端位序的指令字 `__word`（bit 0 = LSB）按 `inst_endian` 与 `parcel_bits` 转为输出字节流。
+fn word_to_bytes_ts(
+    inst_bytes: u32,
+    little: bool,
+    parcel_bits: Option<u32>,
+) -> Result<TokenStream, String> {
+    if let Some(pbits) = parcel_bits {
+        if pbits == 0 || !pbits.is_multiple_of(8) {
+            return Err(format!(
+                "[encoding].parcel_bits ({pbits}) 必须为正且是 8 的倍数"
+            ));
+        }
+        let pbytes = pbits / 8;
+        if inst_bytes > pbytes && inst_bytes.is_multiple_of(pbytes) {
+            let pbytes_lit = proc_macro2::Literal::usize_unsuffixed(pbytes as usize);
+            if little {
+                // 例：Thumb-2 32 位指令（parcel_bits = 16, little）：高半字在前，每半字内小端。
+                return Ok(quote! {
+                    Ok({
+                        let mut __out = Vec::with_capacity(__word.len());
+                        for __chunk in __word.chunks(#pbytes_lit).rev() {
+                            __out.extend_from_slice(__chunk);
+                        }
+                        __out
+                    })
+                });
+            } else {
+                return Ok(quote! {
+                    Ok({
+                        let mut __out = Vec::with_capacity(__word.len());
+                        for __chunk in __word.chunks(#pbytes_lit).rev() {
+                            __out.extend(__chunk.iter().rev().copied());
+                        }
+                        __out
+                    })
+                });
+            }
+        }
+    }
+    if little {
+        Ok(quote! { Ok(__word.to_vec()) })
+    } else {
+        Ok(quote! { Ok({ let mut __out = __word.to_vec(); __out.reverse(); __out }) })
+    }
+}
+
+/// 将输入字节流 `bytes[..inst_bytes]` 按 `inst_endian` 与 `parcel_bits` 还原为逻辑小端位序指令字 `__word`。
+fn bytes_to_word_ts(
+    inst_bytes: u32,
+    little: bool,
+    parcel_bits: Option<u32>,
+) -> Result<TokenStream, String> {
+    let inst_len_lit = proc_macro2::Literal::u32_unsuffixed(inst_bytes);
+    if let Some(pbits) = parcel_bits {
+        if pbits == 0 || !pbits.is_multiple_of(8) {
+            return Err(format!(
+                "[encoding].parcel_bits ({pbits}) 必须为正且是 8 的倍数"
+            ));
+        }
+        let pbytes = pbits / 8;
+        if inst_bytes > pbytes && inst_bytes.is_multiple_of(pbytes) {
+            let pbytes_lit = proc_macro2::Literal::usize_unsuffixed(pbytes as usize);
+            if little {
+                return Ok(quote! {{
+                    let mut __w = Vec::with_capacity(#inst_len_lit as usize);
+                    for __chunk in bytes[..#inst_len_lit as usize].chunks(#pbytes_lit).rev() {
+                        __w.extend_from_slice(__chunk);
+                    }
+                    __w
+                }});
+            } else {
+                return Ok(quote! {{
+                    let mut __w = Vec::with_capacity(#inst_len_lit as usize);
+                    for __chunk in bytes[..#inst_len_lit as usize].chunks(#pbytes_lit).rev() {
+                        __w.extend(__chunk.iter().rev().copied());
+                    }
+                    __w
+                }});
+            }
+        }
+    }
+    if little {
+        Ok(quote! { bytes[..#inst_len_lit as usize].to_vec() })
+    } else {
+        Ok(quote! {{
+            let mut __be = bytes[..#inst_len_lit as usize].to_vec();
+            __be.reverse();
+            __be
+        }})
+    }
+}
+
+/// 编译声明式 `[codec.<名>]` 表达式片段，自动注入通用位运算辅助函数。
+fn parse_codec_expr(codec_name: &str, role: &str, expr_src: &str) -> Result<TokenStream, String> {
+    syn::parse_str::<syn::Expr>(expr_src)
+        .map(|expr| quote! { #expr })
+        .map_err(|e| format!("[codec.{codec_name}].{role}: 无效表达式 `{expr_src}`: {e}"))
+}
+
 fn gen_encode(infos: &[InstInfo], m: &IsaModel) -> Result<TokenStream, String> {
     let sequence_encoding = fixed_sequence::encoding(infos, m);
-    let little = m.meta.endian == Endian::Little;
+    let little = m.effective_inst_endian() == Endian::Little;
+    let parcel_bits = m.encoding.parcel_bits;
     // 指令字长（字节，= ceil(位宽/8)）——**逐指令**取 ISA 数据（v18 S4：fixed 全 ISA
     // 同一个字长、mixed 逐指令 `width`），**无宽度白名单/上限**。
     // 字表示为**字节数组**（`[u8; n]`，LE 位序：bit 0 = 第 0 字节 LSB），位域写入
     // 走生成的 `__place` 助手；因此字长不受 u64/u128 限制（任意位宽，含非 8 倍数）。
     // 大端 ISA：内存序 = 字节数组反转（bit 0 落在最后一个字节的 LSB）。
-    let out = if little {
-        quote! { Ok(__word.to_vec()) }
-    } else {
-        quote! { Ok({ let mut __out = __word.to_vec(); __out.reverse(); __out }) }
-    };
     let mut arms = Vec::new();
     for info in infos {
         let vn = &info.vn;
-        let inst_len_lit = proc_macro2::Literal::u32_unsuffixed(m.inst_width_bytes(&info.inst)?);
+        let inst_bytes = m.inst_width_bytes(&info.inst)?;
+        let inst_len_lit = proc_macro2::Literal::u32_unsuffixed(inst_bytes);
+        let out = word_to_bytes_ts(inst_bytes, little, parcel_bits)?;
         let opcode_field = single_field(
             m,
             info.form.opcode_field.as_deref().unwrap(),
@@ -1101,110 +1172,139 @@ fn gen_encode(infos: &[InstInfo], m: &IsaModel) -> Result<TokenStream, String> {
                     }
                 });
             }
-            // 多字段落点（`encode` + `fields`）：一个值摊到多个位域。值域检查由方案负责
-            // （`slice` 是纯切片；`logical_imm` 走下面的非线性编码）。
-            if let (Some(enc), Some(sfields)) = (slot.encode, &slot.fields) {
-                match enc {
-                    SlotEncode::Marker => unreachable!("marker has no bit fields"),
-                    SlotEncode::Slice | SlotEncode::ReverseUnsigned => {
-                        // 源值单位（`unit`）在**切片路径**同样要生效：先除再切。此前这里直接
-                        // `let __mv = *#fid as u64;` ⇒ 带单位的切片槽把**源值**写进字段。
-                        // 对齐检查与单字段路径同口径：**只对 imm 槽查**（label 槽塞的是标签 id
-                        // 占位，随后由 reloc patcher 改写，查整除只会误报）。
-                        if enc == SlotEncode::ReverseUnsigned {
-                            let limit = slot.imm_range().expect("validated reverse field").1;
-                            stmts.push(quote! { let __mv = (#limit - *#fid) as u64; });
-                        } else if slot.unit() > 1 {
-                            let sh = proc_macro2::Literal::u32_unsuffixed(slot.unit_shift());
-                            let unit_lit = proc_macro2::Literal::i64_suffixed(slot.unit());
-                            if slot.kind == OperandKind::Imm {
-                                stmts.push(quote! {
-                                    let __raw = *#fid as i64;
-                                    if __raw % #unit_lit != 0 {
-                                        return Err(format!(
-                                            "{}: immediate {} 不是 {} 的整数倍（该槽以字节为单位：{} 字节 = 1 个字段单位）",
-                                            stringify!(#vn), __raw, #unit_lit, #unit_lit
-                                        ));
-                                    }
-                                    let __mv = (__raw >> #sh) as u64;
-                                });
-                            } else {
-                                stmts.push(quote! { let __mv = ((*#fid as i64) >> #sh) as u64; });
+            // 隐式多字段线性位切片（`fields` 且无 `codec`）：按 `fields` 声明序从低位切起。
+            if slot.is_multi_field_slice()
+                && let Some(sfields) = &slot.fields
+            {
+                // 源值单位（`unit`）在切片路径同样生效：先除再切。
+                // 对齐检查只对 imm 槽查（label 槽塞标签 id 占位，随后由 reloc patcher 改写）。
+                if slot.unit() > 1 {
+                    let sh = proc_macro2::Literal::u32_unsuffixed(slot.unit_shift());
+                    let unit_lit = proc_macro2::Literal::i64_suffixed(slot.unit());
+                    if slot.kind == OperandKind::Imm {
+                        stmts.push(quote! {
+                            let __raw = *#fid as i64;
+                            if __raw % #unit_lit != 0 {
+                                return Err(format!(
+                                    "{}: immediate {} 不是 {} 的整数倍（该槽以字节为单位：{} 字节 = 1 个字段单位）",
+                                    stringify!(#vn), __raw, #unit_lit, #unit_lit
+                                ));
                             }
-                        } else {
-                            stmts.push(quote! {
-                                let __mv = *#fid as u64;
-                            });
-                        }
-                        let mut sh: u32 = 0;
-                        for sname in sfields {
-                            let sbf = single_field(m, sname, "fields")?;
-                            let (_so, sw) = single(sbf);
-                            let smask = if sw >= 64 { u64::MAX } else { (1u64 << sw) - 1 };
-                            let shl = proc_macro2::Literal::u32_unsuffixed(sh);
-                            let smask = proc_macro2::Literal::u64_unsuffixed(smask);
-                            stmts.extend(place_ts(quote! { (__mv >> #shl) & #smask }, sbf));
-                            sh += sw;
-                        }
-                    }
-                    SlotEncode::LogicalImm => {
-                        let width = proc_macro2::Literal::u32_unsuffixed(slot.width.unwrap_or(0));
-                        stmts.push(quote! {
-                            let (__lin, __lir, __lis) =
-                                match __encode_logical_imm(*#fid as u64, #width) {
-                                    Some(t) => t,
-                                    None => return Err(format!(
-                                        "{}: 立即数 {:#x} 不是 {}-bit 的合法逻辑立即数（要求\"一段连续 1 循环填充\"）",
-                                        stringify!(#vn), *#fid as u64, #width
-                                    )),
-                                };
+                            let __mv = (__raw >> #sh) as u64;
                         });
-                        for (i, sname) in sfields.iter().enumerate() {
-                            let sbf = single_field(m, sname, "fields")?;
-                            let v = match i {
-                                0 => quote! { __lin },
-                                1 => quote! { __lir },
-                                _ => quote! { __lis },
-                            };
-                            stmts.extend(place_ts(v, sbf));
+                    } else {
+                        stmts.push(quote! { let __mv = ((*#fid as i64) >> #sh) as u64; });
+                    }
+                } else {
+                    stmts.push(quote! {
+                        let __mv = *#fid as u64;
+                    });
+                }
+                let mut sh: u32 = 0;
+                for sname in sfields {
+                    let sbf = single_field(m, sname, "fields")?;
+                    let (_so, sw) = single(sbf);
+                    let smask = if sw >= 64 { u64::MAX } else { (1u64 << sw) - 1 };
+                    let shl = proc_macro2::Literal::u32_unsuffixed(sh);
+                    let smask = proc_macro2::Literal::u64_unsuffixed(smask);
+                    stmts.extend(place_ts(quote! { (__mv >> #shl) & #smask }, sbf));
+                    sh += sw;
+                }
+                continue;
+            }
+            // 多字段声明式编解码器（`codec` + `fields`）：codec 产出打包位串，
+            // 按 `fields` 声明顺序从高位到低位拆入各目标位域。
+            if let (Some(codec_name), Some(sfields)) = (&slot.codec, &slot.fields) {
+                let codec = m.codecs.get(codec_name).ok_or_else(|| {
+                    format!(
+                        "[operand.{}]: 引用了未声明的 [codec.{codec_name}]",
+                        slot.name
+                    )
+                })?;
+                let enc_expr = parse_codec_expr(codec_name, "encode", &codec.encode)?;
+                let guard_stmt = if let Some(guard_src) = &codec.guard {
+                    let g_expr = parse_codec_expr(codec_name, "guard", guard_src)?;
+                    quote! {
+                        if !(#g_expr) {
+                            return Err(format!(
+                                "{}: value {} rejected by codec `{}`",
+                                stringify!(#vn), val, #codec_name
+                            ));
                         }
                     }
-                    SlotEncode::ShiftImmLsl | SlotEncode::ShiftImmLsr | SlotEncode::ShiftImmAsr => {
-                        // 宽度取槽（32/64），k 必须 < width。immr/imms 按方案派生：
-                        // lsl = ((-k) mod w, w-1-k)；lsr/asr = (k, w-1)。
-                        let width = proc_macro2::Literal::u32_unsuffixed(slot.width.unwrap_or(0));
-                        let (rim, sim) = match enc {
-                            SlotEncode::ShiftImmLsl => (
-                                quote! { (((#width as u64) - __k) & ((#width as u64) - 1)) },
-                                quote! { ((#width as u64) - 1 - __k) },
-                            ),
-                            _ => (quote! { __k }, quote! { ((#width as u64) - 1) }),
-                        };
-                        stmts.push(quote! {
-                            let __k = match __shift_imm_k(*#fid as u64, #width) {
-                                Some(k) => k,
-                                None => return Err(format!(
-                                    "{}: 立即数移位量 {} 超出 {}-bit 范围（必须 < 位宽）",
-                                    stringify!(#vn), *#fid, #width
-                                )),
-                            };
-                            let (__sir, __sis) = (#rim, #sim);
-                        });
-                        for (i, sname) in sfields.iter().enumerate() {
-                            let sbf = single_field(m, sname, "fields")?;
-                            let v = if i == 0 {
-                                quote! { __sir }
-                            } else {
-                                quote! { __sis }
-                            };
-                            stmts.extend(place_ts(v, sbf));
-                        }
-                    }
+                } else {
+                    quote! {}
+                };
+                stmts.push(quote! {
+                    let __packed: u64 = {
+                        #[allow(unused_variables, dead_code)]
+                        let rotl = |x: u64, n: u32| x.rotate_left(n);
+                        #[allow(unused_variables, dead_code)]
+                        let rotr = |x: u64, n: u32| x.rotate_right(n);
+                        #[allow(unused_variables, dead_code)]
+                        let clz = |x: u64| x.leading_zeros() as u64;
+                        #[allow(unused_variables, dead_code)]
+                        let ctz = |x: u64| x.trailing_zeros() as u64;
+                        #[allow(unused_variables, dead_code)]
+                        let popcnt = |x: u64| x.count_ones() as u64;
+                        let val: u64 = *#fid as u64;
+                        #guard_stmt
+                        (#enc_expr) as u64
+                    };
+                });
+                let mut remaining = codec.bits;
+                for sname in sfields {
+                    let sbf = single_field(m, sname, "fields")?;
+                    let sw = sbf.width.unwrap_or(64);
+                    remaining = remaining.saturating_sub(sw);
+                    let shift = proc_macro2::Literal::u32_unsuffixed(remaining);
+                    let mask = proc_macro2::Literal::u64_unsuffixed(if sw >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << sw) - 1
+                    });
+                    stmts.extend(place_ts(quote! { (__packed >> #shift) & #mask }, sbf));
                 }
                 continue;
             }
             stmts.extend(place_ts(
-                if slot.kind == OperandKind::Reg {
+                if let Some(codec_name) = &slot.codec {
+                    let codec = m.codecs.get(codec_name).ok_or_else(|| {
+                        format!(
+                            "[operand.{}]: 引用了未声明的 [codec.{codec_name}]",
+                            slot.name
+                        )
+                    })?;
+                    let enc_expr = parse_codec_expr(codec_name, "encode", &codec.encode)?;
+                    let guard_stmt = if let Some(guard_src) = &codec.guard {
+                        let g_expr = parse_codec_expr(codec_name, "guard", guard_src)?;
+                        quote! {
+                            if !(#g_expr) {
+                                return Err(format!(
+                                    "{}: value {} rejected by codec `{}`",
+                                    stringify!(#vn), val, #codec_name
+                                ));
+                            }
+                        }
+                    } else {
+                        quote! {}
+                    };
+                    quote! {{
+                        #[allow(unused_variables, dead_code)]
+                        let rotl = |x: u64, n: u32| x.rotate_left(n);
+                        #[allow(unused_variables, dead_code)]
+                        let rotr = |x: u64, n: u32| x.rotate_right(n);
+                        #[allow(unused_variables, dead_code)]
+                        let clz = |x: u64| x.leading_zeros() as u64;
+                        #[allow(unused_variables, dead_code)]
+                        let ctz = |x: u64| x.trailing_zeros() as u64;
+                        #[allow(unused_variables, dead_code)]
+                        let popcnt = |x: u64| x.count_ones() as u64;
+                        let val: u64 = *#fid as u64;
+                        #guard_stmt
+                        (#enc_expr) as u64
+                    }}
+                } else if slot.kind == OperandKind::Reg {
                     if slot.registers.is_some() {
                         let enc = register_encoding::encoder(slot);
                         let name = &slot.name;
@@ -1258,7 +1358,6 @@ fn gen_encode(infos: &[InstInfo], m: &IsaModel) -> Result<TokenStream, String> {
                 .collect();
             quote! { Inst::#vn { #(#ids),* } }
         };
-        let out = out.clone();
         arms.push(quote! {
             #pat => {
                 let mut __word = [0u8; #inst_len_lit as usize];
@@ -1357,148 +1456,6 @@ fn gen_imm_name_helpers() -> TokenStream {
             match names.iter().find(|(_, x)| *x == v) {
                 Some((n, _)) => (*n).to_string(),
                 None => v.to_string(),
-            }
-        }
-    }
-}
-
-/// **逻辑立即数**助手（`encode = "logical_imm"`，每个用到它的模块生成一次）。
-///
-/// ARM 系逻辑运算的立即数不是任意值：它是"一段连续 1 循环填充整个宽度"的位模式，编码成
-/// `N`(1) / `immr`(6) / `imms`(6) 三个分量（元素尺寸 + 旋转量 + 1 的个数）。这是**非线性**
-/// 映射（值 → 分量），所以它不走位切片，而由这两个助手实现；谱只声明"这个槽用这套方案、
-/// 三个分量落到哪些位域"。
-///
-/// 算法（与 ARM ARM 的 `DecodeBitMasks` 互为逆）：
-/// ① 找**最小的重复元素**尺寸 `esize = 2^len`（值在 `esize` 上循环）；
-/// ② 把元素里那段 1 旋到最低位，检查它确实是**连续一段**（否则不可编码）；
-/// ③ `immr` = 反向的旋转量、`imms` = 元素尺寸与 1 的个数按规范拼进 6 位。
-///
-/// `width` ∈ {32, 64}（32 位形式 `N` 恒 0）。
-fn gen_logic_imm_helpers() -> TokenStream {
-    quote! {
-        /// 值的位模式按 `width` 位循环右移。
-        #[inline]
-        fn __ror(v: u64, r: u32, width: u32) -> u64 {
-            let r = r % width;
-            let mask: u64 = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
-            if r == 0 { v & mask } else { ((v >> r) | (v << (width - r))) & mask }
-        }
-
-        /// 逻辑立即数编码：值 → `(N, immr, imms)`；不是合法位掩码 ⇒ `None`。
-        fn __encode_logical_imm(value: u64, width: u32) -> Option<(u64, u64, u64)> {
-            let mask: u64 = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
-            let v = value & mask;
-            // 全 0 / 全 1 没有"一段 1"可分（它们由 MOV 而不是逻辑立即数表达）。
-            if v == 0 || v == mask { return None; }
-            // ① 最小重复元素尺寸：两半不同 ⇒ 元素 = 2 × 半宽。
-            let mut size = width;
-            loop {
-                size /= 2;
-                let em: u64 = if size >= 64 { u64::MAX } else { (1u64 << size) - 1 };
-                if (v & em) != ((v >> size) & em) { size *= 2; break; }
-                if size <= 2 { break; }
-            }
-            let em: u64 = if size >= 64 { u64::MAX } else { (1u64 << size) - 1 };
-            let pat = v & em;
-            let ones = pat.count_ones();
-            if ones == 0 || ones == size { return None; }
-            // ② 元素内必须是一段**连续的 1**（可环绕元素边界）。
-            let rot = pat.trailing_zeros() % size;
-            let rotated = __ror(pat, rot, size);
-            if rotated != (1u64 << ones) - 1 { return None; }
-            // ③ 分量：`immr` 是把那段 1 转回原位所需的右旋量；
-            //    `imms` = 元素尺寸取反左移一位（低 6 位）| (1 的个数 - 1)。
-            let immr = (size - rot) % size;
-            let len = size.trailing_zeros();
-            let n = if len == 6 { 1u64 } else { 0 };
-            let sz = size as u64;
-            let imms = (((!(sz - 1)) << 1) & 0x3F) | (ones as u64 - 1);
-            Some((n, immr as u64, imms))
-        }
-
-        /// 逻辑立即数解码：`(N, immr, imms)` → 值的位模式（`width` 位）。
-        fn __decode_logical_imm(n: u64, immr: u64, imms: u64, width: u32) -> u64 {
-            // `len` = `N:NOT(imms)` 的最高位；元素尺寸 = 2^len。
-            let t = ((n & 1) << 6) | ((!imms) & 0x3F);
-            let len = 63 - t.leading_zeros();
-            let size = 1u32 << len;
-            let levels: u64 = if len >= 6 { 0x3F } else { (1u64 << len) - 1 };
-            let ones = (imms & levels) as u32 + 1;
-            let welem: u64 = if ones >= 64 { u64::MAX } else { (1u64 << ones) - 1 };
-            let elem = __ror(welem, (immr & 0x3F) as u32, size);
-            if width <= size { return elem; }
-            // 元素循环填充到整宽。
-            let mut out = 0u64;
-            let mut sh = 0u32;
-            while sh < width {
-                out |= elem << sh;
-                sh += size;
-            }
-            out
-        }
-    }
-}
-
-/// 立即数移位的 k ↔ 两个派生字段助手（与 ISA 无关；公式只用操作数值与槽宽）。
-///
-/// 槽宽 = 数据宽度（32/64）。编码要求 `k < width`；解码对非规范位型返回 `None`，
-/// 供解码候选 guard 区分**同 opcode** 的 `lsl`/`lsr`（二者仅在 k=0 重合，约定归
-/// `lsl`）。具体哪个字段是 immr/imms、固定位/操作码与别名文本全部由谱面
-/// `[operand].fields` 与 `[inst.*].match/opcode/fields/asm` 决定，DSL 不感知 ISA。
-fn gen_shift_imm_helpers() -> TokenStream {
-    quote! {
-        /// 合法移位量：`width ∈ {32,64}` 且 `0 <= k < width`。
-        #[inline]
-        fn __shift_imm_k(value: u64, width: u32) -> Option<u64> {
-            if (width == 32 || width == 64) && value < u64::from(width) {
-                Some(value)
-            } else {
-                None
-            }
-        }
-
-        /// 解码左移别名：`immr == imms+1`（k>0），或 k=0 的 `immr=0,imms=w-1`。
-        #[inline]
-        fn __decode_shift_imm_lsl(immr: u64, imms: u64, width: u32) -> Option<u64> {
-            if width != 32 && width != 64 {
-                return None;
-            }
-            let w = u64::from(width);
-            if immr == 0 && imms == w - 1 {
-                return Some(0);
-            }
-            if imms < w - 1 && immr == imms + 1 {
-                return Some(w - 1 - imms);
-            }
-            None
-        }
-
-        /// 解码逻辑右移别名：`imms == w-1` 且 `0 < immr < w`（`immr=0` 归左移）。
-        #[inline]
-        fn __decode_shift_imm_lsr(immr: u64, imms: u64, width: u32) -> Option<u64> {
-            if width != 32 && width != 64 {
-                return None;
-            }
-            let w = u64::from(width);
-            if imms == w - 1 && immr > 0 && immr < w {
-                Some(immr)
-            } else {
-                None
-            }
-        }
-
-        /// 解码算术右移别名：`imms == w-1`（字段形态与逻辑右移相同，由谱面 opcode 区分）。
-        #[inline]
-        fn __decode_shift_imm_asr(immr: u64, imms: u64, width: u32) -> Option<u64> {
-            if width != 32 && width != 64 {
-                return None;
-            }
-            let w = u64::from(width);
-            if imms == w - 1 && immr < w {
-                Some(immr)
-            } else {
-                None
             }
         }
     }
@@ -1658,7 +1615,8 @@ fn gen_decode_group(
     m: &IsaModel,
     inst_bytes: u32,
 ) -> Result<(TokenStream, TokenStream), String> {
-    let little = m.meta.endian == Endian::Little;
+    let little = m.effective_inst_endian() == Endian::Little;
+    let parcel_bits = m.encoding.parcel_bits;
     let inst_len_lit = proc_macro2::Literal::u32_unsuffixed(inst_bytes);
     let mut groups: Vec<BitTrieGroup> = Vec::new();
     for info in infos {
@@ -1696,8 +1654,8 @@ fn gen_decode_group(
             if slot.is_marker() {
                 continue;
             }
-            match (&slot.encode, &slot.fields) {
-                (Some(_), Some(sfields)) => {
+            match (slot.fields.is_some() || slot.codec.is_some(), &slot.fields) {
+                (true, Some(sfields)) => {
                     for sname in sfields {
                         covered_ranges.extend(bf_ranges(get_bf(m, sname)?));
                     }
@@ -1720,27 +1678,42 @@ fn gen_decode_group(
                 guard = quote! { (#guard) && (#decoded).is_some() };
                 continue;
             }
-            // 可失败的多字段编码（立即数移位）：位型必须能唯一还原操作数。
-            // 同 opcode 的候选（如左移/逻辑右移别名）靠各自的解码谓词互斥。
-            if matches!(
-                slot.encode,
-                Some(SlotEncode::ShiftImmLsl)
-                    | Some(SlotEncode::ShiftImmLsr)
-                    | Some(SlotEncode::ShiftImmAsr)
-            ) && let Some(sfields) = &slot.fields
+            // 声明式 codec 的解码候选守卫（单字段/多字段均支持，用于区分同 opcode 别名）。
+            if let Some(codec_name) = &slot.codec
+                && let Some(codec) = m.codecs.get(codec_name)
+                && let Some(dg_src) = &codec.decode_guard
             {
-                let width = proc_macro2::Literal::u32_unsuffixed(slot.width.unwrap_or(0));
-                let mut pieces: Vec<TokenStream> = Vec::new();
-                for sname in sfields {
-                    pieces.push(extract_ts(get_bf(m, sname)?));
-                }
-                let func = match slot.encode.unwrap() {
-                    SlotEncode::ShiftImmLsl => quote! { __decode_shift_imm_lsl },
-                    SlotEncode::ShiftImmLsr => quote! { __decode_shift_imm_lsr },
-                    _ => quote! { __decode_shift_imm_asr },
+                let dg_expr = parse_codec_expr(codec_name, "decode_guard", dg_src)?;
+                let raw_expr = if let Some(sfields) = &slot.fields {
+                    let mut remaining = codec.bits;
+                    let mut parts: Vec<TokenStream> = Vec::new();
+                    for sname in sfields {
+                        let sbf = get_bf(m, sname)?;
+                        let sw = single(sbf).1;
+                        remaining = remaining.saturating_sub(sw);
+                        let piece = extract_ts(sbf);
+                        let shift = proc_macro2::Literal::u32_unsuffixed(remaining);
+                        parts.push(quote! { ((#piece) << #shift) });
+                    }
+                    quote! { (#(#parts)|*) }
+                } else {
+                    extract_ts(get_bf(m, fname)?)
                 };
                 guard = quote! {
-                    (#guard) && (#func(#(#pieces),*, #width).is_some())
+                    (#guard) && ({
+                        #[allow(unused_variables, dead_code)]
+                        let rotl = |x: u64, n: u32| x.rotate_left(n);
+                        #[allow(unused_variables, dead_code)]
+                        let rotr = |x: u64, n: u32| x.rotate_right(n);
+                        #[allow(unused_variables, dead_code)]
+                        let clz = |x: u64| x.leading_zeros() as u64;
+                        #[allow(unused_variables, dead_code)]
+                        let ctz = |x: u64| x.trailing_zeros() as u64;
+                        #[allow(unused_variables, dead_code)]
+                        let popcnt = |x: u64| x.count_ones() as u64;
+                        let raw: u64 = #raw_expr;
+                        #dg_expr
+                    })
                 };
                 continue;
             }
@@ -1769,119 +1742,121 @@ fn gen_decode_group(
             let bf = get_bf(m, fname)?;
             let raw = extract_ts(bf);
             // 多字段落点（`encode` + `fields`）：把各段拼回源值（与编码侧对称）。
-            if let (Some(enc), Some(sfields)) = (slot.encode, &slot.fields) {
+            if slot.is_multi_field_slice()
+                && let Some(sfields) = &slot.fields
+            {
                 let signed = slot.signed.unwrap_or(false) || slot.kind == OperandKind::Label;
-                let expr: TokenStream = match enc {
-                    SlotEncode::Marker => unreachable!("marker has no bit fields"),
-                    SlotEncode::Slice | SlotEncode::ReverseUnsigned => {
-                        let mut parts: Vec<TokenStream> = Vec::new();
-                        let mut sh: u32 = 0;
-                        for sname in sfields {
-                            let sbf = get_bf(m, sname)?;
-                            let piece = extract_ts(sbf);
-                            let shl = proc_macro2::Literal::u32_unsuffixed(sh);
-                            parts.push(quote! { ((#piece) << #shl) });
-                            sh += single(sbf).1;
-                        }
-                        let combined = quote! { (#(#parts)|*) };
-                        // **顺序是硬要求**：先按**切片总宽**（Σ 字段宽，= 循环累加的 `sh`）做符号
-                        // 扩展，**再**乘回源单位。反过来的话符号位在左移时被推出去、扩展拿到的是
-                        // 高位全 0 的图案 ⇒ 负值解成 0（实测 `adrp x0,#4096` 的最小值 `-2^32`
-                        // 被解成 `0`，生成期用例 `encode∘decode 字节不稳定`）。
-                        // 用 `slot.width` 也不行：那只在"槽宽恰好等于切片总宽"时成立（ADR 是 21=21，
-                        // 但这是巧合，不是契约）。
-                        let val = if enc == SlotEncode::ReverseUnsigned {
-                            let limit = slot.imm_range().expect("validated reverse field").1;
-                            quote! { #limit - (#combined) as i64 }
-                        } else if signed {
-                            sign_extend_ts(quote! { (#combined) as u64 }, sh)
-                        } else {
-                            quote! { (#combined) as i64 }
-                        };
-                        // 源值单位（`unit`）：与单字段路径**对称**——字段值乘回源单位。
-                        if slot.unit() > 1 {
-                            let shu = proc_macro2::Literal::u32_unsuffixed(slot.unit_shift());
-                            quote! { (#val) << #shu }
-                        } else {
-                            val
-                        }
-                    }
-                    SlotEncode::LogicalImm => {
-                        let width = proc_macro2::Literal::u32_unsuffixed(slot.width.unwrap_or(0));
-                        let mut pieces: Vec<TokenStream> = Vec::new();
-                        for sname in sfields {
-                            pieces.push(extract_ts(get_bf(m, sname)?));
-                        }
-                        quote! {
-                            __decode_logical_imm(#(#pieces),*, #width) as i64
-                        }
-                    }
-                    SlotEncode::ShiftImmLsl | SlotEncode::ShiftImmLsr | SlotEncode::ShiftImmAsr => {
-                        let width = proc_macro2::Literal::u32_unsuffixed(slot.width.unwrap_or(0));
-                        let mut pieces: Vec<TokenStream> = Vec::new();
-                        for sname in sfields {
-                            pieces.push(extract_ts(get_bf(m, sname)?));
-                        }
-                        let func = match enc {
-                            SlotEncode::ShiftImmLsl => quote! { __decode_shift_imm_lsl },
-                            SlotEncode::ShiftImmLsr => quote! { __decode_shift_imm_lsr },
-                            _ => quote! { __decode_shift_imm_asr },
-                        };
-                        quote! {
-                            #func(#(#pieces),*, #width)
-                                .expect("候选 guard 已保证移位量可解码") as i64
-                        }
-                    }
+                let mut parts: Vec<TokenStream> = Vec::new();
+                let mut sh: u32 = 0;
+                for sname in sfields {
+                    let sbf = get_bf(m, sname)?;
+                    let piece = extract_ts(sbf);
+                    let shl = proc_macro2::Literal::u32_unsuffixed(sh);
+                    parts.push(quote! { ((#piece) << #shl) });
+                    sh += single(sbf).1;
+                }
+                let combined = quote! { (#(#parts)|*) };
+                // 先按切片总宽做符号扩展，再乘回源单位。
+                let val = if signed {
+                    sign_extend_ts(quote! { (#combined) as u64 }, sh)
+                } else {
+                    quote! { (#combined) as i64 }
+                };
+                let expr: TokenStream = if slot.unit() > 1 {
+                    let shu = proc_macro2::Literal::u32_unsuffixed(slot.unit_shift());
+                    quote! { (#val) << #shu }
+                } else {
+                    val
                 };
                 binds.push(quote! { let #fid = #expr; });
                 ctor_fields.push(quote! { #fid });
                 continue;
             }
-            let expr: TokenStream = match slot.kind {
-                OperandKind::Reg => {
-                    let decoded = register_encoding::decode(slot, raw);
-                    quote! { (#decoded).expect("register checked by candidate guard") }
-                }
-                // v21 W6+：条件码槽是 **IR 条件枚举**（`IntCC`/`FloatCC`/`FlagCC`）⇒
-                // 由机器码折回去（按槽的银行）。**没有 `ir` 对应的码**（x86 的 `al`/`nv`
-                // 之类）表达不了——解码器已在候选**守卫**里判掉它们，这里不可达。
-                OperandKind::Cond => {
-                    let (fold, ty) = match slot.cond_bank {
-                        crate::dsl::model::CondBank::Int => {
-                            (quote! { intcc_of }, quote! { forge_ir::IntCC })
-                        }
-                        crate::dsl::model::CondBank::Float => {
-                            (quote! { floatcc_of }, quote! { forge_ir::FloatCC })
-                        }
-                        crate::dsl::model::CondBank::Flag => {
-                            (quote! { flagcc_of }, quote! { FlagCC })
-                        }
-                    };
-                    quote! {
-                        match #fold(#raw as u8) {
-                            Some(c) => c,
-                            None => unreachable!(
-                                "候选守卫已判掉没有 IR 对应的条件码（槽类型 = {}）",
-                                stringify!(#ty)
-                            ),
+            let expr: TokenStream = if let Some(codec_name) = &slot.codec {
+                let codec = m.codecs.get(codec_name).ok_or_else(|| {
+                    format!(
+                        "[operand.{}]: 引用了未声明的 [codec.{codec_name}]",
+                        slot.name
+                    )
+                })?;
+                let dec_expr = parse_codec_expr(codec_name, "decode", &codec.decode)?;
+                let raw_expr = if let Some(sfields) = &slot.fields {
+                    let mut remaining = codec.bits;
+                    let mut parts: Vec<TokenStream> = Vec::new();
+                    for sname in sfields {
+                        let sbf = get_bf(m, sname)?;
+                        let sw = single(sbf).1;
+                        remaining = remaining.saturating_sub(sw);
+                        let piece = extract_ts(sbf);
+                        let shift = proc_macro2::Literal::u32_unsuffixed(remaining);
+                        parts.push(quote! { ((#piece) << #shift) });
+                    }
+                    quote! { (#(#parts)|*) }
+                } else {
+                    raw
+                };
+                quote! {{
+                    #[allow(unused_variables, dead_code)]
+                    let rotl = |x: u64, n: u32| x.rotate_left(n);
+                    #[allow(unused_variables, dead_code)]
+                    let rotr = |x: u64, n: u32| x.rotate_right(n);
+                    #[allow(unused_variables, dead_code)]
+                    let clz = |x: u64| x.leading_zeros() as u64;
+                    #[allow(unused_variables, dead_code)]
+                    let ctz = |x: u64| x.trailing_zeros() as u64;
+                    #[allow(unused_variables, dead_code)]
+                    let popcnt = |x: u64| x.count_ones() as u64;
+                    let raw: u64 = #raw_expr;
+                    (#dec_expr) as i64
+                }}
+            } else {
+                match slot.kind {
+                    OperandKind::Reg => {
+                        let decoded = register_encoding::decode(slot, raw);
+                        quote! { (#decoded).expect("register checked by candidate guard") }
+                    }
+                    // v21 W6+：条件码槽是 **IR 条件枚举**（`IntCC`/`FloatCC`/`FlagCC`）⇒
+                    // 由机器码折回去（按槽的银行）。**没有 `ir` 对应的码**（x86 的 `al`/`nv`
+                    // 之类）表达不了——解码器已在候选**守卫**里判掉它们，这里不可达。
+                    OperandKind::Cond => {
+                        let (fold, ty) = match slot.cond_bank {
+                            crate::dsl::model::CondBank::Int => {
+                                (quote! { intcc_of }, quote! { forge_ir::IntCC })
+                            }
+                            crate::dsl::model::CondBank::Float => {
+                                (quote! { floatcc_of }, quote! { forge_ir::FloatCC })
+                            }
+                            crate::dsl::model::CondBank::Flag => {
+                                (quote! { flagcc_of }, quote! { FlagCC })
+                            }
+                        };
+                        quote! {
+                            match #fold(#raw as u8) {
+                                Some(c) => c,
+                                None => unreachable!(
+                                    "候选守卫已判掉没有 IR 对应的条件码（槽类型 = {}）",
+                                    stringify!(#ty)
+                                ),
+                            }
                         }
                     }
-                }
-                _ => {
-                    let signed = slot.signed.unwrap_or(false) || slot.kind == OperandKind::Label;
-                    let base = if signed {
-                        let w = slot.width.unwrap_or(64);
-                        sign_extend_ts(raw, w)
-                    } else {
-                        quote! { #raw as i64 }
-                    };
-                    // 源值单位（`unit`）：`Inst` 字段是**源单位**（字节），字段值乘回去
-                    // （A64 `imm26 = 7` ⇒ 目标 = 28 字节），`disassemble` 因此照旧闭合。
-                    if slot.unit() > 1 {
-                        let sh = proc_macro2::Literal::u32_unsuffixed(slot.unit_shift());
-                        quote! { (#base) << #sh }
-                    } else {
-                        base
+                    _ => {
+                        let signed =
+                            slot.signed.unwrap_or(false) || slot.kind == OperandKind::Label;
+                        let base = if signed {
+                            let w = slot.width.unwrap_or(64);
+                            sign_extend_ts(raw, w)
+                        } else {
+                            quote! { #raw as i64 }
+                        };
+                        // 源值单位（`unit`）：`Inst` 字段是**源单位**（字节），字段值乘回去
+                        // （A64 `imm26 = 7` ⇒ 目标 = 28 字节），`disassemble` 因此照旧闭合。
+                        if slot.unit() > 1 {
+                            let sh = proc_macro2::Literal::u32_unsuffixed(slot.unit_shift());
+                            quote! { (#base) << #sh }
+                        } else {
+                            base
+                        }
                     }
                 }
             };
@@ -1907,15 +1882,7 @@ fn gen_decode_group(
     let nodes = build_bit_trie(&groups);
     check_bit_trie_overlaps(&nodes)?;
     let dispatch = emit_bit_trie(&nodes, 0);
-    let read = if little {
-        quote! { bytes[..#inst_len_lit as usize].to_vec() }
-    } else {
-        quote! {{
-            let mut __be = bytes[..#inst_len_lit as usize].to_vec();
-            __be.reverse();
-            __be
-        }}
-    };
+    let read = bytes_to_word_ts(inst_bytes, little, parcel_bits)?;
     Ok((read, dispatch))
 }
 

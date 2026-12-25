@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+import families
 import tool_identity
 import validate
 
@@ -95,6 +96,9 @@ def unavailable_tools(identity):
 
 def write_document(document, out, baseline=None):
     validate.validate_run(document)
+    if baseline is not None and Path(baseline).exists():
+        # 基线 append-only(perf/baselines/README):已存在的文件不覆盖,新运行写新文件。
+        raise RuntimeError(f"基线已存在,拒绝覆盖(append-only):{baseline}")
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
@@ -240,27 +244,32 @@ def cmd_collect(args):
     return 0 if cases else 1
 
 
-def cmd_stdlib(args):
-    output = Path(args.output)
+def _stdlib_cases(levels, backend=None, output=None):
+    """运行 verification/stdlib.py 双后端构建,返回 (cases, 错误串 | None)。
+
+    这是 methodology §1 第 1 行(Forge vs rustc/LLVM)的整程序口径;
+    cmd_stdlib 与 cmd_full 共用。
+    """
+    output = Path(output) if output else ROOT / "target" / "perf" / "stdlib"
     command = [
         sys.executable,
         "-B",
         "verification/stdlib.py",
         "--levels",
-        *[str(level) for level in args.levels],
+        *[str(level) for level in levels],
         "--metrics",
         "--output",
         str(output),
     ]
-    if args.backend:
-        command.extend(["--backend", str(args.backend)])
+    if backend:
+        command.extend(["--backend", str(backend)])
     print("RUN", " ".join(command), flush=True)
     result = subprocess.run(command, cwd=ROOT, check=False)
     if result.returncode != 0:
-        raise RuntimeError(f"stdlib.py 退出 {result.returncode}")
+        return [], f"stdlib.py 退出 {result.returncode}"
     runs = sorted(output.glob("run-*/result.json"))
     if not runs:
-        raise RuntimeError(f"{output} 下没有 result.json")
+        return [], f"{output} 下没有 result.json"
     result_json = json.loads(runs[-1].read_text(encoding="utf-8"))
     cases = []
     for executable in result_json.get("executables", []):
@@ -289,6 +298,13 @@ def cmd_stdlib(args):
                 "stdout_sha256": (executable.get("streams") or {}).get("stdout", {}).get("sha256"),
             }
         )
+    return cases, None
+
+
+def cmd_stdlib(args):
+    cases, error = _stdlib_cases(args.levels, args.backend, args.output)
+    if error:
+        raise RuntimeError(error)
     document = base_document(samples=1, warmup=0, notes="stdlib.py dual-backend builds; compile seconds only")
     document["cases"] = cases
     document["unavailable"] = unavailable_tools(tool_identity.collect())
@@ -297,21 +313,92 @@ def cmd_stdlib(args):
     return 0
 
 
+def cmd_kernels(args):
+    document = base_document(
+        samples=args.runtime_samples,
+        warmup=args.runtime_warmup,
+        notes=(
+            "S3 kernels: 编译为 rustc/gcc 进程墙钟"
+            f"(warmup {args.compile_warmup}/samples {args.compile_samples},forge/llvm 交错);"
+            "runtime 为内核自计时 time_ns(排除进程启动噪声);"
+            "checksum 跨实现逐位一致后记 stdout_sha256"
+        ),
+    )
+    identity = tool_identity.collect()
+    document["unavailable"].extend(unavailable_tools(identity))
+    ok = families.run_kernels(
+        document,
+        tuple(args.families),
+        identity,
+        kernels=tuple(args.kernels),
+        opt_levels=tuple(args.opt_levels),
+        compile_warmup=args.compile_warmup,
+        compile_samples=args.compile_samples,
+        runtime_warmup=args.runtime_warmup,
+        runtime_samples=args.runtime_samples,
+    )
+    out = Path(args.out) if args.out else ROOT / "target" / "perf" / f"kernels-{document['run']['id']}.json"
+    write_document(document, out, args.baseline)
+    return 0 if ok else 1
+
+
 def cmd_full(args):
-    document = base_document(samples=1, warmup=0, notes="full run: Forge Criterion + stdlib; other families opt-in")
+    document = base_document(
+        samples=1,
+        warmup=0,
+        notes="full run: Forge Criterion + stdlib 双后端 + S3 kernels;未接线 family 显式 unavailable",
+    )
+    identity = tool_identity.collect()
+    document["unavailable"].extend(unavailable_tools(identity))
+    # release 后端由整程序对比与内核对比共用;没请求 forge 时保持 None。
+    backend = backend_error = None
     if "forge" in args.families:
-        run_criterion(args.measurement_time, args.filter)
+        if args.reuse_criterion:
+            # 前一步（如 `gate --subset perf` 的 smoke）刚跑过同一组基准：只汇总，不重跑。
+            print("REUSE 已有 Criterion 报告（不重跑）", flush=True)
+        else:
+            run_criterion(args.measurement_time, args.filter)
         cases, reason = collect_criterion(tuple(args.groups))
         document["cases"].extend(cases)
         if reason:
             document["unavailable"].append({"tool": "criterion", "reason": reason})
-    identity = tool_identity.collect()
-    document["unavailable"].extend(unavailable_tools(identity))
-    for family in ("llvm", "cranelift", "gcc", "asm"):
-        if family in args.families:
-            document["unavailable"].append(
-                {"tool": family, "reason": "family 尚未接线：见计划 S0/S3（当前只实现 forge 与 stdlib）"}
+        # 整程序对比与内核对比共用同一份 release 后端:debug 后端会单方面抬高
+        # Forge 的构建秒数,对 LLVM 不公平。
+        backend, backend_error = (
+            families.ensure_backend(families.base_env())
+            if identity["tools"]["rustc"]["status"] == "ok"
+            else (None, "rustc 不可用,未构建 forge 后端")
+        )
+        if backend is not None:
+            try:
+                stdlib_cases, error = _stdlib_cases(args.levels, backend)
+            except (OSError, ValueError, KeyError, RuntimeError) as failure:
+                stdlib_cases, error = [], f"stdlib.py 异常中断:{failure}"
+            if error:
+                document["unavailable"].append({"tool": "stdlib", "reason": error})
+            else:
+                document["cases"].extend(stdlib_cases)
+        # 后端构建失败时 stdlib 与 forge 内核都缺席;原因由 run_kernels 记
+        # forge-backend,不把它误标成 stdlib 自己的问题。
+    kernel_families = [f for f in ("forge", "llvm", "gcc", "cranelift") if f in args.families]
+    if kernel_families:
+        try:
+            families.run_kernels(
+                document,
+                tuple(kernel_families),
+                identity,
+                compile_warmup=args.compile_warmup,
+                compile_samples=args.compile_samples,
+                backend=backend,
+                backend_error=backend_error,
             )
+        except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as failure:
+            # 某个环节异常中断不能丢掉其它家族已采到的数据:记原因,保留已有 cases。
+            document["unavailable"].append({"tool": "kernels", "reason": f"内核对比中断:{failure}"})
+    if "asm" in args.families:
+        document["unavailable"].append(
+            {"tool": "asm", "reason": "family 尚未接线：见 comparison-methodology §1 第 4 行"}
+        )
     out = Path(args.out) if args.out else ROOT / "target" / "perf" / f"full-{document['run']['id']}.json"
     write_document(document, out, args.baseline)
     return 0
@@ -320,7 +407,7 @@ def cmd_full(args):
 def cmd_render(args):
     import render
 
-    render.main(["--input", *args.files, "--out", str(args.out)])
+    render.main(["--input", *map(str, args.files), "--out", str(args.out)])
     return 0
 
 
@@ -362,9 +449,32 @@ def main(argv=None):
     full.add_argument("--measurement-time", type=int, default=3)
     full.add_argument("--filter", default="comparison|code_size")
     full.add_argument("--groups", nargs="+", default=list(DEFAULT_GROUPS))
+    full.add_argument("--levels", nargs="+", default=["0", "2"])
+    full.add_argument("--compile-warmup", type=int, default=1)
+    full.add_argument("--compile-samples", type=int, default=9)
+    full.add_argument(
+        "--reuse-criterion",
+        action="store_true",
+        help="不重跑 Criterion，汇总已有报告（前一步 smoke 刚跑过时使用）",
+    )
     full.add_argument("--out", type=Path)
     full.add_argument("--baseline", type=Path)
     full.set_defaults(func=cmd_full)
+
+    kernels = sub.add_parser("kernels", help="S3 内核对比：forge/llvm/gcc/cranelift 编译与运行计时")
+    kernels.add_argument("--families", nargs="+", default=["forge", "llvm", "gcc", "cranelift"],
+                         choices=["forge", "llvm", "gcc", "cranelift"])
+    kernels.add_argument("--kernels", nargs="+", default=list(families.KERNELS),
+                         choices=list(families.KERNELS))
+    kernels.add_argument("--opt-levels", nargs="+", default=["O0", "O2"],
+                         choices=list(families.OPT_LEVELS))
+    kernels.add_argument("--compile-warmup", type=int, default=1)
+    kernels.add_argument("--compile-samples", type=int, default=9)
+    kernels.add_argument("--runtime-warmup", type=int, default=families.RUNTIME_WARMUP)
+    kernels.add_argument("--runtime-samples", type=int, default=families.RUNTIME_SAMPLES)
+    kernels.add_argument("--out", type=Path)
+    kernels.add_argument("--baseline", type=Path, help="另写入 perf/baselines 的追加式基线")
+    kernels.set_defaults(func=cmd_kernels)
 
     render = sub.add_parser("render", help="把 run JSON 渲染成 Markdown")
     render.add_argument("files", nargs="+", type=Path)

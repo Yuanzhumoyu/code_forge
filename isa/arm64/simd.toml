@@ -1,0 +1,1480 @@
+# ═════════════════════════ 标量浮点（v27 M6-101）═════════════════════════
+# 只用 S/D 标量形态（f32/f64）；向量形态已在上面（ABS/NEG 等按排列）。
+# 2 源 FP 与 SDIV/UDIV 同编码族（`DIV2A`：opcode[31:21]、op2d[15:10]），
+# 逐条字节经 clang oracle 核对（tests/arm64_clang_oracle.rs）。
+
+
+[form.FP1]
+# FP 1 源（fneg/fabs/fcvt/fcvtzs/fcvtzu/scvtf/ucvtf/fmov）：**操作数 = dst/src**，
+# 所以 rd/rn 排在常量字段之前；opcode（[31:21]，含类型位）与 opc（[20:10]，
+# 运算码 + op2d）拼出整条指令的常量位。两段位域**不重叠**（bitfield lint 要求）。
+# 与 2 源的共享前缀 = opcode[31:21]；1 源与 2 源靠 [20:10] 的取值区分
+# （1 源的 low6 ∈ {0,16,48}，2 源的 op2d ∈ {2,6,8,10,14,18,22}）。
+fields = [
+  "opcode[31:21]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "opc[20:10]",
+]
+
+[form.FPCMP]
+# FCMP：操作数 = src/src2（rn/rm），rd 恒 0（[4:0] 不分配，编码从 0 字起写）。
+fields = [
+  "opcode[31:21]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "op2d[15:10]",
+]
+
+[inst.FADD_S]
+form = "DIV2A"
+opcode = 0xF1
+match = { op2d = 10 }
+asm = "fadd {dst:fprs:out}, {src:fprs}, {src2:fprs}"
+
+[inst.FADD_D]
+form = "DIV2A"
+opcode = 0xF3
+match = { op2d = 10 }
+asm = "fadd {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.FSUB_S]
+form = "DIV2A"
+opcode = 0xF1
+match = { op2d = 14 }
+asm = "fsub {dst:fprs:out}, {src:fprs}, {src2:fprs}"
+
+[inst.FSUB_D]
+form = "DIV2A"
+opcode = 0xF3
+match = { op2d = 14 }
+asm = "fsub {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.FMUL_S]
+form = "DIV2A"
+opcode = 0xF1
+match = { op2d = 2 }
+asm = "fmul {dst:fprs:out}, {src:fprs}, {src2:fprs}"
+
+[inst.FMUL_D]
+form = "DIV2A"
+opcode = 0xF3
+match = { op2d = 2 }
+asm = "fmul {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.FDIV_S]
+form = "DIV2A"
+opcode = 0xF1
+match = { op2d = 6 }
+asm = "fdiv {dst:fprs:out}, {src:fprs}, {src2:fprs}"
+
+[inst.FDIV_D]
+form = "DIV2A"
+opcode = 0xF3
+match = { op2d = 6 }
+asm = "fdiv {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.FMAX_S]
+form = "DIV2A"
+opcode = 0xF1
+match = { op2d = 18 }
+asm = "fmax {dst:fprs:out}, {src:fprs}, {src2:fprs}"
+
+[inst.FMAX_D]
+form = "DIV2A"
+opcode = 0xF3
+match = { op2d = 18 }
+asm = "fmax {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.FMIN_S]
+form = "DIV2A"
+opcode = 0xF1
+match = { op2d = 22 }
+asm = "fmin {dst:fprs:out}, {src:fprs}, {src2:fprs}"
+
+[inst.FMIN_D]
+form = "DIV2A"
+opcode = 0xF3
+match = { op2d = 22 }
+asm = "fmin {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.FCMP_S]
+form = "FPCMP"
+opcode = 0xF1
+match = { op2d = 8 }
+asm = "fcmp {src:fprs}, {src2:fprs}"
+
+[inst.FCMP_D]
+form = "FPCMP"
+opcode = 0xF3
+match = { op2d = 8 }
+asm = "fcmp {src:fpr}, {src2:fpr}"
+
+[inst.FNEG_S]
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x50 }
+asm = "fneg {dst:fprs:out}, {src:fprs}"
+
+[inst.FNEG_D]
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0x50 }
+asm = "fneg {dst:fpr:out}, {src:fpr}"
+
+[inst.FABS_S]
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x30 }
+asm = "fabs {dst:fprs:out}, {src:fprs}"
+
+[inst.FABS_D]
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0x30 }
+asm = "fabs {dst:fpr:out}, {src:fpr}"
+
+[inst.FSQRT_S]
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x70 }
+asm = "fsqrt {dst:fprs:out}, {src:fprs}"
+
+[inst.FSQRT_D]
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0x70 }
+asm = "fsqrt {dst:fpr:out}, {src:fpr}"
+
+# LLVM clang -target aarch64-none-elf, 2026-11-12; also checked by the live oracle.
+[[vectors]]
+asm = "fsqrt s0, s1"
+bytes = [0x20, 0xC0, 0x21, 0x1E]
+
+[[vectors]]
+asm = "fsqrt d31, d30"
+bytes = [0xDF, 0xC3, 0x61, 0x1E]
+
+[inst.FCVT_S2D]
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0xB0 }
+asm = "fcvt {dst:fpr:out}, {src:fprs}"
+
+[inst.FCVT_D2S]
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0x90 }
+asm = "fcvt {dst:fprs:out}, {src:fpr}"
+
+[inst.FCVTZS_W_S]
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x600 }
+asm = "fcvtzs {dst:r32:out}, {src:fprs}"
+
+[inst.FCVTZS_X_S]
+form = "FP1"
+opcode = 0x4F1
+match = { opc = 0x600 }
+asm = "fcvtzs {dst:r64:out}, {src:fprs}"
+
+[inst.FCVTZS_W_D]
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0x600 }
+asm = "fcvtzs {dst:r32:out}, {src:fpr}"
+
+[inst.FCVTZS_X_D]
+form = "FP1"
+opcode = 0x4F3
+match = { opc = 0x600 }
+asm = "fcvtzs {dst:r64:out}, {src:fpr}"
+
+[inst.FCVTZU_W_S]
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x640 }
+asm = "fcvtzu {dst:r32:out}, {src:fprs}"
+
+[inst.FCVTZU_X_S]
+form = "FP1"
+opcode = 0x4F1
+match = { opc = 0x640 }
+asm = "fcvtzu {dst:r64:out}, {src:fprs}"
+
+[inst.FCVTZU_W_D]
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0x640 }
+asm = "fcvtzu {dst:r32:out}, {src:fpr}"
+
+[inst.FCVTZU_X_D]
+form = "FP1"
+opcode = 0x4F3
+match = { opc = 0x640 }
+asm = "fcvtzu {dst:r64:out}, {src:fpr}"
+
+[inst.SCVTF_S_W]
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x80 }
+asm = "scvtf {dst:fprs:out}, {src:r32}"
+
+[inst.SCVTF_S_X]
+form = "FP1"
+opcode = 0x4F1
+match = { opc = 0x80 }
+asm = "scvtf {dst:fprs:out}, {src:r64}"
+
+[inst.SCVTF_D_W]
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0x80 }
+asm = "scvtf {dst:fpr:out}, {src:r32}"
+
+[inst.SCVTF_D_X]
+form = "FP1"
+opcode = 0x4F3
+match = { opc = 0x80 }
+asm = "scvtf {dst:fpr:out}, {src:r64}"
+
+[inst.UCVTF_S_W]
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0xC0 }
+asm = "ucvtf {dst:fprs:out}, {src:r32}"
+
+[inst.UCVTF_S_X]
+form = "FP1"
+opcode = 0x4F1
+match = { opc = 0xC0 }
+asm = "ucvtf {dst:fprs:out}, {src:r64}"
+
+[inst.UCVTF_D_W]
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0xC0 }
+asm = "ucvtf {dst:fpr:out}, {src:r32}"
+
+[inst.UCVTF_D_X]
+form = "FP1"
+opcode = 0x4F3
+match = { opc = 0xC0 }
+asm = "ucvtf {dst:fpr:out}, {src:r64}"
+
+# FP 无位移访存（无符号偏移族的 imm12=0 形态；见 LDURD 的勘误注释）。
+[inst.LDRS_BASE]
+form = "LSUI"
+opcode = 0xBD
+match = { opc2 = 1, imm12s = 0 }
+asm = "ldr {dst:fprs:out}, [{base:rsp64}]"
+
+[inst.LDRD_BASE]
+form = "LSUI"
+opcode = 0xFD
+match = { opc2 = 1, imm12s = 0 }
+asm = "ldr {dst:fpr:out}, [{base:rsp64}]"
+
+[inst.STRS_BASE]
+form = "LSUI"
+opcode = 0xBD
+match = { opc2 = 0, imm12s = 0 }
+asm = "str {src:fprs}, [{base:rsp64}]"
+
+[inst.STRD_BASE]
+form = "LSUI"
+opcode = 0xFD
+match = { opc2 = 0, imm12s = 0 }
+asm = "str {src:fpr}, [{base:rsp64}]"
+
+# ── 标量浮点降级（v27 M6-101）──
+# `elem`：F32 = 1、F64 = 2（生成物 `elem_id_of` 的标量映射）。
+[[lower.Fadd]]
+when = "elem == 1"
+insts = ["FADD_S {out}, {0}, {1}"]
+
+[[lower.Fadd]]
+when = "elem == 2"
+insts = ["FADD_D {out}, {0}, {1}"]
+
+[[lower.Fsub]]
+when = "elem == 1"
+insts = ["FSUB_S {out}, {0}, {1}"]
+
+[[lower.Fsub]]
+when = "elem == 2"
+insts = ["FSUB_D {out}, {0}, {1}"]
+
+[[lower.Fmul]]
+when = "elem == 1"
+insts = ["FMUL_S {out}, {0}, {1}"]
+
+[[lower.Fmul]]
+when = "elem == 2"
+insts = ["FMUL_D {out}, {0}, {1}"]
+
+[[lower.Fdiv]]
+when = "elem == 1"
+insts = ["FDIV_S {out}, {0}, {1}"]
+
+[[lower.Fdiv]]
+when = "elem == 2"
+insts = ["FDIV_D {out}, {0}, {1}"]
+
+# Fmin/Fmax use shared scalar legalization: FMIN propagates NaNs and even
+# FMINNM propagates sNaN, unlike the IR's number-preferred contract.
+
+[[lower.Fsqrt]]
+vary = { elem = [1, 2], sfx = ["S", "D"] }
+insts = ["FSQRT_{sfx} {out}, {0}"]
+
+[[lower.Fneg]]
+when = "elem == 1"
+insts = ["FNEG_S {out}, {0}"]
+
+[[lower.Fneg]]
+when = "elem == 2"
+insts = ["FNEG_D {out}, {0}"]
+
+[[lower.Fabs]]
+when = "elem == 1"
+insts = ["FABS_S {out}, {0}"]
+
+[[lower.Fabs]]
+when = "elem == 2"
+insts = ["FABS_D {out}, {0}"]
+
+# Fpext/Fptrunc：f32↔f64（FCVT）。IR 里 `Fpext` 必是窄→宽、`Fptrunc` 宽→窄。
+[[lower.Fpext]]
+insts = ["FCVT_S2D {out}, {0}"]
+
+[[lower.Fptrunc]]
+insts = ["FCVT_D2S {out}, {0}"]
+
+# 数值转换由通用 float-convert 合法化展开；源宽度不再从结果 elem 编号反推。
+
+# Fcmp：`fcmp` 置 NZCV 后按 A64 条件选 1/0。**条件码语义按 FCMP 的 NZCV 约定**：
+#   eq(0)/ne(1)/ls(9)/gt(12)/ge(10) 直接可用（int 银行，字面量走 enum.cond）；
+#   mi(4)=符号、vs(6)=溢出、vc(7)=无溢出 在 int 银行没有对应 IR 条件 ⇒ 用**
+#   标志位银行**的 `CSELW_F` + `FlagCC::{S,O,No}`（mi→S、vs→O、vc→No）。
+# 无序（NaN）条件（U*）用"先按有序判定、再 OR 上 vs"两步。
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 1"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW_F {out}, {g}, FlagCC::No, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 2"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW_F {out}, {g}, FlagCC::O, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 3"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW {out}, {g}, 0, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 4"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW {out}, {g}, 1, WZR", "CSELW_F {out}, {g}, FlagCC::No, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 5"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW_F {out}, {g}, FlagCC::S, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 6"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW {out}, {g}, 9, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 7"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW {out}, {g}, 12, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 8"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW {out}, {g}, 10, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 9"
+insts = ["MOVZW {out}, 0"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 10"
+insts = ["MOVZW {out}, 1"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 11"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW {out}, {g}, 0, WZR", "CSELW_F {out}, {g}, FlagCC::O, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 12"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW {out}, {g}, 12, WZR", "CSELW_F {out}, {g}, FlagCC::O, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 13"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW {out}, {g}, 10, WZR", "CSELW_F {out}, {g}, FlagCC::O, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 14"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW_F {out}, {g}, FlagCC::S, WZR", "CSELW_F {out}, {g}, FlagCC::O, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 15"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW {out}, {g}, 9, WZR", "CSELW_F {out}, {g}, FlagCC::O, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 32 && cond == 16"
+insts = ["MOVZW {g}, 1", "FCMP_S {0}, {1}", "CSELW {out}, {g}, 1, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 1"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW_F {out}, {g}, FlagCC::No, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 2"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW_F {out}, {g}, FlagCC::O, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 3"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW {out}, {g}, 0, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 4"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW {out}, {g}, 1, WZR", "CSELW_F {out}, {g}, FlagCC::No, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 5"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW_F {out}, {g}, FlagCC::S, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 6"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW {out}, {g}, 9, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 7"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW {out}, {g}, 12, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 8"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW {out}, {g}, 10, WZR"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 9"
+insts = ["MOVZW {out}, 0"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 10"
+insts = ["MOVZW {out}, 1"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 11"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW {out}, {g}, 0, WZR", "CSELW_F {out}, {g}, FlagCC::O, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 12"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW {out}, {g}, 12, WZR", "CSELW_F {out}, {g}, FlagCC::O, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 13"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW {out}, {g}, 10, WZR", "CSELW_F {out}, {g}, FlagCC::O, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 14"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW_F {out}, {g}, FlagCC::S, WZR", "CSELW_F {out}, {g}, FlagCC::O, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 15"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW {out}, {g}, 9, WZR", "CSELW_F {out}, {g}, FlagCC::O, {out}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64 && cond == 16"
+insts = ["MOVZW {g}, 1", "FCMP_D {0}, {1}", "CSELW {out}, {g}, 1, WZR"]
+
+
+# FP 访存（base-only 形态；`Fload` 结果类型 / `Fstore` 值宽度决定 S/D）。
+[[lower.Fload]]
+when = "elem == 1"
+insts = ["LDRS_BASE {out}, [{0}]"]
+
+[[lower.Fload]]
+when = "elem == 2"
+insts = ["LDRD_BASE {out}, [{0}]"]
+
+[[lower.Fstore]]
+when = "rs1_width == 32"
+insts = ["STRS_BASE {0}, [{1}]"]
+
+[[lower.Fstore]]
+when = "rs1_width == 64"
+insts = ["STRD_BASE {0}, [{1}]"]
+
+[inst.FMADD_S]
+form = "MUL3"
+opcode = 0xF8
+asm = "fmadd {dst:fprs:out}, {src:fprs}, {src2:fprs}, {src3:fprs}"
+
+[inst.FMADD_D]
+form = "MUL3"
+opcode = 0xFA
+asm = "fmadd {dst:fpr:out}, {src:fpr}, {src2:fpr}, {src3:fpr}"
+
+[inst.FRINTP_S]
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x130 }
+asm = "frintp {dst:fprs:out}, {src:fprs}"
+
+[inst.FRINTP_D]
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0x130 }
+asm = "frintp {dst:fpr:out}, {src:fpr}"
+
+[inst.FRINTM_S]
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x150 }
+asm = "frintm {dst:fprs:out}, {src:fprs}"
+
+[inst.FRINTM_D]
+form = "FP1"
+opcode = 0xF3
+match = { opc = 0x150 }
+asm = "frintm {dst:fpr:out}, {src:fpr}"
+
+# Fma / Fceil / Ffloor（v27 M6-102）：FMADD 与 FRINTP(向 +∞)/FRINTM(向 −∞)。
+# `Fcopysign` 仍未做（需要 FPR↔GPR fmov + 符号位掩码的组合，单独一轮）。
+
+[[lower.Fma]]
+when = "elem == 1"
+insts = ["FMADD_S {out}, {0}, {1}, {2}"]
+
+[[lower.Fma]]
+when = "elem == 2"
+insts = ["FMADD_D {out}, {0}, {1}, {2}"]
+
+# 取整语义由共享标量合法化统一实现。
+
+# FPR ↔ GPR 的 fmov（v27 M6-102：Fconst 的末步 + fcopysign/位操作的桥）。
+# 复用 FP1 的 `opcode`（[31:21]）+ `opc`（[20:10]）两段常量：
+#   fmov x←d: 0x4F3/0x180；d←x: 0x4F3/0x1C0；w←s: 0xF1/0x180；s←w: 0xF1/0x1C0。
+[inst.FMOV_X_FROM_D]
+data_width = 64
+form = "FP1"
+opcode = 0x4F3
+match = { opc = 0x180 }
+asm = "fmov {dst:r64:out}, {src:fpr}"
+
+[inst.FMOV_D_FROM_X]
+data_width = 64
+form = "FP1"
+opcode = 0x4F3
+match = { opc = 0x1C0 }
+asm = "fmov {dst:fpr:out}, {src:r64}"
+
+[inst.FMOV_W_FROM_S]
+data_width = 32
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x180 }
+asm = "fmov {dst:r32:out}, {src:fprs}"
+
+[inst.FMOV_S_FROM_W]
+data_width = 32
+form = "FP1"
+opcode = 0xF1
+match = { opc = 0x1C0 }
+asm = "fmov {dst:fprs:out}, {src:r32}"
+
+# Fconst：位模式先按 X 宽材料化（同 Iconst 的四片），再 `fmov` 进 FPR。
+[[lower.Fconst]]
+when = "elem == 1"
+insts = [
+  "MOVZX3 {g}, {fconst_f3}",
+  "MOVKX2 {g}, {fconst_f2}",
+  "MOVKX1 {g}, {fconst_f1}",
+  "MOVKX {g}, {fconst_f0}",
+  "FMOV_S_FROM_W {out}, {g}",
+]
+
+[[lower.Fconst]]
+when = "elem == 2"
+insts = [
+  "MOVZX3 {g}, {fconst_f3}",
+  "MOVKX2 {g}, {fconst_f2}",
+  "MOVKX1 {g}, {fconst_f1}",
+  "MOVKX {g}, {fconst_f0}",
+  "FMOV_D_FROM_X {out}, {g}",
+]
+
+# Fcopysign（v27 M6-103）：|a| 的位型 OR 上 b 的符号位。A64 没有单条指令 ⇒
+# `fabs` 取幅值 + 符号位在 GPR 里拼（`and` 单 bit 逻辑立即数 → `orr`）再 `fmov` 回去。
+# 起点用 `{f}`（FPR 临时）存 |a|，`{g}` 存 b 的符号位、`{g1}` 吞吐位型。
+[[lower.Fcopysign]]
+when = "elem == 1"
+insts = [
+  "FABS_S {f}, {0}",
+  "FMOV_W_FROM_S {g}, {1}",
+  "MOVZX1 {g2}, 32768",
+  "ANDREGX {g}, {g}, {g2}",
+  "FMOV_W_FROM_S {g1}, {f}",
+  "ORRREGX {g1}, {g1}, {g}",
+  "FMOV_S_FROM_W {out}, {g1}",
+]
+
+[[lower.Fcopysign]]
+when = "elem == 2"
+insts = [
+  "FABS_D {f}, {0}",
+  "FMOV_X_FROM_D {g}, {1}",
+  "MOVZX3 {g2}, 32768",
+  "ANDREGX {g}, {g}, {g2}",
+  "FMOV_X_FROM_D {g1}, {f}",
+  "ORRREGX {g1}, {g1}, {g}",
+  "FMOV_D_FROM_X {out}, {g1}",
+]
+# ── 窄宽度访存 + 显式陷阱（v27 M6-104：core 语料逼出来的两处缺口）──
+# `Load`/`Store` 原来只有 32/64 两条规则：`core` 的 `swap_nonoverlapping_bytes`
+# 一类会发 `store i8`/`load i8`（rs1_width=8）⇒ 没有规则。字节/半字用
+# `ldrb/strb`、`ldrh/strh`（零扩展形式；符号扩展由 IR 的 Sextend 单独表达）。
+[[lower.Load]]
+when = "rd == 8"
+insts = ["LDRBW_ND {out}, [{0}]"]
+
+[[lower.Load]]
+when = "rd == 16"
+insts = ["LDRHW_ND {out}, [{0}]"]
+
+[[lower.Store]]
+when = "rs1_width == 8"
+insts = ["STRBW_ND {0}, [{1}]"]
+
+[[lower.Store]]
+when = "rs1_width == 16"
+insts = ["STRHW_ND {0}, [{1}]"]
+
+# 显式陷阱（`Unreachable` terminator / rustc 的 oom shim 走这里）：DSL 按
+# `effect = ["Trap"]` + **无操作数**自动取这条。UDF = 全零字的未定义指令。
+[inst.UDF]
+form = "SYSEXC"
+opcode = 0
+match = { op5 = 0 }
+asm = "udf"
+effect = ["Trap"]
+
+# IR 层**显式** `Opcode::Trap`（不是 Unreachable 终结符）：与 x86 的 `[[lower.Trap]]`
+# / riscv 的 EBREAK 同形。缺这条时 `core::slice::sort` 等 core 代码里的
+# `intrinsics::abort()`（M6-122 起非 Windows 目标降到 Trap）会报
+# `[cap:SPEC_LOWERING_RULE_MISSING] 谱里没有 op Trap 的规则`。
+[[lower.Trap]]
+insts = ["UDF"]
+
+# i1（bool）的访存：LLVM 口径是一个**字节**（x86 也是 mov byte）。
+[[lower.Load]]
+when = "rd == 1"
+insts = ["LDRBW_ND {out}, [{0}]", "ANDIMMW {out}, {out}, 1"]
+
+[[lower.Store]]
+when = "rs1_width == 1"
+insts = ["STRBW_ND {0}, [{1}]"]
+# Undef/Poison（v27 M6-105）：任意值 ⇒ 取零（合法特化，不是"猜语义"）。
+# 整数/指针按 rd 选 X/W 零；浮点先造 GPR 零再 `fmov` 进 FPR（F32/F64 两档）。
+[[lower.Undef]]
+when = "elem == 1"
+insts = ["MOVZW {g}, 0", "FMOV_S_FROM_W {out}, {g}"]
+
+[[lower.Undef]]
+when = "elem == 2"
+insts = ["MOVZX {g}, 0", "FMOV_D_FROM_X {out}, {g}"]
+
+[[lower.Undef]]
+when = "rd == 64"
+insts = ["MOVZX {out}, 0"]
+
+[[lower.Undef]]
+insts = ["MOVZW {out}, 0"]
+
+[[lower.Poison]]
+when = "elem == 1"
+insts = ["MOVZW {g}, 0", "FMOV_S_FROM_W {out}, {g}"]
+
+[[lower.Poison]]
+when = "elem == 2"
+insts = ["MOVZX {g}, 0", "FMOV_D_FROM_X {out}, {g}"]
+
+[[lower.Poison]]
+when = "rd == 64"
+insts = ["MOVZX {out}, 0"]
+
+[[lower.Poison]]
+insts = ["MOVZW {out}, 0"]
+# 六种检查算术统一在 wide_split 展开，NZCV 不承担非机器位宽整数的溢出语义。
+
+# ── NEON 向量算术（v27 M6-134）：V128 的 f32x4 逐元素加/减/乘 ──
+# 只覆盖 **f32x4**（elem=1，rd=128）：f64x2 需要 `fadd.2d` 编码（尚无条目），
+# 整数 .4s 的 Vadd 目前也走这里以外（整数 VADD4S 未接 lowering，见 KD-05）。
+# 缺规则/缺宽度 ⇒ 仍是 `[cap:SPEC_LOWERING_RULE_MISSING]` fail-closed，不静默错值。
+[[lower.Vadd]]
+when = "rd == 128 && elem == 1"
+insts = ["FADD4S {out}, {0}, {1}"]
+
+[[lower.Vsub]]
+when = "rd == 128 && elem == 1"
+insts = ["FSUB4S {out}, {0}, {1}"]
+
+[[lower.Vmul]]
+when = "rd == 128 && elem == 1"
+insts = ["FMUL4S {out}, {0}, {1}"]
+
+# 向量按对象字节数选择 S/D/Q 访存，不能与同宽整数共用 LDRX/STRX。
+# 寄存器仍由拓扑声明的重叠视图映射；窄向量只访问自身的 4/8 字节。
+[[lower.Load]]
+priority = 1
+vary = { rd_vec = [4, 8], sfx = ["S", "D"] }
+insts = ["LDR{sfx}_ND {out}, {0}, 0"]
+
+[[lower.Load]]
+when = "rd_vec == 16"
+insts = ["LDRQ_ND {out}, [{0}]"]
+
+[[lower.Store]]
+priority = 1
+vary = { rs1_vec = [4, 8], sfx = ["S", "D"] }
+insts = ["STR{sfx}_ND {0}, {1}, 0"]
+
+[[lower.Store]]
+when = "rs1_vec == 16"
+insts = ["STRQ_ND {0}, [{1}]"]
+
+# NEON 扩展（v27 M6-135，第一步）：i32x4 减/乘 + splat（dup）。编码 clang oracle：
+#   sub.4s=0x6EA28420  mul.4s=0x4EA29C20  dup.4s,w1=0x4E040C20  dup.2d,x1=0x4E080C20
+# f64x2 的 fadd/fsub/fmul **编码先落谱但暂不接 lowering**（elem 谓词在 f64 上待排查），
+# 保持 fail-closed；因此只加 inst，不加规则。
+[inst.ISUB4S_Q]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 2, vec_c = 1, vec_d = 0x21 }
+asm = "sub.4s {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+# 窄向量按目标排列编码；不可假设高半寄存器或对象填充存在。
+[inst.VMUL4H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 1, vec_c = 1, vec_d = 39 }
+asm = "mul.4h {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VMUL2S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 2, vec_c = 1, vec_d = 39 }
+asm = "mul.2s {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# SQDMULH 的合法向量元素只有 i16、i32；保留原生饱和与 FPSR.QC 累积副作用。
+[inst.SQDMULH4H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 1, vec_c = 1, vec_d = 45 }
+asm = "sqdmulh.4h {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.SQDMULH8H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 45 }
+asm = "sqdmulh.8h {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.SQDMULH2S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 2, vec_c = 1, vec_d = 45 }
+asm = "sqdmulh.2s {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.SQDMULH4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 45 }
+asm = "sqdmulh.4s {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.IMUL4S_Q]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 0x27 }
+asm = "mul.4s {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+# splat：源是 GPR（R 槽），imm5 由固定 rm 钉住（4 = .4s，8 = .2d）。
+[inst.DUP4S_W]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 0, vec_d = 3, rm = 4 }
+asm = "dup.4s {dst:fpr:out}, {src:r32}"
+
+[inst.DUP2D_X]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 0, vec_d = 3, rm = 8 }
+asm = "dup.2d {dst:fpr:out}, {src:r64}"
+
+# splat 的**源寄存器堆**（v27 KD-05 修正）：本谱把标量 f32/f64 映射到 **FPR** 值类
+# （`reg_class_for(f32) = FPR(32)`、f64 = FPR(64)），所以 splat 的源标量在
+# **SIMD/FP 寄存器堆**里；而 `dup …, wN`/`dup …, xN`（DUP (general)）读的是**通用**
+# 寄存器堆（W13 与 S13 是不同物理寄存器）⇒ 直接发 DUP (general) 拿到的是 0，
+# splat **静默全零**。实测端到端：`Simd::<f32,4>::splat(10.0)` 的机器码是
+# `str s14,[fp-184]; ldr s13,[fp-184]; dup v12.4s, w13` ⇒ lanes 全 0。
+#
+# 修法走**已有的两条桥**（Fconst/Fcopysign 就是这么做的），不新增指令：
+# `fmov w/x{g}, s/d{src}` 把位型搬进 GPR，再 `dup.4s/2d {out}, w/x{g}`。
+# 不用 DUP (element)（`dup vD.4s, vN.s[0]`）的原因：它的排列写在**寄存器**上，
+# 而本谱"排列写在助记符上"的模板族里，寄存器后的 `.4s` 段解析不回来
+# （asm/README「卡住的一步」那条既有缺口）——绕开它比修词法面划算。
+
+
+# NEON 扩展 lowering（v27 M6-135）：i32x4 减/乘与 splat（f32/i32 → dup.4s；
+# f64/i64 → dup.2d）。Vadd 的 i32x4 复用既有 VADD4S 规则（elem=3 那条在 M6-134 之后补）。
+# 8 字节对象承载 .8b/.4h/.2s；匹配对象宽度而非寄存器上限。
+[[lower.Vadd]]
+when = "rd_vec == 8 && elem == 5"
+insts = ["VADD8B {out}, {0}, {1}"]
+
+[[lower.Vadd]]
+when = "rd_vec == 8 && elem == 6"
+insts = ["VADD4H {out}, {0}, {1}"]
+
+[[lower.Vadd]]
+when = "rd_vec == 8 && elem == 3"
+insts = ["VADD2S {out}, {0}, {1}"]
+
+[[lower.Vmul]]
+when = "rd_vec == 8 && elem == 5"
+insts = ["VMUL8B {out}, {0}, {1}"]
+
+[[lower.Vmul]]
+when = "rd_vec == 8 && elem == 6"
+insts = ["VMUL4H {out}, {0}, {1}"]
+
+[[lower.Vmul]]
+when = "rd_vec == 8 && elem == 3"
+insts = ["VMUL2S {out}, {0}, {1}"]
+
+[[lower.Vsub]]
+when = "rd == 128 && elem == 3"
+insts = ["ISUB4S_Q {out}, {0}, {1}"]
+
+[[lower.Vmul]]
+when = "rd == 128 && elem == 3"
+insts = ["IMUL4S_Q {out}, {0}, {1}"]
+
+[[lower.Vadd]]
+when = "rd == 128 && elem == 3"
+insts = ["VADD4S {out}, {0}, {1}"]
+
+# splat 按**源操作数所在的寄存器堆**分派（v27 KD-05 修正；旧实现把 f32/f64 的
+# 源当成 GPR 送进 DUP (general)，端到端 splat 静默全零，实测见上方 inst.DUP4S_W 注释）：
+#   1 = f32 → FPR(32) → `fmov w{g}, s` + DUP (general)
+#   2 = f64 → FPR(64) → `fmov x{g}, d` + DUP (general)
+#   3 = i32 → GPR(32) → DUP4S_W（dup.4s vD, wN）
+#   4 = i64 → GPR(64) → DUP2D_X（dup.2d vD, xN）
+[[lower.Vbroadcast]]
+when = "rd == 128 && elem == 1"
+insts = ["FMOV_W_FROM_S {g}, {0}", "DUP4S_W {out}, {g}"]
+
+[[lower.Vbroadcast]]
+when = "rd == 128 && elem == 2"
+insts = ["FMOV_X_FROM_D {g}, {0}", "DUP2D_X {out}, {g}"]
+
+[[lower.Vbroadcast]]
+when = "rd == 128 && elem == 3"
+insts = ["DUP4S_W {out}, {0}"]
+
+[[lower.Vbroadcast]]
+when = "rd == 128 && elem == 4"
+insts = ["DUP2D_X {out}, {0}"]
+
+# f64x2 浮点向量编码（v27 M6-135）：先落谱、暂不接 lowering（elem 谓词待排查，
+# 因此 V* 规则不存在 ⇒ 运行时仍 fail-closed）。oracle：fadd.2d=0x4E62D420、
+# fsub.2d=0x4EE2D420、fmul.2d=0x6E62DC20（全 v0 时为各自 -0x20020）。
+[inst.FADD2D]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 0x35 }
+asm = "fadd.2d {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+[inst.FSUB2D]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 3, vec_c = 1, vec_d = 0x35 }
+asm = "fsub.2d {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+[inst.FMUL2D]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 0x37 }
+asm = "fmul.2d {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+# f64x2 lowering（v27 M6-135）：elem=2、rd=128。
+[[lower.Vadd]]
+when = "rd == 128 && elem == 2"
+insts = ["FADD2D {out}, {0}, {1}"]
+
+[[lower.Vsub]]
+when = "rd == 128 && elem == 2"
+insts = ["FSUB2D {out}, {0}, {1}"]
+
+[[lower.Vmul]]
+when = "rd == 128 && elem == 2"
+insts = ["FMUL2D {out}, {0}, {1}"]
+
+# NEON：div / neg / abs（v27 M6-137）。oracle：
+#   fdiv.4s=0x6E22FC20 fdiv.2d=0x6E62FC20
+#   fneg.4s=0x6EA0F820 fneg.2d=0x6EE0F820 fabs.4s=0x4EA0F820 fabs.2d=0x4EE0F820
+#   neg.4s=0x6EA0B820 abs.4s=0x4EA0B820 neg.2d=0x6EE0B820
+[inst.FDIV4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 0, vec_c = 1, vec_d = 0x3F }
+asm = "fdiv.4s {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+[inst.FDIV2D]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 0x3F }
+asm = "fdiv.2d {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+[inst.FNEG4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 2, vec_c = 1, vec_d = 0x3E, rm = 0 }
+asm = "fneg.4s {dst:fprq:out}, {src:fprq}"
+
+[inst.FNEG2D]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 3, vec_c = 1, vec_d = 0x3E, rm = 0 }
+asm = "fneg.2d {dst:fprq:out}, {src:fprq}"
+
+[inst.FABS4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 0x3E, rm = 0 }
+asm = "fabs.4s {dst:fprq:out}, {src:fprq}"
+
+[inst.FABS2D]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 3, vec_c = 1, vec_d = 0x3E, rm = 0 }
+asm = "fabs.2d {dst:fprq:out}, {src:fprq}"
+
+[inst.INEG4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 2, vec_c = 1, vec_d = 0x2E, rm = 0 }
+asm = "neg.4s {dst:fprq:out}, {src:fprq}"
+
+[inst.IABS4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 0x2E, rm = 0 }
+asm = "abs.4s {dst:fprq:out}, {src:fprq}"
+
+
+# NEON div/neg/abs lowering（v27 M6-137）：i32/i64 的 Vdiv 无 NEON 整数除法 ⇒ 无规则（fail-closed）。
+[[lower.Vdiv]]
+when = "rd == 128 && elem == 1"
+insts = ["FDIV4S {out}, {0}, {1}"]
+
+[[lower.Vdiv]]
+when = "rd == 128 && elem == 2"
+insts = ["FDIV2D {out}, {0}, {1}"]
+
+[[lower.Vneg]]
+when = "rd == 128 && elem == 1"
+insts = ["FNEG4S {out}, {0}"]
+
+[[lower.Vneg]]
+when = "rd == 128 && elem == 2"
+insts = ["FNEG2D {out}, {0}"]
+
+[[lower.Vneg]]
+when = "rd == 128 && elem == 3"
+insts = ["INEG4S {out}, {0}"]
+
+[[lower.Vabs]]
+when = "rd == 128 && elem == 1"
+insts = ["FABS4S {out}, {0}"]
+
+[[lower.Vabs]]
+when = "rd == 128 && elem == 2"
+insts = ["FABS2D {out}, {0}"]
+
+[[lower.Vabs]]
+when = "rd == 128 && elem == 3"
+insts = ["IABS4S {out}, {0}"]
+# NEON lane 提取（v27 M6-138）：umov w, v.s[i]（i32x4）。oracle：
+#   umov w0,v1.s[0..3] = 0x0E043C20 / 0x0E0C3C20 / 0x0E143C20 / 0x0E1C3C20
+# （f32 lane 走 mov s, v.s[i] 会与标量浮点 11 位 opcode 前缀在解码 trie 上冲突，
+#  暂不接；i32 lane 提取已够用，f32 保持 fail-closed。）
+[inst.UMOV4S_L0]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 0, vec_d = 0x0F, rm = 4 }
+asm = "umov {dst:r32:out}, {src:fpr}.s[0]"
+
+[inst.UMOV4S_L1]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 0, vec_d = 0x0F, rm = 12 }
+asm = "umov {dst:r32:out}, {src:fpr}.s[1]"
+
+[inst.UMOV4S_L2]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 0, vec_d = 0x0F, rm = 20 }
+asm = "umov {dst:r32:out}, {src:fpr}.s[2]"
+
+[inst.UMOV4S_L3]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 0, vec_d = 0x0F, rm = 28 }
+asm = "umov {dst:r32:out}, {src:fpr}.s[3]"
+
+
+# lane 提取 lowering：imm0 = lane、elem = 结果标量类型（3=i32）。
+[[lower.Vextract]]
+when = "imm0 == 0 && elem == 3"
+insts = ["UMOV4S_L0 {out}, {0}"]
+
+[[lower.Vextract]]
+when = "imm0 == 1 && elem == 3"
+insts = ["UMOV4S_L1 {out}, {0}"]
+
+[[lower.Vextract]]
+when = "imm0 == 2 && elem == 3"
+insts = ["UMOV4S_L2 {out}, {0}"]
+
+[[lower.Vextract]]
+when = "imm0 == 3 && elem == 3"
+insts = ["UMOV4S_L3 {out}, {0}"]
+
+# ═══════ NEON 覆盖面补齐（v27 KD-05 剩余项：整数算术 / 位运算 / 位重解释 /
+# lane 提取（浮点）/ lane 插入）。**全部编码由 clang --target=aarch64-none-elf +
+# llvm-objdump 逐字核对**（oracle 表见每条上的注释；tests/arm64_clang_oracle.rs 会
+# 把同一批汇编文本再交给本机 clang 逐字节对拍）。
+# 文本面：这一批**全部用 D 视图槽 `fpr`**（`[reg.fpr64]` 的规范名就是 `V0..V31`），
+# 与"排列写在助记符上"的老族（VADD16B/VAND16B/VORR8B…）一致 ⇒ 汇编文本就是
+# clang/GAS 的 `add.16b v0, v0, v0` / `umov x0, v0.d[0]` / `mov v0.s[0], w0`
+# （M6-134..138 那批用的是 `fprq`，文本面渲染成 `q0`；两批并存，编码相同）。
+
+# ── A. 整数 add / sub / mul（V128）──
+# oracle（全 v0 操作数形态）：add.16b=0x4E208400、add.8h=0x4E608400、
+# add.2d=0x4EE08400；sub.16b=0x6E208400、sub.8h=0x6E608400、sub.2d=0x6EE08400；
+# mul.16b=0x4E209C00、mul.8h=0x4E609C00（NEON 没有 64 位 lane 的整数乘 ⇒ 无 mul.2d）。
+# add.16b/.8h（VADD16B/VADD8H）与 add.4s（VADD4S）早已在谱里，这里只补缺的。
+[inst.VADD2D]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 3, vec_c = 1, vec_d = 0x21 }
+asm = "add.2d {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VSUB16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 0, vec_c = 1, vec_d = 0x21 }
+asm = "sub.16b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VSUB8H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 0x21 }
+asm = "sub.8h {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VSUB2D]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 3, vec_c = 1, vec_d = 0x21 }
+asm = "sub.2d {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VMUL16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 1, vec_d = 0x27 }
+asm = "mul.16b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VMUL8H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 0x27 }
+asm = "mul.8h {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# ── B. 向量位运算（V128）──
+# oracle：and.16b=0x4E201C00（VAND16B 已在谱里）、orr.16b=0x4EA01C00（VORR16B 已在谱里）、
+# eor.16b=0x6E201C00（本条新增）。
+[inst.VEOR16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 0, vec_c = 1, vec_d = 7 }
+asm = "eor.16b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# ── D. lane 提取用的第二个视图：umov x, v.d[i]（f64x2 的 lane 0/1）──
+# oracle：umov x0,v0.d[0]=0x4E083C00、umov x0,v0.d[1]=0x4E183C00
+# （imm5 = 8/24；s 视图的 4/12/20/28 见上面的 UMOV4S_L*）。
+[inst.UMOV2D_L0]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 0, vec_d = 0x0F, rm = 8 }
+asm = "umov {dst:r64:out}, {src:fpr}.d[0]"
+
+[inst.UMOV2D_L1]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 0, vec_d = 0x0F, rm = 24 }
+asm = "umov {dst:r64:out}, {src:fpr}.d[1]"
+
+# ── E. lane 插入：INS（general）——`mov vD.s[i], wN` / `mov vD.d[i], xN` ──
+# oracle：mov v0.s[0..3], w0 = 0x4E041C00 / 0x4E0C1C00 / 0x4E141C00 / 0x4E1C1C00
+#         mov v0.d[0..1], x0 = 0x4E081C00 / 0x4E181C00
+# 与 M6-138 注释里说的"`mov s, v.s[i]` 解码 trie 冲突"**无关**：那是**读取**方向的
+# `ins`/`mov` 到标量 FPR（11 位 opcode 前缀与标量浮点族撞车）；这里写的是
+# INS (general) 的**写入**方向（vec←GPR，vq=1/vec_c=0/vec_d=7），trie 上无冲突。
+[inst.VINS4S_L0]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 0, vec_d = 7, rm = 4 }
+asm = "mov {dst:fpr:out}.s[0], {src:r32}"
+
+[inst.VINS4S_L1]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 0, vec_d = 7, rm = 12 }
+asm = "mov {dst:fpr:out}.s[1], {src:r32}"
+
+[inst.VINS4S_L2]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 0, vec_d = 7, rm = 20 }
+asm = "mov {dst:fpr:out}.s[2], {src:r32}"
+
+[inst.VINS4S_L3]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 0, vec_d = 7, rm = 28 }
+asm = "mov {dst:fpr:out}.s[3], {src:r32}"
+
+[inst.VINS2D_L0]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 0, vec_d = 7, rm = 8 }
+asm = "mov {dst:fpr:out}.d[0], {src:r64}"
+
+[inst.VINS2D_L1]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 0, vec_d = 7, rm = 24 }
+asm = "mov {dst:fpr:out}.d[1], {src:r64}"
+
+# ── A/B lowering（V128；elem 编号见 pattern.rs::scalar_elem_id：1=f32/2=f64/
+# 3=i32/4=i64/5=i8/6=i16）──
+# i64 的 Vmul **没有**规则（NEON 无 64 位 lane 整数乘）⇒ 保持 fail-closed。
+[[lower.Vadd]]
+when = "rd == 128 && elem == 5"
+insts = ["VADD16B {out}, {0}, {1}"]
+
+[[lower.Vadd]]
+when = "rd == 128 && elem == 6"
+insts = ["VADD8H {out}, {0}, {1}"]
+
+[[lower.Vadd]]
+when = "rd == 128 && elem == 4"
+insts = ["VADD2D {out}, {0}, {1}"]
+
+[[lower.Vsub]]
+when = "rd == 128 && elem == 5"
+insts = ["VSUB16B {out}, {0}, {1}"]
+
+[[lower.Vsub]]
+when = "rd == 128 && elem == 6"
+insts = ["VSUB8H {out}, {0}, {1}"]
+
+[[lower.Vsub]]
+when = "rd == 128 && elem == 4"
+insts = ["VSUB2D {out}, {0}, {1}"]
+
+[[lower.Vmul]]
+when = "rd == 128 && elem == 5"
+insts = ["VMUL16B {out}, {0}, {1}"]
+
+[[lower.Vmul]]
+when = "rd == 128 && elem == 6"
+insts = ["VMUL8H {out}, {0}, {1}"]
+
+# 位运算的向量形态：**比标量规则多一个谓词叶子**（rd + rs1_width 双 128），
+# 因此无论声明序都压过下面标量的 `elem = 2` 规则与无谓词的 W 兜底——
+# 否则 V128 的 Band 会落进 ANDREGW（GPR 指令、VEC 寄存器）而**静默错值**。
+[[lower.Band]]
+when = "rd == 128 && rs1_width == 128"
+insts = ["VAND16B {out}, {0}, {1}"]
+
+[[lower.Bor]]
+when = "rd == 128 && rs1_width == 128"
+insts = ["VORR16B {out}, {0}, {1}"]
+
+[[lower.Bxor]]
+when = "rd == 128 && rs1_width == 128"
+insts = ["VEOR16B {out}, {0}, {1}"]
+
+# ── C. Vbitcast（同宽位重解释）：`orr vD.16b, vN.16b, vN.16b` 即 128 位 move ──
+# （VORR16B 带 `data_width = 128`，同时是搬移表里的 Q 搬运；oracle：0x4EA11C20 = v0←v1）
+[[lower.Vbitcast]]
+when = "rd == 128"
+insts = ["VORR16B {out}, {0}, {0}"]
+
+# ── Vconcat / Vsplit：128 位 NEON 向量拼接（两源低 64 位交错）与折半抽取 ──
+[[lower.Vconcat]]
+when = "rd == 128"
+insts = ["ZIP1_2D {out}, {0}, {1}"]
+
+[[lower.Vsplit]]
+vary = { imm0 = [0, 1], op = ["VORR16B", "EXT16B_8"] }
+insts = ["{op} {out}, {0}, {0}"]
+
+# ── D. 浮点 lane 提取（f32 lane0..3 / f64 lane0..1）──
+# 两步走：`umov w/x, v.s[i]` 把**位型**搬进 GPR，再 `fmov s/d, w/x` 进标量 FPR 结果。
+# 这样绕开了 `mov s, v.s[i]`（标量 FPR 目标）与标量浮点 11 位 opcode 前缀的解码 trie 冲突；
+# 位型一路无损（NEON 里 f32/f64 lane 与 i32/i64 lane 同宽度）。
+[[lower.Vextract]]
+when = "imm0 == 0 && elem == 1"
+insts = ["UMOV4S_L0 {g}, {0}", "FMOV_S_FROM_W {out}, {g}"]
+
+[[lower.Vextract]]
+when = "imm0 == 1 && elem == 1"
+insts = ["UMOV4S_L1 {g}, {0}", "FMOV_S_FROM_W {out}, {g}"]
+
+[[lower.Vextract]]
+when = "imm0 == 2 && elem == 1"
+insts = ["UMOV4S_L2 {g}, {0}", "FMOV_S_FROM_W {out}, {g}"]
+
+[[lower.Vextract]]
+when = "imm0 == 3 && elem == 1"
+insts = ["UMOV4S_L3 {g}, {0}", "FMOV_S_FROM_W {out}, {g}"]
+
+[[lower.Vextract]]
+when = "imm0 == 0 && elem == 2"
+insts = ["UMOV2D_L0 {g}, {0}", "FMOV_D_FROM_X {out}, {g}"]
+
+[[lower.Vextract]]
+when = "imm0 == 1 && elem == 2"
+insts = ["UMOV2D_L1 {g}, {0}", "FMOV_D_FROM_X {out}, {g}"]
+
+# ── E. lane 插入（Vinsert，rd=128、imm0 = lane）──
+# 模板 = 先把源向量整体搬到 out（Q 搬运），再 INS 单 lane —— 其余 lane 保持不变。
+# elem 1(f32)/2(f64) 的标量操作数在 FPR 里 ⇒ 先 `fmov w/x, s/d` 取位型；
+# elem 3(i32)/4(i64) 本来就在 GPR ⇒ 直接 INS。
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 1 && imm0 == 0"
+insts = ["VORR16B {out}, {0}, {0}", "FMOV_W_FROM_S {g}, {1}", "VINS4S_L0 {out}, {g}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 1 && imm0 == 1"
+insts = ["VORR16B {out}, {0}, {0}", "FMOV_W_FROM_S {g}, {1}", "VINS4S_L1 {out}, {g}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 1 && imm0 == 2"
+insts = ["VORR16B {out}, {0}, {0}", "FMOV_W_FROM_S {g}, {1}", "VINS4S_L2 {out}, {g}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 1 && imm0 == 3"
+insts = ["VORR16B {out}, {0}, {0}", "FMOV_W_FROM_S {g}, {1}", "VINS4S_L3 {out}, {g}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 2 && imm0 == 0"
+insts = ["VORR16B {out}, {0}, {0}", "FMOV_X_FROM_D {g}, {1}", "VINS2D_L0 {out}, {g}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 2 && imm0 == 1"
+insts = ["VORR16B {out}, {0}, {0}", "FMOV_X_FROM_D {g}, {1}", "VINS2D_L1 {out}, {g}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 3 && imm0 == 0"
+insts = ["VORR16B {out}, {0}, {0}", "VINS4S_L0 {out}, {1}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 3 && imm0 == 1"
+insts = ["VORR16B {out}, {0}, {0}", "VINS4S_L1 {out}, {1}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 3 && imm0 == 2"
+insts = ["VORR16B {out}, {0}, {0}", "VINS4S_L2 {out}, {1}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 3 && imm0 == 3"
+insts = ["VORR16B {out}, {0}, {0}", "VINS4S_L3 {out}, {1}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 4 && imm0 == 0"
+insts = ["VORR16B {out}, {0}, {0}", "VINS2D_L0 {out}, {1}"]
+
+[[lower.Vinsert]]
+when = "rd == 128 && elem == 4 && imm0 == 1"
+insts = ["VORR16B {out}, {0}, {0}", "VINS2D_L1 {out}, {1}"]
+
+# ── F. Vconst（V128）：把 128 位常量材料化到 Q 寄存器 ──
+# 走**同一套 MOVZ/MOVK 分片**（与 `[[lower.Iconst]]`/`[[lower.Fconst]]` 同口径），
+# 分片来自 `{vconst_lo_f*}`/`{vconst_hi_f*}`，按显式字节范围读取连续两半，
+# 不依赖向量的元素类型（见 DSL 占位符表）：
+#   ① 低 64 位 → 1×MOVZX3 + 3×MOVKX 装进 scratch GPR `{g}`，`FMOV_D_FROM_X` 送进
+#      `d{out}`（写 D 视图会把 Q 的高 64 位清零 ⇒ **必须先低后半**）；
+#   ② 高 64 位 → 同一个 `{g}` 再拼四片，`VINS2D_L1`（`mov v0.d[1], xN`）写进 lane 1。
+# 只需要 1 个 GPR scratch（`{g}`），不动 `[machine].scratch` 的三个。
+# 常量 [1.0,2.0,3.0,4.0] 的位型：lo = 0x40000000_3F800000、hi = 0x40800000_40400000
+# ⇒ 4 条 movz/movk + fmov d + 4 条 + ins；分片值与编码由
+# `a64_neon_encoding_matches_clang_oracle`（clang 逐字节）与
+# `lowering_arm64_neon_vconst`（降级+编码）双重钉住。
+[[lower.Vconst]]
+when = "rd == 128"
+insts = [
+  "MOVZX3 {g}, {vconst_lo_f3}",
+  "MOVKX2 {g}, {vconst_lo_f2}",
+  "MOVKX1 {g}, {vconst_lo_f1}",
+  "MOVKX {g}, {vconst_lo_f0}",
+  "FMOV_D_FROM_X {out}, {g}",
+  "MOVZX3 {g}, {vconst_hi_f3}",
+  "MOVKX2 {g}, {vconst_hi_f2}",
+  "MOVKX1 {g}, {vconst_hi_f1}",
+  "MOVKX {g}, {vconst_hi_f0}",
+  "VINS2D_L1 {out}, {g}",
+]
+
+# 调用序列由目标声明，参数与结果仍消费实际调用点 ABI。
+[[lower.Call]]
+insts = ["BL {callee}"]
+
+[[lower.CallIndirect]]
+insts = ["BLR {0}"]
+
+# ── A64 立即数移位别名（lsl/lsr/asr #k）：clang --target=aarch64 对拍字节 ──
+# lsl x0,x1,#k / lsr ... / asr ...（k 为常量）；W 形式 k<32。解码按
+# immr/imms 关系区分 lsl/lsr（k=0 同编码归 lsl），asr 是 SBFM 独立 opcode。
+
+[[vectors]]
+asm = "lsl x0, x1, #0"
+bytes = [0x20, 0xFC, 0x40, 0xD3]
+
+[[vectors]]
+asm = "lsl x0, x1, #1"
+bytes = [0x20, 0xF8, 0x7F, 0xD3]
+
+[[vectors]]
+asm = "lsl x0, x1, #5"
+bytes = [0x20, 0xE8, 0x7B, 0xD3]
+
+[[vectors]]
+asm = "lsl x0, x1, #13"
+bytes = [0x20, 0xC8, 0x73, 0xD3]
+
+[[vectors]]
+asm = "lsl x0, x1, #31"
+bytes = [0x20, 0x80, 0x61, 0xD3]
+
+[[vectors]]
+asm = "lsl x0, x1, #63"
+bytes = [0x20, 0x00, 0x41, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #0"
+bytes = [0x20, 0xFC, 0x40, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #1"
+bytes = [0x20, 0xFC, 0x41, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #5"
+bytes = [0x20, 0xFC, 0x45, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #13"
+bytes = [0x20, 0xFC, 0x4D, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #31"
+bytes = [0x20, 0xFC, 0x5F, 0xD3]
+
+[[vectors]]
+asm = "lsr x0, x1, #63"
+bytes = [0x20, 0xFC, 0x7F, 0xD3]
+
+[[vectors]]
+asm = "asr x0, x1, #0"
+bytes = [0x20, 0xFC, 0x40, 0x93]
+
+[[vectors]]
+asm = "asr x0, x1, #1"
+bytes = [0x20, 0xFC, 0x41, 0x93]
+
+[[vectors]]
+asm = "asr x0, x1, #5"
+bytes = [0x20, 0xFC, 0x45, 0x93]
+
+[[vectors]]
+asm = "asr x0, x1, #13"
+bytes = [0x20, 0xFC, 0x4D, 0x93]
+
+[[vectors]]
+asm = "asr x0, x1, #31"
+bytes = [0x20, 0xFC, 0x5F, 0x93]
+
+[[vectors]]
+asm = "asr x0, x1, #63"
+bytes = [0x20, 0xFC, 0x7F, 0x93]
+
+[[vectors]]
+asm = "lsl w0, w1, #0"
+bytes = [0x20, 0x7C, 0x00, 0x53]
+
+[[vectors]]
+asm = "lsl w0, w1, #5"
+bytes = [0x20, 0x68, 0x1B, 0x53]
+
+[[vectors]]
+asm = "lsl w0, w1, #13"
+bytes = [0x20, 0x48, 0x13, 0x53]
+
+[[vectors]]
+asm = "lsl w0, w1, #31"
+bytes = [0x20, 0x00, 0x01, 0x53]
+
+[[vectors]]
+asm = "lsr w0, w1, #0"
+bytes = [0x20, 0x7C, 0x00, 0x53]
+
+[[vectors]]
+asm = "lsr w0, w1, #5"
+bytes = [0x20, 0x7C, 0x05, 0x53]
+
+[[vectors]]
+asm = "lsr w0, w1, #13"
+bytes = [0x20, 0x7C, 0x0D, 0x53]
+
+[[vectors]]
+asm = "lsr w0, w1, #31"
+bytes = [0x20, 0x7C, 0x1F, 0x53]
+
+[[vectors]]
+asm = "asr w0, w1, #0"
+bytes = [0x20, 0x7C, 0x00, 0x13]
+
+[[vectors]]
+asm = "asr w0, w1, #5"
+bytes = [0x20, 0x7C, 0x05, 0x13]
+
+[[vectors]]
+asm = "asr w0, w1, #13"
+bytes = [0x20, 0x7C, 0x0D, 0x13]
+
+[[vectors]]
+asm = "asr w0, w1, #31"
+bytes = [0x20, 0x7C, 0x1F, 0x13]
+
+[[vectors]]
+comment = "X 立即数移位量越界（必须 < 位宽）"
+asm = "lsl x0, x1, #64"
+error = "rejected by codec"
+
+[[vectors]]
+comment = "W 立即数移位量越界（必须 < 32）"
+asm = "lsl w0, w1, #32"
+error = "rejected by codec"

@@ -1,7 +1,8 @@
-# ISA-DSL v22 — 语法规范（唯一 DSL 语法）
+# ISA-DSL v23 — 语法规范（唯一 DSL 语法）
 
-> 状态：[active]（2026-10-12 更新到 v22：v18 的 S0–S7、v21 的 W1–W11、v22 的
-> 「操作数声明与字段绑定就地写进 `asm`」迁移与人体工学改造均已落地）。**这是 ISA 谱
+> 状态：[active]（2026-12-25 更新到 **v23**：在 v22 操作数内联声明基础上，完成字符串表达式谓词、
+> 通用 `segments` 字节流编码、开放 `[reg.*]` 能力类、多标志组 `flags = { defs, uses }`、
+> `@` 交换律 / `c:const` 常量捕获树模式与 `{expr}` 内联求值升级）。**这是 ISA 谱
 > （`isa/*.toml`）的唯一现行规范**——写/改谱先看本文。
 >
 > | 想做什么 | 看哪里 |
@@ -22,8 +23,8 @@
 
 ## 目录
 
-- [ISA-DSL v22 — 语法规范（唯一 DSL 语法）](#isa-dsl-v22--语法规范唯一-dsl-语法)
-- [版本与现状（v22）](#版本与现状v22)
+- [ISA-DSL v23 — 语法规范（唯一 DSL 语法）](#isa-dsl-v23--语法规范唯一-dsl-语法)
+- [版本与现状（v23）](#版本与现状v23)
 - [键总览（速查表）](#键总览速查表)
   - [帧展开契约](#帧展开契约)
 - [单位速查表](#单位速查表)
@@ -45,7 +46,7 @@
   - [`[conventions.mem]` — 内存操作数的文本形态](#conventionsmem--内存操作数的文本形态)
 - [写一条指令用哪几个键（决策树）](#写一条指令用哪几个键决策树)
 - [紧凑字段声明](#紧凑字段声明)
-- [操作数声明写进 `asm`（v22）](#操作数声明写进-asmv22)
+- [操作数声明写进 `asm`（v22/v23）](#操作数声明写进-asmv22v23)
   - [lowering 占位符（v28 M1：数据化表达式）](#lowering-占位符v28-m1数据化表达式)
 - [`[operand.<名字>]` — 操作数声明](#operand名字--操作数声明)
 - [`[form.<名字>]` — 编码形式（可选预设）](#form名字--编码形式可选预设)
@@ -85,14 +86,17 @@
 
 ---
 
-## 版本与现状（v22）
+## 版本与现状（v23）
 
-v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼容层）。写谱时只需要记住这几条"唯一"：
+v23 是 v22 收口后的**语法净化与任意 ISA 通用性升级**（破坏性重写：不保留兼容层）。写谱时只需要记住这几条"唯一"：
 
 | 唯一 | 本节 |
 | --- | --- |
 | `[family.<名>]`（共享 `asm` 宏 + `rows`）——指令族的唯一复用机制，`group` 必须显式声明 | [指令族](#family名--指令族统一-asm-模板宏) |
-| 操作数声明**就地写在 `asm` 里**：`{名字:槽[:角色][@字段][#序号]}` 一次声明类型、角色与绑定 | [内联声明](#操作数声明写进-asmv22) |
+| 操作数声明**就地写在 `asm` 里**：`{名字:槽[:角色][@字段][#序号]}` 一次声明类型、角色与绑定 | [内联声明](#操作数声明写进-asmv22v23) |
+| 谓词统一使用**字符串表达式**（`when = "rs1_width >= 32 && imm0 in -128..=127"`），移除 TOML 表式谓词 | [`[pred.<名字>]`](#pred名字--给谓词起名字) |
+| 变长编码统一收口至 `segments = [...]` 通用段原语，指令约束支持 `clobbers`、`tied` 与 `flags = { defs, uses }` | [`[inst.<名字>]`](#inst名字--指令) |
+| 树模式支持可交换 `@`、常量捕获 `c:const` 与模板内联常量表达式 `{1 << c}` | [`[[lower.<op>]]`](#lowerop--指令选择与树模式) |
 | `[encoding]` 宽度三态：`fixed` / `mixed` / `prefix_scan` | [`[encoding]`](#encoding--指令宽度三态) |
 | `[asm.reloc.<名>]` / `[asm.pseudo.<名>]` / `[asm.immfn.<名>]` / `[pred.<名字>]` | 各自小节 |
 | `[enum.<表名>]`（条件码 / 位集合 / 命名立即数表）与 `[conventions.mem]`（数据表） | [`[enum.cond]`](#enumcond--条件码表三类表三处用)、[`[conventions]`](#conventions--isa-约定) |
@@ -101,10 +105,10 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 | `[[vectors]]`（谱内测试向量）/ `[[override]]` | [测试向量](#谱内测试向量vectors) |
 | 生成期自测 `__spec_tests` | [生成期自测](#生成期自测__spec_tests) |
 
-谱还可以可选地声明它按哪一版写：`[meta].dsl = "v22"`（见 [`[meta]`](#meta--元信息与寄存器组)）——
-声明不解锁任何旧写法，只让未知键的诊断带上"谱声明 vNN、现行 v22"的对照。
+谱还可以可选地声明它按哪一版写：`[meta].dsl = "v23"`（见 [`[meta]`](#meta--元信息与寄存器组)）——
+声明不解锁任何旧写法，只让未知键的诊断带上"谱声明 vNN、现行 v23"的对照。
 
-**v22 的关键承诺**（v18 起的那几条继续成立）：
+**v23 的关键承诺**（v18 起的那几条继续成立）：
 
 1. **通用，不服务个别指令集**——生成器里不再有某个 ISA 的缺省（条件码表、前缀扫描、宽度类）：
    缺声明就 fail-closed 报错，而不是静默套别家形状；
@@ -132,13 +136,12 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 `†` = 编码键（`[form.<名字>]` 预设与 `[inst.<名字>]` **共用同一组**，指令逐键覆盖）。
 
 <!-- BEGIN: schema-keys（由 tests/schema_guard.rs 校验，改 schema 时同步这一段）-->
-
 | 节 | 必填 | 可选（`†` = 编码键，可直接写在指令/form 上） | 说明 |
 | --- | --- | --- | --- |
-| `<root>` | `meta` | `include` `override` `encoding` `reg` `conventions` `operand` `placeholder` `enum` `form` `inst` `family` `lower` `asm` `pred` `machine` `vectors` | ISA 谱根（`include`/`[[override]]` 为多文件组合键，由 loader 合并后才进模型） |
+| `<root>` | `meta` | `include` `override` `encoding` `reg` `conventions` `operand` `codec` `placeholder` `enum` `form` `inst` `family` `lower` `asm` `pred` `machine` `vectors` | ISA 谱根（`include`/`[[override]]` 为多文件组合键，由 loader 合并后才进模型） |
 | `[meta]` | `name` | `version` `dsl` `variants` `variant_defaults` `endian` `mode` `case_insensitive_regs` `comment_char` `label_suffix` `mnemonic_case` `imm_prefix` `directive_prefix` `vector_tiers` | 元信息 + 文本约定（宽度只在 [reg.<名>] 表头里，见 [machine] 的类指针键） |
-| `[encoding]` | `kind` | `bits` `widths` `max_len` `default_opsize` | 指令宽度三态：fixed \| mixed \| prefix_scan |
-| `[reg.<name>]` | — | `names` `prefix` `base_index` `count` `alloc_count` `aliases` `storage` `views` | 寄存器组；组名的数字 = **位**宽（`gpr64` = 64 位）；aliases = { 别名 = 组内下标 } |
+| `[encoding]` | `kind` | `bits` `widths` `max_len` `default_opsize` `bit_order` `inst_endian` `parcel_bits` `bundle_slots` | 指令宽度与位序：fixed \| mixed \| prefix_scan；支持 bit_order（lsb0/msb0）、inst_endian、parcel_bits 与 bundle_slots |
+| `[reg.<name>]` | — | `names` `prefix` `base_index` `count` `alloc_count` `aliases` `storage` `views` `capabilities` `pair_of` | 寄存器组；组名的数字 = **位**宽（`gpr64` = 64 位）；aliases = { 别名 = 组内下标 } |
 | `[reg.<name>.storage]` | `file` | `index` `offset` `write` | 物理资源文件、起始资源号、值位偏移与写入位区间；独立于编码号 |
 | `[machine.stack]` | — | `slot` `align` | 栈槽单位/对齐（从 `[stack]` 迁入，**单位是位**，解析期 ÷8；固定保存义务由 machine.frame.saved 提供） |
 | `[machine.classes]` | — | — | 类型 → 寄存器组名（或 "unsupported"）的显式映射（从 `[types]` 迁入）；键 = 类型名（允许额外键） |
@@ -147,10 +150,11 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 | `[conventions.mem]` | `templates` | — | 内存操作数文本模板列表（第 0 条 = 渲染形态，其余解析专用备选；占位符 base/index/scale/disp/size） |
 | `[enum.<表名>]` | — | `kind` | 命名取值表：kind = value（名字 = 值；带 `ir` 的那张是条件码表）\| bits（名字拼接、按位或）（键 = 条目名） |
 | `[placeholder.<名字>]` | `expr` | — | 占位符表达式（v28 M1）：`{名字}` 在生成期求值，引用固定原语/函数 |
-| `[operand.<名字>]` | `kind` | `bits` `signed` `range` `unit` `value` `literal` `enum` `suffix` `symbol` `byte` `registers` `text` `size_words` `encode` `fields` `roles` `class` `cond_bank` | 操作数槽：kind = reg \| imm \| mem \| label \| cond |
-| `[form.<名字>]` | — | `fields` `segments` `doc` `modrm`† `modrm_fixed`† `rex`† `vex`† `evex`† `prefix`† `opsize`† `rex_w`† `opcode_reg`† `imm`† `escape`† | 编码形式：可选的键预设（指令可逐键覆盖）；**表头即形式名**（不写 `name`） |
-| `[inst.<名字>]` | `asm` | `form` `opcode` `match` `fields` `segments` `when` `effect` `requires` `roles` `data_width` `word_size` `implicit_regs` `reloc` `label_sequence` `width` `only_variants` `fields_variant` `doc` `group` `modrm`† `modrm_fixed`† `rex`† `vex`† `evex`† `prefix`† `opsize`† `rex_w`† `opcode_reg`† `imm`† `escape`† | 指令（**表头即指令名**，不写 `name`）：编码键可与 form 预设混用（指令优先）；width = 指令字长（位），data_width = 数据宽度（位，搬运族派生的唯一人写数据） |
-| `[family.<名>]` | `asm` `rows` | `form` `opcode` `match` `fields` `segments` `when` `effect` `requires` `roles` `data_width` `word_size` `implicit_regs` `reloc` `label_sequence` `width` `only_variants` `fields_variant` `doc` `group` `modrm`† `modrm_fixed`† `rex`† `vex`† `evex`† `prefix`† `opsize`† `rex_w`† `opcode_reg`† `imm`† `escape`† | 指令族：asm 是共享宏，rows 每行一条变体；${参数}、${参数=默认值} 与 ${inst.lower} 按行展开，其他公共属性直接声明，行内不覆盖 asm。 |
+| `[codec.<名字>]` | `bits` `encode` `decode` | `guard` `decode_guard` `sample` | 声明式可逆操作数编解码器：以位运算表达式表达非线性立即数/掩码编码 |
+| `[operand.<名字>]` | `kind` | `bits` `signed` `range` `unit` `value` `literal` `enum` `suffix` `symbol` `byte` `registers` `text` `size_words` `encode` `fields` `roles` `class` `cond_bank` `codec` | 操作数槽：kind = reg \| imm \| mem \| label \| cond |
+| `[form.<名字>]` | — | `fields` `segments` `doc` | 编码形式：可选的键预设（指令可逐键覆盖）；**表头即形式名**（不写 `name`） |
+| `[inst.<名字>]` | `asm` | `form` `opcode` `match` `fields` `segments` `when` `effect` `requires` `roles` `data_width` `word_size` `clobbers` `reloc` `label_sequence` `width` `only_variants` `fields_variant` `doc` `group` `tied` `flags` | 指令（**表头即指令名**，不写 `name`）：编码键可与 form 预设混用（指令优先）；width = 指令字长（位），data_width = 数据宽度（位，搬运族派生的唯一人写数据） |
+| `[family.<名>]` | `asm` `rows` | `form` `opcode` `match` `fields` `segments` `when` `effect` `requires` `roles` `data_width` `word_size` `clobbers` `reloc` `label_sequence` `width` `only_variants` `fields_variant` `doc` `group` `tied` `flags` | 指令族：asm 是共享宏，rows 每行一条变体；${参数}、${参数=默认值} 与 ${inst.lower} 按行展开，其他公共属性直接声明，行内不覆盖 asm。 |
 | `[asm.reloc.<名>]` | `semantics` `operand` | `addend` `via` `width` `fixup` `pc_relative` `page_bits` | 重定位（**表头即重定位名**）：地址或TLS位置语义；GOT槽的pc_relative显式选择寻址基准，普通相对地址的page_bits指定两端地址对齐粒度；operand绑定字段，via只投影已计算的数学值 |
 | `label_sequence（内联子表）` | `insts` | `labels` | 条件分支的长形式；局部标签指向子指令边界，按完整布局单调松弛 |
 | `[pred.<名字>]` | `expr` | — | 命名谓词（**表头即属性名**，不写 `name`） |
@@ -159,7 +163,7 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 | `[lower.<名字>]` | `insts` | `match` `when` `vary` `dispatch` `temps` `priority` `only_variants` `fixed_sequence` | 选择层（**表头即名字、同名可多块**）。一块是哪一种按序判定：① 名字是终结 op（Jmp/Br/BrCmp/Switch/Unreachable/Invoke）⇒ 终结序列，接受 insts 与可选 when/priority（Jmp/Br 用 {true}/{false}/{target}；BrCmp 另用 {lhs}/{rhs}/{cc}/{cc_inv}；Br/BrCmp 的 when 属性：cond/rs1_width/rs2_width/cmp_width/iconst，按 priority 降、谓词叶子数降、声明序裁决，BrCmp 必须保留无 when 兜底；Ret 已删除，返回值由 ABI 计划与通用搬运交付）；② 写了 match ⇒ 树型匹配；③ 其余 ⇒ op 规则（名字就是 op 名） |
 | `[machine]` | — | `fixed` `scratch` `link` `gpr` `fpr` `addr` `value_gpr` `value_fpr` `frame` `arg_place` `byref_bytes` `stack` `text` `classes` `spill` `int_widths` `int_widths_variant` `multiword_carry` `asm` | 机器事实：固定用途寄存器、溢出 scratch、链接寄存器、寄存器类、帧机制及指令能力；callee-saved 与栈对齐归 ABI 计划，固定 padding 已删除 |
 | `[machine.asm.<类名>]` | `carrier` `spelling` | `max_bits` `registers` `modifiers` | 汇编寄存器约束：载体、文本视图、可分配子集及目标修饰符 |
-| `[machine.frame]` | `sp` | `unwind` `call_push_bytes` `fp` `layout` `saved` `alloc_neg` `address_scratch` `address_add` `address_sub` `stack_probe` | 帧形状：栈指针/帧指针寄存器名 + 布局模式 + 帧指针保存槽 + 栈探测（唯一位置；`[abi.frame]` 已删除） |
+| `[machine.frame]` | `sp` | `unwind` `call_push_bytes` `fp` `layout` `saved` `alloc_neg` `address_scratch` `address_add` `address_sub` `stack_probe` `stack_growth` `delay_slot` | 帧形状：栈指针/帧指针寄存器名 + 布局模式 + 帧指针保存槽 + 栈探测（唯一位置；`[abi.frame]` 已删除） |
 | `[machine.frame.unwind]` | `return_register` `return_bytes` `cfa_offset` `registers` | `return_offset` | DWARF 入口规则；返回地址可位于寄存器或 CFA 相对栈槽 |
 | `[machine.frame.unwind.registers.<类>]` | `columns` `register_bytes` | — | 具名寄存器到 DWARF 列号的映射及完整列宽；无需展开状态的寄存器可省略 |
 | `[machine.frame.stack_probe]` | `threshold` `setup` | `inline` `call` | 完整下降深度超过 threshold 时先探测；inline 与 call 二选一。setup 物化具名寄存器、{symbol} 或含 {size} 的整数表达式；入口活值按物理位区间统一保存 |
@@ -169,7 +173,7 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 | `roles 的条目（内联表）` | `role` | `class` | `roles = [ {{ role = …, class = … }}, … ]`：语义角色声明（生成器按角色查指令，取代旧的 `*_inst` 名指针）；无宽度语义的角色全 ISA 唯一，有宽度语义的按 (角色, 位宽) 唯一 |
 | `[[vectors]]` | — | `asm` `bytes` `error` `partial` `comment` | 数据化测试向量：`{asm, bytes}` 正向 / `{asm, error}` 汇编错误 / `{bytes, error = "DECODE", partial}` 解码错误 / `{bytes}` 解码正向 |
 | `enc / vex / evex / modrm（内联子表）` | — | `reg` `rm` | `modrm = { reg = <名\|整数>, rm = <名\|"[base]"> }` |
-| `segments 的条目（内联表）` | `kind` | `fields` `bytes` `value` `map` `pp` `w` `l` `b` `z` `disp_scale` | `segments = [ {{ kind = …, … }}, … ]`：指令流里的一段（段序即发射序）；`kind` 是闭集（prefix/escape/rex/opcode/opcode_reg/modrm/vex/evex/…），VEX/EVEX 段的头字段（map/pp/w/l/b/z/disp_scale）就写在这里 |
+| `segments 的条目（内联表）` | `kind` | `fields` `bytes` `value` `width` `mode` `reg` `rm` `map` `pp` `w` `l` `b` `z` `disp_scale` | `segments = [ {{ kind = …, … }}, … ]`：指令流里的一段（段序即发射序）；`kind` 是闭集（prefix/escape/rex/opcode/opcode_reg/modrm/vex/evex/…），VEX/EVEX 段的头字段（map/pp/w/l/b/z/disp_scale）就写在这里 |
 | `vex / evex（内联子表）` | — | `map` `pp` `w` `l` `b` `z` `disp_scale` | VEX/EVEX 结构键（map/pp/w/l + AVX-512 的 b/z/disp_scale） |
 | `[[override]]` | `key` `value` | — | 多文件组合：显式覆盖被包含文件里的键（点分路径 + 新值；由 loader 消费） |
 <!-- END: schema-keys -->
@@ -200,7 +204,6 @@ v22 是 v21 收口后的**人体工学改造**（破坏性重写：不保留兼�
 schema 的键描述，编辑器悬停即可看到单位。加带单位的新键时两张表一起更新。
 
 <!-- BEGIN: schema-units（由 tests/schema_guard.rs 校验，改 KEY_UNITS 时同步这一段）-->
-
 | 键 | 单位 | 说明 |
 | --- | --- | --- |
 | `[meta].mode` | 位 | |
@@ -209,24 +212,20 @@ schema 的键描述，编辑器悬停即可看到单位。加带单位的新键�
 | `[encoding].widths` | 位 | 列表各元素 |
 | `[encoding].max_len` | 字节 | prefix_scan 的最长指令 |
 | `[encoding].default_opsize` | 位 | 生成代码里换算成字节 |
+| `[encoding].parcel_bits` | 位 | 混合宽分片单元位宽（如 Thumb-2 为 16） |
 | `[reg.<name>.storage].offset` | 位 | 值最低有效位的位置 |
 | `[reg.<name>.storage].write` | 位 | 半开区间 |
 | `[machine.stack].slot` | 位 | 解析期 ÷8 成字节 |
 | `[machine.stack].align` | 位 | 解析期 ÷8 成字节 |
+| `[codec.<名字>].bits` | 位 | 编解码器编码后的位宽 |
 | `[operand.<名字>].bits` | 位 | |
 | `[operand.<名字>].unit` | 字节 | 2 的幂；分支偏移的字节单位 |
-| `[form.<名字>].opsize` | 位 | 整数写法；也可写操作数名 |
-| `[form.<名字>].imm` | 位 | 变长尾部立即数宽度 |
 | `[inst.<名字>].data_width` | 位 | 数据宽度 |
 | `[inst.<名字>].word_size` | 位 | 降级重载的分派宽度 |
 | `[inst.<名字>].width` | 位 | 指令字长 |
-| `[inst.<名字>].opsize` | 位 | 整数写法；也可写操作数名 |
-| `[inst.<名字>].imm` | 位 | 变长尾部立即数宽度 |
 | `[family.<名>].data_width` | 位 | 数据宽度 |
 | `[family.<名>].word_size` | 位 | 降级重载的分派宽度 |
 | `[family.<名>].width` | 位 | 指令字长 |
-| `[family.<名>].opsize` | 位 | 整数写法；也可写操作数名 |
-| `[family.<名>].imm` | 位 | 变长尾部立即数宽度 |
 | `[asm.reloc.<名>].width` | 字节 | 补丁宽度；指令上的 `width` 是位 |
 | `[asm.reloc.<名>].page_bits` | 位 | 页粒度；0 = 字节基准 |
 | `[machine].byref_bytes` | 字节 | |
@@ -240,7 +239,6 @@ schema 的键描述，编辑器悬停即可看到单位。加带单位的新键�
 | `[machine.frame.stack_probe.call].stack_residue` | 字节 | |
 | `[machine.spill.<模板名>].bytes` | 字节 | 显式槽宽，覆盖类宽 |
 | `[machine.spill.<模板名>].align` | 字节 | 最低地址对齐；`[machine.stack].align` 是位 |
-
 <!-- END: schema-units -->
 
 ## 快速开始
@@ -449,7 +447,7 @@ TargetMachine 集成层（`TargetMachine` / `Encoder` / `Decoder` / `Disassemble
 [meta]
 name = "x86_64"          # Registry 注册名（ensure_registered 用它）
 version = "13.0"             # 自由字符串：谱自己的版本号，与 DSL 语法版本无关
-dsl = "v22"                  # 可选：按哪一版 ISA-DSL 写（缺省不写，见本节末）
+dsl = "v23"                  # 可选：按哪一版 ISA-DSL 写（缺省不写，见本节末）
 endian = "little"            # 缺省 little
 mode = 64                    # 缺省 64
 case_insensitive_regs = true # 可选：寄存器解析大小写不敏感
@@ -530,13 +528,13 @@ aliases = { a0 = 10, fp = 8 } # 别名表：`别名 = 组内下标`（可选）
 GPR/FPR/VEC/KReg 各带**位**宽（字节口径用 `bytes()` 派生）。
 
 **语法版本声明（`dsl`，可选）**：谱可以声明它按哪一版 ISA-DSL 写，取值是 `v` + 版本号
-（现行 `v22`）。不写不报错、不做任何推断；写了只改变诊断：
+（现行 `v23`）。不写不报错、不做任何推断；写了只改变诊断：
 
 - 声明得比本工具链**新**（`dsl = "v23"`）⇒ 校验期报 `DSL-META`：谱可能用了这里还不认识的
   语法——升级工具链，或把谱改回现行语法；
 - 声明得**旧**（`dsl = "v18"`）⇒ 合法，只要写法仍是现行语法就照常工作；一旦遇到未知键，
-  该诊断追加"谱声明 dsl = \"v18\"，本工具链现行 v22"的对照（迁移对照见本页的
-  [版本与现状](#版本与现状v22) 与 `CHANGELOG.md`）。
+  该诊断追加"谱声明 dsl = \"v18\"，本工具链现行 v23"的对照（迁移对照见本页的
+  [版本与现状](#版本与现状v23) 与 `CHANGELOG.md`）。
 
 失败仍然是 fail-closed——声明不解锁任何旧写法，只是让消息说清"这多半是那一版的键"。
 
@@ -666,7 +664,7 @@ default_opsize = 32     # 可选：无显式 opsize 语义的 form 在 decode �
 
 1. **名字解析**：`[machine].fixed/scratch/link`、
    `[machine.frame].sp/fp`、
-   `[machine.spill.*].base`、`[inst.<名字>].implicit_regs` 里的物理名必须能在某个
+   `[machine.spill.*].base`、`[inst.<名字>].clobbers` 里的物理名必须能在某个
    已声明 `[reg.*]` 组内解析——否则生成期报错（历史实现 `filter_map` 静默丢弃：
    scratch/callee_saved 缺失 ⇒ regalloc 会分配被占用寄存器）。
    scratch 从全部寄存器组解析为 `PReg { num, class }`，各文件分别声明；
@@ -971,7 +969,7 @@ size_words = ["byte ptr", "word ptr", "dword ptr", "qword ptr", "xmmword ptr"]
 └─ 语义标签 ⇒ effect（Pure/Branch…）、roles（调用约定查表用）
 ```
 
-**最常见的形状（发行谱实测占 52%）**：`form + opcode + match + ops + asm`；v22 起 `ops` 并进 `asm`，
+**最常见的形状（发行谱实测占 52%）**：`form + opcode + match + ops + asm`（操作数声明直接内联在 `asm` 中），
 只剩 **`form` + `opcode` + `match` + `asm`** 四个键。
 
 **不要写的**：`opcode_field` / `operand_fields`（由 `fields` 展开派生）、`[conventions.bitfields]`
@@ -1004,7 +1002,7 @@ fields = ["opcode[6:0]", "rd[11:7]", "rs1[19:15]", "rs2[24:20]", "funct3[14:12]"
 `match`，也不自动增加解码约束。form/指令的字段需要名字，`_` 只供支持匿名字段的内部消费方使用。
 旧的 `类型[位区间]:名字` 写法已删除，可用 `forge-isa migrate` 转换。
 
-## 操作数声明写进 `asm`（v22）
+## 操作数声明写进 `asm`（v22/v23）
 
 操作数统一写成 `{名字:槽[:角色][@字段][#序号]}`，槽类型、读写角色和绑定目标只声明一次。
 同一指令的其它汇编模板可用 `{名字}` 引用已声明的操作数；每个操作数在单个模板内
@@ -1079,9 +1077,7 @@ target`）或其它定义；也可调用固定**原语函数**：`bits(v,shift,w
 - 表达式只做纯整数/位运算；`Mem`/`Cond` 参与算术 ⇒ 生成期报错。
 - 未知名字、未知函数、参数越界、定义成环、覆盖原语名 ⇒ **加载期/生成期明确报错**，
   不会回退成字面量 0。
-- 旧 66 个名字（`{off_f*}`、`{iconst_*}`、`{fconst_*}`、`{vconst_*}`、`{shufps_*}` 等）
-  已由 `crates/frontend/forge-isa-dsl/src/dsl/codegen/default_placeholders.toml`
-  以同一语法提供（数据，不是代码）；向量别名现为连续字节，交错语义不兼容。
+- v23 起全局内置别名表（原 `default_placeholders.toml`）已移除，所有架构特定占位符由各 ISA 谱按需就地声明 `[placeholder.<名字>]`（共享文件如 `isa/riscv-common.toml` 声明一次即可复用）。
 
 ## `[operand.<名字>]` — 操作数声明
 
@@ -1150,7 +1146,7 @@ prefix_scan 的 mem 槽也可声明 registers，用于 base 与 index；缺省�
 kind = "imm"
 signed = false
 bits = 6
-encode = "slice"               # 位切片：按 fields 声明序从值的最低位切起
+codec = "split_imm"            # 自定义可逆位编解码器（声明在 [codec.<名字>]）
 fields = ["b40", "b5"]         # b40(5 位)[23:19] + b5(1 位)[31]——两段不相邻
 ```
 
@@ -1440,7 +1436,7 @@ effect = ["Pure"]
 [inst.CQO]                     # 隐式寄存器破坏声明（物理寄存器名）
 form = "NOOP_REXW"
 opcode = 0x99
-implicit_regs = ["RDX"]        # cqo 写 RDX：regalloc 据此避开
+clobbers = ["RDX"]             # cqo 写 RDX：regalloc 据此避开
 
 [inst.RET]                     # 语义角色声明（见下）
 roles = ["ret"]
@@ -1448,10 +1444,10 @@ asm = "ret"
 
 [inst.MOVABS_GLOBAL]           # 全局地址重定位：只写引用名，语义在 [asm.reloc.<名>] 表里
 reloc = "abs64"
-asm = "movabs {dst:gprx:out}, {imm:imm64}"   # 操作数就地声明（裸 {0}/{1} 在 v22 会报错）
+asm = "movabs {dst:gprx:out}, {imm:imm64}"   # 操作数就地声明（裸 {0}/{1} 会直接报错）
 ```
 
-**操作数声明就地写在 `asm` 里**（v22）：`asm = "add {dst:r:out}, {src:r}"`——**出现序 = 编码序**
+**操作数声明就地写在 `asm` 里**（v22/v23）：`asm = "add {dst:r:out}, {src:r}"`——**出现序 = 编码序**
 （modrm reg/rm、定宽位域绑定都按这个序；角色缺省 `in`），声明与打印在**同一处**。
 `opsize` 因此能写 `opsize = "dst"`（自解释），取代 `"s1"` 这种"读者无法判断指哪个"的位置引用
 （v14 那个把 64 位指针截成 32 位的 bug 就出在 `s0` 恰好是**源**）。`collect_inst_infos` 把
@@ -1589,7 +1585,7 @@ byref/sret 的对象分配、复制和写回在合法化阶段完成，沿普通
 （见下节）。生成器据此发 encoder 重定位臂，不按指令名特判。
 
 **asm 占位符语法**：有 `ops` 时 `{名字}` 引用；助记符 = asm 首词（唯一事实来源，
-无独立 `mnemonic` 字段）。`implicit_regs` 是显式隐式寄存器声明（x86 shift 用 CL、
+无独立 `mnemonic` 字段）。`clobbers` 是显式隐式破坏寄存器声明（x86 shift 用 CL、
 idiv 用 RAX:RDX、cqo 写 RDX），生成的 `MachineInst::clobbers()` 供 regalloc 避开。
 
 ## 多文件组合（`include` / `[[override]]`）
@@ -1684,8 +1680,8 @@ x86 的连续 imm64 重定位宽度为 8。链接器类型号仍由目标约定�
   GOT 地址槽通过 `got` 明确保留；TLS 的链接语义仍须目标独立提供。
 
 `CompileOptions::with_relocation_model` 捕获 `Static` 或 `Pic`，默认使用 `Static`。
-指令选择可写 `when = { eq = ["relocation", "pic"] }` 或
-`when = { eq = ["format", "elf"] }`；集合比较同样接受具名值。
+指令选择可写 `when = "relocation == \"pic\""` 或
+`when = "format == \"elf\""`；集合比较同样接受具名值（`format in ["elf", "macho"]`）。
 对象格式的名称为 `none`、`elf`、`coff`、`macho`、`xcoff`，不从 triple 猜测。
 
 `semantics = "got"` 表示引用保存完整符号地址的 GOT 槽，必须同时声明
@@ -1949,10 +1945,10 @@ x86 只降 1% 的原因：x86 剩余的同 asm/同 ops 组差在**编码键**（
 
 ```toml
 [pred.is_64]
-expr = { eq = ["rs1_width", 64] }
+expr = "rs1_width == 64"
 
 [[lower.Iadd]]
-when = { eq = ["is_64", 1] }
+when = "is_64 == 1"
 insts = ["ADD64 {out}, {0}, {1}"]
 ```
 
@@ -2022,11 +2018,7 @@ insts = ["TEST_RM_R {cond}, {cond}", "JCC_REL32 {cc}, {false}", "JMP_REL32 {true
 
 # 同名多块 = 候选序列，按 priority 降 → when 叶子数降 → 声明序裁决，首个命中者发射。
 [[lower.BrCmp]]
-when = { and = [
-  { ge = ["rs1_width", 32] },
-  { ge = ["iconst", -2147483648] },
-  { le = ["iconst", 2147483647] },
-] }
+when = "rs1_width >= 32 && iconst in -2147483648..=2147483647"
 insts = ["CMP_R_IMM32 {lhs}, {iconst}", "JCC_REL32 {cc_inv}, {false}", "JMP_REL32 {true}"]
 
 [[lower.BrCmp]]
@@ -2099,10 +2091,10 @@ insts = ["movrr {out}, {0}", "add {1}, {out}"]
 
 ```toml
 [[lower.Load]]
-when = { eq = ["rd", 32] }
+when = "rd == 32"
 insts = ["mov_mem32 {out}, [{0}]"]
 [[lower.Icmp]]
-when = { eq = ["rs1_width", 32] }
+when = "rs1_width == 32"
 insts = ["xor {out}, {out}", "cmp32 {1}, {0}", "setcc {out}, {cc}"]
 ```
 
@@ -2139,7 +2131,7 @@ insts = ["xor {out}, {out}", "comiss {0}, {1}", "setcc {out}, {k}"]
 
 ```toml
 [[lower.Cvtf2i]]
-when = { and = [ { eq = ["rs1_width", 64] }, { in = ["elem", [3, 4]] } ] }
+when = "rs1_width == 64 && elem in [3, 4]"
 insts = ["cvttsd2si {out}, {0}"]
 ```
 
@@ -2244,7 +2236,7 @@ insts = ["MOVSD {out}, {a}", "MULSD {out}, {b}", "ADDSD {out}, {c}"]
 
 | 所在的键 | 写法 | 含义 | 详见 |
 | --- | --- | --- | --- |
-| `asm`（`[inst.<名>]`、族展开后的指令） | `{名字:槽[:角色][@字段][#序号]}` | **声明**一个操作数：槽、读写角色、绑定字段、编码序号 | [操作数声明写进 asm](#操作数声明写进-asmv22) |
+| `asm`（`[inst.<名>]`、族展开后的指令） | `{名字:槽[:角色][@字段][#序号]}` | **声明**一个操作数：槽、读写角色、绑定字段、编码序号 | [操作数声明写进 asm](#操作数声明写进-asmv22v23) |
 | `asm`（同一指令的其它别名模板） | `{名字}` | **引用**本指令已声明的操作数；裸数字 `{0}` 报“占位符没有声明” | 同上 |
 | `[asm.pseudo.<名>]` 的 `asm` / `emit` | `{名字}` | 伪指令的**参数**：`asm` 里按首次出现序声明，`emit` 行按名字做文本替换 | [`[asm.pseudo.<名>]`](#asmpseudo名--汇编器伪指令表头即名字) |
 | `label_sequence.insts` | `{名字}` | 转发原指令 `asm` 里声明的操作数（只读） | [`[inst.<名字>]`](#inst名字--指令) |
@@ -2382,7 +2374,7 @@ ABI 保存与前缀，内置保存已经包含在帧内，不再重复相加。`
 无要求时显式写 `1/0`，有要求时按实际 ABI 入口同余类为临时区增加填充；
 固定减栈不能增强对齐保证，入口保证不足仍须动态重对齐能力。
 
-helper 的 `clobbers` 与 setup/call 的显式输出和 `implicit_regs` 合并，按物理 write
+helper 的 `clobbers` 与 setup/call 的显式输出和指令 `clobbers` 合并，按物理 write
 区间保护入口参数、重复参数、间接指针、隐藏参数、变参保存来源以及两类保存义务。
 SP 冲突在声明期拒绝；其余被破坏的入口值从拓扑和 spill 模板规划临时保存与恢复。
 搬运必须完整覆盖入口值，恢复写入不得破坏未保存的活值，且不能借用尚未保护的地址暂存。
@@ -2576,7 +2568,7 @@ v17 起允许**操作数前置**（`asm = "{dst} = {src}"`），首段也可以�
 （如 x86 的 `lock cmpxchg [`）。因此"哪条指令"由**整模板左→右 token 扫描**判定，
 **没有"取首词当助记符查表"这一步**——新增能力时别再加回按空白切词推断助记符的做法。
 作者面只有两种占位：`{名字:槽[:角色]…}` 就地声明与 `{名字}` 引用（见
-[操作数声明写进 `asm`](#操作数声明写进-asmv22)）。`{0}`/`{1}` 位置形态是 `collect_inst_infos`
+[操作数声明写进 `asm`](#操作数声明写进-asmv22v23)）。`{0}`/`{1}` 位置形态是 `collect_inst_infos`
 规范化后的**内部形态**——TOML 里写裸数字占位符会报“占位符没有声明”。
 操作数形状：simple（寄存器/立即数）、memory（`{I}({J})` 基址+位移，如 `8(X2)`）、
 memory0（`({J})`）。寄存器名大小写不敏感（`xmm0` / `XMM0` 等价）。
@@ -2823,7 +2815,18 @@ partial = 1
 | --- | --- | --- |
 | `variants = { xlen = [32, 64] }` | `[meta]` | 声明**参数名 → 取值域**（参数的唯一事实源；没声明的参数一律报错） |
 | `variant_defaults = { xlen = 32 }` | `[meta]` | 根谱的默认选择；默认值必须在声明域内，显式宏／CLI 参数可覆盖选择 |
-| `when = { xlen = [64] }` | `[inst.<名字>]` / `[family.<名>]` 与行 / `[machine.spill.*]` / `[asm.pseudo.<名>]` / 树型匹配 | 该声明**只在**这些取值下存在（六处同一判定：`dsl::model::variants_keep`；spill 上叫 `when`） |
+| `only_variants = { xlen = [64] }` | `[inst.<名字>]` / `[family.<名>]` 与行 / `[machine.spill.*]` / `[asm.pseudo.<名>]` / 树型匹配 | 该声明**只在**这些取值下存在（六处同一判定：`dsl::model::variants_keep`；spill 上叫 `when`） |
+
+## 官方 ISA 标准全编码形态支持矩阵（v23 核验）
+
+`forge-isa-dsl` v23 不在编译器本体中硬编码任何具体架构，以下为三大官方标准核心编码形态的声明式表达与端到端闭环覆盖（测试见 `crates/frontend/forge-isa-dsl/src/dsl/arbitrary_isa_tests.rs`）：
+
+| 官方标准 | 代表性编码与约束形态 | ISA-DSL v23 通用表达机制 |
+| --- | --- | --- |
+| **Intel SDM / AMD APM (x86_64)** | 多前缀（`LOCK`/`REP`/`FS:`/`GS:`）、APX `REX2`、VEX/EVEX 嵌入式舍入与广播、x87 栈寄存器 `st0..st7`、两地址破坏性写入 | `encoding.kind = "prefix_scan"` + `[[conventions.prefix_scan]]` + `segments` 通用段 + 开放 `[reg.<name>]`（`capabilities = ["value", "special"]`）+ `tied` / `clobbers` |
+| **ARM ARM (AArch64)** | SVE/SVE2 谓词寄存器 `p0..p15` 与 `/m`/`/z` 修饰、NEON 128 位向量与移位扩展寻址、系统寄存器 `MRS`/`MSR`、内存屏障域枚举、逻辑/移位立即数 | `encoding.kind = "fixed"` + 开放 `[reg.<name>]`（`capabilities = ["allocatable", "predicate"]`）+ `[enum.*]` + `[codec.*]` 可逆位变换 |
+| **RISC-V Unprivileged / Privileged Spec** | RVC 16/32 位混宽与 3-bit 压缩寄存器子集（`x8..x15`）、RVV `vsetvli` 与 `v0.t` 掩码、A 扩展 `.aq`/`.rl` 原子指令、Zicsr 特权指令、Local Exec TLS | `encoding.kind = "mixed"` (`widths = [16, 32]`) + `base_index` 寄存器子集 + `only_variants = { xlen = [64] }` + `[asm.reloc.*]` (`tls_thread_offset`) |
+| **任意其他架构（s390x / PowerPC / m68k / Thumb-2 / VLIW）** | 大端 + `msb0` 位序、多条件码寄存器组（CR0–CR7）、地址/数据寄存器分离、半字小端分片（`parcel_bits`）、向上增长栈、延迟槽与 VLIW 指令包 | `bit_order = "msb0"`、`inst_endian`/`parcel_bits`、`bundle_slots`、`stack_growth = "up"`、`delay_slot`、`flags = { defs, uses }`、`capabilities = ["address"]` |
 | `params = { xlen = 32 }` | `isa_from_file!` 宏参数 | 生成期投影（参数进生成物文件名哈希：同一份谱的两个变体落到不同文件） |
 | `--params xlen=32` | `forge-isa validate\|insts` | 工具期投影（`--params a=1,b=2` 可多次/逗号分隔） |
 

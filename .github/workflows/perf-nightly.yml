@@ -6,13 +6,25 @@ on:
     - cron: '0 3 * * *'
   workflow_dispatch:
 
+# 沉淀 nightly 基线需要回写仓库（append-only，见 perf/baselines/README.md）。
+# 受保护分支需放行 Actions 机器人的推送，否则"Commit baseline"一步会红。
+permissions:
+  contents: write
+
+# 两次运行不能并发地往同一分支追加基线。
+concurrency:
+  group: perf-nightly
+  cancel-in-progress: false
+
 jobs:
-  perf-smoke:
-    name: Perf smoke (run-v1)
+  perf-nightly:
+    name: Perf nightly (run-v1)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/toolchain
 
       - uses: actions/cache@v4
         with:
@@ -22,17 +34,62 @@ jobs:
             target
           key: perf-${{ hashFiles('rust-toolchain.toml', 'rustc-identity.json', '**/Cargo.lock') }}
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      # stdlib.py 用 ripgrep 盘点源码；整程序对比因此需要它。
+      - name: Install ripgrep
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
 
       - name: Performance smoke gate
         run: cargo run -p cargo-forge -- gate --subset perf
+
+      # Forge Criterion（复用上一步 smoke 刚出的报告）+ stdlib 双后端构建 + S3 内核对比
+      # （forge/llvm/gcc/cranelift）。
+      - name: Full comparison run
+        run: >-
+          python -B perf/run.py full
+          --reuse-criterion
+          --out target/perf/full.json
+
+      # 基线先落盘、再棘轮、最后提交：回归的那一夜同样留档（棘轮比较的是同机历史）。
+      - name: Stage baseline (append-only)
+        id: baseline
+        run: |
+          id=$(python -B -c 'import json; print(json.load(open("target/perf/full.json", encoding="utf-8"))["run"]["id"])')
+          baseline="perf/baselines/linux-x86_64/${id}.json"
+          test ! -e "$baseline"
+          mkdir -p perf/baselines/linux-x86_64
+          cp target/perf/full.json "$baseline"
+          python -B perf/run.py validate "$baseline"
+          echo "path=$baseline" >> "$GITHUB_OUTPUT"
+
+      - name: Ratchet (same host only)
+        run: |
+          # 退出码 2 = 该机器基线不足 2 份，不算红；前 4 份为观察期（只报告，不判红）。
+          set +e
+          python -B perf/ratchet.py --previous 3 --min-runs 4
+          code=$?
+          if [ "$code" -eq 2 ]; then
+            echo "::notice::linux-x86_64 基线不足，棘轮尚未生效"
+            exit 0
+          fi
+          exit "$code"
+
+      - name: Commit baseline
+        if: always() && steps.baseline.outcome == 'success'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add perf/baselines/linux-x86_64
+          if git diff --cached --quiet; then
+            echo "没有新基线需要提交"
+            exit 0
+          fi
+          git commit -m "perf: 沉淀 nightly 基线 $(basename '${{ steps.baseline.outputs.path }}' .json) [skip ci]"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
 
       - name: Upload run-v1 result
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: perf-smoke-${{ github.run_id }}
+          name: perf-nightly-${{ github.run_id }}
           path: target/perf/*.json
           if-no-files-found: warn

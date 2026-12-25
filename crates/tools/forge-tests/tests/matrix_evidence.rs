@@ -1,5 +1,6 @@
 //! 使用外部命名执行器验证真实派发、编译失败与缺测边界，不依赖 QEMU 安装。
 use code_forge::backend::{CompileOptions, CompiledArtifact, TargetFeatures, VerifyLevel};
+use code_forge::ir::InstFlags;
 use code_forge::prelude::*;
 use forge_tests::exec::executor::Executor;
 use forge_tests::jit_matrix::{Case, CaseKind, Execution, Outcome, Requirement, Runner, run_case};

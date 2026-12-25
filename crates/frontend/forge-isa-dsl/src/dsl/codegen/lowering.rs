@@ -17,8 +17,8 @@ use super::super::match_tree::{self, MatchNode};
 use super::super::model::*;
 use super::super::pred::{self, CmpOp, Pred};
 use super::integration::{
-    collect_phys_clobbers, compile_pred_guard, gen_lowering_attrs, inst_exists, inst_fids,
-    lowering_token_kind, parse_i64_lit, parse_mem_template, strip_placeholder_decls,
+    collect_phys_clobbers, gen_lowering_attrs, inst_exists, inst_fids, lowering_token_kind,
+    parse_i64_lit, parse_mem_template_vreg, strip_placeholder_decls,
 };
 use super::{InstInfo, field_ctor_expr};
 use proc_macro2::TokenStream;
@@ -121,7 +121,7 @@ pub(crate) fn gen_lowering_parts(
         let op_ident = format_ident!("{op_name}");
         // 每条 op 的兜底也带上属性快照（v27 M6-108：只有 op 名不够，Iadd 这类
         // 按宽度分派的族要看到 rd/rs1_width 才能判断是哪一档没规则）。
-        let mut choices = Vec::new();
+        let mut dt_rules: Vec<super::lowering_dt::DtRule> = Vec::new();
         let mut rule_bodies = Vec::new();
         for (rule_index, rule) in rules.iter().enumerate() {
             // 展开 insts 模板 → 指令构造序列（符号化操作数 {out}/{0}/{1}）
@@ -287,21 +287,22 @@ pub(crate) fn gen_lowering_parts(
             }
             let body = quote! { #body Ok(__pack) };
             rule_bodies.push(quote! { #rule_index => { #body } });
-            // 类型谓词与候选指令扩展只生成一次。查询和实际发射复用此裁决，
-            // 避免另建 op 支持表，或让软件合法化与指令选择采用不同条件。
-            let guard = match &rule.when {
-                Some(v) => {
-                    let pred = pred::parse(v)
-                        .map_err(|e| format!("[[lower.{}]] when: {e}", rule.op.as_str()))?;
-                    let guard = compile_pred_guard(&pred, model);
-                    Some(quote! { #guard && #feature_guard })
-                }
-                None if !features.0.is_empty() => Some(feature_guard),
+            // 类型谓词与候选指令扩展只生成一次，经 ISLE 风格决策树编译器合并公共属性分派。
+            let parsed_pred = match &rule.when {
+                Some(v) => Some(
+                    pred::parse(v)
+                        .map_err(|e| format!("[[lower.{}]] when: {e}", rule.op.as_str()))?,
+                ),
                 None => None,
             };
-            choices.push((guard, quote! { Ok(#rule_index) }));
+            let fg = (!features.0.is_empty()).then_some(feature_guard);
+            dt_rules.push(super::lowering_dt::DtRule::new(parsed_pred, fg, rule_index));
         }
-        let select = ordered_choice(choices, quote! { Err(__feature_error) });
+        let select = super::lowering_dt::compile_decision_tree(
+            &dt_rules,
+            model,
+            quote! { Err(__feature_error) },
+        );
         let select_fn = format_ident!("__select_{op_name}");
         let lower_fn = format_ident!("__lower_{op_name}");
         fragments.push((
@@ -532,9 +533,46 @@ pub(crate) fn gen_lowering_parts(
     // 跳过该 Icmp 的常规 lowering）。占位符 `{lhs}`/`{rhs}` = 比较两操作数，
     // `{cc}`/`{cc_inv}` = 比较条件/其逆，`{true}`/`{false}` = 两后继块。
     // 同一键可有多条候选序列（如立即数比较上界谓词 + 通用兜底）。
+    // 从 `[[lower.BrCmp]]` 模板中消费 `{lhs}` 的机器指令槽自动推导最小安全融合位宽，
+    // 避免 32/64 位比较架构（如 ARM64/RISC-V）误融合未扩展的窄比较。
+    let brcmp_min_bits: Option<u32> = model
+        .lower_terms
+        .as_ref()
+        .and_then(|m| m.get("BrCmp"))
+        .filter(|list| !list.is_empty())
+        .map(|list| {
+            let mut min_w: Option<u32> = None;
+            for tl in list {
+                for line in &tl.insts {
+                    let trimmed = line.trim();
+                    let mut parts = trimmed.splitn(2, char::is_whitespace);
+                    let Some(head) = parts.next() else { continue };
+                    let ops_str = parts.next().unwrap_or("");
+                    let Some(lhs_pos) = ops_str.split(',').position(|o| o.trim() == "{lhs}") else {
+                        continue;
+                    };
+                    if let Some(cands) = name_to_vn.get(head) {
+                        for cand in cands {
+                            if let Some((_, _, slot, _)) = cand.operands.get(lhs_pos)
+                                && let Some(classes) = slot.classes()
+                            {
+                                for cls in classes {
+                                    let bits = u32::from(cls.bits());
+                                    if bits >= 16 {
+                                        min_w = Some(min_w.map_or(bits, |cur| cur.min(bits)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            min_w.unwrap_or(16)
+        });
     let spec_brcmp_body: Option<TokenStream> = if brcmp_seqs.is_empty() {
         None
     } else {
+        let min_bits_lit = brcmp_min_bits.unwrap_or(16);
         let choice = term_seq_choice(&brcmp_seqs, "BrCmp");
         Some(quote! {
             if let Some(forge_ir::ValueDef::Inst(__cmp_ii, 0)) = dfg.value_def(cond_val) {
@@ -557,7 +595,10 @@ pub(crate) fn gen_lowering_parts(
                             ))?;
                         // 窄比较（宽度 < 16）可能依赖谱的专用窄宽度规则（如 x86 的
                         // CMP_RM8_R），BrCmp 的通用比较模板不保证等价，交回常规路径。
-                        if ctx.desc_of(&__lhs).is_some_and(|__d| __d.bits >= 16) {
+                        if ctx
+                            .desc_of(&__lhs)
+                            .is_some_and(|__d| u32::from(__d.bits) >= #min_bits_lit)
+                        {
                             let __cc_inv = __cc.invert();
                             let __true_block = then_block.index() as i64;
                             let __false_block = else_block.index() as i64;
@@ -712,10 +753,12 @@ pub(crate) fn gen_lowering_parts(
     } else {
         quote! {}
     };
-    let has_brcmp = model
-        .lower_terms
-        .as_ref()
-        .is_some_and(|m| m.contains_key("BrCmp"));
+    let brcmp_min_bits_tok: TokenStream = match brcmp_min_bits {
+        Some(bits) => quote! { Some(#bits) },
+        None => quote! { None },
+    };
+    let has_native_rotate = model.lowering.iter().any(|r| r.op == "Rotl")
+        && model.lowering.iter().any(|r| r.op == "Rotr");
     let branch_body: TokenStream = if let Some(b) = spec_branch_body {
         b
     } else {
@@ -879,8 +922,12 @@ pub(crate) fn gen_lowering_parts(
         impl crate::machine::lowering::TargetLowering for Lowering {
             type Inst = Inst;
 
-            fn supports_fused_branch_compare(&self) -> bool {
-                #has_brcmp
+            fn fused_branch_compare_min_bits(&self) -> Option<u32> {
+                #brcmp_min_bits_tok
+            }
+
+            fn supports_native_rotate(&self) -> bool {
+                #has_native_rotate
             }
 
             fn has_declared_rule(
@@ -997,6 +1044,44 @@ fn emit_pat_pred(
                     crate::machine::pattern::PatPred::In {
                         attr: #attr_lit,
                         vs: &[ #(#vals),* ],
+                    };
+            });
+        }
+        Pred::Range(attr, lo, hi) => {
+            let attr_lit = syn::LitStr::new(attr, proc_macro2::Span::call_site());
+            out.push(quote! {
+                static #name: crate::machine::pattern::PatPred =
+                    crate::machine::pattern::PatPred::Range {
+                        attr: #attr_lit,
+                        lo: #lo,
+                        hi: #hi,
+                    };
+            });
+        }
+        Pred::IsPow2(attr) => {
+            let attr_lit = syn::LitStr::new(attr, proc_macro2::Span::call_site());
+            out.push(quote! {
+                static #name: crate::machine::pattern::PatPred =
+                    crate::machine::pattern::PatPred::IsPow2 { attr: #attr_lit };
+            });
+        }
+        Pred::FitsSigned(attr, bits) => {
+            let attr_lit = syn::LitStr::new(attr, proc_macro2::Span::call_site());
+            out.push(quote! {
+                static #name: crate::machine::pattern::PatPred =
+                    crate::machine::pattern::PatPred::FitsSigned {
+                        attr: #attr_lit,
+                        bits: #bits,
+                    };
+            });
+        }
+        Pred::FitsUnsigned(attr, bits) => {
+            let attr_lit = syn::LitStr::new(attr, proc_macro2::Span::call_site());
+            out.push(quote! {
+                static #name: crate::machine::pattern::PatPred =
+                    crate::machine::pattern::PatPred::FitsUnsigned {
+                        attr: #attr_lit,
+                        bits: #bits,
                     };
             });
         }
@@ -1122,7 +1207,7 @@ fn emit_pat_terms(
     var_seq: &mut u8,
     out: &mut Vec<TokenStream>,
 ) -> syn::Ident {
-    let MatchNode::Op { name: _, args } = node else {
+    let MatchNode::Op { name: _, args, .. } = node else {
         unreachable!("emit_pat_terms 仅对 Op 节点调用（根已由 validate 保证非 Var）");
     };
     let mut exprs: Vec<TokenStream> = Vec::new();
@@ -1132,6 +1217,12 @@ fn emit_pat_terms(
                 let n = *var_seq;
                 *var_seq += 1;
                 exprs.push(quote! { crate::machine::pattern::PatTerm::Var(#n) });
+            }
+            MatchNode::Const(v) => {
+                exprs.push(quote! { crate::machine::pattern::PatTerm::Const(#v) });
+            }
+            MatchNode::ConstVar(_) => {
+                unreachable!("ConstVar 应在解析期 expand_patterns 阶段完成特化展开");
             }
             MatchNode::Op { name: sub, .. } => {
                 let sub_ident = format_ident!("{sub}");
@@ -1194,7 +1285,7 @@ fn gen_patterns(
         let root_args = emit_pat_terms(&tree, &pfx, &mut op_seq, &mut var_seq, &mut statics);
         let root_op = match &tree {
             MatchNode::Op { name, .. } => format_ident!("{name}"),
-            MatchNode::Var(_) => unreachable!(),
+            MatchNode::Var(_) | MatchNode::Const(_) | MatchNode::ConstVar(_) => unreachable!(),
         };
         let var_count = var_seq;
         let nodes = op_seq as u16;
@@ -2074,6 +2165,8 @@ fn gen_template_candidate(
     // 操作数符号 → (ctor 表达式, map_reg_field 的 XReg 表达式)
     // ctor 从槽的声明集合选合法占位；XReg 经旁表交给分配器，回填时解析完整物理身份。
     let mut bindings: Vec<(String, TokenStream, TokenStream)> = Vec::new();
+    // 内存操作数的虚拟寄存器绑定：(字段名, base_xreg, index_xreg)。
+    let mut mem_bindings: Vec<(String, Option<TokenStream>, Option<TokenStream>)> = Vec::new();
     if !ops.is_empty() {
         for (i, op) in ops.split(',').map(|s| s.trim()).enumerate() {
             if op.is_empty() {
@@ -2165,10 +2258,13 @@ fn gen_template_candidate(
                         (quote! { Reg::#reg }, quote! { 0u32 })
                     }
                     OperandKind::Mem => {
-                        // 内存操作数：`{base}+{off}` → MemRef（base 物理寄存器 + 偏移）；
-                        // v21 W7：偏移符号走**占位符注册表**（传真实 slot）⇒ 语义单点。
-                        let m = parse_mem_template(op, "lowering 模板", slot, ph)?;
-                        (quote! { #m }, quote! { 0u32 })
+                        // 内存操作数：支持 `[base + index*scale + disp]`，其中 base/index
+                        // 既可以是物理寄存器/帧占位符，也可以是虚拟寄存器 `{N}`（交分配器回填）。
+                        let m = parse_mem_template_vreg(op, "lowering 模板", slot, ph)?;
+                        if m.base_xreg.is_some() || m.index_xreg.is_some() {
+                            mem_bindings.push((fid.to_string(), m.base_xreg, m.index_xreg));
+                        }
+                        (m.expr, quote! { 0u32 })
                     }
                     OperandKind::Imm | OperandKind::Label => {
                         let v: i64 = parse_i64_lit(op)
@@ -2247,6 +2343,26 @@ fn gen_template_candidate(
             });
         }
         reg_field_i += 1;
+    }
+    // MemRef 的 (base, index) 子槽紧接在普通 Reg 字段之后，与 `machine.rs` 同序映射。
+    for (_, fid, slot, _) in info.operands.iter() {
+        if slot.kind != OperandKind::Mem {
+            continue;
+        }
+        if let Some((_, bx, ix)) = mem_bindings.iter().find(|(f, _, _)| f == &fid.to_string()) {
+            if let Some(bx_expr) = bx {
+                out.push(quote! {
+                    __pack.map_reg_field(#bx_expr, __idx, #reg_field_i as u8, false);
+                });
+            }
+            if let Some(ix_expr) = ix {
+                let index_field_i = reg_field_i + 1;
+                out.push(quote! {
+                    __pack.map_reg_field(#ix_expr, __idx, #index_field_i as u8, false);
+                });
+            }
+        }
+        reg_field_i += 2;
     }
     Ok(out)
 }

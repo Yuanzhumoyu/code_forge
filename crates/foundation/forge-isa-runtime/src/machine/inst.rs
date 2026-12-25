@@ -238,6 +238,26 @@ pub trait MachineInst: Clone + std::fmt::Debug + Send + Sync + Hash + Eq {
         None
     }
 
+    /// 隐式写入的条件标志组列表（如 `["EFLAGS"]` / `["NZCV"]` / `["CR0"]`）。
+    fn def_flag_groups(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// 隐式读取的条件标志组列表（如 `["EFLAGS"]` / `["CR1"]`）。
+    fn use_flag_groups(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// 是否隐式写入任意架构条件标志位。
+    fn defs_flags(&self) -> bool {
+        !self.def_flag_groups().is_empty()
+    }
+
+    /// 是否隐式读取任意架构条件标志位。
+    fn uses_flags(&self) -> bool {
+        !self.use_flag_groups().is_empty()
+    }
+
     /// 构造寄存器搬移。虚拟落点与固定物理落点分别表达，不用虚构的编号 0 占位。
     /// width 是需保留的值位数，物理身份与可编码视图由后端拓扑决定。
     /// 字段顺序及重复源由 operands() 描述；调用方必须按角色绑定，不能假定两字段。

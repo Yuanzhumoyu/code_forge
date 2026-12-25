@@ -40,11 +40,11 @@ macro_rules! int_binop {
         pub fn $name(&mut self, a: Value, b: Value) -> Value {
             let at = self.type_of(a);
             let bt = self.type_of(b);
-            assert!(
-                self.ty_is_int(at) && self.ty_is_int(bt),
-                concat!(stringify!($name), " only support int")
-            );
-            let t = self.upcast_ty(at, bt).unwrap();
+            if !(self.ty_is_int(at) && self.ty_is_int(bt)) {
+                self.record_error(concat!(stringify!($name), " only support int"));
+                return self.emit1(Opcode::$op, vec![a, b], vec![], at, InstFlags::NONE);
+            }
+            let t = self.upcast_or_error(at, bt, stringify!($name));
             self.emit1(Opcode::$op, vec![a, b], vec![], t, InstFlags::NONE)
         }
     };
@@ -55,11 +55,11 @@ macro_rules! int_binop_ub {
         pub fn $name(&mut self, a: Value, b: Value) -> Value {
             let at = self.type_of(a);
             let bt = self.type_of(b);
-            assert!(
-                self.ty_is_int(at) && self.ty_is_int(bt),
-                concat!(stringify!($name), " only support int")
-            );
-            let t = self.upcast_ty(at, bt).unwrap();
+            if !(self.ty_is_int(at) && self.ty_is_int(bt)) {
+                self.record_error(concat!(stringify!($name), " only support int"));
+                return self.emit1(Opcode::$op, vec![a, b], vec![], at, InstFlags::MAY_UB);
+            }
+            let t = self.upcast_or_error(at, bt, stringify!($name));
             self.emit1(Opcode::$op, vec![a, b], vec![], t, InstFlags::MAY_UB)
         }
     };
@@ -70,11 +70,11 @@ macro_rules! float_binop {
         pub fn $name(&mut self, a: Value, b: Value) -> Value {
             let at = self.type_of(a);
             let bt = self.type_of(b);
-            assert!(
-                at.is_float() && bt.is_float(),
-                concat!(stringify!($name), " only support float")
-            );
-            let t = self.upcast_ty(at, bt).unwrap();
+            if !(self.ctx.is_float(at) && self.ctx.is_float(bt)) {
+                self.record_error(concat!(stringify!($name), " only support float"));
+                return self.emit1(Opcode::$op, vec![a, b], vec![], at, InstFlags::NONE);
+            }
+            let t = self.upcast_or_error(at, bt, stringify!($name));
             self.emit1(Opcode::$op, vec![a, b], vec![], t, InstFlags::NONE)
         }
     };
@@ -84,7 +84,9 @@ macro_rules! unop_int {
         #[doc = concat!("整数一元运算（`Opcode::", stringify!($op), "`）：结果与操作数同宽；语义/UB 见该 opcode 的生成文档。")]
         pub fn $name(&mut self, a: Value) -> Value {
             let t = self.type_of(a);
-            assert!(self.ty_is_int(t), concat!(stringify!($name), " only support int"));
+            if !self.ty_is_int(t) {
+                self.record_error(concat!(stringify!($name), " only support int"));
+            }
             self.emit1(Opcode::$op, vec![a], vec![], t, InstFlags::NONE)
         }
     };
@@ -94,10 +96,9 @@ macro_rules! unop_float {
         #[doc = concat!("浮点一元运算（`Opcode::", stringify!($op), "`）：保持浮点类型；语义见该 opcode 的生成文档。")]
         pub fn $name(&mut self, a: Value) -> Value {
             let t = self.type_of(a);
-            assert!(
-                t.is_float(),
-                concat!(stringify!($name), " only support float")
-            );
+            if !self.ctx.is_float(t) {
+                self.record_error(concat!(stringify!($name), " only support float"));
+            }
             self.emit1(Opcode::$op, vec![a], vec![], t, InstFlags::NONE)
         }
     };
@@ -108,11 +109,12 @@ macro_rules! overflow_binop {
         pub fn $name(&mut self, a: Value, b: Value) -> (Value, Value) {
             let at = self.type_of(a);
             let bt = self.type_of(b);
-            assert!(
-                self.ty_is_int(at) && self.ty_is_int(bt),
-                concat!(stringify!($name), " only support int")
-            );
-            let t = self.upcast_ty(at, bt).unwrap();
+            let t = if self.ty_is_int(at) && self.ty_is_int(bt) {
+                self.upcast_or_error(at, bt, stringify!($name))
+            } else {
+                self.record_error(concat!(stringify!($name), " only support int"));
+                at
+            };
             let results = self.emit(
                 Opcode::$op,
                 vec![a, b],
@@ -137,6 +139,9 @@ pub struct FunctionBuilder {
     /// Current source location — applied to all instructions emitted until changed.
     current_loc: Option<SourceLocation>,
     instruction_trace: bool,
+    /// 构建期间捕获的首个语义错误（如类型不匹配）；在 `finish()` 时统一返回，
+    /// 避免前端或库调用方因类型错误直接 panic。
+    first_error: Option<IrError>,
 }
 
 impl FunctionBuilder {
@@ -152,6 +157,35 @@ impl FunctionBuilder {
             block_open: false,
             current_loc: None,
             instruction_trace: false,
+            first_error: None,
+        }
+    }
+
+    /// 记录构建期间的首个语义错误（仅保留最早现场，避免级联噪音）。
+    fn record_error(&mut self, msg: impl Into<String>) {
+        if self.first_error.is_none() {
+            self.first_error = Some(IrError::Semantic(msg.into()));
+        }
+    }
+
+    /// 查询构建器是否已记录语义错误。
+    pub fn has_error(&self) -> bool {
+        self.first_error.is_some()
+    }
+
+    /// 查询当前基本块是否仍处于未终止（可继续发射指令）状态。
+    pub fn is_block_open(&self) -> bool {
+        self.block_open
+    }
+
+    /// 尝试对两类型做 upcast；失败时记录错误并返回左操作数类型以便继续构建。
+    fn upcast_or_error(&mut self, a: TypeId, b: TypeId, op: &str) -> TypeId {
+        match self.upcast_ty(a, b) {
+            Some(t) => t,
+            None => {
+                self.record_error(format!("{op}: incompatible operand types {a:?} and {b:?}"));
+                a
+            }
         }
     }
 
@@ -217,6 +251,11 @@ impl FunctionBuilder {
         self.func.dfg.value_def(value).copied()
     }
 
+    /// 为指定指令追加标志位（如调试信息引用的局部 `Alloca` 标记 `SIDE_EFFECT` 以阻止优化消除）。
+    pub fn add_inst_flags(&mut self, inst: Inst, flags: InstFlags) {
+        self.func.dfg.inst_mut(inst).flags |= flags;
+    }
+
     // --- 块管理 ---
     /// 建入口块并返回它的参数值；每个函数只应调用一次。
     pub fn create_entry_block(&mut self) -> (Block, Vec<Value>) {
@@ -275,6 +314,9 @@ impl FunctionBuilder {
 
     /// 收尾：关闭当前块、校验并返回构建好的 Function；调用后本构建器不应再用。
     pub fn finish(mut self) -> Result<Function, IrError> {
+        if let Some(err) = self.first_error {
+            return Err(err);
+        }
         // 防御：每个基本块必须已终止（ret/jump/branch/unreachable/switch）。
         // 漏写时块终结符为 `None`，会被编译期无条件 lower 成 UD2，运行到该块即
         // 非法指令崩溃（曾导致 forge-tests 进程 0xC000001D）。
@@ -501,16 +543,16 @@ impl FunctionBuilder {
     pub fn iadd(&mut self, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            self.ty_is_int(at) && self.ty_is_int(bt),
-            "iadd only support int"
-        );
+        if !(self.ty_is_int(at) && self.ty_is_int(bt)) {
+            self.record_error("iadd only support int");
+            return self.emit1(Opcode::Iadd, vec![a, b], vec![], at, InstFlags::NONE);
+        }
         if at == TypeId::BOOL && bt == TypeId::BOOL {
             // bool 加法 = 模 2（XOR）：1+1=0。后端 32 位 ADD 会产生 2（脏值，
             // 高位非 0），用 Bxor 保证结果 0/1 规范化且结果类型保持 BOOL。
             return self.emit1(Opcode::Bxor, vec![a, b], vec![], at, InstFlags::NONE);
         }
-        let t = self.upcast_ty(at, bt).unwrap();
+        let t = self.upcast_or_error(at, bt, "iadd");
         self.emit1(Opcode::Iadd, vec![a, b], vec![], t, InstFlags::NONE)
     }
     /// Opcode::Isub 的构建入口：整数减法：a 减 b，结果类型 = upcast 后的公共类型。
@@ -518,16 +560,16 @@ impl FunctionBuilder {
         let at = self.type_of(a);
         let bt = self.type_of(b);
         // 指针差（PTR - PTR，ptrdiff）是合法操作；is_int 已涵盖 bool/ptr
-        assert!(
-            self.ty_is_int(at) && self.ty_is_int(bt),
-            "isub only support int/ptr"
-        );
+        if !(self.ty_is_int(at) && self.ty_is_int(bt)) {
+            self.record_error("isub only support int/ptr");
+            return self.emit1(Opcode::Isub, vec![a, b], vec![], at, InstFlags::NONE);
+        }
         if at == TypeId::BOOL && bt == TypeId::BOOL {
             // bool 减法 = 模 2（XOR）：0-1=1。后端 32 位 SUB 会产生 0xFFFFFFFF
             // （脏值），用 Bxor 保证结果 0/1 规范化且结果类型保持 BOOL。
             return self.emit1(Opcode::Bxor, vec![a, b], vec![], at, InstFlags::NONE);
         }
-        let t = self.upcast_ty(at, bt).unwrap();
+        let t = self.upcast_or_error(at, bt, "isub");
         self.emit1(Opcode::Isub, vec![a, b], vec![], t, InstFlags::NONE)
     }
     int_binop!(imul, Imul);
@@ -542,7 +584,10 @@ impl FunctionBuilder {
     /// Opcode::Bnot 的构建入口：按位取反：逐位取反，结果与操作数同宽。
     pub fn bnot(&mut self, a: Value) -> Value {
         let t = self.type_of(a);
-        assert!(self.ty_is_int(t), "bnot only support int");
+        if !self.ty_is_int(t) {
+            self.record_error("bnot only support int");
+            return self.emit1(Opcode::Bnot, vec![a], vec![], t, InstFlags::NONE);
+        }
         if t == TypeId::BOOL {
             // bool 取反规范化：~x & 1 == x ^ 1。后端 32 位 NOT 对 bool 输入
             // 产生 0xFFFFFFFF（-1），破坏 0/1 布尔语义；用 xor true（预置常量槽）
@@ -557,38 +602,42 @@ impl FunctionBuilder {
     pub fn ishl(&mut self, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            self.ty_is_int(at) && self.ty_is_int(bt),
-            "ishl only support int"
-        );
+        if !(self.ty_is_int(at) && self.ty_is_int(bt)) {
+            self.record_error("ishl only support int");
+        }
         self.emit1(Opcode::Ishl, vec![a, b], vec![], at, InstFlags::NONE)
     }
     /// Opcode::Ushr 的构建入口：逻辑右移：高位补 0 的无符号移位，结果同宽。
     pub fn ushr(&mut self, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            self.ty_is_int(at) && self.ty_is_int(bt),
-            "ushr only support int"
-        );
+        if !(self.ty_is_int(at) && self.ty_is_int(bt)) {
+            self.record_error("ushr only support int");
+        }
         self.emit1(Opcode::Ushr, vec![a, b], vec![], at, InstFlags::NONE)
     }
     /// Opcode::Sshr 的构建入口：算术右移：高位补符号位，结果同宽。
     pub fn sshr(&mut self, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            self.ty_is_int(at) && self.ty_is_int(bt),
-            "sshr only support int"
-        );
+        if !(self.ty_is_int(at) && self.ty_is_int(bt)) {
+            self.record_error("sshr only support int");
+        }
         self.emit1(Opcode::Sshr, vec![a, b], vec![], at, InstFlags::NONE)
     }
     /// 整数／指针比较：标量结果 i1，向量结果为同形状 i1 向量。
     pub fn icmp(&mut self, cond: IntCC, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        let result = super::comparison::result_type(&self.ctx, Opcode::Icmp, at, bt)
-            .expect("icmp requires matching integer or pointer operands");
+        let result = match super::comparison::result_type(&self.ctx, Opcode::Icmp, at, bt) {
+            Ok(ty) => ty,
+            Err(err) => {
+                if self.first_error.is_none() {
+                    self.first_error = Some(err);
+                }
+                TypeId::BOOL
+            }
+        };
         self.emit1(
             Opcode::Icmp,
             vec![a, b],
@@ -601,8 +650,15 @@ impl FunctionBuilder {
     pub fn fcmp(&mut self, cond: FloatCC, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        let result = super::comparison::result_type(&self.ctx, Opcode::Fcmp, at, bt)
-            .expect("fcmp requires matching floating operands");
+        let result = match super::comparison::result_type(&self.ctx, Opcode::Fcmp, at, bt) {
+            Ok(ty) => ty,
+            Err(err) => {
+                if self.first_error.is_none() {
+                    self.first_error = Some(err);
+                }
+                TypeId::BOOL
+            }
+        };
         self.emit1(
             Opcode::Fcmp,
             vec![a, b],
@@ -623,22 +679,22 @@ impl FunctionBuilder {
     pub fn fadd_fast(&mut self, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            at.is_float() && bt.is_float(),
-            "fadd_fast only support float"
-        );
-        let t = self.upcast_ty(at, bt).unwrap();
+        if !(self.ctx.is_float(at) && self.ctx.is_float(bt)) {
+            self.record_error("fadd_fast only support float");
+            return self.emit1(Opcode::Fadd, vec![a, b], vec![], at, InstFlags::FMF_FAST);
+        }
+        let t = self.upcast_or_error(at, bt, "fadd_fast");
         self.emit1(Opcode::Fadd, vec![a, b], vec![], t, InstFlags::FMF_FAST)
     }
     /// Opcode::Fadd 的构建入口：浮点加法：按 IEEE-754 舍入，NaN 与 Inf 依 IEEE 传播，不 trap。
     pub fn fadd_with_flags(&mut self, a: Value, b: Value, flags: InstFlags) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            at.is_float() && bt.is_float(),
-            "fadd_with_flags only support float"
-        );
-        let t = self.upcast_ty(at, bt).unwrap();
+        if !(self.ctx.is_float(at) && self.ctx.is_float(bt)) {
+            self.record_error("fadd_with_flags only support float");
+            return self.emit1(Opcode::Fadd, vec![a, b], vec![], at, flags);
+        }
+        let t = self.upcast_or_error(at, bt, "fadd_with_flags");
         self.emit1(Opcode::Fadd, vec![a, b], vec![], t, flags)
     }
     /// Opcode::StackAddr 的构建入口：取帧内地址：立即数给相对帧基址的字节偏移。
@@ -707,47 +763,37 @@ impl FunctionBuilder {
             InstFlags::NONE,
         )
     }
-    /// Opcode::Load 的构建入口：内存读取：唯一操作数是地址，结果类型由结果槽声明。
+    /// 统一内存读取：根据目标类型自动分派 `Opcode::Fload`（浮点）或 `Opcode::Load`（整数/指针/向量/聚合）。
     pub fn load(&mut self, addr: Value, ty: TypeId) -> Value {
-        self.emit1(Opcode::Load, vec![addr], vec![], ty, InstFlags::NONE)
+        let op = if self.ctx.is_float(ty) {
+            Opcode::Fload
+        } else {
+            Opcode::Load
+        };
+        self.emit1(op, vec![addr], vec![], ty, InstFlags::NONE)
     }
-    /// 浮点 load：结果类型为 F32/F64 时用 Fload（后端按类型分派到
-    /// MOVSD_RM 等浮点内存移动指令——普通 Load 的 mov_mem 是 GPR 指令，
-    /// 会把 FPR 值当 GPR 编码，值错乱）。
-    pub fn fload(&mut self, addr: Value, ty: TypeId) -> Value {
-        self.emit1(Opcode::Fload, vec![addr], vec![], ty, InstFlags::NONE)
-    }
-    /// 浮点访问同样可以是 volatile；不能为携带标志而改用整数 Load。
-    pub fn fload_with_flags(&mut self, addr: Value, ty: TypeId, flags: MemFlags) -> Value {
-        self.emit_with_mem(
-            Opcode::Fload,
-            vec![addr],
-            vec![],
-            &[ty],
-            InstFlags::NONE,
-            flags,
-        )[0]
-    }
-    /// Opcode::Load 的构建入口：内存读取：唯一操作数是地址，结果类型由结果槽声明。
+    /// 带内存标志的统一读取（如 volatile/对齐），按目标类型自动分派 `Fload` / `Load`。
     pub fn load_with_flags(&mut self, addr: Value, ty: TypeId, mem_flags: MemFlags) -> Value {
-        self.emit_with_mem(
-            Opcode::Load,
-            vec![addr],
-            vec![],
-            &[ty],
-            InstFlags::NONE,
-            mem_flags,
-        )[0]
+        let op = if self.ctx.is_float(ty) {
+            Opcode::Fload
+        } else {
+            Opcode::Load
+        };
+        self.emit_with_mem(op, vec![addr], vec![], &[ty], InstFlags::NONE, mem_flags)[0]
     }
-    /// Opcode::Store 的构建入口：内存写入：操作数是值与地址，没有结果。
+    /// 统一内存写入：根据值类型自动分派 `Opcode::Fstore`（浮点）或 `Opcode::Store`。
     pub fn store(&mut self, value: Value, addr: Value) {
-        self.emit(
-            Opcode::Store,
-            vec![value, addr],
-            vec![],
-            &[],
-            InstFlags::SIDE_EFFECT,
-        );
+        let op = if self
+            .func
+            .dfg
+            .value_type(value)
+            .is_some_and(|t| self.ctx.is_float(t))
+        {
+            Opcode::Fstore
+        } else {
+            Opcode::Store
+        };
+        self.emit(op, vec![value, addr], vec![], &[], InstFlags::SIDE_EFFECT);
     }
     /// 内联汇编（v27 M2.5）：**纯文本形态**（S1）——无操作数、无结果，
     /// 由本 ISA 的汇编器在降级期解析成机器指令就地插入。
@@ -818,32 +864,20 @@ impl FunctionBuilder {
         )
     }
 
-    /// 浮点 store：value 为 F32/F64 时用 Fstore（后端按类型分派到
-    /// MOVSD_MR 等浮点内存移动指令）。
-    pub fn fstore(&mut self, value: Value, addr: Value) {
-        self.emit(
-            Opcode::Fstore,
-            vec![value, addr],
-            vec![],
-            &[],
-            InstFlags::SIDE_EFFECT,
-        );
-    }
-    /// 保留浮点寄存器类别和内存可观察性。
-    pub fn fstore_with_flags(&mut self, value: Value, addr: Value, flags: MemFlags) {
-        self.emit_with_mem(
-            Opcode::Fstore,
-            vec![value, addr],
-            vec![],
-            &[],
-            InstFlags::SIDE_EFFECT,
-            flags,
-        );
-    }
-    /// store + 内存访问标志。参数顺序与 [`IRBuilder::store`] 一致：`(value, addr)`。
+    /// 带内存标志的统一写入，按值类型自动分派 `Fstore` / `Store`。参数顺序：`(value, addr, mem_flags)`。
     pub fn store_with_flags(&mut self, value: Value, addr: Value, mem_flags: MemFlags) {
+        let op = if self
+            .func
+            .dfg
+            .value_type(value)
+            .is_some_and(|t| self.ctx.is_float(t))
+        {
+            Opcode::Fstore
+        } else {
+            Opcode::Store
+        };
         self.emit_with_mem(
-            Opcode::Store,
+            op,
             vec![value, addr],
             vec![],
             &[],
@@ -858,41 +892,41 @@ impl FunctionBuilder {
     pub fn vadd(&mut self, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            self.ctx.is_vector(at) && self.ctx.is_vector(bt) && at == bt,
-            "vadd only support same-typed vectors"
-        );
+        if !(self.ctx.is_vector(at) && self.ctx.is_vector(bt) && at == bt) {
+            self.record_error("vadd only support same-typed vectors");
+        }
         self.emit1(Opcode::Vadd, vec![a, b], vec![], at, InstFlags::NONE)
     }
     /// Opcode::Vsub 的构建入口：向量逐元素减：两操作数同长度同元素类型，结果与操作数同型，按元素宽度派生。
     pub fn vsub(&mut self, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            self.ctx.is_vector(at) && self.ctx.is_vector(bt) && at == bt,
-            "vsub only support same-typed vectors"
-        );
+        if !(self.ctx.is_vector(at) && self.ctx.is_vector(bt) && at == bt) {
+            self.record_error("vsub only support same-typed vectors");
+        }
         self.emit1(Opcode::Vsub, vec![a, b], vec![], at, InstFlags::NONE)
     }
     /// Opcode::Vmul 的构建入口：向量逐元素乘：两操作数同长度同元素类型，结果与操作数同型，按元素宽度派生。
     pub fn vmul(&mut self, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            self.ctx.is_vector(at) && self.ctx.is_vector(bt) && at == bt,
-            "vmul only support same-typed vectors"
-        );
+        if !(self.ctx.is_vector(at) && self.ctx.is_vector(bt) && at == bt) {
+            self.record_error("vmul only support same-typed vectors");
+        }
         self.emit1(Opcode::Vmul, vec![a, b], vec![], at, InstFlags::NONE)
     }
     /// 抽取单个 lane；index 是整数 SSA 操作数，常量与变量使用相同 IR 形状。
     pub fn vextract(&mut self, vec: Value, index: Value) -> Value {
         let t = self.type_of(vec);
-        assert!(self.ctx.is_vector(t), "vextract only support vector");
-        // 结果类型 = 向量元素类型（如 <4 x f32> → f32），而非向量本身
-        let elem_ty = self
-            .ctx
-            .element_type(t)
-            .expect("vextract: vector elem type");
+        let elem_ty = if self.ctx.is_vector(t) {
+            self.ctx.element_type(t).unwrap_or_else(|| {
+                self.record_error("vextract: vector elem type");
+                t
+            })
+        } else {
+            self.record_error("vextract only support vector");
+            t
+        };
         // LLVM：idx 是操作数（i32 Value）——常量与变量统一
         self.emit1(
             Opcode::Vextract,
@@ -905,7 +939,9 @@ impl FunctionBuilder {
     /// 插入单个 lane；index 是整数 SSA 操作数，结果保持向量类型。
     pub fn vinsert(&mut self, vec: Value, elem: Value, index: Value) -> Value {
         let t = self.type_of(vec);
-        assert!(self.ctx.is_vector(t), "vinsert only support vector");
+        if !self.ctx.is_vector(t) {
+            self.record_error("vinsert only support vector");
+        }
         // LLVM：idx 是操作数（i32 Value）——常量与变量统一
         self.emit1(
             Opcode::Vinsert,
@@ -918,13 +954,46 @@ impl FunctionBuilder {
     /// 固定向量两源混洗；掩码索引两源拼接空间，结果 lane 数等于掩码长度。
     pub fn shuffle_vector(&mut self, a: Value, b: Value, mask: &[u32]) -> Value {
         let t = self.type_of(a);
-        assert!(
-            self.ctx.is_vector(t) && self.type_of(b) == t,
-            "shuffle_vector requires same-typed fixed vectors"
-        );
-        let element = self.ctx.element_type(t).expect("shuffle element type");
-        let len = u32::try_from(mask.len()).expect("shuffle mask length exceeds u32");
-        assert!(len != 0, "shuffle mask must be nonempty");
+        if !(self.ctx.is_vector(t) && self.type_of(b) == t) {
+            self.record_error("shuffle_vector requires same-typed fixed vectors");
+            return self.emit1(
+                Opcode::ShuffleVector,
+                vec![a, b],
+                vec![],
+                t,
+                InstFlags::NONE,
+            );
+        }
+        let Some(element) = self.ctx.element_type(t) else {
+            self.record_error("shuffle element type");
+            return self.emit1(
+                Opcode::ShuffleVector,
+                vec![a, b],
+                vec![],
+                t,
+                InstFlags::NONE,
+            );
+        };
+        let Ok(len) = u32::try_from(mask.len()) else {
+            self.record_error("shuffle mask length exceeds u32");
+            return self.emit1(
+                Opcode::ShuffleVector,
+                vec![a, b],
+                vec![],
+                t,
+                InstFlags::NONE,
+            );
+        };
+        if len == 0 {
+            self.record_error("shuffle mask must be nonempty");
+            return self.emit1(
+                Opcode::ShuffleVector,
+                vec![a, b],
+                vec![],
+                t,
+                InstFlags::NONE,
+            );
+        }
         let result_ty = self.ctx.vector_ty(element, len);
         let immediates: Vec<Immediate> = mask.iter().map(|&m| Immediate::Uint(m as u64)).collect();
         self.emit1(
@@ -1391,20 +1460,18 @@ impl FunctionBuilder {
     pub fn rotl(&mut self, a: Value, amount: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(amount);
-        assert!(
-            self.ty_is_int(at) && self.ty_is_int(bt),
-            "rotl only support int"
-        );
+        if !(self.ty_is_int(at) && self.ty_is_int(bt)) {
+            self.record_error("rotl only support int");
+        }
         self.emit1(Opcode::Rotl, vec![a, amount], vec![], at, InstFlags::NONE)
     }
     /// Opcode::Rotr 的构建入口：循环右移：移出的低位绕回高位，位数按位宽取模，纯运算无副作用。
     pub fn rotr(&mut self, a: Value, amount: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(amount);
-        assert!(
-            self.ty_is_int(at) && self.ty_is_int(bt),
-            "rotr only support int"
-        );
+        if !(self.ty_is_int(at) && self.ty_is_int(bt)) {
+            self.record_error("rotr only support int");
+        }
         self.emit1(Opcode::Rotr, vec![a, amount], vec![], at, InstFlags::NONE)
     }
 
@@ -1430,10 +1497,9 @@ impl FunctionBuilder {
         let ct = self.type_of(c);
         // 三项必须具有同一浮点格式；类型目录也包含用户定义的浮点格式。
         // 不按内置 TypeId 白名单识别，也不只为前两项推导一个未实际转换的结果类型。
-        assert!(
-            at == bt && at == ct && self.func.types.borrow().is_float(at),
-            "fma requires three values of the same float type"
-        );
+        if !(at == bt && at == ct && self.ctx.is_float(at)) {
+            self.record_error("fma requires three values of the same float type");
+        }
         self.emit1(Opcode::Fma, vec![a, b, c], vec![], at, InstFlags::NONE)
     }
     float_binop!(fmin, Fmin);
@@ -1482,22 +1548,25 @@ impl FunctionBuilder {
     pub fn vdiv(&mut self, a: Value, b: Value) -> Value {
         let at = self.type_of(a);
         let bt = self.type_of(b);
-        assert!(
-            self.ctx.is_vector(at) && self.ctx.is_vector(bt) && at == bt,
-            "vdiv only support same-typed vectors"
-        );
+        if !(self.ctx.is_vector(at) && self.ctx.is_vector(bt) && at == bt) {
+            self.record_error("vdiv only support same-typed vectors");
+        }
         self.emit1(Opcode::Vdiv, vec![a, b], vec![], at, InstFlags::MAY_UB)
     }
     /// Opcode::Vneg 的构建入口：向量逐元素取负：逐个 lane 翻符号位，结果与操作数同型，无副作用。
     pub fn vneg(&mut self, a: Value) -> Value {
         let t = self.type_of(a);
-        assert!(self.ctx.is_vector(t), "vneg only support vector");
+        if !self.ctx.is_vector(t) {
+            self.record_error("vneg only support vector");
+        }
         self.emit1(Opcode::Vneg, vec![a], vec![], t, InstFlags::NONE)
     }
     /// Opcode::Vabs 的构建入口：向量逐元素取绝对值：逐个 lane 清符号位，结果与操作数同型，无副作用。
     pub fn vabs(&mut self, a: Value) -> Value {
         let t = self.type_of(a);
-        assert!(self.ctx.is_vector(t), "vabs only support vector");
+        if !self.ctx.is_vector(t) {
+            self.record_error("vabs only support vector");
+        }
         self.emit1(Opcode::Vabs, vec![a], vec![], t, InstFlags::NONE)
     }
     /// Opcode::Vbitcast 的构建入口：向量位重解释：源与目标等位宽，例如 4 个 i32 与 16 个 i8 互相转换。
@@ -1525,11 +1594,21 @@ impl FunctionBuilder {
     /// 结果类型 = 128 位向量（动态 `vector_ty(elem, 4)`，与 V128 同 id）。
     pub fn vsplit(&mut self, vec: Value, fragment: u32) -> Value {
         let t = self.type_of(vec);
-        assert!(
-            self.ctx.is_vector(t),
-            "vsplit only support vector (got {t:?})"
-        );
-        let elem = self.ctx.element_type(t).expect("vsplit: vector elem type");
+        let elem = if self.ctx.is_vector(t) {
+            self.ctx.element_type(t).unwrap_or_else(|| {
+                self.record_error("vsplit: vector elem type");
+                t
+            })
+        } else {
+            self.record_error(format!("vsplit only support vector (got {t:?})"));
+            return self.emit1(
+                Opcode::Vsplit,
+                vec![vec],
+                vec![Immediate::Uint(fragment as u64)],
+                t,
+                InstFlags::NONE,
+            );
+        };
         let out_ty = self.ctx.vector_ty(elem, 4);
         self.emit1(
             Opcode::Vsplit,
@@ -1544,14 +1623,15 @@ impl FunctionBuilder {
     /// 结果 lane 数 = 256 / 元素位宽（f32 → 8、f64/i64 → 4），与内建 V256 去重。
     pub fn vconcat(&mut self, lo: Value, hi: Value) -> Value {
         let lt = self.type_of(lo);
-        assert!(
-            self.ctx.is_vector(lt),
-            "vconcat only support vector operands"
-        );
-        let elem = self
-            .ctx
-            .element_type(lt)
-            .expect("vconcat: vector elem type");
+        let elem = if self.ctx.is_vector(lt) {
+            self.ctx.element_type(lt).unwrap_or_else(|| {
+                self.record_error("vconcat: vector elem type");
+                lt
+            })
+        } else {
+            self.record_error("vconcat only support vector operands");
+            return self.emit1(Opcode::Vconcat, vec![lo, hi], vec![], lt, InstFlags::NONE);
+        };
         let elem_bits = self.ctx.borrow().size_bytes(elem) * 8;
         let out_ty = self.ctx.vector_ty(elem, 256 / elem_bits.max(1));
         self.emit1(
@@ -1795,6 +1875,88 @@ impl FunctionBuilder {
             Some(site),
         )
         .to_vec()
+    }
+
+    // ============================================================
+    // 结构化控制流组合子（人体工学封装）
+    // ============================================================
+
+    /// 结构化 `if / else` 组合子：按 `cond` 分支到 `then_fn` / `else_fn`，并将两分支结果汇入合流块。
+    ///
+    /// - 两分支若未提前终止（如 `ret` / `unreachable`），自动跳转到合流块并传递返回的值切片；
+    /// - 函数返回时当前块位于合流块，返回值即合流块的块参数列表。
+    pub fn if_else<Ft, Fe>(
+        &mut self,
+        cond: Value,
+        result_tys: &[TypeId],
+        then_fn: Ft,
+        else_fn: Fe,
+    ) -> Vec<Value>
+    where
+        Ft: FnOnce(&mut Self) -> Vec<Value>,
+        Fe: FnOnce(&mut Self) -> Vec<Value>,
+    {
+        let origin_bb = self.cur_block;
+        let then_bb = self.create_block();
+        let else_bb = self.create_block();
+        let (merge_bb, merge_vals) = self.create_block_with_tys(result_tys);
+
+        self.switch_to_block(origin_bb);
+        self.branch(cond, then_bb, &[], else_bb, &[]);
+
+        self.switch_to_block(then_bb);
+        let then_vals = then_fn(self);
+        if self.block_open {
+            self.jump(merge_bb, &then_vals);
+        }
+
+        self.switch_to_block(else_bb);
+        let else_vals = else_fn(self);
+        if self.block_open {
+            self.jump(merge_bb, &else_vals);
+        }
+
+        self.switch_to_block(merge_bb);
+        merge_vals
+    }
+
+    /// 结构化 `while` 循环组合子：用循环头块参数携带循环状态。
+    ///
+    /// - `init_vals` 为进入循环的初始状态；
+    /// - `cond_fn` 在循环头求值布尔条件；
+    /// - `body_fn` 在循环体计算下一轮状态（若未提前终止，自动回跳循环头）；
+    /// - 结束后当前块位于循环出口块，返回最终状态值列表。
+    pub fn while_loop<Fc, Fb>(
+        &mut self,
+        init_vals: &[Value],
+        cond_fn: Fc,
+        body_fn: Fb,
+    ) -> Vec<Value>
+    where
+        Fc: FnOnce(&mut Self, &[Value]) -> Value,
+        Fb: FnOnce(&mut Self, &[Value]) -> Vec<Value>,
+    {
+        let origin_bb = self.cur_block;
+        let state_tys: Vec<TypeId> = init_vals.iter().map(|&v| self.type_of(v)).collect();
+        let (header_bb, header_vals) = self.create_block_with_tys(&state_tys);
+        let body_bb = self.create_block();
+        let exit_bb = self.create_block();
+
+        self.switch_to_block(origin_bb);
+        self.jump(header_bb, init_vals);
+
+        self.switch_to_block(header_bb);
+        let cond = cond_fn(self, &header_vals);
+        self.branch(cond, body_bb, &[], exit_bb, &[]);
+
+        self.switch_to_block(body_bb);
+        let next_vals = body_fn(self, &header_vals);
+        if self.block_open {
+            self.jump(header_bb, &next_vals);
+        }
+
+        self.switch_to_block(exit_bb);
+        header_vals
     }
 }
 
@@ -2049,92 +2211,173 @@ mod tests {
         fb.ret(&[r]);
     }
 
-    // ── 安全检查：非法类型操作数触发断言 ──
+    // ── 安全检查：非法类型操作数在 finish() 返回 IrError::Semantic（不 panic） ──
 
     #[test]
-    #[should_panic(expected = "band only support int")]
-    fn test_band_float_panics() {
+    fn test_band_float_errors() {
         let sig = FunctionSignature::new(&[], &[]);
         let mut fb = FunctionBuilder::new("p1", TypeContext::new(), sig);
         fb.create_block_here();
         let a = fb.constant(1.0f64);
         let b = fb.constant(2.0f64);
         fb.band(a, b);
+        fb.ret(&[]);
+        let err = fb.finish().err().expect("should fail");
+        assert!(err.to_string().contains("band only support int"), "{err}");
     }
 
     #[test]
-    #[should_panic(expected = "bnot only support int")]
-    fn test_bnot_float_panics() {
+    fn test_bnot_float_errors() {
         let sig = FunctionSignature::new(&[], &[]);
         let mut fb = FunctionBuilder::new("p2", TypeContext::new(), sig);
         fb.create_block_here();
         let a = fb.constant(1.0f64);
         fb.bnot(a);
+        fb.ret(&[]);
+        let err = fb.finish().err().expect("should fail");
+        assert!(err.to_string().contains("bnot only support int"), "{err}");
     }
 
     #[test]
-    #[should_panic(expected = "ishl only support int")]
-    fn test_ishl_float_amount_panics() {
+    fn test_ishl_float_amount_errors() {
         let sig = FunctionSignature::new(&[], &[]);
         let mut fb = FunctionBuilder::new("p3", TypeContext::new(), sig);
         fb.create_block_here();
         let a = fb.constant(1i32);
         let amt = fb.constant(1.0f64);
         fb.ishl(a, amt);
+        fb.ret(&[]);
+        let err = fb.finish().err().expect("should fail");
+        assert!(err.to_string().contains("ishl only support int"), "{err}");
     }
 
     #[test]
-    #[should_panic(expected = "sadd_overflow only support int")]
-    fn test_overflow_float_panics() {
+    fn test_overflow_float_errors() {
         let sig = FunctionSignature::new(&[], &[]);
         let mut fb = FunctionBuilder::new("p4", TypeContext::new(), sig);
         fb.create_block_here();
         let a = fb.constant(1i32);
         let b = fb.constant(1.0f64);
         fb.sadd_overflow(a, b);
+        fb.ret(&[]);
+        let err = fb.finish().err().expect("should fail");
+        assert!(
+            err.to_string().contains("sadd_overflow only support int"),
+            "{err}"
+        );
     }
 
     #[test]
-    #[should_panic(expected = "fmin only support float")]
-    fn test_fmin_int_panics() {
+    fn test_fmin_int_errors() {
         let sig = FunctionSignature::new(&[], &[]);
         let mut fb = FunctionBuilder::new("p5", TypeContext::new(), sig);
         fb.create_block_here();
         let a = fb.constant(1i32);
         let b = fb.constant(2i32);
         fb.fmin(a, b);
+        fb.ret(&[]);
+        let err = fb.finish().err().expect("should fail");
+        assert!(err.to_string().contains("fmin only support float"), "{err}");
     }
 
     #[test]
-    #[should_panic(expected = "ffloor only support float")]
-    fn test_ffloor_int_panics() {
+    fn test_ffloor_int_errors() {
         let sig = FunctionSignature::new(&[], &[]);
         let mut fb = FunctionBuilder::new("p6", TypeContext::new(), sig);
         fb.create_block_here();
         let a = fb.constant(1i32);
         fb.ffloor(a);
+        fb.ret(&[]);
+        let err = fb.finish().err().expect("should fail");
+        assert!(
+            err.to_string().contains("ffloor only support float"),
+            "{err}"
+        );
     }
 
     #[test]
-    #[should_panic(expected = "vadd only support same-typed vectors")]
-    fn test_vadd_scalar_panics() {
+    fn test_vadd_scalar_errors() {
         let sig = FunctionSignature::new(&[], &[]);
         let mut fb = FunctionBuilder::new("p7", TypeContext::new(), sig);
         fb.create_block_here();
         let a = fb.constant(1i32);
         let b = fb.constant(2i32);
         fb.vadd(a, b);
+        fb.ret(&[]);
+        let err = fb.finish().err().expect("should fail");
+        assert!(
+            err.to_string()
+                .contains("vadd only support same-typed vectors"),
+            "{err}"
+        );
     }
 
     #[test]
-    #[should_panic(expected = "vextract only support vector")]
-    fn test_vextract_scalar_panics() {
+    fn test_vextract_scalar_errors() {
         let sig = FunctionSignature::new(&[], &[]);
         let mut fb = FunctionBuilder::new("p8", TypeContext::new(), sig);
         fb.create_block_here();
         let a = fb.constant(1i32);
         let zero = fb.constant(0i32);
         fb.vextract(a, zero);
+        fb.ret(&[]);
+        let err = fb.finish().err().expect("should fail");
+        assert!(
+            err.to_string().contains("vextract only support vector"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_module_define_and_combinators_and_unified_load_store() {
+        let mut module = crate::Module::new();
+        let sig = FunctionSignature::void()
+            .param(TypeId::I32)
+            .param(TypeId::PTR)
+            .ret(TypeId::I32);
+        let func_ref = module
+            .define_function("sum_to_n", sig, |fb, params| {
+                let n = params[0];
+                let fptr = params[1];
+                let fval = fb.load(fptr, TypeId::F64);
+                fb.store(fval, fptr);
+                let zero = fb.constant(0i32);
+                let one = fb.constant(1i32);
+                let final_state = fb.while_loop(
+                    &[zero, zero],
+                    |b, state| b.icmp(IntCC::Slt, state[0], n),
+                    |b, state| {
+                        let next_i = b.iadd(state[0], one);
+                        let next_sum = b.iadd(state[1], next_i);
+                        vec![next_i, next_sum]
+                    },
+                );
+                let is_pos = fb.icmp(IntCC::Sgt, final_state[1], zero);
+                let out = fb.if_else(
+                    is_pos,
+                    &[TypeId::I32],
+                    |_| vec![final_state[1]],
+                    |b| vec![b.constant(0i32)],
+                );
+                fb.ret(&out);
+            })
+            .expect("define_function should succeed");
+        let func = module.get_function(func_ref);
+        let verify_res = crate::verify::Verifier::with_ctx(func.types.clone()).verify(func);
+        assert!(verify_res.is_ok(), "verify failed: {verify_res:?}");
+        let entry = func.entry_block.expect("entry block");
+        let has_fload = func
+            .dfg
+            .block_inst_iter(entry)
+            .any(|inst| inst.opcode == Opcode::Fload);
+        let has_fstore = func
+            .dfg
+            .block_inst_iter(entry)
+            .any(|inst| inst.opcode == Opcode::Fstore);
+        assert!(
+            has_fload && has_fstore,
+            "load/store should auto-dispatch float opcodes"
+        );
     }
 
     // ── bool 特殊处理：is_int 涵盖 bool/ptr；bool×bool 保持 bool，bool×int 按 upcast 提升 ──

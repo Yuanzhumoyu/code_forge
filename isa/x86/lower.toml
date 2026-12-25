@@ -1,0 +1,688 @@
+# ── x86 谱自声明占位符（v23 移除全局 default_placeholders.toml）──
+[placeholder.imm0_sub4]
+expr = "sat_sub(imm0, 4)"
+
+[placeholder.vconst_lo2]
+expr = "vconst_bytes(0, 8)"
+
+[placeholder.vconst_lo]
+expr = "vconst_bytes(0, 8)"
+
+[placeholder.vconst_hi]
+expr = "vconst_bytes(8, 8)"
+
+[placeholder.vconst_lo_hi]
+expr = "vconst_bytes(16, 8)"
+
+[placeholder.vconst_hi_hi]
+expr = "vconst_bytes(24, 8)"
+
+[placeholder.vconst_lo_h2]
+expr = "vconst_bytes(32, 8)"
+
+[placeholder.vconst_hi_h2]
+expr = "vconst_bytes(40, 8)"
+
+[placeholder.vconst_lo_h3]
+expr = "vconst_bytes(48, 8)"
+
+[placeholder.vconst_hi_h3]
+expr = "vconst_bytes(56, 8)"
+
+# ── 重定位表（v21 W8：表头即重定位名，`operand` 指向槽）：指令写 `reloc = "<名>"` ──
+# x86 的全局地址用 10 字节移动绝对立即数：fixup = 指令末尾 imm64 的 8 字节，
+# 宿主语义 = Absolute(8)（补丁宽度取自槽宽）。
+[asm.reloc.abs64]
+semantics = "absolute"
+operand = "imm64"
+
+[asm.reloc.got_pc32]
+semantics = "got"
+pc_relative = true
+operand = "imm32"
+
+# TLS 数学语义与目标 ELF 类型号分别声明，公共对象出口不按架构分派。
+[asm.reloc.tls_gd_pc32]
+semantics = "tls_got_dynamic_index"
+pc_relative = true
+operand = "imm32"
+
+[asm.reloc.tls_ld_pc32]
+semantics = "tls_got_module_index"
+pc_relative = true
+operand = "imm32"
+
+[asm.reloc.tls_tp32]
+semantics = "tls_thread_offset"
+pc_relative = false
+operand = "imm32"
+
+[asm.reloc.tls_dtp32]
+semantics = "tls_module_offset"
+pc_relative = false
+operand = "imm32"
+
+[asm.reloc.tls_gottp_pc32]
+semantics = "tls_got_thread_offset"
+pc_relative = true
+operand = "imm32"
+
+[asm.reloc.helper_plt32]
+semantics = "pc_relative"
+operand = "imm32"
+
+# ── 引用名（多态分派）：见各指令的 `ref`（S10e 的 [[aliases]] 已并入指令属性）──
+[[lower.Iconst]]
+priority = 1
+when = "iconst in 0..=4294967295"
+insts = ["MOV_R_IMM32 {out}, {iconst}"]
+
+[[lower.Iconst]]
+insts = ["MOV_REG_IMM64 {out}, {iconst}"]
+
+# ADD_RM_R 语义 add {1}, {0}：dest=op1(inout)、src=op0(in)。
+# Iadd:out = a + b → mov out,a; add out,b（{1} = 第二个 IR 操作数）
+[[lower.Iadd]]
+priority = 1
+when = "rs1_width >= 32 && imm0 in -128..=127"
+insts = ["mov {out}, {0}", "ADD_R_IMM8S {out}, {imm0}"]
+
+[[lower.Iadd]]
+when = "rs1_width >= 32 && imm0 in -2147483648..=2147483647"
+insts = ["mov {out}, {0}", "ADD_R_IMM32 {out}, {imm0}"]
+
+[[lower.Iadd]]
+insts = ["mov {out}, {0}", "add {1}, {out}"]
+
+[[lower.Isub]]
+priority = 1
+when = "rs1_width >= 32 && imm0 in -128..=127"
+insts = ["mov {out}, {0}", "SUB_R_IMM8S {out}, {imm0}"]
+
+[[lower.Isub]]
+when = "rs1_width >= 32 && imm0 in -2147483648..=2147483647"
+insts = ["mov {out}, {0}", "SUB_R_IMM32 {out}, {imm0}"]
+
+[[lower.Isub]]
+insts = ["mov {out}, {0}", "sub {1}, {out}"]
+
+[[lower.Band]]
+priority = 1
+when = "rs1_width >= 32 && imm0 in -128..=127"
+insts = ["mov {out}, {0}", "AND_R_IMM8S {out}, {imm0}"]
+
+[[lower.Band]]
+when = "rs1_width >= 32 && imm0 in -2147483648..=2147483647"
+insts = ["mov {out}, {0}", "AND_R_IMM32 {out}, {imm0}"]
+
+[[lower.Band]]
+insts = ["mov {out}, {0}", "and {1}, {out}"]
+
+[[lower.Bor]]
+priority = 1
+when = "rs1_width >= 32 && imm0 in -128..=127"
+insts = ["mov {out}, {0}", "OR_R_IMM8S {out}, {imm0}"]
+
+[[lower.Bor]]
+when = "rs1_width >= 32 && imm0 in -2147483648..=2147483647"
+insts = ["mov {out}, {0}", "OR_R_IMM32 {out}, {imm0}"]
+
+[[lower.Bor]]
+insts = ["mov {out}, {0}", "or {1}, {out}"]
+
+[[lower.Bxor]]
+priority = 1
+when = "rs1_width >= 32 && imm0 in -128..=127"
+insts = ["mov {out}, {0}", "XOR_R_IMM8S {out}, {imm0}"]
+
+[[lower.Bxor]]
+when = "rs1_width >= 32 && imm0 in -2147483648..=2147483647"
+insts = ["mov {out}, {0}", "XOR_R_IMM32 {out}, {imm0}"]
+
+[[lower.Bxor]]
+insts = ["mov {out}, {0}", "xor {1}, {out}"]
+
+[[lower.Imul]]
+insts = ["mov {out}, {0}", "IMUL_R_RM {out}, {1}"]
+
+[[lower.Icmp]]
+priority = 1
+when = "rs1_width >= 32 && iconst in -128..=127"
+insts = ["xor {out}, {out}", "CMP_R_IMM8S {0}, {iconst}", "SETCC_RM8 {out}, {cc}"]
+
+[[lower.Icmp]]
+when = "rs1_width >= 32 && iconst in -2147483648..=2147483647"
+insts = ["xor {out}, {out}", "CMP_R_IMM32 {0}, {iconst}", "SETCC_RM8 {out}, {cc}"]
+
+[[lower.Icmp]]
+insts = ["xor {out}, {out}", "cmp {1}, {0}", "SETCC_RM8 {out}, {cc}"]
+
+[[lower.Icmp]]
+when = "rs1_width == 8"
+insts = ["xor {out}, {out}", "CMP_RM8_R {1}, {0}", "SETCC_RM8 {out}, {cc}"]
+
+[[lower.Load]]
+dispatch = "rd"
+insts = ["MOVZX_R8_MEM {out}, [{0}]"]
+
+# 向量（Direct 值）内存 load——WA-37 D3 全宽往返 + W3 宽向量：
+# V128（16B）→ movups（0F 10 无前缀，16 字节非对齐）；V64（8B）
+# → movsd（低 64 位即 V64 全值；V64 高半无意义）；V256（32B）→ vmovups
+# ymm（VEX.256，vex_l=1）；V512（64B）→ vmovups zmm（EVEX，evex_l=2）。
+# rd_vec = 结果向量类型字节数（非向量 None）——不误伤 64 位标量/I128 load。
+# 宽向量的**硬件前提**由编译入口按字节数守卫（compiler.rs）：>32B 需
+# AVX-512F（EVEX），无则显式拒绝（不发射本机无法执行的指令）。
+[[lower.Load]]
+dispatch = "rd_vec"
+insts = ["MOVSD_R_MEM {out}, [{0}]"]
+
+[[lower.Load]]
+priority = 1
+when = "rd_vec == 4"
+insts = ["MOVSS_R_MEM {out}, [{0}]"]
+
+# 默认（非向量 / 未覆盖宽度）——8 字节 MOV。宽向量**不会**落到这里：
+# 32B/64B 有上面的专用规则，其它 >16B 宽度由编译入口显式拒绝。
+[[lower.Load]]
+insts = ["MOV_R_MEM {out}, [{0}]"]
+
+[[lower.Store]]
+when = "rs1_width == 8"
+insts = ["STORE_MEM_R_8 [{0}], {1}"]
+
+[[lower.Store]]
+dispatch = "rs1_vec"
+insts = ["MOVUPS_128_MEM_R [{0}], {1}"]
+
+[[lower.Store]]
+priority = 1
+when = "rs1_vec == 4"
+insts = ["MOVSS_MEM_R [{0}], {1}"]
+
+[[lower.Store]]
+when = "rs1_vec == 8"
+insts = ["MOVSD_MEM_R [{0}], {1}"]
+
+# 默认（非向量 / 未覆盖宽度）——8 字节 store；向量宽度同上（32B/64B 专用
+# 规则，其它 >16B 宽度由编译入口显式拒绝）。
+[[lower.Store]]
+insts = ["STORE_MEM_R [{0}], {1}"]
+
+[[lower.Copy]]
+insts = ["mov {out}, {0}"]
+
+# 标量转换按实际有效位宽规范化；临时值使用 x86-64 GPR 的 64 位容量。
+# i1/i3/i63 等不能依赖 movsx/movsxd 的固定源宽，也不能把高位垃圾带入扩展。
+[placeholder.extend_shift]
+expr = "64 - scalar_bits(arg(0))"
+[placeholder.reduce_shift]
+expr = "64 - scalar_bits(out)"
+
+[[lower.Uextend]]
+when = "rs1_width == 1 && rd == 64"
+insts = ["mov {out}, {0}", "AND_R_IMM32 {out}, 1"]
+
+[[lower.Uextend]]
+when = "rd == 64"
+insts = ["mov {out}, {0}", "SHL_RM_IMM8 {out}, {extend_shift}", "SHR_RM_IMM8 {out}, {extend_shift}"]
+
+[[lower.Uextend]]
+insts = ["mov {g}, {0}", "SHL_RM_IMM8 {g}, {extend_shift}", "SHR_RM_IMM8 {g}, {extend_shift}", "mov {out}, {g}"]
+
+
+[[lower.Ireduce]]
+insts = ["mov {g}, {0}", "SHL_RM_IMM8 {g}, {reduce_shift}", "SHR_RM_IMM8 {g}, {reduce_shift}", "mov {out}, {g}"]
+
+
+[[lower.Ptrtoint]]
+insts = ["mov {out}, {0}"]
+
+[[lower.Inttoptr]]
+insts = ["mov {out}, {0}"]
+
+[[lower.Sextend]]
+insts = ["mov {g}, {0}", "SHL_RM_IMM8 {g}, {extend_shift}", "SAR_RM_IMM8 {g}, {extend_shift}", "mov {out}, {g}"]
+
+[[lower.Bnot]]
+insts = ["mov {out}, {0}", "NOT_RM {out}"]
+
+[[lower.StackAddr]]
+insts = ["LEA_R64_SIB {out}, [RBP+{off}]"]
+
+# 传出区以调用点 SP 为基址；有效对象偏移与精确复制由 IR 合法化表达。
+[[lower.OutgoingArgAddr]]
+insts = ["LEA_R64_SIB {out}, [RSP+0]"]
+
+# ── 移位（v11 语义：计数搬 RCX（CL 隐式计数）→ D3 /digit）──
+#
+# 常量移位量优先走立即数编码（`C1 /4|/5|/7 ib`）。lowering 把 operand1 的
+# Iconst 真值折进 `imm0`；IR 已按位宽取模，`[0,64)` 内与 CL 形式逐位同义。
+# 其它常量（≥64，或非 Iconst 操作数）不命中 → 回退下面的 CL 形式，硬件
+# 按位宽掩码计数，与 IR 语义一致。
+[[lower.Ishl]]
+when = "imm0 < 64"
+insts = ["mov {out}, {0}", "SHL_RM_IMM8 {out}, {imm0}"]
+
+[[lower.Ushr]]
+when = "imm0 < 64"
+insts = ["mov {out}, {0}", "SHR_RM_IMM8 {out}, {imm0}"]
+
+[[lower.Sshr]]
+when = "rs1_width == 64 && imm0 < 64"
+insts = ["mov {out}, {0}", "SAR_RM_IMM8 {out}, {imm0}"]
+
+[[lower.Sshr]]
+when = "imm0 < 64"
+insts = ["movsxd {out}, {0}", "SAR_RM_IMM8 {out}, {imm0}"]
+
+[[lower.Ishl]]
+insts = ["mov {out}, {0}", "mov RCX, {1}", "SHL_RM_CL {out}"]
+
+[[lower.Ushr]]
+insts = ["mov {out}, {0}", "mov RCX, {1}", "SHR_RM_CL {out}"]
+
+[[lower.Sshr]]
+insts = ["movsxd {out}, {0}", "mov RCX, {1}", "SAR_RM_CL {out}"]
+
+# 64 位源已经包含自己的符号位；movsxd 会丢弃高 32 位，破坏宽整数顶肢扩展。
+[[lower.Sshr]]
+when = "rs1_width == 64"
+insts = ["mov {out}, {0}", "mov RCX, {1}", "SAR_RM_CL {out}"]
+
+[[lower.Rotl]]
+when = "imm0 < 64"
+insts = ["mov {out}, {0}", "ROL_RM_IMM8 {out}, {imm0}"]
+
+[[lower.Rotl]]
+insts = ["mov {out}, {0}", "mov RCX, {1}", "ROL_RM {out}"]
+
+[[lower.Rotr]]
+when = "imm0 < 64"
+insts = ["mov {out}, {0}", "ROR_RM_IMM8 {out}, {imm0}"]
+
+[[lower.Rotr]]
+insts = ["mov {out}, {0}", "mov RCX, {1}", "ROR_RM {out}"]
+
+# 整数除法由通用合法化建立循环；机器 DIV/IDIV 保留汇编编码用途。
+
+# ════════════════════════════════════════════════════════════════
+# 迭代 6 续（JIT 矩阵补齐）——整数全量 lowering
+# ════════════════════════════════════════════════════════════════
+
+# ── Select(cond, then, else) = cond ? then : else（v11 修复版）──
+
+[[lower.Select]]
+insts = ["TEST_RM_R {0}, {0}", "mov {out}, {2}", "CMOVCC_R_RM {out}, {1}, 5"]
+
+# 比较结果直接驱动的 Select：`Select(Icmp(a,b), x, y)` 用 CMP 标志直接 CMOV，
+# 省去 Icmp 的 xor/setcc 与 Select 的 test；条件码来自子树比较（cond 属性）。
+# 与 BrCmp/Iadd 模式一样，窄比较（cmp_width<16）与窄结果交回通用规则。
+[[lower.SELECT_EQ]]
+match = "Select(Icmp(a, b), x, y)"
+when = "cond == 1 && cmp_width >= 16 && rd >= 16"
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Eq"]
+
+[[lower.SELECT_NE]]
+match = "Select(Icmp(a, b), x, y)"
+when = "cond == 2 && cmp_width >= 16 && rd >= 16"
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Ne"]
+
+[[lower.SELECT_SLT]]
+match = "Select(Icmp(a, b), x, y)"
+when = "cond == 3 && cmp_width >= 16 && rd >= 16"
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Slt"]
+
+[[lower.SELECT_SLE]]
+match = "Select(Icmp(a, b), x, y)"
+when = "cond == 4 && cmp_width >= 16 && rd >= 16"
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Sle"]
+
+[[lower.SELECT_SGT]]
+match = "Select(Icmp(a, b), x, y)"
+when = "cond == 5 && cmp_width >= 16 && rd >= 16"
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Sgt"]
+
+[[lower.SELECT_SGE]]
+match = "Select(Icmp(a, b), x, y)"
+when = "cond == 6 && cmp_width >= 16 && rd >= 16"
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Sge"]
+
+[[lower.SELECT_ULT]]
+match = "Select(Icmp(a, b), x, y)"
+when = "cond == 7 && cmp_width >= 16 && rd >= 16"
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Ult"]
+
+[[lower.SELECT_ULE]]
+match = "Select(Icmp(a, b), x, y)"
+when = "cond == 8 && cmp_width >= 16 && rd >= 16"
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Ule"]
+
+[[lower.SELECT_UGT]]
+match = "Select(Icmp(a, b), x, y)"
+when = "cond == 9 && cmp_width >= 16 && rd >= 16"
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Ugt"]
+
+[[lower.SELECT_UGE]]
+match = "Select(Icmp(a, b), x, y)"
+when = "cond == 10 && cmp_width >= 16 && rd >= 16"
+insts = ["mov {out}, {y}", "cmp {b}, {a}", "CMOVCC_R_RM {out}, {x}, IntCC::Uge"]
+
+# min/max、Abs、空指针判断与 Freeze 由通用合法化处理，不重复定义固定寄存器宽度语义。
+
+# ── 前导/尾随零、popcount、字节交换 ──
+
+# Clz/Ctz/Popcnt/Bswap/Bitreverse 由通用位操作合法化展开，按源整数位宽计数和反转。
+
+# ── 空指针判断 / Freeze / Trap / Fence ──
+
+[[lower.Trap]]
+insts = ["UD2"]
+
+[[lower.Fence]]
+insts = ["MFENCE"]
+
+# 原子访问绝不按寄存器池扩宽。x86 TSO 的对齐 MOV 满足 acquire load / release
+# store；seq_cst store 后加 MFENCE，关闭 Store→Load 重排。relaxed 仍是独立原子 IR。
+[[lower.AtomicLoad]]
+when = "atomic_width == 8"
+insts = ["MOVZX_R8_MEM {out}, [{0}]"]
+
+[[lower.AtomicLoad]]
+when = "atomic_width in [16, 32, 64]"
+insts = ["MOV_R_MEM {out}, [{0}]"]
+
+[[lower.AtomicStore]]
+when = "atomic_width == 8 && atomic_order == 6"
+insts = ["STORE_MEM_R_8 [{0}], {1}", "MFENCE"]
+
+[[lower.AtomicStore]]
+when = "atomic_width == 8"
+insts = ["STORE_MEM_R_8 [{0}], {1}"]
+
+[[lower.AtomicStore]]
+when = "atomic_width in [16, 32, 64] && atomic_order == 6"
+insts = ["STORE_MEM_R [{0}], {1}", "MFENCE"]
+
+[[lower.AtomicStore]]
+when = "atomic_width in [16, 32, 64]"
+insts = ["STORE_MEM_R [{0}], {1}"]
+
+# ── Alloca：栈槽地址（current_alloca_offset）──
+
+[[lower.Alloca]]
+insts = ["LEA_R64_SIB {out}, [RBP+{alloca}]"]
+
+# 六种检查算术由 wide_split 按实际整数位宽产出数值和标志。
+# ISA 只处理其展开后的计算肢，不另用固定机器宽度的 CF/OF 猜原类型溢出。
+# 四种饱和算术共用同一溢出算法，按源位宽选择边界，不另写 CF/OF 快路径。
+# ════════════════════════════════════════════════════════════
+# 迭代 7（Phase 4）——标量浮点全量 lowering
+# ════════════════════════════════════════════════════════════
+# 谓词属性：elem = 结果类型 id（F32=1、F64=2、I32=3、I64=4）、
+# rs1_width = 源 1 宽度（位）、cond = Fcmp 条件 id（见 fcmp_id 映射）。
+
+# ── Fadd/Fsub/Fmul/Fdiv（F32 → SS 族 / F64 → SD 族）──
+
+[[lower.Fadd]]
+vary = { elem = [1, 2], sfx = ["SS", "SD"] }
+insts = ["MOV{sfx} {out}, {0}", "ADD{sfx} {out}, {1}"]
+
+[[lower.Fsub]]
+vary = { elem = [1, 2], sfx = ["SS", "SD"] }
+insts = ["MOV{sfx} {out}, {0}", "SUB{sfx} {out}, {1}"]
+
+[[lower.Fmul]]
+vary = { elem = [1, 2], sfx = ["SS", "SD"] }
+insts = ["MOV{sfx} {out}, {0}", "MUL{sfx} {out}, {1}"]
+
+[[lower.Fdiv]]
+vary = { elem = [1, 2], sfx = ["SS", "SD"] }
+insts = ["MOV{sfx} {out}, {0}", "DIV{sfx} {out}, {1}"]
+
+# ── Fneg / Fabs（符号位掩码：XORPS/ANDPD 与 XORPD/ANDPD）──
+
+[[lower.Fneg]]
+when = "elem == 1"
+insts = [
+  "MOVSS {out}, {0}",
+  "MOV_REG_IMM64 {g}, 0x80000000",
+  "MOVQ_XMM_R64 {f}, {g}",
+  "XORPS {out}, {f}",
+]
+
+[[lower.Fneg]]
+insts = [
+  "MOVSD {out}, {0}",
+  "MOV_REG_IMM64 {g}, 0x8000000000000000",
+  "MOVQ_XMM_R64 {f}, {g}",
+  "XORPD {out}, {f}",
+]
+
+[[lower.Fabs]]
+when = "elem == 1"
+insts = [
+  "MOVSS {out}, {0}",
+  "MOV_REG_IMM64 {g}, 0x7FFFFFFF",
+  "MOVQ_XMM_R64 {f}, {g}",
+  "ANDPS {out}, {f}",
+]
+
+[[lower.Fabs]]
+insts = [
+  "MOVSD {out}, {0}",
+  "MOV_REG_IMM64 {g}, 0x7FFFFFFFFFFFFFFF",
+  "MOVQ_XMM_R64 {f}, {g}",
+  "ANDPD {out}, {f}",
+]
+
+# ── Fsqrt ──
+
+[[lower.Fsqrt]]
+vary = { elem = [1, 2], sfx = ["SS", "SD"] }
+insts = ["MOV{sfx} {out}, {0}", "SQRT{sfx} {out}, {0}"]
+
+# Fmin/Fmax use shared scalar legalization. MIN/MAX choose the second operand
+# for NaNs and equal zeros, which does not implement the IR contract.
+
+# Fma 要求单次最终舍入。未声明原生融合指令时使用共享的精确整数合法化，
+# 不能以 MUL + ADD 或直接提升到 f64 代替。
+
+# VEX.128.66.0F38.W0/W1 A9 /r：213 的旧 dst 与 src 相乘，再加 src2。
+# 参考 LLVM 独立汇编字节；目标请求必须同时声明 AVX 与 FMA，核心不探测 CPU。
+[family.FMADD213_SCALAR]
+form = "VEX_RRV_SEG"
+requires = ["avx", "fma"]
+match = { vex_map = 2, vex_pp = 1, vex_l = 0, vex_w = "${w}" }
+asm = "vfmadd213${sfx.lower} {dst:fpr:inout@reg}, {src:fpr}, {src2:fpr@rm}"
+rows = [
+  { inst = "VFMADD213SS", sfx = "SS", w = 0, opcode = 0xA9 },
+  { inst = "VFMADD213SD", sfx = "SD", w = 1, opcode = 0xA9 },
+]
+
+[[lower.Fma]]
+vary = { elem = [1, 2], sfx = ["SS", "SD"] }
+insts = ["MOV{sfx} {out}, {0}", "VFMADD213{sfx} {out}, {1}, {2}"]
+
+# 无符号比较结果的加 1/加 0（`x + uextend(icmp)`）：CMP 留下的 CF 直接交给
+# ADC/SBB，省掉 xor+setcc+uextend 与独立 add（`ult`: x + CF = adc 0；
+# `uge`: x + (1-CF) = sbb -1）。条件码来自子树内唯一的比较指令（`cond` 属性）。
+[[lower.IADD_ULT]]
+match = "Iadd(x, Uextend(Icmp(a, b)))"
+when = "cond == 7 && rd >= 16 && cmp_width >= 16"
+insts = ["mov {out}, {x}", "cmp {b}, {a}", "ADC_R_IMM8S {out}, 0"]
+
+[[lower.IADD_UGE]]
+match = "Iadd(x, Uextend(Icmp(a, b)))"
+when = "cond == 10 && rd >= 16 && cmp_width >= 16"
+insts = ["mov {out}, {x}", "cmp {b}, {a}", "SBB_R_IMM8S {out}, -1"]
+
+# 复合寻址与乘加融合（v23 可交换 `@` + 常量捕获 `c:const` + 内联表达式 `{1 << c}`）：
+# 1 条规则覆盖全部 6 种 `y + (x << {1,2,3})` 左右对称形态。
+[[lower.IADD_LEA_SHL]]
+match = "Iadd@(Ishl(x, c:const), y)"
+when = "rd == 64 && c in 1..=3"
+insts = ["LEA_R64_SIB {out}, [{y}+{x}*{1 << c}]"]
+
+# ── [[pattern]]（S6）：Fadd(Fmul(a,b), c) → mul+add 融合 ──
+# 树型多 op 匹配：内部节点 Fmul 要求单 use、同块，整棵子树 fused 成 3 条
+# 指令（movss/mulss/addss 或 movsd/mulsd/addsd）。与逐条 lowering（Fmul 2 条
+# + Fadd 2 条 = 4 条，且各带一条 mov 拷贝）相比省 1 条 mov。叶变量按树
+# DFS 序编号：{a}→0、{b}→1、{c}→2。
+
+[[lower.FMA_F32]]
+match = "Fadd(Fmul(a, b), c)"
+when = "elem == 1"
+insts = ["MOVSS {out}, {a}", "MULSS {out}, {b}", "ADDSS {out}, {c}"]
+
+[[lower.FMA_F64]]
+match = "Fadd(Fmul(a, b), c)"
+when = "elem == 2"
+insts = ["MOVSD {out}, {a}", "MULSD {out}, {b}", "ADDSD {out}, {c}"]
+
+# 取整使用共享的浮点格式合法化：有限宽度整数转换不能覆盖全部浮点值，
+# 也不能保留无穷与零的符号。
+
+# 精度扩展 Fpext（f32 → f64）／精度截断 Fptrunc（f64 → f32）。
+[[lower.Fpext]]
+insts = ["MOVSS {out}, {0}", "CVTSS2SD {out}, {0}"]
+
+[[lower.Fptrunc]]
+insts = ["MOVSD {out}, {0}", "CVTSD2SS {out}, {0}"]
+
+# ── Fconst：常量池浮点位模式 → GPR → XMM ──
+
+[[lower.Fconst]]
+insts = ["MOV_REG_IMM64 {g}, {fconst}", "MOVQ_XMM_R64 {out}, {g}"]
+
+# ── Fload / Fstore（按元素类型分派 MOVSS/MOVSD 内存版；base=地址寄存器）──
+
+[[lower.Fload]]
+when = "elem == 1"
+insts = ["MOVSS_R_MEM {out}, [{0}]"]
+
+[[lower.Fload]]
+insts = ["MOVSD_R_MEM {out}, [{0}]"]
+
+[[lower.Fstore]]
+dispatch = "rs1_width"
+# Fstore 无结果指令——`elem`（取 results）恒 None，会永远落 movsd
+# （F32 存 8 字节 → 覆盖相邻槽）。宽度改由**降级重载**按 `rs1_width` 选行：
+# `MOVSS_MEM_R`/`MOVSD_MEM_R` 同族 `fstore_x86`（word_size 32/64），
+# 不必再手写两条 `when` 分派。
+insts = ["MOVSS_MEM_R [{0}], {1}"]
+
+# 整数／浮点数值转换由通用 float-convert 合法化按完整格式、符号和舍入语义展开。
+# 不保留将无符号转换直接映射到有符号硬件指令的旧规则。
+
+[[lower.Fcopysign]]
+when = "elem == 1"
+insts = [
+  "MOVQ_R64_XMM {g}, {0}",
+  "MOVQ_R64_XMM {g2}, {1}",
+  "MOV_REG_IMM64 {g3}, 0x80000000",
+  "mov {g4}, {g3}",
+  "NOT_RM {g4}",
+  "and {g4}, {g}",
+  "and {g3}, {g2}",
+  "or {g2}, {g}",
+  "MOVQ_XMM_R64 {out}, {g}",
+]
+
+[[lower.Fcopysign]]
+insts = [
+  "MOVQ_R64_XMM {g}, {0}",
+  "MOVQ_R64_XMM {g2}, {1}",
+  "MOV_REG_IMM64 {g3}, 0x8000000000000000",
+  "mov {g4}, {g3}",
+  "NOT_RM {g4}",
+  "and {g4}, {g}",
+  "and {g3}, {g2}",
+  "or {g2}, {g}",
+  "MOVQ_XMM_R64 {out}, {g}",
+]
+
+# ── Fcmp：cond 属性（fcmp_id）分派 16 条件 × F32/F64 ──
+# COMISD/COMISS 标志：ZF=相等、CF=a<b、PF=无序（NaN）。
+# o* 有序条件须 ∧ !PF（setnp）；u* 无序-or 条件 = 单 setcc 或 ∨ 组合。
+
+# 形状 A：单 setcc（8 个条件码）
+# 比较结果是 i1，elem 描述结果类型，不能用于选择 f32/f64；精度取源操作数宽度。
+
+[[lower.Fcmp]]
+when = "rs1_width == 32"
+vary = { cond = [1, 2, 4, 7, 8, 11, 14, 15], k = [11, 10, 5, 7, 3, 4, 2, 6] }
+insts = ["xor {out}, {out}", "COMISS {0}, {1}", "SETCC_F {out}, {k}"]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64"
+vary = { cond = [1, 2, 4, 7, 8, 11, 14, 15], k = [11, 10, 5, 7, 3, 4, 2, 6] }
+insts = ["xor {out}, {out}", "COMISD {0}, {1}", "SETCC_F {out}, {k}"]
+
+# 形状 B：setcc 11（非 NaN）与 setcc k 取交——有序比较
+#
+# **两个中间寄存器都必须先清零**：`SETCC_F` 只写低 8 位（编码不可改），高位是垃圾；
+# 而 `and`/`or` 是按 64 位做的 ⇒ 未清零的 `{g}` 会把垃圾位带进结果（v27 M5 实测：
+# Ugt/Uge/Une 返回 `-118417152` 这类值）。清零必须放在 `COMIS*` **之前**——`xor` 会清
+# 标志位。
+# 结果必须写回 `{out}`（`{out}` 是 IR 结果的寄存器；写成 `and {g}, …` 会让结果落在临时
+# 寄存器上，调用方读到的是未被组合的那一半）。
+
+[[lower.Fcmp]]
+when = "rs1_width == 32"
+vary = { cond = [3, 5, 6], k = [4, 2, 6] }
+insts = [
+  "xor {out}, {out}",
+  "xor {g}, {g}",
+  "COMISS {0}, {1}",
+  "SETCC_F {out}, 11",
+  "SETCC_F {g}, {k}",
+  "and {g}, {out}",
+]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64"
+vary = { cond = [3, 5, 6], k = [4, 2, 6] }
+insts = [
+  "xor {out}, {out}",
+  "xor {g}, {g}",
+  "COMISD {0}, {1}",
+  "SETCC_F {out}, 11",
+  "SETCC_F {g}, {k}",
+  "and {g}, {out}",
+]
+
+# 形状 C：setcc 10（NaN）与 setcc k 取并——无序比较（清零/写回纪律同形状 B）
+
+[[lower.Fcmp]]
+when = "rs1_width == 32"
+vary = { cond = [12, 13, 16], k = [7, 3, 5] }
+insts = [
+  "xor {out}, {out}",
+  "xor {g}, {g}",
+  "COMISS {0}, {1}",
+  "SETCC_F {out}, 10",
+  "SETCC_F {g}, {k}",
+  "or {g}, {out}",
+]
+
+[[lower.Fcmp]]
+when = "rs1_width == 64"
+vary = { cond = [12, 13, 16], k = [7, 3, 5] }
+insts = [
+  "xor {out}, {out}",
+  "xor {g}, {g}",
+  "COMISD {0}, {1}",
+  "SETCC_F {out}, 10",
+  "SETCC_F {g}, {k}",
+  "or {g}, {out}",
+]
+
+# 形状 D：常量结果（与元素类型无关——原谱的 elem==1 变体是纯重复）
+
+[[lower.Fcmp]]
+when = "cond == 9"
+insts = ["xor {out}, {out}"]
+
+[[lower.Fcmp]]
+when = "cond == 10"
+insts = ["MOV_REG_IMM64 {out}, 1"]

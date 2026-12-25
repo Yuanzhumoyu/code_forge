@@ -136,9 +136,9 @@ fn compile_adapter<M: TargetMachine>(
             let bits = b.ireduce(bits, TypeId::I32);
             let slot = b.alloca_aligned(TypeId::I32, 1, 4);
             b.store(bits, slot);
-            b.fload(slot, *ty)
+            b.load(slot, *ty)
         } else if ty.is_float() {
-            b.fload(address, *ty)
+            b.load(address, *ty)
         } else {
             let bits = b.load(address, TypeId::I64);
             if declaration.types.is_ptr(*ty) {
@@ -169,14 +169,14 @@ fn compile_adapter<M: TargetMachine>(
     let ty = sig.returns[0];
     let bits = if ty == TypeId::F32 {
         let slot = b.alloca_aligned(TypeId::I32, 1, 4);
-        b.fstore(value, slot);
+        b.store(value, slot);
         let bits = b.load(slot, TypeId::I32);
         b.uextend(bits, TypeId::I64)
     } else if ty.is_float() {
         let slot = b.alloca_aligned(TypeId::I64, 1, 8);
         let zero = b.constant(0i64);
         b.store(zero, slot);
-        b.fstore(value, slot);
+        b.store(value, slot);
         b.load(slot, TypeId::I64)
     } else if declaration.types.is_ptr(ty) {
         b.ptrtoint(value, TypeId::I64)

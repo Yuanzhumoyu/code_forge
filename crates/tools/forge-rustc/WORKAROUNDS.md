@@ -3,6 +3,11 @@
 > 本文件是 rustc 内部 API / MSVC 工具链 / forge-codegen 行为的**绕法登记表**。
 > 每个条目：`[WA-NN]` 编号 + 位置 + 问题 + 绕法 + 根治方向（是否需主库修复）。
 > 代码注释引用编号（如 `[WA-01]`）便于 grep 定位；新 workaround 必须在此登记。
+>
+> **2026-12-24 台账收口说明**：WA-01~WA-05、WA-08~WA-09、WA-11、WA-17、WA-20~WA-29、
+> WA-31~WA-33 等历史条目均已关闭归档，保留编号仅用于代码注释检索；本轮已将 `src/backend.rs`
+> 拆解为 `src/backend/{mod,options,plan,driver,rustc_impl}.rs`，并在 `DebugInfo::Full` 下
+> 通过 `InstFlags::SIDE_EFFECT` 保护被 `var_debug_info` 引用的局部 `Alloca` 槽（O2 GDB 验收全绿）。
 
 ## 工具链/链接器层
 

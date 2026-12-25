@@ -21,15 +21,15 @@ use std::sync::Arc;
 use crate::machine::target::TargetMachine;
 use crate::pipeline::context::CompileContext;
 use crate::pipeline::error::CompileError;
-use crate::pipeline::stage::Stage;
-
 use crate::pipeline::events;
 use crate::pipeline::regalloc_bt::BacktrackingAllocator;
 use crate::pipeline::signature::JitSig;
+use crate::pipeline::stage::Stage;
 use crate::{CompiledFunction, IrError};
 use forge_ir::*;
 
 mod output;
+mod peephole;
 mod regalloc_trial;
 
 /// **编译会话**——IR → 机器码的唯一编译实现（单函数与整模块两条入口都走它）。
@@ -188,7 +188,7 @@ impl<M: TargetMachine> CompileSession<M> {
         // 已知局部区与显式传出区先经过同一整帧检查。分配器尚未添加 spill，
         // 这里是下限检查；最终 Stage 7 仍检查包含 spill 和调用区的完整结果。
         *stage = Stage::Frame;
-        state.prepare_local_frame(func_ref)?;
+        state.prepare_local_frame(func_ref, self.machine().frame_lowering().stack_growth())?;
         state.calculate_frame_size(&mut crate::AllocResult::new(), self.machine())?;
         *stage = Stage::ISel;
         // 捕获入口实际计划，保留声明属性的分类结果；不能仅凭类型投影重建 ABI。
@@ -235,14 +235,11 @@ impl<M: TargetMachine> CompileSession<M> {
             }
         }
 
-        // Stage 5 (peep): 纯值死定义消除（ISA 无关，**仅优化档**）。lowering 只为模板
-        // 实际引用的操作数登记读取；被当作立即数消费的 Iconst 物化（movabs）等因此
-        // 无人读。和 IR 优化管线同档：`opt_level = None`（O0/不优化）保留整条计算链，
-        // 调试形态与指令选择测试依赖"实际发射的链"不被删。
+        // Stage 5 (peep): ISA 无关死定义消除（O1+ 全量纯值，O0 仅清零输入死常量物化）。
         let dead_defs = if self.options().opt_level().is_some() {
             state.eliminate_dead_pure_defs()
         } else {
-            0
+            state.eliminate_dead_const_defs()
         };
         if dead_defs > 0 && diagnostics.enabled(crate::Trace::VCode) {
             eprintln!("[peep] 删除 {dead_defs} 条无人读的纯值定义");
@@ -252,7 +249,8 @@ impl<M: TargetMachine> CompileSession<M> {
         // Stage 6: Register allocation
         *stage = Stage::RegAlloc;
         self.context.cancellation().check()?;
-        let mut alloc_result = state.run_regalloc(&self.reg_alloc, self.machine())?;
+        let fast_mode = self.options().opt_level().is_none();
+        let mut alloc_result = state.run_regalloc(&self.reg_alloc, self.machine(), fast_mode)?;
         profile.mark("regalloc");
         // **溢出决策事件化**（v27 M6-87，P4）：逐值报出"谁被溢出、落在哪个槽"。
         // 只是可见性：`emit` 未设置出口环境变量时零开销（见 `pipeline::events` 契约）。
@@ -341,6 +339,8 @@ impl<M: TargetMachine> CompileSession<M> {
         // Stage 7: Frame layout
         *stage = Stage::Frame;
         let frame_size = state.calculate_frame_size(&mut alloc_result, self.machine())?;
+        alloc_result.omit_frame =
+            state.can_omit_frame(func_ref, &alloc_result, !stack_objects.is_empty());
         profile.mark("frame");
 
         // Stage 8-11: Emission
@@ -357,12 +357,7 @@ impl<M: TargetMachine> CompileSession<M> {
         // 所有槽分配和平移已经完成，输出与机器取址使用同一张表。
         // 原始 Alloca 在合法化中变成 Copy，不能把新建 raw 的编号当作源对象身份。
         for slot in stack_objects {
-            let offset = *state
-                .alloca_offsets
-                .get(slot.raw)
-                .ok_or_else(|| IrError::Internal("missing allocated stack object".into()))?;
-            let offset = i32::try_from(offset - i64::from(state.ctx.stack_slot_shift))
-                .map_err(|_| IrError::Internal("stack object offset overflow".into()))?;
+            let offset = state.stack_object_offset(slot.raw)?;
             result
                 .stack_objects
                 .push(forge_isa_runtime::StackObjectLocation {

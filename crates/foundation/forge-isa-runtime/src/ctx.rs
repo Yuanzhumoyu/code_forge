@@ -7,6 +7,20 @@ use std::collections::HashMap;
 mod call;
 mod constant;
 
+/// 通用内存寻址模式：覆盖传统基址偏移、前后自增/自减（m68k/ARM）与 PC 相对寻址。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AddrMode {
+    /// 普通基址 + 变址 * 缩放 + 偏移：`[base + index * scale + offset]`
+    #[default]
+    Offset,
+    /// 前自增/前变址写回：`[base += offset]`
+    PreIndex,
+    /// 后自增/后变址写回：`[base], offset`
+    PostIndex,
+    /// PC 相对寻址：`[pc + offset]`
+    PcRelative,
+}
+
 /// 内存引用 —— DSL `MemRef` 字段的 Rust 表示（基址 + 偏移 + 数据宽度）。
 ///
 /// 供指令字段携带"内存操作数"（如 load/store 的地址）使用：lowering
@@ -19,10 +33,18 @@ mod constant;
 pub struct MemRef {
     /// 基址物理寄存器编号（PReg index；未解析时为 [`MemRef::UNRESOLVED_BASE`]）。
     pub base: u32,
+    /// 可选变址寄存器编号（`None` 表示无变址）。
+    pub index: Option<u32>,
+    /// 变址缩放因子（1/2/4/8；无变址时默认为 1）。
+    pub scale: u8,
     /// 字节偏移（可为负）。
     pub offset: i32,
     /// 数据字节宽度（1/2/4/8/16）。
     pub width: u8,
+    /// 寻址模式（普通偏移、前后自增、PC 相对）。
+    pub mode: AddrMode,
+    /// 目标地址空间编号（0 为默认地址空间，支持哈佛架构/多地址空间目标）。
+    pub addr_space: u16,
 }
 
 impl MemRef {
@@ -33,8 +55,12 @@ impl MemRef {
     pub fn new(base: u32, offset: i32, width: u8) -> Self {
         Self {
             base,
+            index: None,
+            scale: 1,
             offset,
             width,
+            mode: AddrMode::Offset,
+            addr_space: 0,
         }
     }
 
@@ -42,9 +68,32 @@ impl MemRef {
     pub fn unresolved(width: u8) -> Self {
         Self {
             base: Self::UNRESOLVED_BASE,
+            index: None,
+            scale: 1,
             offset: 0,
             width,
+            mode: AddrMode::Offset,
+            addr_space: 0,
         }
+    }
+
+    /// 附加变址寄存器与缩放因子（链式构造）。
+    pub fn with_index(mut self, index: u32, scale: u8) -> Self {
+        self.index = Some(index);
+        self.scale = scale.max(1);
+        self
+    }
+
+    /// 设置寻址模式（链式构造）。
+    pub fn with_mode(mut self, mode: AddrMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// 设置目标地址空间（链式构造）。
+    pub fn with_addr_space(mut self, addr_space: u16) -> Self {
+        self.addr_space = addr_space;
+        self
     }
 
     /// 是否已解析出基址寄存器。

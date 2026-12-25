@@ -62,6 +62,9 @@ pub struct HostAbiEntry {
     /// 与 ABI 的 cfg 条件一起编译，缺省仅承认基线，不从编译选项复制可用扩展。
     #[serde(default)]
     pub features: Option<String>,
+    /// 若为 true，`features` 模块同时导出 `wide_vector_limit() -> u16` 供宿主宽向量档位裁剪。
+    #[serde(default)]
+    pub wide_vector_limit: bool,
     /// 可选环境策略文件，提供 environment() -> HostEnvironment。缺省采用运行库的
     /// 精确编译目标；自定义别名或平台规则由后端声明，不能放入公共 ISA 白名单。
     #[serde(default)]
@@ -262,12 +265,58 @@ pub fn render_host_abi(m: &Manifest) -> String {
                     ));
                 }
             }
+            let wide_vector_hook = if host.wide_vector_limit {
+                ".with_wide_vector_limit(host_features::wide_vector_limit)"
+            } else {
+                ""
+            };
             s.push_str(&format!(
-                "    #[cfg({when})]\n    {{\n        assert!(reference.is_none(), \"overlapping host ABI declarations\");\n        let machine = std::sync::Arc::new(crate::arch::{module}::TargetMachine::new());\n        let isa = crate::TargetMachine::isa_info(machine.as_ref()).name().to_owned();\n        #[allow(unused_mut)]\n        let mut abi = forge_abi::builtin::registry().expect(\"valid built-in host ABI\");\n{extensions}        let planner = crate::pipeline::abi_target::call_planner(machine, std::sync::Arc::new(abi));\n{feature_probe}{environment}        reference = Some(std::sync::Arc::new(forge_isa_runtime::machine::host::HostAbi::new(isa, {conv:?}, planner, features, environment)));\n    }}\n",
-                when = host.when, module = e.module, conv = host.convention
+                "    #[cfg({when})]\n    {{\n        assert!(reference.is_none(), \"overlapping host ABI declarations\");\n        let machine = std::sync::Arc::new(crate::arch::{module}::TargetMachine::new());\n        let isa = crate::TargetMachine::isa_info(machine.as_ref()).name().to_owned();\n        #[allow(unused_mut)]\n        let mut abi = forge_abi::builtin::registry().expect(\"valid built-in host ABI\");\n{extensions}        let planner = crate::pipeline::abi_target::call_planner(machine, std::sync::Arc::new(abi));\n{feature_probe}{environment}        reference = Some(std::sync::Arc::new(forge_isa_runtime::machine::host::HostAbi::new(isa, {conv:?}, planner, features, environment){wide_vector_hook}));\n    }}\n",
+                when = host.when, module = e.module, conv = host.convention, wide_vector_hook = wide_vector_hook
             ));
         }
         s.push_str("        reference\n    }).clone()\n}\n");
+    }
+    // 清单驱动的当前宿主默认机器别名与工厂：完全由 manifest 的 host_abi cfg 生成，不写死任何 ISA 名。
+    for e in &tm_entries {
+        if e.host_abi.is_empty() {
+            continue;
+        }
+        let platforms = e
+            .host_abi
+            .iter()
+            .map(|host| host.when.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        s.push_str(&format!(
+            "\n#[cfg(any({platforms}))]\npub type HostTargetMachine = crate::arch::{module}::TargetMachine;\n\
+             #[cfg(any({platforms}))]\npub fn host_target_machine() -> HostTargetMachine {{\n    crate::arch::{module}::TargetMachine::new()\n}}\n\
+             #[cfg(all(feature = \"jit\", any({platforms})))]\nimpl crate::runtime::jit::JitLoader<HostTargetMachine> {{\n\
+             \x20   /// 为当前编译宿主创建默认 `JitLoader`（自动使用 `isa/manifest.toml` 声明的宿主后端与宿主 ABI）。\n\
+             \x20   pub fn host() -> Self {{\n\
+             \x20       Self::new(host_target_machine())\n\
+             \x20   }}\n\
+             \x20   /// 使用自定义编译选项为当前编译宿主创建 `JitLoader`。\n\
+             \x20   pub fn host_with_options(options: crate::CompileOptions) -> Self {{\n\
+             \x20       Self::from_context(std::sync::Arc::new(crate::CompileContext::new(\n\
+             \x20           std::sync::Arc::new(host_target_machine()),\n\
+             \x20           options,\n\
+             \x20       )))\n\
+             \x20   }}\n\
+             }}\n",
+            module = e.module,
+        ));
+    }
+    let all_platforms: Vec<&str> = tm_entries
+        .iter()
+        .flat_map(|e| e.host_abi.iter().map(|h| h.when.as_str()))
+        .collect();
+    if !all_platforms.is_empty() {
+        let joined = all_platforms.join(", ");
+        s.push_str(&format!(
+            "\n/// 当前编译宿主是否在 `isa/manifest.toml` 中声明了原生发行后端。\n\
+             pub const HAS_HOST_TARGET: bool = cfg!(any({joined}));\n",
+        ));
     }
     s
 }
@@ -344,6 +393,12 @@ pub fn validate(m: &Manifest) -> Result<(), String> {
             {
                 return Err(format!(
                     "[[isa.{}]].host_abi has an empty feature probe path",
+                    e.name
+                ));
+            }
+            if host.wide_vector_limit && host.features.is_none() {
+                return Err(format!(
+                    "[[isa.{}]].host_abi sets wide_vector_limit without features probe",
                     e.name
                 ));
             }
@@ -476,6 +531,7 @@ mod tests {
                 when: "target_pointer_width = \"32\"".into(),
                 convention: "custom32".into(),
                 features: Some("isa/custom32-features.rs".into()),
+                wide_vector_limit: false,
                 environment: Some("isa/custom32-environment.rs".into()),
                 rules: vec!["isa/custom32-rules.toml".into()],
                 bindings: vec!["isa/custom32-binding.toml".into()],
@@ -554,6 +610,7 @@ mod tests {
             when: "all(target_arch = \"custom32\", target_pointer_width = \"32\")".into(),
             convention: "custom-c".into(),
             features: None,
+            wide_vector_limit: false,
             environment: None,
             rules: vec![],
             bindings: vec![],

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::Args as ClapArgs;
 mod events;
-mod hostabi;
+pub(crate) mod hostabi;
 mod model;
 mod runner;
 use model::{Plan, Report};

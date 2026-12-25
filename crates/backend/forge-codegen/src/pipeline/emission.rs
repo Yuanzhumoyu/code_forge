@@ -299,6 +299,14 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             }
             starts
         };
+        // 预存每个块的物理后继块 IR 标签，供块尾无条件跳转直落消除查询（架构无关）。
+        let next_ir_blocks: Vec<Option<forge_ir::Block>> = (0..vblocks.len())
+            .map(|i| vblocks.get(i + 1).map(|vb| vb.ir_block))
+            .collect();
+        // 预存每个块的物理前驱是否同处热循环：避免在热循环内部连续直落块之间插入热路径 NOP 填充。
+        let prev_in_loop: Vec<bool> = (0..vblocks.len())
+            .map(|i| i > 0 && loop_blocks.contains(&vblocks[i - 1].ir_block))
+            .collect();
 
         // **统一尾声标签由 sink 分配**（v23 M5：替掉 `ExternalLabel::EPILOGUE` 哨兵）。
         // 只有"不内联尾声"的 ISA 才需要它（`needs_epilogue_label`）——那种形态下所有
@@ -327,15 +335,39 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
          -> Result<(), IrError> {
             // 填充在标签**之前**：分支目标落在对齐后的块首；顺序落下时执行的是
             // 合法 NOP（由谱声明的 align_fill 保证）。
-            if loop_blocks.contains(&vb.ir_block) {
+            if loop_blocks.contains(&vb.ir_block) && !prev_in_loop[vcode_idx] {
                 pad_to_alignment(sink, loop_align, align_fill, align_budget);
             }
             sink.bind_label(vb.ir_block);
+            let block_len = vb.instructions.len();
+            let next_block = next_ir_blocks[vcode_idx];
+            let bundle_slots = frame_lowering.bundle_slots();
+            let mut emitted_slots: u32 = 0;
             for (gi, inst) in (block_starts[vcode_idx]..).zip(vb.instructions.iter_mut()) {
                 // v23 M5：绑定表已不再在这里消费（溢出的决策/编辑序列来自分配器），
                 // 但 `inst_ops` 的取值仍需推进 `gi`——真正的读取在下面的 edits 里。
                 let inst_local_idx = gi - block_starts[vcode_idx];
                 let location = vb.inst_locations.get(inst_local_idx).cloned().flatten();
+                let edits = alloc_result
+                    .edits
+                    .get(gi)
+                    .map(|e| e.as_slice())
+                    .unwrap_or(&[]);
+                // 架构无关直落优化：块尾无条件跳转且唯一目标紧邻下一个物理块（且非带尾声的 return 块、
+                // 无延迟槽与溢出编辑）时直接顺序直落，省去零偏移跳转指令。
+                if inst_local_idx + 1 == block_len
+                    && edits.is_empty()
+                    && (!vb.is_return_block || no_frame)
+                    && frame_lowering.delay_slot() == 0
+                    && !inst.defs_flags()
+                    && inst.is_unconditional_branch()
+                    && let Some(next_ir) = next_block
+                {
+                    let targets = inst.branch_targets();
+                    if targets.len() == 1 && targets[0] == next_ir {
+                        continue;
+                    }
+                }
                 let start_off = u32::try_from(sink.offset())
                     .map_err(|_| IrError::Emit("source row offset exceeds its carrier".into()))?;
                 let dump_gi = gi;
@@ -353,11 +385,7 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     binds,
                     // v23 M5：溢出编辑由**分配器**产出（谁溢出、用哪个 scratch、改写哪个
                     // 字段、要不要写回），发射侧只按序执行。
-                    alloc_result
-                        .edits
-                        .get(gi)
-                        .map(|e| e.as_slice())
-                        .unwrap_or(&[]),
+                    edits,
                     _func.name.as_str(),
                     &self.diagnostics,
                 )?;
@@ -365,7 +393,19 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                 if self.diagnostics.enabled(crate::Trace::Spill) {
                     eprintln!("[spill-gi] #{} ⇒ {inst:?}", dump_gi);
                 }
+                // 消费 `[machine.frame].delay_slot`：在控制流转移指令后填充目标声明的延迟槽 NOP。
+                let delay_slots = frame_lowering.delay_slot();
+                if delay_slots > 0 && (inst.is_terminator() || inst.is_call()) {
+                    let nop = frame_lowering.delay_slot_nop_bytes();
+                    if !nop.is_empty() {
+                        for _ in 0..delay_slots {
+                            sink.put_bytes(nop);
+                            emitted_slots = emitted_slots.saturating_add(1);
+                        }
+                    }
+                }
                 if sink.offset() > start_off as usize {
+                    emitted_slots = emitted_slots.saturating_add(1);
                     let location = location.unwrap_or_default();
                     // 零字节伪指令不产生行；同一来源展开的相邻机器指令只记起点。
                     match line_tables.last() {
@@ -374,10 +414,25 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
                     }
                 }
             }
+            // 消费 `[encoding].bundle_slots`：VLIW 指令包在基本块边界向上补齐至包宽整数倍。
+            if bundle_slots > 1 && emitted_slots > 0 {
+                let rem = emitted_slots % bundle_slots;
+                if rem != 0 {
+                    let nop = frame_lowering.delay_slot_nop_bytes();
+                    if !nop.is_empty() {
+                        for _ in 0..(bundle_slots - rem) {
+                            sink.put_bytes(nop);
+                        }
+                    }
+                }
+            }
             if vb.is_return_block && !no_frame {
                 let epilogue_start = sink.offset();
                 if let Some(epilogue) = epilogue_label {
-                    frame_lowering.emit_epilogue_jump(encoder, alloc_result, epilogue, sink)?;
+                    // 最后一块紧邻共享尾声标签时直接顺序直落，省去 1 条零偏移无条件跳转。
+                    if vcode_idx + 1 < block_starts.len() {
+                        frame_lowering.emit_epilogue_jump(encoder, alloc_result, epilogue, sink)?;
+                    }
                 } else {
                     // 无共享尾声标签的目标必须在每个 Return 块就地恢复并返回。
                     // 不能依赖 Return 是最后一个块：拆边会追加跳板，多返回函数也无此保证。
@@ -484,32 +539,44 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
         fname: &str,
         diagnostics: &crate::pipeline::trace::FunctionDiagnostics,
     ) -> Result<(), IrError> {
-        if edits.is_empty() {
-            // 纯 reg→reg 搬移在分配后源/目标是同一物理寄存器时是 0 字节空操作：
-            // 不发射（跳过后源码行表按 sink.offset 差分自然不记这一行）。
-            if crate::machine::inst::MachineInst::is_move(inst).is_some()
-                && let (Some(d), Some(s)) = (
-                    binds
-                        .iter()
-                        .find(|b| b.role == crate::machine::inst::OperandRole::Def)
-                        .and_then(|b| inst.reg_field_physical(usize::from(b.field))),
-                    binds
-                        .iter()
-                        .find(|b| b.role == crate::machine::inst::OperandRole::Use)
-                        .and_then(|b| inst.reg_field_physical(usize::from(b.field))),
+        // 纯同物理寄存器搬移判定（覆盖普通分配、固定物理操作数与 Reload/Bind 后自拷贝）：
+        // 需满足 is_move 返回同编号且两操作数物理视图（类+号）完全一致，避免误删跨文件或宽写零扩展搬移。
+        let is_noop_self_move = |inst: &I| -> bool {
+            if !matches!(crate::machine::inst::MachineInst::is_move(inst), Some((d, s)) if d == s) {
+                return false;
+            }
+            let shape = inst.operands();
+            let d_op = shape
+                .iter()
+                .find(|o| o.role == crate::machine::inst::OperandRole::Def);
+            let u_op = shape
+                .iter()
+                .find(|o| o.role == crate::machine::inst::OperandRole::Use);
+            if let (Some(d_op), Some(u_op)) = (d_op, u_op)
+                && let (Some(d_phys), Some(u_phys)) = (
+                    inst.reg_field_physical(usize::from(d_op.field)),
+                    inst.reg_field_physical(usize::from(u_op.field)),
                 )
-                && d == s
             {
+                d_phys == u_phys
+            } else {
+                false
+            }
+        };
+        if edits.is_empty() {
+            if is_noop_self_move(inst) {
                 return Ok(());
             }
             return Self::emit_inst(inst, encoder, alloc_result, sink, diagnostics);
         }
         // 后端一次接收同一字节的全部坐标；模板选择不能反过来影响地址计算。
+        let stack_growth = frame_lowering.stack_growth();
         let spill_address = |slot_off: i32| {
-            alloc_result.frame_info.spill_address(
+            alloc_result.frame_info.spill_address_with_growth(
                 slot_off,
                 frame_size,
                 i64::from(callee_saved_bytes),
+                stack_growth,
             )
         };
 
@@ -560,7 +627,11 @@ impl<I: crate::machine::inst::MachineInst + 'static> CompileState<I> {
             eprintln!("[spill] {fname} ⇒ {inst:?}");
             eprintln!("[spill] {fname} binds={binds:?}");
         }
-        let result = Self::emit_inst(inst, encoder, alloc_result, sink, diagnostics);
+        let result = if is_noop_self_move(inst) {
+            Ok(())
+        } else {
+            Self::emit_inst(inst, encoder, alloc_result, sink, diagnostics)
+        };
 
         // 4) 写回槽：spilled def 的结果 store 回它自己的槽。
         for e in edits {

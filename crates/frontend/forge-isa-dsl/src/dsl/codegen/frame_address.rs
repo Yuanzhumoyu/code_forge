@@ -87,11 +87,7 @@ pub(super) fn validate(model: &IsaModel, infos: &[InstInfo]) -> Result<(), Strin
         }
         if (inputs, outputs, immediates) != (1, 1, 1)
             || info.inst.effect.iter().any(|e| *e != Effect::Pure)
-            || info
-                .inst
-                .implicit_regs
-                .as_ref()
-                .is_some_and(|r| !r.is_empty())
+            || info.inst.clobbers.as_ref().is_some_and(|r| !r.is_empty())
         {
             return Err(format!(
                 "[machine.frame]: {name} 地址运算不能有隐式寄存器或副作用"

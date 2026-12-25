@@ -1,0 +1,2652 @@
+# ─────────────────────────── 指令 ───────────────────────────
+# op8 常量 = 该指令 (word>>24)&0xFF（oracle 实测）：
+#   add  x,w=0x91/0x11、adds=0xB1/0x31、sub=0xD1/0x51、subs=0xF1/0x71
+#   add(reg) x,w=0x8B/0x0B、sub(reg)=0xCB/0x4B
+# op6：b=0x05（0x14000000>>26）、bl=0x25（0x94000000>>26）
+
+# ── 系统/异常生成与返回（A64 的 SYSTEM 族；常量按 corpus 的 `encoding:` 注释核对）──
+# `op5` 指低 5 位常量、`b16` 指 [31:16] 常量、`imm16` 占 [20:5]；文本里的 `#imm` 是
+# 立即数前缀（`[conventions.mem]` 之外，由操作数槽自己吃——见 `[meta].imm_prefix`）。
+# **未实现**：GAS 允许 `dcps1` 省略立即数（默认 0）——那需要"可选操作数"这一新能力，
+# 而声明成第二条第指令会与带立即数的那条**编码重叠**（解码 trie 直接拒），见 README 缺口清单。
+
+[inst.SVC]
+form = "SYSEXC"
+opcode = 0x6A0
+match = { op5 = 1 }
+asm = "svc #{imm:imm16}"
+
+[inst.HVC]
+form = "SYSEXC"
+opcode = 0x6A0
+match = { op5 = 2 }
+asm = "hvc #{imm:imm16}"
+
+[inst.SMC]
+form = "SYSEXC"
+opcode = 0x6A0
+match = { op5 = 3 }
+asm = "smc #{imm:imm16}"
+
+[inst.BRK]
+form = "SYSEXC"
+opcode = 0x6A1
+match = { op5 = 0 }
+asm = "brk #{imm:imm16}"
+
+[inst.HLT]
+form = "SYSEXC"
+opcode = 0x6A2
+match = { op5 = 0 }
+asm = "hlt #{imm:imm16}"
+
+[inst.DCPS1]
+form = "SYSEXC"
+opcode = 0x6A5
+match = { op5 = 1 }
+asm = "dcps1 #{imm:imm16}"
+
+[inst.DCPS2]
+form = "SYSEXC"
+opcode = 0x6A5
+match = { op5 = 2 }
+asm = "dcps2 #{imm:imm16}"
+
+[inst.DCPS3]
+form = "SYSEXC"
+opcode = 0x6A5
+match = { op5 = 3 }
+asm = "dcps3 #{imm:imm16}"
+
+# 整字常量（无操作数）：ERET=0xD69F03E0、DRPS=0xD6BF03E0
+[inst.DCPS1B]
+# 裸 `dcps1` = `dcps1 #0`（GAS 缺省 0；imm16==0 的叶 arm 先命中）
+form = "SYSEXC"
+opcode = 0x6A5
+match = { op5 = 1, imm16 = 0 }
+asm = "dcps1"
+
+[inst.DCPS2B]
+# 裸 `dcps2` = `dcps2 #0`（GAS 缺省 0；imm16==0 的叶 arm 先命中）
+form = "SYSEXC"
+opcode = 0x6A5
+match = { op5 = 2, imm16 = 0 }
+asm = "dcps2"
+
+[inst.DCPS3B]
+# 裸 `dcps3` = `dcps3 #0`（GAS 缺省 0；imm16==0 的叶 arm 先命中）
+form = "SYSEXC"
+opcode = 0x6A5
+match = { op5 = 3, imm16 = 0 }
+asm = "dcps3"
+[inst.ERET]
+form = "NOPF"
+opcode = 0xD69F03E0
+asm = "eret"
+
+[inst.DRPS]
+form = "NOPF"
+opcode = 0xD6BF03E0
+asm = "drps"
+
+# ── NOP（D503201F）──
+[inst.NOPFAM]
+form = "NOPF"
+opcode = 0xD503201F
+asm = "nop"
+
+# ── NEON：abs（向量）——双寄存器，排列写在**助记符后缀**上（无需词法改动）──
+# 编码：0 Q U 01110 size 10000 01000 Rn Rd；字节取自语料 `arm64-advsimd.s` 的 CHECK 行。
+# 64 位排列（.8b/.4h/.2s）用 D 视图槽 `fpr`，128 位排列（.16b/.8h/.4s）用 Q 视图槽 `fprq`。
+[form.VEC2R]
+# NEON 双寄存器（Rd, Rn）：常量段在 vec_a/vec_c/vec_d
+fields = [
+  "opcode[28:24]",
+  "rt[4:0]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "vec_c[21]",
+  "vec_d[15:10]",
+  "vq[30]",
+  "vsize[23:22]",
+  "vu[29]",
+]
+
+[form.VEC3RA]
+# NEON ???? + ???????????????? vq???????? fields ?????
+fields = [
+  "opcode[28:24]",
+  "rt[4:0]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "vq[30]",
+  "vec_c[21]",
+  "vec_d[15:10]",
+  "vu[29]",
+  "vsize[23:22]",
+]
+
+[inst.ABS8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "abs.8b {dst:fpr:out}, {src:fpr}"
+
+[inst.ABS16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "abs.16b {dst:fpr:out}, {src:fpr}"
+
+[inst.ABS4H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 1, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "abs.4h {dst:fpr:out}, {src:fpr}"
+
+[inst.ABS8H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "abs.8h {dst:fpr:out}, {src:fpr}"
+
+[inst.ABS2S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 2, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "abs.2s {dst:fpr:out}, {src:fpr}"
+
+[inst.ABS4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "abs.4s {dst:fpr:out}, {src:fpr}"
+
+# ── NEON：neg（向量）——与 abs 同形，只差 U=1 ──
+# 语料 `neg.8b v0, v0` = 0x2E20B800 = `abs.8b` | (1 << 29) ⇒ 规则被上游证实；
+# 其余排列按同一规则推得（U 位 + Q/size），并由生成期编解码往返与 `[[vectors]]` 双重钉住。
+[inst.NEG8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 0, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "neg.8b {dst:fpr:out}, {src:fpr}"
+
+[inst.NEG16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 0, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "neg.16b {dst:fpr:out}, {src:fpr}"
+
+[inst.NEG4H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 1, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "neg.4h {dst:fpr:out}, {src:fpr}"
+
+[inst.NEG8H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "neg.8h {dst:fpr:out}, {src:fpr}"
+
+[inst.NEG2S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 2, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "neg.2s {dst:fpr:out}, {src:fpr}"
+
+[inst.NEG4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 2, vec_c = 1, vec_d = 46, rm = 0 }
+asm = "neg.4s {dst:fpr:out}, {src:fpr}"
+
+# NEON?**?????????**????????????2026-10-07 ???????
+[inst.VADD]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vec_c = 1, vec_d = 33 }
+asm = "add {dst:fpr:out#0}.{arrd:varr@vq#3}, {src:fpr#1}.{arrs:varr@vq#4}, {src2:fpr#2}.{arrs2:varr@vq#5}"
+
+[inst.VSUB_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vec_c = 1, vec_d = 33 }
+asm = "sub {dst:fpr:out#0}.{arrd:varr@vq#3}, {src:fpr#1}.{arrs:varr@vq#4}, {src2:fpr#2}.{arrs2:varr@vq#5}"
+
+[inst.VORR_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vsize = 2, vec_c = 1, vec_d = 7 }
+asm = "orr {dst:fpr:out#0}.{arrd:varr_q@vq#3}, {src:fpr#1}.{arrs:varr_q@vq#4}, {src2:fpr#2}.{arrs2:varr_q@vq#5}"
+
+[inst.VAND_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 0, vec_c = 1, vec_d = 7 }
+asm = "and {dst:fpr:out#0}.{arrd:varr_q@vq#3}, {src:fpr#1}.{arrs:varr_q@vq#4}, {src2:fpr#2}.{arrs2:varr_q@vq#5}"
+
+[inst.VEOR_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vsize = 0, vec_c = 1, vec_d = 7 }
+asm = "eor {dst:fpr:out#0}.{arrd:varr_q@vq#3}, {src:fpr#1}.{arrs:varr_q@vq#4}, {src2:fpr#2}.{arrs2:varr_q@vq#5}"
+
+[inst.VBIC_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 1, vec_c = 1, vec_d = 7 }
+asm = "bic {dst:fpr:out#0}.{arrd:varr_q@vq#3}, {src:fpr#1}.{arrs:varr_q@vq#4}, {src2:fpr#2}.{arrs2:varr_q@vq#5}"
+
+[inst.VORN_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 3, vec_c = 1, vec_d = 7 }
+asm = "orn {dst:fpr:out#0}.{arrd:varr_q@vq#3}, {src:fpr#1}.{arrs:varr_q@vq#4}, {src2:fpr#2}.{arrs2:varr_q@vq#5}"
+
+[inst.VSMAX_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vec_c = 1, vec_d = 25 }
+asm = "smax {dst:fpr:out#0}.{arrd:varr@vq#3}, {src:fpr#1}.{arrs:varr@vq#4}, {src2:fpr#2}.{arrs2:varr@vq#5}"
+
+[inst.VSMIN_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vec_c = 1, vec_d = 27 }
+asm = "smin {dst:fpr:out#0}.{arrd:varr@vq#3}, {src:fpr#1}.{arrs:varr@vq#4}, {src2:fpr#2}.{arrs2:varr@vq#5}"
+
+[inst.VUMAX_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vec_c = 1, vec_d = 25 }
+asm = "umax {dst:fpr:out#0}.{arrd:varr@vq#3}, {src:fpr#1}.{arrs:varr@vq#4}, {src2:fpr#2}.{arrs2:varr@vq#5}"
+
+[inst.VUMIN_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vec_c = 1, vec_d = 27 }
+asm = "umin {dst:fpr:out#0}.{arrd:varr@vq#3}, {src:fpr#1}.{arrs:varr@vq#4}, {src2:fpr#2}.{arrs2:varr@vq#5}"
+
+[inst.VMUL_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vec_c = 1, vec_d = 39 }
+asm = "mul {dst:fpr:out#0}.{arrd:varr@vq#3}, {src:fpr#1}.{arrs:varr@vq#4}, {src2:fpr#2}.{arrs2:varr@vq#5}"
+
+[inst.VMLA_ARR]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vec_c = 1, vec_d = 37 }
+asm = "mla {dst:fpr:out#0}.{arrd:varr@vq#3}, {src:fpr#1}.{arrs:varr@vq#4}, {src2:fpr#2}.{arrs2:varr@vq#5}"
+
+# 助记符带后缀的**另一种拼法**（与 `VADD` 并存：语料两种都写 —— 这是两种语法，不是冗余）
+
+[inst.VADD8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 33 }
+asm = "add.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VADD16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 1, vec_d = 33 }
+asm = "add.16b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VADD4H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 1, vec_c = 1, vec_d = 33 }
+asm = "add.4h {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VADD8H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 33 }
+asm = "add.8h {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VADD2S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 2, vec_c = 1, vec_d = 33 }
+asm = "add.2s {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VADD4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 33 }
+asm = "add.4s {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# NEON 浮点（v27 M6-134）：编码以 clang --target=aarch64-none-elf + llvm-objdump 逐字核对：
+#   fadd v0.4s,v1.4s,v2.4s = 0x4E22D420  → vq=1 vu=0 vsize=0 vec_c=1 vec_d=0x35 opcode=0x0E
+#   fsub v0.4s,v1.4s,v2.4s = 0x4EA5D483  → vq=1 vu=0 vsize=2 vec_c=1 vec_d=0x35
+#   fmul v0.4s,v1.4s,v2.4s = 0x6E28DCE6  → vq=1 vu=1 vsize=0 vec_c=1 vec_d=0x37
+# 128 位排列用 Q 视图槽 `fprq`（fpr128）——与 V128 值类一致。
+[inst.FADD4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 1, vec_d = 0x35 }
+asm = "fadd.4s {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+[inst.FSUB4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 0x35 }
+asm = "fsub.4s {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+[inst.FMUL4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 0, vec_c = 1, vec_d = 0x37 }
+asm = "fmul.4s {dst:fprq:out}, {src:fprq}, {src2:fprq}"
+
+# NEON 浮点的**寄存器后缀**拼法（语料 llvm-mc 的 `fadd v0.4h, ...`）。编码经
+# clang --target=aarch64-none-elf -march=armv8.2-a+fp16 逐条核对；元素族由
+# (vec_c, vsize, vec_d) 区分，排列只驱动 vq（f16 用 vec_c=0，故 f16 与
+# f32/f64 的 vec_d 也不同）。助记符后缀形态（FADD4S 等）保留，两种语法并存。
+[inst.FADD_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 1, vec_c = 0, vec_d = 0x05 }
+asm = "fadd {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FADD_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 0, vec_c = 1, vec_d = 0x35 }
+asm = "fadd {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FADD_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 0x35 }
+asm = "fadd {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+[inst.FSUB_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 3, vec_c = 0, vec_d = 0x05 }
+asm = "fsub {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FSUB_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 2, vec_c = 1, vec_d = 0x35 }
+asm = "fsub {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FSUB_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 3, vec_c = 1, vec_d = 0x35 }
+asm = "fsub {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+[inst.FMUL_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vsize = 1, vec_c = 0, vec_d = 0x07 }
+asm = "fmul {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FMUL_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vsize = 0, vec_c = 1, vec_d = 0x37 }
+asm = "fmul {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FMUL_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 0x37 }
+asm = "fmul {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+[inst.FDIV_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vsize = 1, vec_c = 0, vec_d = 0x0f }
+asm = "fdiv {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FDIV_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 1, vsize = 0, vec_c = 1, vec_d = 0x3f }
+asm = "fdiv {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FDIV_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 0x3f }
+asm = "fdiv {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+[inst.FMAX_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 1, vec_c = 0, vec_d = 0x0d }
+asm = "fmax {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FMAX_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 0, vec_c = 1, vec_d = 0x3d }
+asm = "fmax {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FMAX_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 0x3d }
+asm = "fmax {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+[inst.FMIN_ARR_H]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 3, vec_c = 0, vec_d = 0x0d }
+asm = "fmin {dst:fpr:out#0}.{arrd:farr_h@vq#3}, {src:fpr#1}.{arrs:farr_h@vq#4}, {src2:fpr#2}.{arrs2:farr_h@vq#5}"
+
+[inst.FMIN_ARR_S]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vu = 0, vsize = 2, vec_c = 1, vec_d = 0x3d }
+asm = "fmin {dst:fpr:out#0}.{arrd:farr_s@vq#3}, {src:fpr#1}.{arrs:farr_s@vq#4}, {src2:fpr#2}.{arrs2:farr_s@vq#5}"
+
+[inst.FMIN_ARR_D]
+form = "VEC3RA"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 3, vec_c = 1, vec_d = 0x3d }
+asm = "fmin {dst:fpr:out#0}.2d, {src:fpr#1}.2d, {src2:fpr#2}.2d"
+
+# add????????????????
+# and????????????????
+[inst.VAND8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 7 }
+asm = "and.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+[inst.VAND16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 1, vec_d = 7 }
+asm = "and.16b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# bic????????????????
+[inst.VBIC8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 1, vec_c = 1, vec_d = 7 }
+asm = "bic.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# mla????????????????
+[inst.VMLA8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 37 }
+asm = "mla.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# mul????????????????
+[inst.VMUL8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 39 }
+asm = "mul.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# smax????????????????
+[inst.VSMAX8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 25 }
+asm = "smax.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# smin????????????????
+[inst.VSMIN8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 27 }
+asm = "smin.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# sub????????????????
+[inst.VSUB8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 0, vec_c = 1, vec_d = 33 }
+asm = "sub.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# umax????????????????
+[inst.VUMAX8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 0, vec_c = 1, vec_d = 25 }
+asm = "umax.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# umin????????????????
+[inst.VUMIN8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 0, vec_c = 1, vec_d = 27 }
+asm = "umin.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# eor????????????????
+[inst.VEOR8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 0, vec_c = 1, vec_d = 7 }
+asm = "eor.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# orn????????????????
+[inst.VORN8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 3, vec_c = 1, vec_d = 7 }
+asm = "orn.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# orr????????????????
+[inst.VORR8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 2, vec_c = 1, vec_d = 7 }
+asm = "orr.8b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# Q 视图的 16B 或运算（v27 M6-134）：`data_width = 128` 同时让它进入**搬运表**
+# （FPR←FPR 的 128 位 move 用 `orr dst, src, src`，即 move 的别名）。
+# 编码 oracle：`orr v0.16b,v1.16b,v2.16b` = 0x4EA21C20。
+[inst.VORR16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 7 }
+asm = "orr.16b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+data_width = 128
+
+# 向量拼接（ZIP1 Vd.2D, Vn.2D, Vm.2D）：取两源低 64 位拼成 128 位向量，oracle = 0x4EC23820
+[inst.ZIP1_2D]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 3, vec_c = 0, vec_d = 14 }
+asm = "zip1.2d {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# 向量字节抽取（EXT Vd.16B, Vn.16B, Vm.16B, #8）：将高 64 位移至低 64 位，oracle = 0x6E014020
+[inst.EXT16B_8]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 0, vec_c = 0, vec_d = 16 }
+asm = "ext8.16b {dst:fpr:out}, {src:fpr}, {src2:fpr}"
+
+# cnt: (U=0, c=1, [15:10]=22) ?? ??? .8b ?????????? Q/size
+[inst.CNT8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "cnt.8b {dst:fpr:out}, {src:fpr}"
+
+[inst.CNT16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "cnt.16b {dst:fpr:out}, {src:fpr}"
+
+[inst.CNT4H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 1, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "cnt.4h {dst:fpr:out}, {src:fpr}"
+
+[inst.CNT8H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "cnt.8h {dst:fpr:out}, {src:fpr}"
+
+[inst.CNT2S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 2, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "cnt.2s {dst:fpr:out}, {src:fpr}"
+
+[inst.CNT4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "cnt.4s {dst:fpr:out}, {src:fpr}"
+
+# mvn: (U=1, c=1, [15:10]=22) ?? ??? .8b ?????????? Q/size
+[inst.MVN8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 0, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "mvn.8b {dst:fpr:out}, {src:fpr}"
+
+[inst.MVN16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 0, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "mvn.16b {dst:fpr:out}, {src:fpr}"
+
+[inst.MVN4H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 1, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "mvn.4h {dst:fpr:out}, {src:fpr}"
+
+[inst.MVN8H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "mvn.8h {dst:fpr:out}, {src:fpr}"
+
+[inst.MVN2S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 2, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "mvn.2s {dst:fpr:out}, {src:fpr}"
+
+[inst.MVN4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 2, vec_c = 1, vec_d = 22, rm = 0 }
+asm = "mvn.4s {dst:fpr:out}, {src:fpr}"
+
+# cls: (U=0, c=1, [15:10]=18) ?? ??? .8b ?????????? Q/size
+[inst.CLS8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "cls.8b {dst:fpr:out}, {src:fpr}"
+
+[inst.CLS16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "cls.16b {dst:fpr:out}, {src:fpr}"
+
+[inst.CLS4H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 1, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "cls.4h {dst:fpr:out}, {src:fpr}"
+
+[inst.CLS8H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "cls.8h {dst:fpr:out}, {src:fpr}"
+
+[inst.CLS2S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 2, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "cls.2s {dst:fpr:out}, {src:fpr}"
+
+[inst.CLS4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "cls.4s {dst:fpr:out}, {src:fpr}"
+
+# clz: (U=1, c=1, [15:10]=18) ?? ??? .8b ?????????? Q/size
+[inst.CLZ8B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 0, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "clz.8b {dst:fpr:out}, {src:fpr}"
+
+[inst.CLZ16B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 0, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "clz.16b {dst:fpr:out}, {src:fpr}"
+
+[inst.CLZ4H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 1, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "clz.4h {dst:fpr:out}, {src:fpr}"
+
+[inst.CLZ8H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "clz.8h {dst:fpr:out}, {src:fpr}"
+
+[inst.CLZ2S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 2, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "clz.2s {dst:fpr:out}, {src:fpr}"
+
+[inst.CLZ4S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 2, vec_c = 1, vec_d = 18, rm = 0 }
+asm = "clz.4s {dst:fpr:out}, {src:fpr}"
+
+# rev16: (U=0, c=1, [15:10]=6) ?? ??? .8b ?????????? Q/size
+[inst.REV168B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 6, rm = 0 }
+asm = "rev16.8b {dst:fpr:out}, {src:fpr}"
+
+[inst.REV1616B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 1, vec_d = 6, rm = 0 }
+asm = "rev16.16b {dst:fpr:out}, {src:fpr}"
+
+[inst.REV164H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 1, vec_c = 1, vec_d = 6, rm = 0 }
+asm = "rev16.4h {dst:fpr:out}, {src:fpr}"
+
+[inst.REV168H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 6, rm = 0 }
+asm = "rev16.8h {dst:fpr:out}, {src:fpr}"
+
+[inst.REV162S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 2, vec_c = 1, vec_d = 6, rm = 0 }
+asm = "rev16.2s {dst:fpr:out}, {src:fpr}"
+
+[inst.REV164S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 6, rm = 0 }
+asm = "rev16.4s {dst:fpr:out}, {src:fpr}"
+
+# rev32: (U=1, c=1, [15:10]=2) ?? ??? .8b ?????????? Q/size
+[inst.REV328B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 0, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev32.8b {dst:fpr:out}, {src:fpr}"
+
+[inst.REV3216B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 0, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev32.16b {dst:fpr:out}, {src:fpr}"
+
+[inst.REV324H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 1, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev32.4h {dst:fpr:out}, {src:fpr}"
+
+[inst.REV328H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 1, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev32.8h {dst:fpr:out}, {src:fpr}"
+
+[inst.REV322S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 1, vsize = 2, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev32.2s {dst:fpr:out}, {src:fpr}"
+
+[inst.REV324S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 1, vsize = 2, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev32.4s {dst:fpr:out}, {src:fpr}"
+
+# rev64: (U=0, c=1, [15:10]=2) ?? ??? .8b ?????????? Q/size
+[inst.REV648B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 0, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev64.8b {dst:fpr:out}, {src:fpr}"
+
+[inst.REV6416B]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 0, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev64.16b {dst:fpr:out}, {src:fpr}"
+
+[inst.REV644H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 1, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev64.4h {dst:fpr:out}, {src:fpr}"
+
+[inst.REV648H]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 1, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev64.8h {dst:fpr:out}, {src:fpr}"
+
+[inst.REV642S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 0, vu = 0, vsize = 2, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev64.2s {dst:fpr:out}, {src:fpr}"
+
+[inst.REV644S]
+form = "VEC2R"
+opcode = 0x0E
+match = { vq = 1, vu = 0, vsize = 2, vec_c = 1, vec_d = 2, rm = 0 }
+asm = "rev64.4s {dst:fpr:out}, {src:fpr}"
+
+# ── ADD/ADDS/SUB/SUBS (immediate) ──
+# oracle 校验样本：add x5,x6,#42 = 9100A8C5；adds w5,w6,#42=3100A8C5；
+#   sub x5,x6,#42=D100A8C5；subs x5,x6,#42=F100A8C5
+
+[inst.B]
+roles = ["jump", "epilogue_jump"]
+# 控制流 effect（v27 M6-111）：活区间/CFG 靠 `effect` 推导 `is_branch`/`branch_targets`
+# ——缺了它，**所有分支边都不进 CFG**，循环回边丢失 ⇒ 循环里"定义在 preheader、
+# 用到循环头"的值被当成已死，寄存器被循环体复用（core::mem::swap 实测踩内存）。
+effect = ["Jump"]
+form = "BREL"
+opcode = 0x05
+asm = "b {target:off26}"
+
+[inst.BL]
+effect = ["Call"]
+form = "BREL"
+opcode = 0x25
+# `call26`（仅命名形态）：BL 的 label 槽逃逸成外部符号时，对象层按目标约定的
+# `[link.<format>] call26` 落链接器重定位类型（ELF = R_AARCH64_CALL26）。
+reloc = "call26"
+asm = "bl {target:off26}"
+
+# ── 逻辑寄存器 AND/BIC/ORR/ORN/EOR/EON（寄存器三操作数）──
+# oracle：and x0,x1,x2=8A020020（W=0A…）、bic x6,x7,x8=8A2800E6（N 位=1）、
+#   orr=AA/2A、orn x6,x7,x8=AA2800E6、eor=CA/4A、eon x6,x7,x8=CA2800E6
+
+[inst.MOVZX1]
+# movz x, #imm16, lsl #16
+form = "MOVW16"
+opcode = 0x1A5
+match = { hw = 1 }
+asm = "movz {dst:r64:out}, #{imm:imm16u}, lsl #16"
+
+[inst.MOVZX2]
+# movz x, #imm16, lsl #32
+form = "MOVW16"
+opcode = 0x1A5
+match = { hw = 2 }
+asm = "movz {dst:r64:out}, #{imm:imm16u}, lsl #32"
+
+[inst.MOVZX3]
+# movz x, #imm16, lsl #48
+form = "MOVW16"
+opcode = 0x1A5
+match = { hw = 3 }
+asm = "movz {dst:r64:out}, #{imm:imm16u}, lsl #48"
+
+[inst.MOVZW1]
+# movz w, #imm16, lsl #16
+form = "MOVW16"
+opcode = 0xA5
+match = { hw = 1 }
+asm = "movz {dst:r32:out}, #{imm:imm16u}, lsl #16"
+
+[inst.MOVKX1]
+# movk x, #imm16, lsl #16
+form = "MOVW16"
+opcode = 0x1E5
+match = { hw = 1 }
+asm = "movk {dst:r64:out}, #{imm:imm16u}, lsl #16"
+
+[inst.MOVKX2]
+# movk x, #imm16, lsl #32
+form = "MOVW16"
+opcode = 0x1E5
+match = { hw = 2 }
+asm = "movk {dst:r64:out}, #{imm:imm16u}, lsl #32"
+
+# ─────────────────────────── 别名 ───────────────────────────
+
+[form.MULADD]
+# MADD/MSUB：rd rn ra rm（位低→高）
+fields = [
+  "opcode[31:21]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "ra[14:10]",
+  "rm[20:16]",
+  "o0[15]",
+]
+
+[form.MUL3]
+# MUL 别名（ra=31 fields）
+fields = [
+  "opcode[31:21]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "ra[14:10]",
+]
+
+[form.DIV2A]
+# SDIV/UDIV：rd rn rm（[15:10] op2d 经 fields）
+fields = [
+  "opcode[31:21]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "op2d[15:10]",
+]
+
+[form.BRREG2]
+# BR/BLR：rn（[31:16] b16 常量；[15:10]/[4:0] 零 guard）
+fields = ["opcode[31:16]", "rn[9:5]"]
+
+[form.CBZF]
+# CBZ/CBNZ：rn + imm19
+fields = ["opcode[31:24]", "rt[4:0]", "imm19[23:5]"]
+
+[form.BCF]
+# B.cond：imm19（cond 经 fields 常量）
+fields = ["opcode[31:24]", "imm19[23:5]", "bcond[3:0]"]
+
+[form.LOGIMM]
+# 逻辑（立即数）：rd rn N/immr/imms。顶层用 **op9**（[31:23]，含恒 0 的 bit23）
+fields = [
+  "opcode[31:23]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "nbit_l[22]",
+  "immr[21:16]",
+  "imms[15:10]",
+]
+# ——用 op8（[31:24]）会与 MOVZ/MOVN/MOVK 的 op9 在 bit23 上撞成同一条 trie 边（0x1A4 vs 0x1A5）。
+
+[form.TBZ]
+# TBZ/TBNZ：rt + 位序号（b40[23:19] + b5[31]）+ imm14[18:5]
+fields = [
+  "opcode[30:24]",
+  "rt[4:0]",
+  "b40[23:19]",
+  "imm14[18:5]",
+  "b5[31]",
+]
+
+[form.CSEL4]
+# CSEL 族：rd rn cond rm（位低→高；cond 在 rm 之下）
+fields = [
+  "opcode[31:21]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "cond[15:12]",
+  "rm[20:16]",
+  "csop2[11:10]",
+]
+
+# ─────────────────────────── 操作数槽 ───────────────────────────
+
+[operand.cond4]
+kind = "cond"
+signed = false
+bits = 4
+
+# 标志位条件槽（v21 W6+ 甲）：同一个 4 位条件字段，但银行是**标志位** ⇒ 生成物字段
+# 类型是 `forge_ir::FlagCC`（承接 `mi`/`pl`/`vs`/`vc`/`al`/`nv` ✗）。
+[operand.flag4]
+kind = "cond"
+signed = false
+bits = 4
+cond_bank = "flag"
+
+[operand.imm16]
+kind = "imm"
+signed = false
+bits = 16
+
+[operand.off19]
+kind = "label"
+signed = true
+bits = 19
+unit = 4       # 源文本/Inst 字段是**字节**偏移；字段数的是 4 字节字（`b #28` ⇒ imm26 = 7）
+
+[operand.off14]
+kind = "label"
+signed = true
+bits = 14
+unit = 4       # TBZ/TBNZ 的相对偏移（±32768 字节，步进 4）
+
+# 位序号：6 位值被**切成两段**——低 5 位进 b40[23:19]、第 5 位进 b5[31]（不相邻！）。
+# 槽声明 encode = "slice" + fields（声明序 = 从低位切起），编码/解码两侧同源。
+[operand.bitpos64]
+kind = "imm"
+signed = false
+bits = 6
+fields = ["b40", "b5"]
+
+[operand.bitpos32]
+kind = "imm"
+signed = false
+bits = 5       # 32 位形式：第 5 位不存在（b5 必须为 0，由补集零 guard 保证）
+
+# 逻辑（位掩码）立即数：值必须是"一段连续 1 循环填充整个宽度"的位模式，编码成 N/immr/imms
+# 三个分量（通过声明式 `[codec.*]` 打包为 13 位，按 fields 顺序拆入 nbit_l[1]/immr[6]/imms[6]）。
+# W 形式：`wrap` 收下 `#~15`、`#~(0xfe<<24)` 这类**按位取反**写出来的负数（两种读数都收，
+# 规范化到无符号位模式）；`min` 放宽到 -2^32 才容得下 `~(0xfe<<24)` 这种绝对值大于 2^31 的写法。
+[codec.logical_imm32]
+bits = 13
+sample = 1
+guard = "{ let v = val & 0xFFFF_FFFF; if v == 0 || v == 0xFFFF_FFFF { false } else { let mut size = 32u32; loop { size /= 2; let em = (1u64 << size) - 1; if (v & em) != ((v >> size) & em) { size *= 2; break; } if size <= 2 { break; } } let em = (1u64 << size) - 1; let pat = v & em; let ones = pat.count_ones(); if ones == 0 || ones == size { false } else { let rot = pat.trailing_zeros() % size; let rotated = if rot == 0 { pat } else { ((pat >> rot) | (pat << (size - rot))) & em }; rotated == (1u64 << ones) - 1 } } }"
+encode = "{ let v = val & 0xFFFF_FFFF; let mut size = 32u32; loop { size /= 2; let em = (1u64 << size) - 1; if (v & em) != ((v >> size) & em) { size *= 2; break; } if size <= 2 { break; } } let em = (1u64 << size) - 1; let pat = v & em; let ones = pat.count_ones() as u64; let rot = pat.trailing_zeros() % size; let immr = ((size - rot) % size) as u64; let imms = (((!(size as u64 - 1)) << 1) & 0x3F) | (ones - 1); ((immr & 0x3F) << 6) | (imms & 0x3F) }"
+decode = "{ let n = (raw >> 12) & 1; let immr = (raw >> 6) & 0x3F; let imms = raw & 0x3F; let t = (n << 6) | ((!imms) & 0x3F); let len = 63 - t.leading_zeros(); let size = 1u32 << len; let levels = if len >= 6 { 0x3F } else { (1u64 << len) - 1 }; let ones = (imms & levels) as u32 + 1; let welem = if ones >= 64 { u64::MAX } else { (1u64 << ones) - 1 }; let r = (immr as u32) % size; let em = if size >= 64 { u64::MAX } else { (1u64 << size) - 1 }; let elem = if r == 0 { welem & em } else { ((welem >> r) | (welem << (size - r))) & em }; let mut out = 0u64; let mut sh = 0u32; while sh < 32 { out |= elem << sh; sh += size; } out }"
+
+[codec.logical_imm64]
+bits = 13
+sample = 1
+guard = "{ let v = val; if v == 0 || v == u64::MAX { false } else { let mut size = 64u32; loop { size /= 2; let em = if size >= 64 { u64::MAX } else { (1u64 << size) - 1 }; if (v & em) != ((v >> size) & em) { size *= 2; break; } if size <= 2 { break; } } let em = if size >= 64 { u64::MAX } else { (1u64 << size) - 1 }; let pat = v & em; let ones = pat.count_ones(); if ones == 0 || ones == size { false } else { let rot = pat.trailing_zeros() % size; let rotated = if rot == 0 { pat & em } else { ((pat >> rot) | (pat << (size - rot))) & em }; rotated == (1u64 << ones) - 1 } } }"
+encode = "{ let v = val; let mut size = 64u32; loop { size /= 2; let em = if size >= 64 { u64::MAX } else { (1u64 << size) - 1 }; if (v & em) != ((v >> size) & em) { size *= 2; break; } if size <= 2 { break; } } let em = if size >= 64 { u64::MAX } else { (1u64 << size) - 1 }; let pat = v & em; let ones = pat.count_ones() as u64; let rot = pat.trailing_zeros() % size; let immr = ((size - rot) % size) as u64; let n = if size.trailing_zeros() == 6 { 1u64 } else { 0u64 }; let imms = (((!(size as u64 - 1)) << 1) & 0x3F) | (ones - 1); (n << 12) | ((immr & 0x3F) << 6) | (imms & 0x3F) }"
+decode = "{ let n = (raw >> 12) & 1; let immr = (raw >> 6) & 0x3F; let imms = raw & 0x3F; let t = (n << 6) | ((!imms) & 0x3F); let len = 63 - t.leading_zeros(); let size = 1u32 << len; let levels = if len >= 6 { 0x3F } else { (1u64 << len) - 1 }; let ones = (imms & levels) as u32 + 1; let welem = if ones >= 64 { u64::MAX } else { (1u64 << ones) - 1 }; let r = (immr as u32) % size; let em = if size >= 64 { u64::MAX } else { (1u64 << size) - 1 }; let elem = if r == 0 { welem & em } else { ((welem >> r) | (welem << (size - r))) & em }; if 64 <= size { elem } else { let mut out = 0u64; let mut sh = 0u32; while sh < 64 { out |= elem << sh; sh += size; } out } }"
+
+[operand.logicimm32]
+kind = "imm"
+signed = false
+bits = 32
+literal = "bits"
+range = [-4294967296, 9223372036854775807]
+codec = "logical_imm32"
+fields = ["nbit_l", "immr", "imms"]
+
+[operand.logicimm64]
+kind = "imm"
+signed = false
+bits = 64
+codec = "logical_imm64"
+fields = ["nbit_l", "immr", "imms"]
+
+# ── 乘法 MADD/MSUB/MUL（opcode_field=mtop [31:21]）──
+# X madd word 9B020C20 → mtop=(>>21)&0x7FF=0x4D8；W=0xD8
+# X msub 9B069CA4、W 1B069CA4（o0=1）；mul= madd ra=31（9B027C20/1B027C20）
+
+[inst.BR]
+effect = ["Jump"]
+form = "BRREG2"
+opcode = 0xD61F
+asm = "br {src:r64}"
+
+[inst.BLR]
+effect = ["Call"]
+form = "BRREG2"
+opcode = 0xD63F
+asm = "blr {src:r64}"
+
+[inst.RET]
+roles = ["ret"]
+effect = ["Ret"]
+form = "BRREG2"
+opcode = 0xD65F
+match = { rn = 30 }
+asm = "ret"
+
+[inst.RETR]
+# `ret xN`：rn 是操作数（裸 `ret` 本身 = `ret x30`）；与 RET 共用 b16 常量，
+# 解码靠"叶 arm 先试 + 平铺 if"回退（RET 的 guard 钉死 rn==30）。
+form = "BRREG2"
+opcode = 0xD65F
+asm = "ret {src:r64}"
+
+# ── 别名 ──
+
+[form.LSUI]
+# LDR/STR(unsigned)：rt rn imm12s
+fields = [
+  "opcode[31:24]",
+  "rt[4:0]",
+  "rn[9:5]",
+  "imm12s[21:10]",
+  "opc2[23:22]",
+]
+
+[form.LSUN]
+# LDUR/STUR：rt rn imm9
+fields = [
+  "opcode[31:24]",
+  "rt[4:0]",
+  "rn[9:5]",
+  "imm9[20:12]",
+  "mode[11:10]",
+  "opc2[23:22]",
+  "zero21[21]",
+]
+
+# ─────────────────────────── 操作数槽 ───────────────────────────
+
+[operand.imm9s]
+kind = "imm"
+signed = true
+bits = 9
+
+# LDP/STP 的 imm7 同理：文本是**字节**、字段 = 字节 ÷ 元素尺寸，且字段是**有符号**的
+# （`stp x29, x30, [sp, #-16]` 的 imm7 = -2；A64 的 pair 偏移可以向下）。
+[operand.imm7x]
+kind = "imm"
+signed = true
+bits = 7
+unit = 8
+
+[operand.imm7w]
+kind = "imm"
+signed = true
+bits = 7
+unit = 4
+
+# ─────────────────────────── 指令 ───────────────────────────
+
+[inst.LDRX]
+form = "LSUI"
+opcode = 0xF9
+match = { opc2 = 1 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, #{imm:imm12x}]"
+# 帧件的**大偏移档**（v27 M6-106）：callee-save/栈形参用 SP + scaled imm12
+# （单位 8、覆盖 0..32760B），取代 LDUR/STUR 的 imm9（±256）——大帧不再超范围。
+roles = ["callee_load"]
+
+[inst.LDRW]
+form = "LSUI"
+opcode = 0xB9
+match = { opc2 = 1 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, #{imm:imm12w}]"
+
+[inst.STRX]
+form = "LSUI"
+opcode = 0xF9
+match = { opc2 = 0 }
+asm = "str {src:r64}, [{base:rsp64}, #{imm:imm12x}]"
+roles = ["callee_save"]
+
+[inst.STRW]
+form = "LSUI"
+opcode = 0xB9
+match = { opc2 = 0 }
+asm = "str {src:r32}, [{base:rsp64}, #{imm:imm12w}]"
+
+# GOT 载体与 LDRX 同码（0xF9/opc=1）；**声明在真实 LDRX 之后**，解码按声明序
+# 裁决时才会渲染回 `ldr`，而不是把每条 LDR 都反汇编成内部伪指令 `got_load`。
+# 编码/汇编不受影响（asm 首词是独立的 `got_load`）。
+[inst.GOT_LOAD]
+form = "TLS_IE_LOAD_F"
+opcode = 0xF9
+match = { opc = 1 }
+asm = "got_load {dst:r64:out}, {base:r64}, {offset:imm12x}"
+reloc = "got_lo12"
+effect = ["Read"]
+
+[inst.LDURX]
+form = "LSUN"
+opcode = 0xF8
+match = { opc2 = 1, mode = 0, zero21 = 0 }
+asm = "ldur {dst:r64:out}, [{base:rsp64}, #{off:imm9s}]"
+# 栈形参偏移是**负**的（调用方写 `[sp + caller_offset]`）⇒ scaled imm12 只收无符号，
+# 这一族留在 STUR/LDUR 的 imm9 上（v27 M6-106：只把 callee-save 换成 scaled imm12）。
+
+[inst.LDURW]
+form = "LSUN"
+opcode = 0xB8
+match = { opc2 = 1, mode = 0, zero21 = 0 }
+asm = "ldur {dst:r32:out}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.STURX]
+form = "LSUN"
+opcode = 0xF8
+match = { opc2 = 0, mode = 0, zero21 = 0 }
+asm = "stur {src:r64}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.STURW]
+form = "LSUN"
+opcode = 0xB8
+match = { opc2 = 0, mode = 0, zero21 = 0 }
+asm = "stur {src:r32}, [{base:rsp64}, #{off:imm9s}]"
+
+# ── 别名 ──
+
+[form.PAIR]
+# LDP/STP：rt rn rt2 imm7（位低→高）
+fields = [
+  "opcode[31:24]",
+  "rt[4:0]",
+  "rn[9:5]",
+  "rt2[14:10]",
+  "imm7[21:15]",
+  "idx2[23:22]",
+]
+
+# 无位移形态的形式：`[Xn]` 就是"位移 = 0"的那一格，位域由 `fields` 固定为 0，
+# 因此形式里没有位移操作数位（与 DCPS1B "裸 dcps1 = dcps1 #0" 同款）。
+[form.PAIRND]
+# LDP/STP 无位移：rt rn rt2
+fields = [
+  "opcode[31:24]",
+  "rt[4:0]",
+  "rn[9:5]",
+  "rt2[14:10]",
+  "idx2[23:22]",
+  "imm7[21:15]",
+]
+
+# 寄存器偏移寻址：`[Xn, Xm{ext}]` —— 索引寄存器进 `rm`，`option`/`sbit` 是逐指令常量。
+[form.LSUIR]
+# LDR/STR 寄存器偏移：rt rn rm
+fields = [
+  "opcode[31:24]",
+  "rt[4:0]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "mode[11:10]",
+  "one21[21]",
+  "opc2[23:22]",
+  "option[15:13]",
+  "sbit[12]",
+]
+
+[form.FPLSUI]
+# SIMD&FP 单寄存器无符号偏移：rt rn imm12
+fields = [
+  "opcode[31:24]",
+  "rt[4:0]",
+  "rn[9:5]",
+  "imm12[21:10]",
+  "opc2[23:22]",
+]
+
+[form.EXTREG]
+# 扩展寄存器：rd rn rm option imm3
+fields = [
+  "opcode[31:24]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "option[15:13]",
+  "imm3[12:10]",
+  "one21[21]",
+]
+[form.EXTREG2]
+# 扩展寄存器（cmp/cmn：rd 由 fields 固定 31）
+fields = [
+  "opcode[31:24]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "option[15:13]",
+  "imm3[12:10]",
+  "one21[21]",
+  "rd[4:0]",
+]
+[inst.STPX]
+form = "PAIR"
+opcode = 0xA9
+match = { idx2 = 0 }
+asm = "stp {t1:r64#0}, {t2:r64#2}, [{base:rsp64#1}, #{imm:imm7x#3}]"
+
+[inst.LDPX]
+form = "PAIR"
+opcode = 0xA9
+match = { idx2 = 1 }
+asm = "ldp {t1:r64:out#0}, {t2:r64:out#2}, [{base:rsp64#1}, #{imm:imm7x#3}]"
+
+[inst.STPW]
+form = "PAIR"
+opcode = 0x29
+match = { idx2 = 0 }
+asm = "stp {t1:r32#0}, {t2:r32#2}, [{base:rsp64#1}, #{imm:imm7w#3}]"
+
+[inst.LDPW]
+form = "PAIR"
+opcode = 0x29
+match = { idx2 = 1 }
+asm = "ldp {t1:r32:out#0}, {t2:r32:out#2}, [{base:rsp64#1}, #{imm:imm7w#3}]"
+
+# ── 无位移形态（`[Xn]`）──
+#
+# 真实汇编里最常见的写法就是不带位移（`ldr x4, [x3]`、`str w9, [x8]`），它编码上是
+# "位移 = 0"的那一格（与带位移的形态**同编码**）。照 DCPS1B 的先例：声明序放在带位移的
+# 指令**之后**，解码仍走带位移那条（渲染出 `, #0`），这里只承担"省略写法能装配"。
+# 上游期望字节见谱内向量（`ldr x4, [x3]` = 64 00 40 f9，来自 `arm64-memory.s` 的 CHECK 行）。
+[inst.LDRX_ND]
+form = "LSUI"
+opcode = 0xF9
+match = { opc2 = 1, imm12s = 0 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}]"
+
+[inst.LDRW_ND]
+form = "LSUI"
+opcode = 0xB9
+match = { opc2 = 1, imm12s = 0 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}]"
+
+[inst.STRX_ND]
+form = "LSUI"
+opcode = 0xF9
+match = { opc2 = 0, imm12s = 0 }
+asm = "str {src:r64}, [{base:rsp64}]"
+
+[inst.STRW_ND]
+form = "LSUI"
+opcode = 0xB9
+match = { opc2 = 0, imm12s = 0 }
+asm = "str {src:r32}, [{base:rsp64}]"
+
+[inst.STPX_ND]
+form = "PAIRND"
+opcode = 0xA9
+match = { idx2 = 0, imm7 = 0 }
+asm = "stp {t1:r64#0}, {t2:r64#2}, [{base:rsp64#1}]"
+
+[inst.LDPX_ND]
+form = "PAIRND"
+opcode = 0xA9
+match = { idx2 = 1, imm7 = 0 }
+asm = "ldp {t1:r64:out#0}, {t2:r64:out#2}, [{base:rsp64#1}]"
+
+[inst.STPW_ND]
+form = "PAIRND"
+opcode = 0x29
+match = { idx2 = 0, imm7 = 0 }
+asm = "stp {t1:r32#0}, {t2:r32#2}, [{base:rsp64#1}]"
+
+[inst.LDPW_ND]
+form = "PAIRND"
+opcode = 0x29
+match = { idx2 = 1, imm7 = 0 }
+asm = "ldp {t1:r32:out#0}, {t2:r32:out#2}, [{base:rsp64#1}]"
+
+# ── 前后索引（writeback）──
+#
+# A64 的三种寻址模式挤在同一族编码里，靠 mode 位区分：
+#   单寄存器在 [11:10]（`00` 无偏移 / `01` 后索引 / `11` 前索引，前后索引与前两者共用
+#   `op8 = 0xF8`(X)/`0xB8`(W) 的 unscaled 家族），文本形如 `[Xn, #imm]!` / `[Xn], #imm`；
+#   pair 在 [25:23]（`010` 有符号偏移 / `011` 前索引 / `001` 后索引——bit24 进 `op8`、
+#   bit23 进 `idx2`），故前索引 `op8 = 0xA9`、后索引 `op8 = 0xA8`（W 形式 `0x29`/`0x28`），
+#   而 `idx2` = 2/3（bit23=1）与"有符号偏移"的 0/1 区分开。
+# imm 一律**真字节且有符号**；pair 的 imm7 在三种模式下都按元素尺寸缩放（见 imm7x/imm7w 的 unit）。
+# 上游期望字节见谱内向量（`stp x29, x30, [sp, #-16]!` = fd 7b bf a9、
+# `ldp x29, x30, [sp], #16` = fd 7b c1 a8）。
+[inst.LDRX_PRE]
+form = "LSUN"
+opcode = 0xF8
+match = { opc2 = 1, mode = 3, zero21 = 0 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.LDRX_POST]
+form = "LSUN"
+opcode = 0xF8
+match = { opc2 = 1, mode = 1, zero21 = 0 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.STRX_PRE]
+form = "LSUN"
+opcode = 0xF8
+match = { opc2 = 0, mode = 3, zero21 = 0 }
+asm = "str {src:r64}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.STRX_POST]
+form = "LSUN"
+opcode = 0xF8
+match = { opc2 = 0, mode = 1, zero21 = 0 }
+asm = "str {src:r64}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.LDRW_PRE]
+form = "LSUN"
+opcode = 0xB8
+match = { opc2 = 1, mode = 3, zero21 = 0 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.LDRW_POST]
+form = "LSUN"
+opcode = 0xB8
+match = { opc2 = 1, mode = 1, zero21 = 0 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.STRW_PRE]
+form = "LSUN"
+opcode = 0xB8
+match = { opc2 = 0, mode = 3, zero21 = 0 }
+asm = "str {src:r32}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.STRW_POST]
+form = "LSUN"
+opcode = 0xB8
+match = { opc2 = 0, mode = 1, zero21 = 0 }
+asm = "str {src:r32}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.STPX_PRE]
+form = "PAIR"
+opcode = 0xA9
+match = { idx2 = 2 }
+asm = "stp {t1:r64#0}, {t2:r64#2}, [{base:rsp64#1}, #{imm:imm7x#3}]!"
+
+[inst.STPX_POST]
+form = "PAIR"
+opcode = 0xA8
+match = { idx2 = 2 }
+asm = "stp {t1:r64#0}, {t2:r64#2}, [{base:rsp64#1}], #{imm:imm7x#3}"
+
+[inst.LDPX_PRE]
+form = "PAIR"
+opcode = 0xA9
+match = { idx2 = 3 }
+asm = "ldp {t1:r64:out#0}, {t2:r64:out#2}, [{base:rsp64#1}, #{imm:imm7x#3}]!"
+
+[inst.LDPX_POST]
+form = "PAIR"
+opcode = 0xA8
+match = { idx2 = 3 }
+asm = "ldp {t1:r64:out#0}, {t2:r64:out#2}, [{base:rsp64#1}], #{imm:imm7x#3}"
+
+# ── 寄存器偏移寻址（`[Xn, Xm{, ext}]`）──
+#
+# 编码：`size 111 V 00 opc 1 Rm option S 10 Rn Rt`——与 imm9 家族共用 `op8 = 0xF8`(X)/`0xB8`(W)，
+# 靠 **bit21 = 1** 与 **[11:10] = 10** 区分（19 条上游期望字节逐条核对过）。
+# `option`/`S` 与文本关键字的对应也是**量**出来的：LSL=3 / UXTW=2 / SXTW=6 / SXTX=7；
+# S=1 ⇔ 文本带 `#N`，且 **N 恒 = log2(访问宽度)**（X 形式 3、W 形式 2）——所以每种组合都是一条
+# 完整的文本模板，不需要"可选片段"机制。索引寄存器的类由 option 决定：LSL/SXTX 收 X 寄存器（r64），
+# UXTW/SXTW 收 W 寄存器（r32）；`xzr`/`wzr` 当索引合法（走别名）。
+
+[inst.LDRX_RO]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 3, sbit = 0 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, {idx:r64}]"
+
+[inst.LDRX_RO_LSL]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 3, sbit = 1 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, {idx:r64}, lsl #3]"
+
+[inst.LDRX_RO_UXTW]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 2, sbit = 0 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, {idx:r32}, uxtw]"
+
+[inst.LDRX_RO_UXTW_S]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 2, sbit = 1 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, {idx:r32}, uxtw #3]"
+
+[inst.LDRX_RO_SXTW]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 6, sbit = 0 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, {idx:r32}, sxtw]"
+
+[inst.LDRX_RO_SXTW_S]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 6, sbit = 1 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, {idx:r32}, sxtw #3]"
+
+[inst.LDRX_RO_SXTX]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 7, sbit = 0 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, {idx:r64}, sxtx]"
+
+[inst.LDRX_RO_SXTX_S]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 7, sbit = 1 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, {idx:r64}, sxtx #3]"
+
+[inst.STRX_RO]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 3, sbit = 0 }
+asm = "str {src:r64}, [{base:rsp64}, {idx:r64}]"
+
+[inst.STRX_RO_LSL]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 3, sbit = 1 }
+asm = "str {src:r64}, [{base:rsp64}, {idx:r64}, lsl #3]"
+
+[inst.STRX_RO_UXTW]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 2, sbit = 0 }
+asm = "str {src:r64}, [{base:rsp64}, {idx:r32}, uxtw]"
+
+[inst.STRX_RO_UXTW_S]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 2, sbit = 1 }
+asm = "str {src:r64}, [{base:rsp64}, {idx:r32}, uxtw #3]"
+
+[inst.STRX_RO_SXTW]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 6, sbit = 0 }
+asm = "str {src:r64}, [{base:rsp64}, {idx:r32}, sxtw]"
+
+[inst.STRX_RO_SXTW_S]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 6, sbit = 1 }
+asm = "str {src:r64}, [{base:rsp64}, {idx:r32}, sxtw #3]"
+
+[inst.STRX_RO_SXTX]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 7, sbit = 0 }
+asm = "str {src:r64}, [{base:rsp64}, {idx:r64}, sxtx]"
+
+[inst.STRX_RO_SXTX_S]
+form = "LSUIR"
+opcode = 0xF8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 7, sbit = 1 }
+asm = "str {src:r64}, [{base:rsp64}, {idx:r64}, sxtx #3]"
+
+[inst.LDRW_RO]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 3, sbit = 0 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, {idx:r64}]"
+
+[inst.LDRW_RO_LSL]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 3, sbit = 1 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, {idx:r64}, lsl #2]"
+
+[inst.LDRW_RO_UXTW]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 2, sbit = 0 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, {idx:r32}, uxtw]"
+
+[inst.LDRW_RO_UXTW_S]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 2, sbit = 1 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, {idx:r32}, uxtw #2]"
+
+[inst.LDRW_RO_SXTW]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 6, sbit = 0 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, {idx:r32}, sxtw]"
+
+[inst.LDRW_RO_SXTW_S]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 6, sbit = 1 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, {idx:r32}, sxtw #2]"
+
+[inst.LDRW_RO_SXTX]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 7, sbit = 0 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, {idx:r64}, sxtx]"
+
+[inst.LDRW_RO_SXTX_S]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 1, one21 = 1, mode = 2, option = 7, sbit = 1 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, {idx:r64}, sxtx #2]"
+
+[inst.STRW_RO]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 3, sbit = 0 }
+asm = "str {src:r32}, [{base:rsp64}, {idx:r64}]"
+
+[inst.STRW_RO_LSL]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 3, sbit = 1 }
+asm = "str {src:r32}, [{base:rsp64}, {idx:r64}, lsl #2]"
+
+[inst.STRW_RO_UXTW]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 2, sbit = 0 }
+asm = "str {src:r32}, [{base:rsp64}, {idx:r32}, uxtw]"
+
+[inst.STRW_RO_UXTW_S]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 2, sbit = 1 }
+asm = "str {src:r32}, [{base:rsp64}, {idx:r32}, uxtw #2]"
+
+[inst.STRW_RO_SXTW]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 6, sbit = 0 }
+asm = "str {src:r32}, [{base:rsp64}, {idx:r32}, sxtw]"
+
+[inst.STRW_RO_SXTW_S]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 6, sbit = 1 }
+asm = "str {src:r32}, [{base:rsp64}, {idx:r32}, sxtw #2]"
+
+[inst.STRW_RO_SXTX]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 7, sbit = 0 }
+asm = "str {src:r32}, [{base:rsp64}, {idx:r64}, sxtx]"
+
+[inst.STRW_RO_SXTX_S]
+form = "LSUIR"
+opcode = 0xB8
+match = { opc2 = 0, one21 = 1, mode = 2, option = 7, sbit = 1 }
+asm = "str {src:r32}, [{base:rsp64}, {idx:r64}, sxtx #2]"
+
+# ADD/SUB（移位寄存器）**带移位量**的形态：`shift` 是逐指令常量（LSL = 0），移位量是
+# 操作数（X 形式 imm6、W 形式 imm5）。与既有的 `ADDREG`/`SUBREG`（LSL #0）同编码空间——
+# 声明序在后，解码仍走前者；这里只承担"带量的写法能装配"。
+
+[inst.ADD_LSLX]
+form = "ALUSH6"
+opcode = 0x8B
+match = { shift = 0 }
+asm = "add {dst:r64:out}, {src:r64}, {src2:r64}, lsl #{sh:imm6}"
+
+[inst.ADD_LSLW]
+form = "ALUSH5"
+opcode = 0xB
+match = { shift = 0 }
+asm = "add {dst:r32:out}, {src:r32}, {src2:r32}, lsl #{sh:imm5}"
+
+[inst.SUB_LSLX]
+form = "ALUSH6"
+opcode = 0xCB
+match = { shift = 0 }
+asm = "sub {dst:r64:out}, {src:r64}, {src2:r64}, lsl #{sh:imm6}"
+
+[inst.SUB_LSLW]
+form = "ALUSH5"
+opcode = 0x4B
+match = { shift = 0 }
+asm = "sub {dst:r32:out}, {src:r32}, {src2:r32}, lsl #{sh:imm5}"
+[inst.ADDS_LSLX]
+form = "ALUSH6"
+opcode = 0xAB
+match = { shift = 0 }
+asm = "adds {dst:r64:out}, {src:r64}, {src2:r64}, lsl #{sh:imm6}"
+
+[inst.ADDS_LSLW]
+form = "ALUSH5"
+opcode = 0x2B
+match = { shift = 0 }
+asm = "adds {dst:r32:out}, {src:r32}, {src2:r32}, lsl #{sh:imm5}"
+
+[inst.SUBS_LSLX]
+form = "ALUSH6"
+opcode = 0xEB
+match = { shift = 0 }
+asm = "subs {dst:r64:out}, {src:r64}, {src2:r64}, lsl #{sh:imm6}"
+
+# ── `mov <Rd>, #:abs_g0_s:sym` / `mov x0, 1b - 0b`（符号/表达式立即数）──
+#
+# 与 `mov {dst}, #{imm}` 形状不同（后者带 `#`）；槽复用按 hw 分组的 `imm16g*`，
+# 于是 `hw` 依旧由修饰名决定，且"符号必须记到"由 `require_symbol` 把关。
+
+# ── `mov <Rd>, #imm`（立即数别名：`movz #imm, lsl #0`）──
+#
+# 与寄存器形态 `mov {dst}, {src}` 形状不同（带 `#`）⇒ 共存不遮蔽。
+# 上游把 `mov x0, #0` 编成 `movz x0, #0`（0xD2800000），正是这两条的编码。
+
+# ── `movz`/`movk`/`movn` 的 `abs_g*` 类重定位（`movz x2, #:abs_g0:sym`）──
+#
+# 与数值形态同编码；`hw` 由**修饰名**决定（`abs_g0..g3` ⇒ `hw` 0..3），所以槽按 hw 分并
+# 用 `imm_fns` 过滤。模板**不带 `#`**（修饰文本自带），与数值形态形状不同、不互相遮蔽。
+
+# ── SIMD&FP 访存（`ldr d8, [sp, #8]` / `str s7, [sp, #4]` / `stp d8, d9, [sp, #-64]!`）──
+#
+# 宽度只体现在寄存器名上（助记符都是 `ldr`/`str`/`ldp`/`stp`），所以按**视图**分槽
+# （见 [reg.fpr8..fpr128] 的说明）；imm12/imm7 的单位 = 访问宽度。
+
+[inst.LDRB_FP]
+form = "FPLSUI"
+opcode = 0x3D
+match = { opc2 = 1 }
+asm = "ldr {dst:fprb:out}, [{base:rsp64}, #{imm:imm12fp1}]"
+
+[inst.LDURB_FP]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 1, mode = 0, zero21 = 0 }
+asm = "ldur {dst:fprb:out}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.LDRB_FP_PRE]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 1, mode = 3, zero21 = 0 }
+asm = "ldr {dst:fprb:out}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.LDRB_FP_POST]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 1, mode = 1, zero21 = 0 }
+asm = "ldr {dst:fprb:out}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.STRB_FP]
+form = "FPLSUI"
+opcode = 0x3D
+match = { opc2 = 0 }
+asm = "str {src:fprb}, [{base:rsp64}, #{imm:imm12fp1}]"
+
+[inst.STURB_FP]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 0, mode = 0, zero21 = 0 }
+asm = "stur {src:fprb}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.STRB_FP_PRE]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 0, mode = 3, zero21 = 0 }
+asm = "str {src:fprb}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.STRB_FP_POST]
+form = "LSUN"
+opcode = 0x3C
+match = { opc2 = 0, mode = 1, zero21 = 0 }
+asm = "str {src:fprb}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.LDRH_FP]
+form = "FPLSUI"
+opcode = 0x7D
+match = { opc2 = 1 }
+asm = "ldr {dst:fprh:out}, [{base:rsp64}, #{imm:imm12fp2}]"
+
+[inst.LDURH_FP]
+form = "LSUN"
+opcode = 0x7C
+match = { opc2 = 1, mode = 0, zero21 = 0 }
+asm = "ldur {dst:fprh:out}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.LDRH_FP_PRE]
+form = "LSUN"
+opcode = 0x7C
+match = { opc2 = 1, mode = 3, zero21 = 0 }
+asm = "ldr {dst:fprh:out}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.LDRH_FP_POST]
+form = "LSUN"
+opcode = 0x7C
+match = { opc2 = 1, mode = 1, zero21 = 0 }
+asm = "ldr {dst:fprh:out}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.STRH_FP]
+form = "FPLSUI"
+opcode = 0x7D
+match = { opc2 = 0 }
+asm = "str {src:fprh}, [{base:rsp64}, #{imm:imm12fp2}]"
+
+[inst.STURH_FP]
+form = "LSUN"
+opcode = 0x7C
+match = { opc2 = 0, mode = 0, zero21 = 0 }
+asm = "stur {src:fprh}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.STRH_FP_PRE]
+form = "LSUN"
+opcode = 0x7C
+match = { opc2 = 0, mode = 3, zero21 = 0 }
+asm = "str {src:fprh}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.STRH_FP_POST]
+form = "LSUN"
+opcode = 0x7C
+match = { opc2 = 0, mode = 1, zero21 = 0 }
+asm = "str {src:fprh}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.LDRS_ND]
+form = "FPLSUI"
+opcode = 0xBD
+match = { opc2 = 1 }
+asm = "ldr {dst:fprs:out}, [{base:rsp64}, #{imm:imm12fp4}]"
+
+[inst.LDURS_FP]
+form = "LSUN"
+opcode = 0xBC
+match = { opc2 = 1, mode = 0, zero21 = 0 }
+asm = "ldur {dst:fprs:out}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.LDRS_FP_PRE]
+form = "LSUN"
+opcode = 0xBC
+match = { opc2 = 1, mode = 3, zero21 = 0 }
+asm = "ldr {dst:fprs:out}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.LDRS_FP_POST]
+form = "LSUN"
+opcode = 0xBC
+match = { opc2 = 1, mode = 1, zero21 = 0 }
+asm = "ldr {dst:fprs:out}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.STRS_ND]
+form = "FPLSUI"
+opcode = 0xBD
+match = { opc2 = 0 }
+asm = "str {src:fprs}, [{base:rsp64}, #{imm:imm12fp4}]"
+
+[inst.STURS_FP]
+form = "LSUN"
+opcode = 0xBC
+match = { opc2 = 0, mode = 0, zero21 = 0 }
+asm = "stur {src:fprs}, [{base:rsp64}, #{off:imm9s}]"
+
+[inst.STRS_FP_PRE]
+form = "LSUN"
+opcode = 0xBC
+match = { opc2 = 0, mode = 3, zero21 = 0 }
+asm = "str {src:fprs}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.STRS_FP_POST]
+form = "LSUN"
+opcode = 0xBC
+match = { opc2 = 0, mode = 1, zero21 = 0 }
+asm = "str {src:fprs}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.LDRD_ND]
+form = "FPLSUI"
+opcode = 0xFD
+match = { opc2 = 1 }
+asm = "ldr {dst:fpr:out}, [{base:rsp64}, #{imm:imm12fp8}]"
+roles = [{ role = "callee_load", class = "fpr" }]
+
+[inst.LDRD_FP_PRE]
+form = "LSUN"
+opcode = 0xFC
+match = { opc2 = 1, mode = 3, zero21 = 0 }
+asm = "ldr {dst:fpr:out}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.LDRD_FP_POST]
+form = "LSUN"
+opcode = 0xFC
+match = { opc2 = 1, mode = 1, zero21 = 0 }
+asm = "ldr {dst:fpr:out}, [{base:rsp64}], #{off:imm9s}"
+
+[inst.STRD_ND]
+form = "FPLSUI"
+opcode = 0xFD
+match = { opc2 = 0 }
+asm = "str {src:fpr}, [{base:rsp64}, #{imm:imm12fp8}]"
+roles = [{ role = "callee_save", class = "fpr" }]
+
+[inst.STRD_FP_PRE]
+form = "LSUN"
+opcode = 0xFC
+match = { opc2 = 0, mode = 3, zero21 = 0 }
+asm = "str {src:fpr}, [{base:rsp64}, #{off:imm9s}]!"
+
+[inst.STRD_FP_POST]
+form = "LSUN"
+opcode = 0xFC
+match = { opc2 = 0, mode = 1, zero21 = 0 }
+asm = "str {src:fpr}, [{base:rsp64}], #{off:imm9s}"
+
+# 成对 LDP/STP（SIMD&FP）：`opc 101 V idx imm7 …`；opc 00=S、01=D、10=Q；idx 010/011/001。
+
+[inst.STPS_FP]
+form = "PAIR"
+opcode = 0x2D
+match = { idx2 = 0 }
+asm = "stp {t1:fprs#0}, {t2:fprs#2}, [{base:rsp64#1}, #{imm:imm7fp4#3}]"
+
+[inst.STPS_FP_PRE]
+form = "PAIR"
+opcode = 0x2D
+match = { idx2 = 2 }
+asm = "stp {t1:fprs#0}, {t2:fprs#2}, [{base:rsp64#1}, #{imm:imm7fp4#3}]!"
+
+[inst.STPS_FP_POST]
+form = "PAIR"
+opcode = 0x2C
+match = { idx2 = 2 }
+asm = "stp {t1:fprs#0}, {t2:fprs#2}, [{base:rsp64#1}], #{imm:imm7fp4#3}"
+
+[inst.LDPS_FP]
+form = "PAIR"
+opcode = 0x2D
+match = { idx2 = 1 }
+asm = "ldp {t1:fprs:out#0}, {t2:fprs:out#2}, [{base:rsp64#1}, #{imm:imm7fp4#3}]"
+
+[inst.LDPS_FP_PRE]
+form = "PAIR"
+opcode = 0x2D
+match = { idx2 = 3 }
+asm = "ldp {t1:fprs:out#0}, {t2:fprs:out#2}, [{base:rsp64#1}, #{imm:imm7fp4#3}]!"
+
+[inst.LDPS_FP_POST]
+form = "PAIR"
+opcode = 0x2C
+match = { idx2 = 3 }
+asm = "ldp {t1:fprs:out#0}, {t2:fprs:out#2}, [{base:rsp64#1}], #{imm:imm7fp4#3}"
+
+[inst.STPD_FP]
+form = "PAIR"
+opcode = 0x6D
+match = { idx2 = 0 }
+asm = "stp {t1:fpr#0}, {t2:fpr#2}, [{base:rsp64#1}, #{imm:imm7fp8#3}]"
+
+[inst.STPD_FP_PRE]
+form = "PAIR"
+opcode = 0x6D
+match = { idx2 = 2 }
+asm = "stp {t1:fpr#0}, {t2:fpr#2}, [{base:rsp64#1}, #{imm:imm7fp8#3}]!"
+
+[inst.STPD_FP_POST]
+form = "PAIR"
+opcode = 0x6C
+match = { idx2 = 2 }
+asm = "stp {t1:fpr#0}, {t2:fpr#2}, [{base:rsp64#1}], #{imm:imm7fp8#3}"
+
+[inst.LDPD_FP]
+form = "PAIR"
+opcode = 0x6D
+match = { idx2 = 1 }
+asm = "ldp {t1:fpr:out#0}, {t2:fpr:out#2}, [{base:rsp64#1}, #{imm:imm7fp8#3}]"
+
+[inst.LDPD_FP_PRE]
+form = "PAIR"
+opcode = 0x6D
+match = { idx2 = 3 }
+asm = "ldp {t1:fpr:out#0}, {t2:fpr:out#2}, [{base:rsp64#1}, #{imm:imm7fp8#3}]!"
+
+[inst.LDPD_FP_POST]
+form = "PAIR"
+opcode = 0x6C
+match = { idx2 = 3 }
+asm = "ldp {t1:fpr:out#0}, {t2:fpr:out#2}, [{base:rsp64#1}], #{imm:imm7fp8#3}"
+
+[inst.STPQ_FP]
+form = "PAIR"
+opcode = 0xAD
+match = { idx2 = 0 }
+asm = "stp {t1:fprq#0}, {t2:fprq#2}, [{base:rsp64#1}, #{imm:imm7fp16#3}]"
+
+[inst.STPQ_FP_PRE]
+form = "PAIR"
+opcode = 0xAD
+match = { idx2 = 2 }
+asm = "stp {t1:fprq#0}, {t2:fprq#2}, [{base:rsp64#1}, #{imm:imm7fp16#3}]!"
+
+[inst.STPQ_FP_POST]
+form = "PAIR"
+opcode = 0xAC
+match = { idx2 = 2 }
+asm = "stp {t1:fprq#0}, {t2:fprq#2}, [{base:rsp64#1}], #{imm:imm7fp16#3}"
+
+[inst.LDPQ_FP]
+form = "PAIR"
+opcode = 0xAD
+match = { idx2 = 1 }
+asm = "ldp {t1:fprq:out#0}, {t2:fprq:out#2}, [{base:rsp64#1}, #{imm:imm7fp16#3}]"
+
+[inst.LDPQ_FP_PRE]
+form = "PAIR"
+opcode = 0xAD
+match = { idx2 = 3 }
+asm = "ldp {t1:fprq:out#0}, {t2:fprq:out#2}, [{base:rsp64#1}, #{imm:imm7fp16#3}]!"
+
+[inst.LDPQ_FP_POST]
+form = "PAIR"
+opcode = 0xAC
+match = { idx2 = 3 }
+asm = "ldp {t1:fprq:out#0}, {t2:fprq:out#2}, [{base:rsp64#1}], #{imm:imm7fp16#3}"
+
+# ── 移位立即数（`add w3, w4, #1024, lsl #12`）──
+#
+# bit22 = sh（0 = 无移位 / 1 = 左移 12 位）；文本里的立即数**始终是未移位的值**（字段 = 1024）。
+# 数值形态用 `imm12u`（不缩放），重定位形态用 `imm12sym`（unit 1 + symbols + require_symbol）——
+# 后者的模板形状（`#:lo12:sym, lsl #12`）与数值形态不同，不会互相遮蔽。
+
+[inst.ADD_X_LSL12]
+form = "ALUIMM"
+opcode = 0x91
+match = { shift = 1 }
+asm = "add {dst:rsp64:out}, {src:rsp64}, #{imm:imm12u}, lsl #12"
+
+[inst.ADD_W_LSL12]
+form = "ALUIMM"
+opcode = 0x11
+match = { shift = 1 }
+asm = "add {dst:rsp32:out}, {src:rsp32}, #{imm:imm12u}, lsl #12"
+
+[inst.ADDS_X_LSL12]
+form = "ALUIMM"
+opcode = 0xB1
+match = { shift = 1 }
+asm = "adds {dst:r64:out}, {src:rsp64}, #{imm:imm12u}, lsl #12"
+
+[inst.ADDS_W_LSL12]
+form = "ALUIMM"
+opcode = 0x31
+match = { shift = 1 }
+asm = "adds {dst:r32:out}, {src:rsp32}, #{imm:imm12u}, lsl #12"
+
+[inst.SUB_X_LSL12]
+form = "ALUIMM"
+opcode = 0xD1
+match = { shift = 1 }
+asm = "sub {dst:rsp64:out}, {src:rsp64}, #{imm:imm12u}, lsl #12"
+
+[inst.SUB_W_LSL12]
+form = "ALUIMM"
+opcode = 0x51
+match = { shift = 1 }
+asm = "sub {dst:rsp32:out}, {src:rsp32}, #{imm:imm12u}, lsl #12"
+
+[inst.SUBS_X_LSL12]
+form = "ALUIMM"
+opcode = 0xF1
+match = { shift = 1 }
+asm = "subs {dst:r64:out}, {src:rsp64}, #{imm:imm12u}, lsl #12"
+
+[inst.SUBS_W_LSL12]
+form = "ALUIMM"
+opcode = 0x71
+match = { shift = 1 }
+asm = "subs {dst:r32:out}, {src:rsp32}, #{imm:imm12u}, lsl #12"
+
+# 重定位 + 移位：`add x2, x3, #:lo12:sym, lsl #12`（`elf-reloc-addsubimm.s` 就这一条）。
+
+[inst.ADD_X_RELO_LSL12]
+form = "ALUIMM"
+opcode = 0x91
+match = { shift = 1 }
+asm = "add {dst:rsp64:out}, {src:rsp64}, {imm:imm12sym}, lsl #12"
+
+[inst.ADD_W_RELO_LSL12]
+form = "ALUIMM"
+opcode = 0x11
+match = { shift = 1 }
+asm = "add {dst:rsp32:out}, {src:rsp32}, {imm:imm12sym}, lsl #12"
+
+[inst.ADDS_X_RELO_LSL12]
+form = "ALUIMM"
+opcode = 0xB1
+match = { shift = 1 }
+asm = "adds {dst:r64:out}, {src:rsp64}, {imm:imm12sym}, lsl #12"
+
+[inst.ADDS_W_RELO_LSL12]
+form = "ALUIMM"
+opcode = 0x31
+match = { shift = 1 }
+asm = "adds {dst:r32:out}, {src:rsp32}, {imm:imm12sym}, lsl #12"
+
+[inst.SUB_X_RELO_LSL12]
+form = "ALUIMM"
+opcode = 0xD1
+match = { shift = 1 }
+asm = "sub {dst:rsp64:out}, {src:rsp64}, {imm:imm12sym}, lsl #12"
+
+[inst.SUB_W_RELO_LSL12]
+form = "ALUIMM"
+opcode = 0x51
+match = { shift = 1 }
+asm = "sub {dst:rsp32:out}, {src:rsp32}, {imm:imm12sym}, lsl #12"
+
+[inst.SUBS_X_RELO_LSL12]
+form = "ALUIMM"
+opcode = 0xF1
+match = { shift = 1 }
+asm = "subs {dst:r64:out}, {src:rsp64}, {imm:imm12sym}, lsl #12"
+
+[inst.SUBS_W_RELO_LSL12]
+form = "ALUIMM"
+opcode = 0x71
+match = { shift = 1 }
+asm = "subs {dst:r32:out}, {src:rsp32}, {imm:imm12sym}, lsl #12"
+
+# ── 重定位修饰形态（`add x0, x0, #:lo12:sym` / `ldr w0, [sp, #:lo12:...]`）──
+#
+# 与数值形态**同编码、同 opcode**，差别只在立即数槽是**符号槽**（unit 1 + symbols +
+# require_symbol）；修饰名由全局 `[[conventions.imm_fn]]` 匹配，所以**一个变体收全部修饰**。
+# 声明序放在数值形态之后；即便特异性裁决把它排在前面，`require_symbol` 也会让它在
+# "没记到符号"时直接不匹配，数值写法照旧落回数值槽。
+
+[inst.ADD_X_RELO]
+form = "ALUIMM"
+opcode = 0x91
+match = { shift = 0 }
+asm = "add {dst:rsp64:out}, {src:rsp64}, {imm:imm12sym}"
+
+[inst.ADD_W_RELO]
+form = "ALUIMM"
+opcode = 0x11
+match = { shift = 0 }
+asm = "add {dst:rsp32:out}, {src:rsp32}, {imm:imm12sym}"
+
+[inst.ADDS_X_RELO]
+form = "ALUIMM"
+opcode = 0xB1
+match = { shift = 0 }
+asm = "adds {dst:r64:out}, {src:rsp64}, {imm:imm12sym}"
+
+[inst.ADDS_W_RELO]
+form = "ALUIMM"
+opcode = 0x31
+match = { shift = 0 }
+asm = "adds {dst:r32:out}, {src:rsp32}, {imm:imm12sym}"
+
+[inst.SUB_X_RELO]
+form = "ALUIMM"
+opcode = 0xD1
+match = { shift = 0 }
+asm = "sub {dst:rsp64:out}, {src:rsp64}, {imm:imm12sym}"
+
+[inst.SUB_W_RELO]
+form = "ALUIMM"
+opcode = 0x51
+match = { shift = 0 }
+asm = "sub {dst:rsp32:out}, {src:rsp32}, {imm:imm12sym}"
+
+[inst.SUBS_X_RELO]
+form = "ALUIMM"
+opcode = 0xF1
+match = { shift = 0 }
+asm = "subs {dst:r64:out}, {src:rsp64}, {imm:imm12sym}"
+
+[inst.SUBS_W_RELO]
+form = "ALUIMM"
+opcode = 0x71
+match = { shift = 0 }
+asm = "subs {dst:r32:out}, {src:rsp32}, {imm:imm12sym}"
+
+[inst.LDRX_RELO]
+form = "LSUI"
+opcode = 0xF9
+match = { opc2 = 1 }
+asm = "ldr {dst:r64:out}, [{base:rsp64}, {imm:imm12sym}]"
+
+[inst.LDRW_RELO]
+form = "LSUI"
+opcode = 0xB9
+match = { opc2 = 1 }
+asm = "ldr {dst:r32:out}, [{base:rsp64}, {imm:imm12sym}]"
+
+[inst.STRX_RELO]
+form = "LSUI"
+opcode = 0xF9
+match = { opc2 = 0 }
+asm = "str {src:r64}, [{base:rsp64}, {imm:imm12sym}]"
+
+[inst.STRW_RELO]
+form = "LSUI"
+opcode = 0xB9
+match = { opc2 = 0 }
+asm = "str {src:r32}, [{base:rsp64}, {imm:imm12sym}]"
+
+# ── 字节/半字 GPR 访存（`ldrb w4, [x3]`、`ldrsh x5, [x9, #24]`、`strb w5, [x4, #20]`）──
+#
+# 与 LDR/STR 同族（`size 111 V 00 opc imm12 Rn Rt`），只是 size/opc 不同：
+# size 00 → `0x38`（byte）、01 → `0x78`（halfword）；opc 00 = store、01 = 无符号载、
+# 10 = 符号载到 X、11 = 符号载到 W；`ldrsw` 是 size 10 + opc 10。
+# imm12 的单位 = 访问宽度（byte 1 / halfword 2 / word 4，见槽上的 `unit`）。
+# 无位移形态（`[Xn]`）= imm12 = 0 那一格，与 `LDRX_ND` 同款：声明序在后、解码走带位移那条。
+
+[inst.LDRBW]
+form = "LSUI"
+opcode = 0x39
+match = { opc2 = 1 }
+asm = "ldrb {dst:r32:out}, [{base:rsp64}, #{imm:imm12b}]"
+
+[inst.LDRBW_ND]
+form = "LSUI"
+opcode = 0x39
+match = { opc2 = 1, imm12s = 0 }
+asm = "ldrb {dst:r32:out}, [{base:rsp64}]"
+
+[inst.STRBW]
+form = "LSUI"
+opcode = 0x39
+match = { opc2 = 0 }
+asm = "strb {src:r32}, [{base:rsp64}, #{imm:imm12b}]"
+
+[inst.STRBW_ND]
+form = "LSUI"
+opcode = 0x39
+match = { opc2 = 0, imm12s = 0 }
+asm = "strb {src:r32}, [{base:rsp64}]"
+
+[inst.LDRHW]
+form = "LSUI"
+opcode = 0x79
+match = { opc2 = 1 }
+asm = "ldrh {dst:r32:out}, [{base:rsp64}, #{imm:imm12h}]"
+
+[inst.LDRHW_ND]
+form = "LSUI"
+opcode = 0x79
+match = { opc2 = 1, imm12s = 0 }
+asm = "ldrh {dst:r32:out}, [{base:rsp64}]"
+
+[inst.STRHW]
+form = "LSUI"
+opcode = 0x79
+match = { opc2 = 0 }
+asm = "strh {src:r32}, [{base:rsp64}, #{imm:imm12h}]"
+
+[inst.STRHW_ND]
+form = "LSUI"
+opcode = 0x79
+match = { opc2 = 0, imm12s = 0 }
+asm = "strh {src:r32}, [{base:rsp64}]"
+
+[inst.LDRSBX]
+form = "LSUI"
+opcode = 0x39
+match = { opc2 = 2 }
+asm = "ldrsb {dst:r64:out}, [{base:rsp64}, #{imm:imm12b}]"
+
+[inst.LDRSBX_ND]
+form = "LSUI"
+opcode = 0x39
+match = { opc2 = 2, imm12s = 0 }
+asm = "ldrsb {dst:r64:out}, [{base:rsp64}]"
+
+[inst.LDRSBW]
+form = "LSUI"
+opcode = 0x39
+match = { opc2 = 3 }
+asm = "ldrsb {dst:r32:out}, [{base:rsp64}, #{imm:imm12b}]"
+
+[inst.LDRSBW_ND]
+form = "LSUI"
+opcode = 0x39
+match = { opc2 = 3, imm12s = 0 }
+asm = "ldrsb {dst:r32:out}, [{base:rsp64}]"
+
+[inst.LDRSHX]
+form = "LSUI"
+opcode = 0x79
+match = { opc2 = 2 }
+asm = "ldrsh {dst:r64:out}, [{base:rsp64}, #{imm:imm12h}]"
+
+[inst.LDRSHX_ND]
+form = "LSUI"
+opcode = 0x79
+match = { opc2 = 2, imm12s = 0 }
+asm = "ldrsh {dst:r64:out}, [{base:rsp64}]"
+
+[inst.LDRSHW]
+form = "LSUI"
+opcode = 0x79
+match = { opc2 = 3 }
+asm = "ldrsh {dst:r32:out}, [{base:rsp64}, #{imm:imm12h}]"
+
+[inst.LDRSHW_ND]
+form = "LSUI"
+opcode = 0x79
+match = { opc2 = 3, imm12s = 0 }
+asm = "ldrsh {dst:r32:out}, [{base:rsp64}]"
+
+[inst.LDRSWX]
+form = "LSUI"
+opcode = 0xB9
+match = { opc2 = 2 }
+asm = "ldrsw {dst:r64:out}, [{base:rsp64}, #{imm:imm12w}]"
+
+[inst.LDRSWX_ND]
+form = "LSUI"
+opcode = 0xB9
+match = { opc2 = 2, imm12s = 0 }
+asm = "ldrsw {dst:r64:out}, [{base:rsp64}]"
+
+# ── 扩展寄存器操作数（`add x8, x8, w5, sxtw #2` / `cmp w0, w1, uxtb`）──
+#
+# 编码 `sf op S 01011 00 **1** Rm option imm3 Rn Rd`——**与移位寄存器族共用 op8**
+# （0x8B/0x0B/0xAB/0x2B/0xCB/0x4B/0xEB/0x6B），靠 **bit21 = 1** 区分。
+# **关键字是操作数**（{ext} 走命名立即数表 → option），量也是操作数（imm3）；
+# 所以每 (助记符, 宽度) 只有 4 条：W 扩展 / X 扩展 × 带量 / 不带量（省略量 = imm3 0）。
+# uxtx/sxtx 收 X 寄存器，其余六种收 W —— 这是**表的分法**，不是两个机制。
+
+[inst.ADD_X_EXTW]
+form = "EXTREG"
+opcode = 0x8B
+match = { one21 = 1 }
+asm = "add {dst:rsp64:out}, {src:rsp64}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.ADD_X_EXTW_NA]
+form = "EXTREG"
+opcode = 0x8B
+match = { one21 = 1, imm3 = 0 }
+asm = "add {dst:rsp64:out}, {src:rsp64}, {src2:r32}, {ext:extw3}"
+
+[inst.ADD_X_EXTX]
+form = "EXTREG"
+opcode = 0x8B
+match = { one21 = 1 }
+asm = "add {dst:rsp64:out}, {src:rsp64}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.ADD_X_EXTX_NA]
+form = "EXTREG"
+opcode = 0x8B
+match = { one21 = 1, imm3 = 0 }
+asm = "add {dst:rsp64:out}, {src:rsp64}, {src2:r64}, {ext:extx3}"
+
+[inst.ADD_W_EXTW]
+form = "EXTREG"
+opcode = 0xB
+match = { one21 = 1 }
+asm = "add {dst:rsp32:out}, {src:rsp32}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.ADD_W_EXTW_NA]
+form = "EXTREG"
+opcode = 0xB
+match = { one21 = 1, imm3 = 0 }
+asm = "add {dst:rsp32:out}, {src:rsp32}, {src2:r32}, {ext:extw3}"
+
+[inst.ADD_W_EXTX]
+form = "EXTREG"
+opcode = 0xB
+match = { one21 = 1 }
+asm = "add {dst:rsp32:out}, {src:rsp32}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.ADD_W_EXTX_NA]
+form = "EXTREG"
+opcode = 0xB
+match = { one21 = 1, imm3 = 0 }
+asm = "add {dst:rsp32:out}, {src:rsp32}, {src2:r64}, {ext:extx3}"
+
+[inst.ADDS_X_EXTW]
+form = "EXTREG"
+opcode = 0xAB
+match = { one21 = 1 }
+asm = "adds {dst:r64:out}, {src:rsp64}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.ADDS_X_EXTW_NA]
+form = "EXTREG"
+opcode = 0xAB
+match = { one21 = 1, imm3 = 0 }
+asm = "adds {dst:r64:out}, {src:rsp64}, {src2:r32}, {ext:extw3}"
+
+[inst.ADDS_X_EXTX]
+form = "EXTREG"
+opcode = 0xAB
+match = { one21 = 1 }
+asm = "adds {dst:r64:out}, {src:rsp64}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.ADDS_X_EXTX_NA]
+form = "EXTREG"
+opcode = 0xAB
+match = { one21 = 1, imm3 = 0 }
+asm = "adds {dst:r64:out}, {src:rsp64}, {src2:r64}, {ext:extx3}"
+
+[inst.ADDS_W_EXTW]
+form = "EXTREG"
+opcode = 0x2B
+match = { one21 = 1 }
+asm = "adds {dst:r32:out}, {src:rsp32}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.ADDS_W_EXTW_NA]
+form = "EXTREG"
+opcode = 0x2B
+match = { one21 = 1, imm3 = 0 }
+asm = "adds {dst:r32:out}, {src:rsp32}, {src2:r32}, {ext:extw3}"
+
+[inst.ADDS_W_EXTX]
+form = "EXTREG"
+opcode = 0x2B
+match = { one21 = 1 }
+asm = "adds {dst:r32:out}, {src:rsp32}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.ADDS_W_EXTX_NA]
+form = "EXTREG"
+opcode = 0x2B
+match = { one21 = 1, imm3 = 0 }
+asm = "adds {dst:r32:out}, {src:rsp32}, {src2:r64}, {ext:extx3}"
+
+[inst.SUB_X_EXTW]
+form = "EXTREG"
+opcode = 0xCB
+match = { one21 = 1 }
+asm = "sub {dst:rsp64:out}, {src:rsp64}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.SUB_X_EXTW_NA]
+form = "EXTREG"
+opcode = 0xCB
+match = { one21 = 1, imm3 = 0 }
+asm = "sub {dst:rsp64:out}, {src:rsp64}, {src2:r32}, {ext:extw3}"
+
+[inst.SUB_X_EXTX]
+form = "EXTREG"
+opcode = 0xCB
+match = { one21 = 1 }
+asm = "sub {dst:rsp64:out}, {src:rsp64}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.SUB_X_EXTX_NA]
+form = "EXTREG"
+opcode = 0xCB
+match = { one21 = 1, imm3 = 0 }
+asm = "sub {dst:rsp64:out}, {src:rsp64}, {src2:r64}, {ext:extx3}"
+
+[inst.SUB_W_EXTW]
+form = "EXTREG"
+opcode = 0x4B
+match = { one21 = 1 }
+asm = "sub {dst:rsp32:out}, {src:rsp32}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.SUB_W_EXTW_NA]
+form = "EXTREG"
+opcode = 0x4B
+match = { one21 = 1, imm3 = 0 }
+asm = "sub {dst:rsp32:out}, {src:rsp32}, {src2:r32}, {ext:extw3}"
+
+[inst.SUB_W_EXTX]
+form = "EXTREG"
+opcode = 0x4B
+match = { one21 = 1 }
+asm = "sub {dst:rsp32:out}, {src:rsp32}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.SUB_W_EXTX_NA]
+form = "EXTREG"
+opcode = 0x4B
+match = { one21 = 1, imm3 = 0 }
+asm = "sub {dst:rsp32:out}, {src:rsp32}, {src2:r64}, {ext:extx3}"
+
+[inst.SUBS_X_EXTW]
+form = "EXTREG"
+opcode = 0xEB
+match = { one21 = 1 }
+asm = "subs {dst:r64:out}, {src:rsp64}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.SUBS_X_EXTW_NA]
+form = "EXTREG"
+opcode = 0xEB
+match = { one21 = 1, imm3 = 0 }
+asm = "subs {dst:r64:out}, {src:rsp64}, {src2:r32}, {ext:extw3}"
+
+[inst.SUBS_X_EXTX]
+form = "EXTREG"
+opcode = 0xEB
+match = { one21 = 1 }
+asm = "subs {dst:r64:out}, {src:rsp64}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.SUBS_X_EXTX_NA]
+form = "EXTREG"
+opcode = 0xEB
+match = { one21 = 1, imm3 = 0 }
+asm = "subs {dst:r64:out}, {src:rsp64}, {src2:r64}, {ext:extx3}"
+
+[inst.SUBS_W_EXTW]
+form = "EXTREG"
+opcode = 0x6B
+match = { one21 = 1 }
+asm = "subs {dst:r32:out}, {src:rsp32}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.SUBS_W_EXTW_NA]
+form = "EXTREG"
+opcode = 0x6B
+match = { one21 = 1, imm3 = 0 }
+asm = "subs {dst:r32:out}, {src:rsp32}, {src2:r32}, {ext:extw3}"
+
+[inst.SUBS_W_EXTX]
+form = "EXTREG"
+opcode = 0x6B
+match = { one21 = 1 }
+asm = "subs {dst:r32:out}, {src:rsp32}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.SUBS_W_EXTX_NA]
+form = "EXTREG"
+opcode = 0x6B
+match = { one21 = 1, imm3 = 0 }
+asm = "subs {dst:r32:out}, {src:rsp32}, {src2:r64}, {ext:extx3}"
+
+[inst.CMP_X_EXTW]
+form = "EXTREG2"
+opcode = 0xEB
+match = { one21 = 1, rd = 31 }
+asm = "cmp {src:rsp64}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.CMP_X_EXTW_NA]
+form = "EXTREG2"
+opcode = 0xEB
+match = { one21 = 1, imm3 = 0, rd = 31 }
+asm = "cmp {src:rsp64}, {src2:r32}, {ext:extw3}"
+
+[inst.CMP_X_EXTX]
+form = "EXTREG2"
+opcode = 0xEB
+match = { one21 = 1, rd = 31 }
+asm = "cmp {src:rsp64}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.CMP_X_EXTX_NA]
+form = "EXTREG2"
+opcode = 0xEB
+match = { one21 = 1, imm3 = 0, rd = 31 }
+asm = "cmp {src:rsp64}, {src2:r64}, {ext:extx3}"
+
+[inst.CMP_W_EXTW]
+form = "EXTREG2"
+opcode = 0x6B
+match = { one21 = 1, rd = 31 }
+asm = "cmp {src:rsp32}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.CMP_W_EXTW_NA]
+form = "EXTREG2"
+opcode = 0x6B
+match = { one21 = 1, imm3 = 0, rd = 31 }
+asm = "cmp {src:rsp32}, {src2:r32}, {ext:extw3}"
+
+[inst.CMP_W_EXTX]
+form = "EXTREG2"
+opcode = 0x6B
+match = { one21 = 1, rd = 31 }
+asm = "cmp {src:rsp32}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.CMP_W_EXTX_NA]
+form = "EXTREG2"
+opcode = 0x6B
+match = { one21 = 1, imm3 = 0, rd = 31 }
+asm = "cmp {src:rsp32}, {src2:r64}, {ext:extx3}"
+
+[inst.CMN_X_EXTW]
+form = "EXTREG2"
+opcode = 0xAB
+match = { one21 = 1, rd = 31 }
+asm = "cmn {src:rsp64}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.CMN_X_EXTW_NA]
+form = "EXTREG2"
+opcode = 0xAB
+match = { one21 = 1, imm3 = 0, rd = 31 }
+asm = "cmn {src:rsp64}, {src2:r32}, {ext:extw3}"
+
+[inst.CMN_X_EXTX]
+form = "EXTREG2"
+opcode = 0xAB
+match = { one21 = 1, rd = 31 }
+asm = "cmn {src:rsp64}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.CMN_X_EXTX_NA]
+form = "EXTREG2"
+opcode = 0xAB
+match = { one21 = 1, imm3 = 0, rd = 31 }
+asm = "cmn {src:rsp64}, {src2:r64}, {ext:extx3}"
+
+[inst.CMN_W_EXTW]
+form = "EXTREG2"
+opcode = 0x2B
+match = { one21 = 1, rd = 31 }
+asm = "cmn {src:rsp32}, {src2:r32}, {ext:extw3} #{amt:amt3}"
+
+[inst.CMN_W_EXTW_NA]
+form = "EXTREG2"
+opcode = 0x2B
+match = { one21 = 1, imm3 = 0, rd = 31 }
+asm = "cmn {src:rsp32}, {src2:r32}, {ext:extw3}"
+
+[inst.CMN_W_EXTX]
+form = "EXTREG2"
+opcode = 0x2B
+match = { one21 = 1, rd = 31 }
+asm = "cmn {src:rsp32}, {src2:r64}, {ext:extx3} #{amt:amt3}"
+
+[inst.CMN_W_EXTX_NA]
+form = "EXTREG2"
+opcode = 0x2B
+match = { one21 = 1, imm3 = 0, rd = 31 }
+asm = "cmn {src:rsp32}, {src2:r64}, {ext:extx3}"
+
+[inst.SUBS_LSLW]
+form = "ALUSH5"
+opcode = 0x6B
+match = { shift = 0 }
+asm = "subs {dst:r32:out}, {src:r32}, {src2:r32}, lsl #{sh:imm5}"
+
+[inst.STPW_PRE]
+form = "PAIR"
+opcode = 0x29
+match = { idx2 = 2 }
+asm = "stp {t1:r32#0}, {t2:r32#2}, [{base:rsp64#1}, #{imm:imm7w#3}]!"
+
+[inst.STPW_POST]
+form = "PAIR"
+opcode = 0x28
+match = { idx2 = 2 }
+asm = "stp {t1:r32#0}, {t2:r32#2}, [{base:rsp64#1}], #{imm:imm7w#3}"
+
+[inst.LDPW_PRE]
+form = "PAIR"
+opcode = 0x29
+match = { idx2 = 3 }
+asm = "ldp {t1:r32:out#0}, {t2:r32:out#2}, [{base:rsp64#1}, #{imm:imm7w#3}]!"
+
+[inst.LDPW_POST]
+form = "PAIR"
+opcode = 0x28
+match = { idx2 = 3 }
+asm = "ldp {t1:r32:out#0}, {t2:r32:out#2}, [{base:rsp64#1}], #{imm:imm7w#3}"
+
+# ── 别名 ──
+
+[machine.stack]
+slot = 64    # 位（= 8 字节）
+align = 128  # 位（= 16 字节）
+
+# 返回落点、调用破坏集和被调用方保存范围来自所选约定的 ABI 计划；
+# 本谱仅提供搬运与帧指令能力，不将 AAPCS64 的落点强加给其他约定。
+
+[machine.spill.gpr]
+align = 8
+class = "gpr64"
+# **SP 基址 + 无符号 scaled imm12**（v27 M6-106）：fp-inside 布局下
+# spill 槽在帧内底部，sp 偏移 = `frame + fp_offset`（恒非负、按槽宽对齐）
+# ⇒ 用 `str/ldr x, [sp, #off]`（imm12 以 8 缩放，覆盖 ±32KB），
+# 大帧不再受 STUR/LDUR 的 imm9（±256）限制。
+offset_base = "sp"
+load = "LDRX {0}, SP, {1}"
+store = "STRX {0}, SP, {1}"
+base = "SP"
+
+[machine.text]
+align_pad = 0
+# 独立尾声标签开启：arm64 B（imm26）与 CBZ（imm19）label 槽经定宽 fixup
+# （Relative(4,0)）+ 生成的重定位补丁器位段重排 → return block 经
+# `b epilogue_label` 跳到统一尾声，多 return block / 跨块分支函数可用
+# （emission.rs 按 needs_epilogue_label=true 布局）。单块函数仍走
+# fall-through 尾声（epilogue 紧跟 return block 时 emission 不空发跳转）。
+epilogue_label = true
+# 热循环/函数对齐（ISA 数据）：函数入口 16B；自然循环块（头 + 循环体）16B。
+# 填充 = A64 `nop` (0xD503201F) 的小端字节；4 字节整除 16，块首天然 4 字节对齐。
+function_align = 16
+loop_align = 16
+align_fill = [0x1F, 0x20, 0x03, 0xD5]
+align_budget = 4096
+
+

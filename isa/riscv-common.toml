@@ -17,6 +17,29 @@ directive_prefix = "."
 
 # ─────────────────────────── 寄存器组 ───────────────────────────
 
+# ── RISC-V 谱自声明占位符（v23 移除全局 default_placeholders.toml）──
+[placeholder.iconst_hi20]
+expr = "(iconst + 0x800) >> 12 & 0xFFFFF"
+[placeholder.iconst_lo12]
+expr = "sext(iconst, 12)"
+[placeholder.iconst_hi32_hi20]
+expr = "((iconst >> 32) + 0x800) >> 12 & 0xFFFFF"
+[placeholder.iconst_hi32_lo12]
+expr = "sext(iconst >> 32, 12)"
+[placeholder.iconst_lo32_hi20]
+expr = "((iconst & 0xFFFFFFFF) + 0x800) >> 12 & 0xFFFFF"
+[placeholder.iconst_lo32_lo12]
+expr = "sext(iconst & 0xFFFFFFFF, 12)"
+
+[placeholder.fconst_hi32_hi20]
+expr = "((fconst >> 32) + 0x800) >> 12 & 0xFFFFF"
+[placeholder.fconst_hi32_lo12]
+expr = "sext(fconst >> 32, 12)"
+[placeholder.fconst_lo32_hi20]
+expr = "((fconst & 0xFFFFFFFF) + 0x800) >> 12 & 0xFFFFF"
+[placeholder.fconst_lo32_lo12]
+expr = "sext(fconst & 0xFFFFFFFF, 12)"
+
 [encoding]
 kind = "fixed"
 bits = 32
@@ -632,7 +655,6 @@ symbol = { allow = true } # `%hi(foo)` / `%pcrel_hi(foo)` 同样
 kind = "imm"
 signed = true
 bits = 20
-encode = "slice"
 fields = ["imm20"]
 symbol = { allow = true }
 
@@ -878,16 +900,16 @@ opcode = 0x3b
 asm = "${inst.lower} {dst:gpr:out}, {src:gpr}, {src2:gpr}"
 doc = "仅 RV64 存在的 R 型运算（word 语义，xlen=64 才有）；操作数 {ops}。"
 rows = [
-  { inst = "ADDW", group = "add_xlen", word_size = 32, match = { funct3 = 0, funct7 = 0x00 } },
-  { inst = "SUBW", group = "sub_xlen", word_size = 32, match = { funct3 = 0, funct7 = 0x20 } },
+  { inst = "ADDW", word_size = 32, match = { funct3 = 0, funct7 = 0x00 } },
+  { inst = "SUBW", word_size = 32, match = { funct3 = 0, funct7 = 0x20 } },
   { inst = "SLLW", match = { funct3 = 1, funct7 = 0x00 } },
   { inst = "SRLW", match = { funct3 = 5, funct7 = 0x00 } },
   { inst = "SRAW", match = { funct3 = 5, funct7 = 0x20 } },
-  { inst = "MULW", group = "mul_xlen", word_size = 32, match = { funct3 = 0, funct7 = 0x01 } },
-  { inst = "DIVW", group = "div_xlen", word_size = 32, match = { funct3 = 4, funct7 = 0x01 } },
-  { inst = "DIVUW", group = "divu_xlen", word_size = 32, match = { funct3 = 5, funct7 = 0x01 } },
-  { inst = "REMW", group = "rem_xlen", word_size = 32, match = { funct3 = 6, funct7 = 0x01 } },
-  { inst = "REMUW", group = "remu_xlen", word_size = 32, match = { funct3 = 7, funct7 = 0x01 } },
+  { inst = "MULW", word_size = 32, match = { funct3 = 0, funct7 = 0x01 } },
+  { inst = "DIVW", word_size = 32, match = { funct3 = 4, funct7 = 0x01 } },
+  { inst = "DIVUW", word_size = 32, match = { funct3 = 5, funct7 = 0x01 } },
+  { inst = "REMW", word_size = 32, match = { funct3 = 6, funct7 = 0x01 } },
+  { inst = "REMUW", word_size = 32, match = { funct3 = 7, funct7 = 0x01 } },
 ]
 
 # ─────────────────────────── 指令（顺序 = v11 声明序）───────────────────────────
@@ -1532,18 +1554,18 @@ align_budget = 4096
 [[lower.Iadd]]
 # ADD/SUB/MUL 的低位结果与窄位宽模运算一致；输入高位不影响有效低位。
 # 不按 W 变体的精确宽度分派，以免拒绝机器已声明支持的 i8/i16。
-when = { le = ["rd", 64] }
+when = "rd <= 64"
 insts = ["ADD {out}, {0}, {1}"]
 
 
 [[lower.Isub]]
-when = { le = ["rd", 64] }
+when = "rd <= 64"
 insts = ["SUB {out}, {0}, {1}"]
 
 
 [[lower.Imul]]
 # RV64 的 MUL 保留低位，覆盖窄整数；不要求前端先构造 i64 中间值。
-when = { le = ["rd", 64] }
+when = "rd <= 64"
 insts = ["MUL {out}, {0}, {1}"]
 
 
@@ -1552,7 +1574,7 @@ insts = ["LUI {out}, {iconst_hi20}", "ADDI {out}, {out}, {iconst_lo12}"]
 
 
 [[lower.Load]]
-when = { eq = ["rd", 32] }
+when = "rd == 32"
 insts = ["LW {out}, {0}, 0"]
 
 
@@ -1566,7 +1588,7 @@ insts = ["SD {0}, {1}, 0"]
 
 
 [[lower.Fload]]
-when = { eq = ["rd", 32] }
+when = "rd == 32"
 insts = ["FLW {out}, {0}, 0"]
 
 
@@ -1631,33 +1653,33 @@ insts = ["XORI {out}, {0}, -1"]
 # 这里再按结果位宽限制范围（i32 < 32、i64 < 64），保证装得进 shamt 槽；越界或
 # 非常量操作数不命中 → 回退下面的寄存器计数形式（硬件按 XLEN 掩码，语义不变）。
 [[lower.Ishl]]
-when = { and = [{ eq = ["rd", 64] }, { lt = ["imm0", 64] }] }
+when = "rd == 64 && imm0 < 64"
 insts = ["SLLI {out}, {0}, {imm0}"]
 
 [[lower.Ishl]]
-when = { and = [{ eq = ["rd", 32] }, { lt = ["imm0", 32] }] }
+when = "rd == 32 && imm0 < 32"
 insts = ["SLLI {out}, {0}, {imm0}"]
 
 [[lower.Ishl]]
 insts = ["SLL {out}, {0}, {1}"]
 
 [[lower.Ushr]]
-when = { and = [{ eq = ["rd", 64] }, { lt = ["imm0", 64] }] }
+when = "rd == 64 && imm0 < 64"
 insts = ["SRLI {out}, {0}, {imm0}"]
 
 [[lower.Ushr]]
-when = { and = [{ eq = ["rd", 32] }, { lt = ["imm0", 32] }] }
+when = "rd == 32 && imm0 < 32"
 insts = ["SRLI {out}, {0}, {imm0}"]
 
 [[lower.Ushr]]
 insts = ["SRL {out}, {0}, {1}"]
 
 [[lower.Sshr]]
-when = { and = [{ eq = ["rd", 64] }, { lt = ["imm0", 64] }] }
+when = "rd == 64 && imm0 < 64"
 insts = ["SRAI {out}, {0}, {imm0}"]
 
 [[lower.Sshr]]
-when = { and = [{ eq = ["rd", 32] }, { lt = ["imm0", 32] }] }
+when = "rd == 32 && imm0 < 32"
 insts = ["SRAI {out}, {0}, {imm0}"]
 
 [[lower.Sshr]]
@@ -1668,54 +1690,54 @@ insts = ["SRA {out}, {0}, {1}"]
 #（xor==0 → 1）；ne = 其取反；sle/sge/ule/uge = 反向 slt/sltu 取反。
 
 [[lower.Icmp]]
-when = { eq = ["cond", 1] }                          # Equal
+when = "cond == 1"                          # Equal
 # SLT/SLTU/XOR 操作整个 XLEN。先清掉有效位宽以上的位，使 load、常量和算术
 # 的不同高位表示不参与比较；有符号条件用 SRAI 恢复源整数的符号位。
 insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "XOR {g}, {g}, {g1}", "SLTIU {out}, {g}, 1"]
 
 
 [[lower.Icmp]]
-when = { eq = ["cond", 2] }                                              # NotEqual
+when = "cond == 2"                                              # NotEqual
 insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "XOR {g}, {g}, {g1}", "SLTIU {g}, {g}, 1", "XORI {out}, {g}, 1"]
 
 
 [[lower.Icmp]]
-when = { eq = ["cond", 3] }     # SignedLessThan
+when = "cond == 3"     # SignedLessThan
 insts = ["SLLI {g}, {0}, {extend_shift}", "SRAI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRAI {g1}, {g1}, {extend_shift}", "SLT {out}, {g}, {g1}"]
 
 
 [[lower.Icmp]]
-when = { eq = ["cond", 4] }                         # SignedLessThanOrEqual = !(b < a)
+when = "cond == 4"                         # SignedLessThanOrEqual = !(b < a)
 insts = ["SLLI {g}, {0}, {extend_shift}", "SRAI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRAI {g1}, {g1}, {extend_shift}", "SLT {g}, {g1}, {g}", "XORI {out}, {g}, 1"]
 
 
 [[lower.Icmp]]
-when = { eq = ["cond", 5] }     # SignedGreaterThan = b < a
+when = "cond == 5"     # SignedGreaterThan = b < a
 insts = ["SLLI {g}, {0}, {extend_shift}", "SRAI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRAI {g1}, {g1}, {extend_shift}", "SLT {out}, {g1}, {g}"]
 
 
 [[lower.Icmp]]
-when = { eq = ["cond", 6] }                         # SignedGreaterThanOrEqual = !(a < b)
+when = "cond == 6"                         # SignedGreaterThanOrEqual = !(a < b)
 insts = ["SLLI {g}, {0}, {extend_shift}", "SRAI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRAI {g1}, {g1}, {extend_shift}", "SLT {g}, {g}, {g1}", "XORI {out}, {g}, 1"]
 
 
 [[lower.Icmp]]
-when = { eq = ["cond", 7] }      # UnsignedLessThan
+when = "cond == 7"      # UnsignedLessThan
 insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "SLTU {out}, {g}, {g1}"]
 
 
 [[lower.Icmp]]
-when = { eq = ["cond", 8] }                          # UnsignedLessThanOrEqual = !(b <u a)
+when = "cond == 8"                          # UnsignedLessThanOrEqual = !(b <u a)
 insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "SLTU {g}, {g1}, {g}", "XORI {out}, {g}, 1"]
 
 
 [[lower.Icmp]]
-when = { eq = ["cond", 9] }      # UnsignedGreaterThan = b <u a
+when = "cond == 9"      # UnsignedGreaterThan = b <u a
 insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "SLTU {out}, {g1}, {g}"]
 
 
 [[lower.Icmp]]
-when = { eq = ["cond", 10] }                         # UnsignedGreaterThanOrEqual = !(a <u b)
+when = "cond == 10"                         # UnsignedGreaterThanOrEqual = !(a <u b)
 insts = ["SLLI {g}, {0}, {extend_shift}", "SRLI {g}, {g}, {extend_shift}", "SLLI {g1}, {1}, {extend_shift}", "SRLI {g1}, {g1}, {extend_shift}", "SLTU {g}, {g}, {g1}", "XORI {out}, {g}, 1"]
 
 # 可重定位函数调用采用 AUIPC/JALR 的高低位配对，不受 JAL 的 ±1 MiB 限制。
@@ -1799,7 +1821,7 @@ insts = ["ADDI {out}, X8, {alloca}"]
 
 
 [[lower.Fconst]]
-when = { eq = ["rd", 64] }
+when = "rd == 64"
 insts = [
   "LUI {g1}, {fconst_hi32_hi20}",
   "ADDI {g1}, {g1}, {fconst_hi32_lo12}",
@@ -1816,7 +1838,7 @@ insts = [
 
 
 [[lower.Fconst]]
-when = { eq = ["rd", 32] }
+when = "rd == 32"
 insts = [
   "LUI {g1}, {fconst_lo32_hi20}",
   # 同上：低 32 位 LUI bit19=1 符号扩展 → 截断（fmv.w.x 只取低 32 位，
@@ -1831,49 +1853,49 @@ insts = [
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 3] }
+when = "cond == 3"
 insts = ["FEQ_S {out}, {0}, {1}"]
 
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 4] }
+when = "cond == 4"
 insts = ["FLT_S {g}, {0}, {1}", "FLT_S {g2}, {1}, {0}", "OR {out}, {g}, {g2}"]
 
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 5] }
+when = "cond == 5"
 insts = ["FLT_S {out}, {0}, {1}"]
 
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 6] }
+when = "cond == 6"
 insts = ["FLE_S {out}, {0}, {1}"]
 
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 7] }
+when = "cond == 7"
 insts = ["FLT_S {out}, {1}, {0}"]
 
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 8] }
+when = "cond == 8"
 insts = ["FLE_S {out}, {1}, {0}"]
 
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 1] }
+when = "cond == 1"
 insts = ["FEQ_S {g}, {0}, {0}", "FEQ_S {g2}, {1}, {1}", "AND {out}, {g}, {g2}"]
 
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 2] }
+when = "cond == 2"
 insts = [
   "FEQ_S {g}, {0}, {0}",
   "FEQ_S {g2}, {1}, {1}",
@@ -1882,16 +1904,16 @@ insts = [
 ]
 
 [[lower.Fcmp]]
-when = { eq = ["cond", 9] }
+when = "cond == 9"
 insts = ["ADDI {out}, X0, 0"]
 
 [[lower.Fcmp]]
-when = { eq = ["cond", 10] }
+when = "cond == 10"
 insts = ["ADDI {out}, X0, 1"]
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 11] }
+when = "cond == 11"
 insts = [
   "FLT_S {g}, {0}, {1}",
   "FLT_S {g2}, {1}, {0}",
@@ -1901,27 +1923,27 @@ insts = [
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 12] }
+when = "cond == 12"
 insts = ["FLE_S {out}, {0}, {1}", "XORI {out}, {out}, 1"]
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 13] }
+when = "cond == 13"
 insts = ["FLT_S {out}, {0}, {1}", "XORI {out}, {out}, 1"]
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 14] }
+when = "cond == 14"
 insts = ["FLE_S {out}, {1}, {0}", "XORI {out}, {out}, 1"]
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 15] }
+when = "cond == 15"
 insts = ["FLT_S {out}, {1}, {0}", "XORI {out}, {out}, 1"]
 
 [[lower.Fcmp]]
 dispatch = "rs1_width"
-when = { eq = ["cond", 16] }
+when = "cond == 16"
 insts = ["FEQ_S {out}, {0}, {1}", "XORI {out}, {out}, 1"]
 
 
@@ -1970,12 +1992,12 @@ insts = ["FSQRT_{sfx}_RM {out}, {0}, 0"]
 # different floating format must not silently use an S/D conversion.
 
 [[lower.Fpext]]
-when = { and = [{ eq = ["rs1_width", 32] }, { eq = ["rd", 64] }] }
+when = "rs1_width == 32 && rd == 64"
 insts = ["FCVT_D_S {out}, {0}, 0"]
 
 
 [[lower.Fptrunc]]
-when = { and = [{ eq = ["rs1_width", 64] }, { eq = ["rd", 32] }] }
+when = "rs1_width == 64 && rd == 32"
 insts = ["FCVT_S_D {out}, {0}, 0"]
 
 # Fmin/Fmax are expanded once in scalar legalization, including NaNs and zeros.
@@ -2005,6 +2027,17 @@ operand = "imm12"
 # addend = 4：本指令（addi）紧跟 auipc，偏移要相对 **auipc** 地址算；
 # 低 12 位按有符号读数（复用 [asm.immfn.lo]）。
 addend = 4
+via = "lo"
+
+# ── RISC-V Local Exec TLS 重定位（ELF R_RISCV_TPREL_HI20 / R_RISCV_TPREL_LO12_I）──
+[asm.reloc.tprel_hi]
+semantics = "tls_thread_offset"
+operand = "imm20"
+via = "hi"
+
+[asm.reloc.tprel_lo]
+semantics = "tls_thread_offset"
+operand = "imm12"
 via = "lo"
 
 # ── 汇编器伪指令（v18 S3e）：`li rd, imm` → lui + addi（32 位符号扩展形式）──
@@ -2049,6 +2082,38 @@ fixed_sequence = { range = [0, 2] }
 
 [[lower.Nop]]
 insts = ["NOP"]
+
+# ── AddrSpaceCast：平坦地址空间同宽指针直拷 ──
+[[lower.AddrSpaceCast]]
+when = "rd == 32 && rs1_width == 32"
+insts = ["ADDI {out}, {0}, 0"]
+
+[[lower.AddrSpaceCast]]
+when = "rd == 64 && rs1_width == 64"
+insts = ["ADDI {out}, {0}, 0"]
+
+# ── TlsAddr（ELF Local Exec）：tp(X4) + %tprel_hi(sym) + %tprel_lo(sym) ──
+[[lower.TlsAddr]]
+when = "format == \"elf\" && tls_model == \"local_exec\""
+insts = [
+  "TLS_TPREL_LUI X28, {global}",
+  "ADD X28, X28, X4",
+  "TLS_TPREL_ADDI X28, X28, {global}",
+  "MOV_GPR {out}, X28",
+]
+fixed_sequence = { range = [0, 3] }
+
+# ── AtomicRmw（RISC-V A 扩展原生 AMO*.aqrl 指令，覆盖 32/64 位）──
+# `imm0` = AtomicRmwOp（Xchg=0 / Add=1 / Sub=2 / And=3 / Or=5 / Xor=6 / Max=7 / Min=8 / Umax=9 / Umin=10）
+[[lower.AtomicRmw]]
+when = "atomic_width == 32"
+vary = { imm0 = [0, 1, 3, 5, 6, 7, 8, 9, 10], op = ["AMOSWAP_W_AQ_RL", "AMOADD_W_AQ_RL", "AMOAND_W_AQ_RL", "AMOOR_W_AQ_RL", "AMOXOR_W_AQ_RL", "AMOMAX_W_AQ_RL", "AMOMIN_W_AQ_RL", "AMOMAXU_W_AQ_RL", "AMOMINU_W_AQ_RL"] }
+insts = ["{op} {out}, {1}, {0}"]
+
+[[lower.AtomicRmw]]
+when = "atomic_width == 32 && imm0 == 2"
+temps = ["g1:gpr"]
+insts = ["SUB {g1}, X0, {1}", "AMOADD_W_AQ_RL {out}, {g1}, {0}"]
 
 
 [[lower.Undef]]
@@ -2109,12 +2174,12 @@ rows = [
 
 
 [[lower.Fma]]
-when = { eq = ["elem", 1] }
+when = "elem == 1"
 insts = ["FMADD_S_RM {out}, {0}, {1}, {2}, 0"]
 
 
 [[lower.Fma]]
-when = { eq = ["elem", 2] }
+when = "elem == 2"
 insts = ["FMADD_D_RM {out}, {0}, {1}, {2}, 0"]
 
 [family.FADD_DYN]
@@ -2274,8 +2339,8 @@ opcode = 0x2F
 match = { aq = 0, funct3 = "${funct3}", funct5 = 0, rl = 0 }
 asm = "amoadd.${p.lower} {dst:gpr:out#0}, {src2:gpr#2}, ({src:gpr#1})"
 rows = [
-  { inst = "AMOADD_W", group = "amo_add", word_size = 32, p = "W", funct3 = 2 },
-  { inst = "AMOADD_D", only_variants = { xlen = [64] }, group = "amo_add", word_size = 64, p = "D", funct3 = 3 },
+  { inst = "AMOADD_W", word_size = 32, p = "W", funct3 = 2 },
+  { inst = "AMOADD_D", only_variants = { xlen = [64] }, word_size = 64, p = "D", funct3 = 3 },
 ]
 
 [family.AMOSWAP]
@@ -2284,9 +2349,66 @@ opcode = 0x2F
 match = { aq = 0, funct3 = "${funct3}", funct5 = 1, rl = 0 }
 asm = "amoswap.${p.lower} {dst:gpr:out#0}, {src2:gpr#2}, ({src:gpr#1})"
 rows = [
-  { inst = "AMOSWAP_W", group = "amo_swap", word_size = 32, p = "W", funct3 = 2 },
-  { inst = "AMOSWAP_D", only_variants = { xlen = [64] }, group = "amo_swap", word_size = 64, p = "D", funct3 = 3 },
+  { inst = "AMOSWAP_W", word_size = 32, p = "W", funct3 = 2 },
+  { inst = "AMOSWAP_D", only_variants = { xlen = [64] }, word_size = 64, p = "D", funct3 = 3 },
 ]
+
+# RISC-V A 扩展完整 AMO 指令族（无序与 .aqrl 全屏障形式，供汇编器与 AtomicRmw 降级使用）
+[family.AMO_EXT]
+form = "R"
+requires = ["a"]
+opcode = 0x2F
+match = { aq = "${aq}", funct3 = "${funct3}", funct5 = "${funct5}", rl = "${rl}" }
+asm = "amo${op}.${p.lower}${suffix} {dst:gpr:out#0}, {src2:gpr#2}, ({src:gpr#1})"
+effect = ["Read", "Write"]
+rows = [
+  { inst = "AMOADD_W_AQ_RL", op = "add", funct5 = 0, p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOADD_D_AQ_RL", only_variants = { xlen = [64] }, op = "add", funct5 = 0, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOSWAP_W_AQ_RL", op = "swap", funct5 = 1, p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOSWAP_D_AQ_RL", only_variants = { xlen = [64] }, op = "swap", funct5 = 1, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOXOR_W", op = "xor", funct5 = 4, p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOXOR_D", only_variants = { xlen = [64] }, op = "xor", funct5 = 4, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOXOR_W_AQ_RL", op = "xor", funct5 = 4, p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOXOR_D_AQ_RL", only_variants = { xlen = [64] }, op = "xor", funct5 = 4, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOAND_W", op = "and", funct5 = 12, p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOAND_D", only_variants = { xlen = [64] }, op = "and", funct5 = 12, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOAND_W_AQ_RL", op = "and", funct5 = 12, p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOAND_D_AQ_RL", only_variants = { xlen = [64] }, op = "and", funct5 = 12, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOOR_W", op = "or", funct5 = 8, p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOOR_D", only_variants = { xlen = [64] }, op = "or", funct5 = 8, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOOR_W_AQ_RL", op = "or", funct5 = 8, p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOOR_D_AQ_RL", only_variants = { xlen = [64] }, op = "or", funct5 = 8, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOMIN_W", op = "min", funct5 = 16, p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOMIN_D", only_variants = { xlen = [64] }, op = "min", funct5 = 16, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOMIN_W_AQ_RL", op = "min", funct5 = 16, p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOMIN_D_AQ_RL", only_variants = { xlen = [64] }, op = "min", funct5 = 16, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOMAX_W", op = "max", funct5 = 20, p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOMAX_D", only_variants = { xlen = [64] }, op = "max", funct5 = 20, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOMAX_W_AQ_RL", op = "max", funct5 = 20, p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOMAX_D_AQ_RL", only_variants = { xlen = [64] }, op = "max", funct5 = 20, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOMINU_W", op = "minu", funct5 = 24, p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOMINU_D", only_variants = { xlen = [64] }, op = "minu", funct5 = 24, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOMINU_W_AQ_RL", op = "minu", funct5 = 24, p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOMINU_D_AQ_RL", only_variants = { xlen = [64] }, op = "minu", funct5 = 24, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOMAXU_W", op = "maxu", funct5 = 28, p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOMAXU_D", only_variants = { xlen = [64] }, op = "maxu", funct5 = 28, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
+  { inst = "AMOMAXU_W_AQ_RL", op = "maxu", funct5 = 28, p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
+  { inst = "AMOMAXU_D_AQ_RL", only_variants = { xlen = [64] }, op = "maxu", funct5 = 28, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
+]
+
+# RISC-V Local Exec TLS 取址伪编码指令（独立助记符避免与普通 LUI/ADDI 冲突）
+[inst.TLS_TPREL_LUI]
+form = "U"
+opcode = 0x37
+asm = "tls_tprel_lui {dst:gpr:out}, {imm:imm20}"
+reloc = "tprel_hi"
+
+[inst.TLS_TPREL_ADDI]
+form = "I"
+opcode = 0x13
+match = { funct3 = 0 }
+asm = "tls_tprel_addi {dst:gpr:out}, {src:gpr}, {imm:imm12}"
+reloc = "tprel_lo"
 
 [family.LR]
 # XLEN 限制来自指令语义：双字原子只属于 RV64；aq／rl 变体继承相同准入，不能泄入 RV32。
@@ -2297,11 +2419,11 @@ match = { aq = "${aq}", funct3 = "${funct3}", funct5 = 2, rl = "${rl}", rs2 = 0 
 asm = "lr.${p.lower}${suffix} {dst:gpr:out}, ({src:gpr})"
 effect = ["Read"]
 rows = [
-  { inst = "LR_W", group = "lr_xlen", word_size = 32, p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
+  { inst = "LR_W", word_size = 32, p = "W", funct3 = 2, aq = 0, rl = 0, suffix = "" },
   { inst = "LR_W_AQ", p = "W", funct3 = 2, aq = 1, rl = 0, suffix = ".aq" },
   { inst = "LR_W_RL", p = "W", funct3 = 2, aq = 0, rl = 1, suffix = ".rl" },
   { inst = "LR_W_AQ_RL", p = "W", funct3 = 2, aq = 1, rl = 1, suffix = ".aqrl" },
-  { inst = "LR_D", only_variants = { xlen = [64] }, group = "lr_xlen", word_size = 64, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
+  { inst = "LR_D", only_variants = { xlen = [64] }, word_size = 64, p = "D", funct3 = 3, aq = 0, rl = 0, suffix = "" },
   { inst = "LR_D_AQ", only_variants = { xlen = [64] }, p = "D", funct3 = 3, aq = 1, rl = 0, suffix = ".aq" },
   { inst = "LR_D_RL", only_variants = { xlen = [64] }, p = "D", funct3 = 3, aq = 0, rl = 1, suffix = ".rl" },
   { inst = "LR_D_AQ_RL", only_variants = { xlen = [64] }, p = "D", funct3 = 3, aq = 1, rl = 1, suffix = ".aqrl" },
@@ -2388,36 +2510,77 @@ insts = ["JAL X0, {target}"]
 
 [[lower.Br]]
 insts = ["BEQ {cond}, X0, {false}", "JAL X0, {true}"]
+
+# 比较+条件分支融合（XLEN 原生位宽 Icmp 单 use 时）：直接发射单条 B 型比较分支 + JAL，
+# 省去原有的移位规范化 + SLT/XOR + BEQ 序列，并激活 `orient_fallthrough_branches` 直落消除。
+[[lower.BrCmp]]
+when = "cond == 1"
+insts = ["BNE {lhs}, {rhs}, {false}", "JAL X0, {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 2"
+insts = ["BEQ {lhs}, {rhs}, {false}", "JAL X0, {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 3"
+insts = ["BGE {lhs}, {rhs}, {false}", "JAL X0, {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 4"
+insts = ["BLT {rhs}, {lhs}, {false}", "JAL X0, {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 5"
+insts = ["BGE {rhs}, {lhs}, {false}", "JAL X0, {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 6"
+insts = ["BLT {lhs}, {rhs}, {false}", "JAL X0, {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 7"
+insts = ["BGEU {lhs}, {rhs}, {false}", "JAL X0, {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 8"
+insts = ["BLTU {rhs}, {lhs}, {false}", "JAL X0, {true}"]
+
+[[lower.BrCmp]]
+when = "cond == 9"
+insts = ["BGEU {rhs}, {lhs}, {false}", "JAL X0, {true}"]
+
+[[lower.BrCmp]]
+insts = ["BLTU {lhs}, {rhs}, {false}", "JAL X0, {true}"]
 # 返回与调用共用本谱搬运能力；FSGNJ 的两个源字段都绑定同一个实际返回值。
 # 窄宽度访存 + i1（v27 M6-104，与 arm64 同口径）：LLVM 把 bool 存成一个字节；
 # 字节/半字**零扩展**载入（`lbu`/`lhu`），符号扩展由 IR 的 Sextend 单独表达；
 # i1 载入后再 `andi 1` 归一化。
 
 [[lower.Load]]
-when = { eq = ["rd", 8] }
+when = "rd == 8"
 insts = ["LBU {out}, {0}, 0"]
 
 
 [[lower.Load]]
-when = { eq = ["rd", 16] }
+when = "rd == 16"
 insts = ["LHU {out}, {0}, 0"]
 
 
 [[lower.Load]]
-when = { eq = ["rd", 1] }
+when = "rd == 1"
 insts = ["LBU {out}, {0}, 0", "ANDI {out}, {out}, 1"]
 
 
 [[lower.Store]]
-when = { eq = ["rs1_width", 8] }
+when = "rs1_width == 8"
 insts = ["SB {0}, {1}, 0"]
 
 
 [[lower.Store]]
-when = { eq = ["rs1_width", 16] }
+when = "rs1_width == 16"
 insts = ["SH {0}, {1}, 0"]
 
 
 [[lower.Store]]
-when = { eq = ["rs1_width", 1] }
+when = "rs1_width == 1"
 insts = ["SB {0}, {1}, 0"]

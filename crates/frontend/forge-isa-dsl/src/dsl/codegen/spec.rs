@@ -31,9 +31,7 @@ use std::collections::BTreeMap;
 use proc_macro2::{Literal, TokenStream};
 use quote::{format_ident, quote};
 
-use super::super::model::{
-    EncodingKind, IsaModel, OperandKind, OperandSlot, Opsize, RegClass, SlotEncode,
-};
+use super::super::model::{EncodingKind, IsaModel, OperandKind, OperandSlot, Opsize, RegClass};
 use super::asm::{self, Seg};
 use super::{InstInfo, reg_class_expr};
 use syn::Ident;
@@ -51,16 +49,11 @@ pub(crate) fn imm_encode_checked(
     if slot.kind != OperandKind::Imm {
         return None;
     }
-    // 反向字段的减法只有在源值域内才有意义；其它槽的重定位不豁免这个立即数。
-    if slot.encode == Some(SlotEncode::ReverseUnsigned) {
-        return slot.imm_range();
-    }
     if info.inst.reloc.is_some() || m.encoding.kind == EncodingKind::PrefixScan {
         return None;
     }
-    // 多字段落点（`encode` + `fields`）：一个值摊到多个位域，没有"那一个字段"可查值域——
-    // 值域/可编码性由编码方案负责（生成期自测改断言"解码回同一个值"，见 `gen_spec_tests`）。
-    if slot.encode.is_some() {
+    // 多字段落点（`fields`）或声明式 `codec`：由编解码器或切片负责合法性。
+    if slot.is_marker() || slot.fields.is_some() || slot.codec.is_some() {
         return None;
     }
     let bf = m.conventions.bitfields.get(field)?;
@@ -918,12 +911,20 @@ fn sample_operands(
                 } else {
                     (lo, hi)
                 };
-                // 多字段落点的代表值由**方案**给：`logical_imm` 的可编码集不是区间
-                // （0 与全 1 都不可编码），按 lo/hi 采样必取到编不出来的值。
-                let base = match slot.encode {
-                    Some(enc) => enc.sample_value(),
-                    None if lo <= 0 && 0 <= hi => 0,
-                    None => lo,
+                // 多字段落点或自定义 codec 的代表值优先由方案/codec.sample 提供。
+                let codec_sample = slot
+                    .codec
+                    .as_deref()
+                    .and_then(|name| m.codecs.get(name))
+                    .and_then(|c| c.sample);
+                let base = if let Some(sample) = codec_sample {
+                    sample
+                } else {
+                    match slot.encode {
+                        Some(enc) => enc.sample_value(),
+                        None if lo <= 0 && 0 <= hi => 0,
+                        None => lo,
+                    }
                 };
                 let lit = Literal::i64_suffixed(base);
                 exprs.push(quote! { #lit });
@@ -933,16 +934,16 @@ fn sample_operands(
                 );
                 // 多字段落点：`Inst` 里存的就是**值**（各段是它的切片），基线期望即该值
                 // ——按某个位域算会把"值 ≠ 该位域看到的位"误判成缺陷。
-                let want = if slot.encode.is_some() {
+                let want = if slot.is_marker() || slot.fields.is_some() || slot.codec.is_some() {
                     base
                 } else {
                     field_expectation(m, fname, slot.signed.unwrap_or(false), base)
                 };
                 let base_lit = Literal::i64_suffixed(want);
                 checks.push(quote! { assert_eq!(*#fid, #base_lit, #msg); });
-                // 边界风味（lo/hi）只对**线性**方案有意义：`logical_imm` 的可编码集不是
-                // 区间，采样 lo/hi 只会造出"编不出来"的用例。
-                if slot.encode.is_none_or(|e| e.wants_boundary_flavors()) {
+                // 边界风味（lo/hi）只对线性方案有意义；带 sample 的非线性 codec 跳过边界采样。
+                if codec_sample.is_none() && slot.encode.is_none_or(|e| e.wants_boundary_flavors())
+                {
                     let checked = imm_encode_checked(m, info, slot, fname).is_some();
                     imm_slots.push((i, fname.clone(), lo, hi, checked));
                 }
@@ -1361,7 +1362,8 @@ fn gen_one(
         // 而 `field_expectation` 按**字段**语义算——故先换算到字段单位再乘回来。
         let ushift = info.operands[*slot_i].2.unit_shift();
         let uval = info.operands[*slot_i].2.unit();
-        let multi = info.operands[*slot_i].2.encode.is_some();
+        let multi =
+            info.operands[*slot_i].2.encode.is_some() || info.operands[*slot_i].2.fields.is_some();
         for v in values {
             let inst = inst_of(Some((*slot_i, v)));
             // 多字段槽：`Inst` 里存的就是**值**本身（各段只是它的切片），解码拼回来仍是它

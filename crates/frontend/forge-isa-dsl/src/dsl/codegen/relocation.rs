@@ -177,7 +177,7 @@ fn pieces(
     slot: &OperandSlot,
 ) -> Result<Vec<(u32, u32, u32)>, String> {
     let fields: Vec<_> = if let Some(fields) = &slot.fields {
-        if slot.encode != Some(SlotEncode::Slice) {
+        if !slot.is_multi_field_slice() {
             return Err("relocation requires linear bit slices".into());
         }
         fields.iter().map(String::as_str).collect()

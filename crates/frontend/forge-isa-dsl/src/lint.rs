@@ -49,13 +49,14 @@ use crate::report::DiagLine;
 /// `tests/lint_shipped.rs::op_gap_matches_section_10_3` 把三谱的缺口数钉成 3/42/95
 /// （`VaStart` 于 2026-09-30 进 `ops.toml`、2026-10-01 归入 [`HOST_PIPELINE_OPS`]，
 /// 因此"宿主管线"一列由 7 变 8，三谱的缺口数与覆盖数不变）。
-pub const TERMINATOR_OPS: [&str; 7] = [
+pub const TERMINATOR_OPS: [&str; 8] = [
     "Ret",
     "Jmp",
     "Br",
     "Switch",
     "Unreachable",
     "Invoke",
+    "Resume",
     "AsmBr",
 ];
 
@@ -64,7 +65,7 @@ pub const TERMINATOR_OPS: [&str; 7] = [
 /// 包括按目标事实展开的位操作、检查算术，以及调用、聚合等专门路径。
 /// `VaStart` 按 ABI 保存区和游标布局展开；最终仍依赖目标声明的访存和帧地址能力。
 /// 这里表示不需要独立的同名 lowering，不表示任意目标数据都足以完成编译。
-pub const HOST_PIPELINE_OPS: [&str; 51] = [
+pub const HOST_PIPELINE_OPS: [&str; 52] = [
     "Udiv",
     "Urem",
     "Sdiv",
@@ -101,6 +102,8 @@ pub const HOST_PIPELINE_OPS: [&str; 51] = [
     "GetElementPtr",
     "LandingPad",
     "VaStart",
+    // VaArg 与 VaStart 同由 va_expand 宿主管线按 ABI 游标布局展开为显式 IR。
+    "VaArg",
     // v27：内联 `asm!` 的 `InlineAsm` 由**宿主管线**展开（`forge-codegen` 的
     // `pipeline/inline_asm.rs`：约束解析 → 寄存器绑定 → 交给谱的汇编器），谱里同样
     // **没有也不该有** `[[lower.InlineAsm]]`（它带文本与变长操作数，DSL 表达不了）。
@@ -129,6 +132,24 @@ pub const HOST_PIPELINE_OPS: [&str; 51] = [
     "IsNull",
     "IsNotNull",
     "Freeze",
+];
+
+/// 在未声明任何向量寄存器（`RegClass::VEC` / `RegCapability::Vector`）的目标上，
+/// 由 `forge-codegen` 的 `vector_scalarize` 宿主管线统一标量化展开的向量 IR op。
+pub const VECTOR_SCALARIZE_OPS: [&str; 13] = [
+    "Vabs",
+    "Vadd",
+    "Vbitcast",
+    "Vbroadcast",
+    "Vconcat",
+    "Vconst",
+    "Vdiv",
+    "Vextract",
+    "Vinsert",
+    "Vmul",
+    "Vneg",
+    "Vsplit",
+    "Vsub",
 ];
 
 /// lint 档位（v19 V4c）：两项可选输入。
@@ -542,7 +563,8 @@ fn used_bit_ranges(m: &IsaModel, inst: &Instruction) -> BTreeMap<String, Vec<(u3
     ) {
         for op in &uses {
             if let Some(slot) = m.operand_slots.iter().find(|s| s.name == op.slot)
-                && let (Some(_), Some(sfields)) = (&slot.encode, &slot.fields)
+                && (slot.fields.is_some() || slot.codec.is_some())
+                && let Some(sfields) = &slot.fields
             {
                 names.extend(sfields.iter().cloned());
             }
@@ -967,7 +989,26 @@ fn referenced_heads(m: &IsaModel) -> BTreeSet<String> {
 ///
 /// 同一个 `ref` 被多条指令共用时只报一次（按名字去重），锚到第一条声明它的指令。
 fn unused_refs(m: &IsaModel, idx: &DeclIndex) -> Vec<DiagLine> {
-    let used = referenced_heads(m);
+    let mut used = referenced_heads(m);
+    // 带有 `dispatch` 的 lowering 规则通过具体指令名间接按其所属 `group` 多态分派，
+    // 因此这些指令声明的 `group` 同样属于已使用引用，不应误报 `LINT-REF-UNUSED`。
+    let inst_group: BTreeMap<&str, &str> = m
+        .instructions
+        .iter()
+        .filter_map(|inst| inst.reference.as_deref().map(|r| (inst.name.as_str(), r)))
+        .collect();
+    for rule in &m.lowering {
+        if rule.dispatch.is_some() {
+            for line in &rule.insts {
+                if let Some(head) = line.split_whitespace().next() {
+                    let key = head.strip_prefix('@').unwrap_or(head);
+                    if let Some(&grp) = inst_group.get(key) {
+                        used.insert(grp.to_string());
+                    }
+                }
+            }
+        }
+    }
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
     for inst in &m.instructions {
@@ -1015,6 +1056,16 @@ fn op_gap(
     }
     let terminators: BTreeSet<&str> = TERMINATOR_OPS.into_iter().collect();
     let pipeline: BTreeSet<&str> = HOST_PIPELINE_OPS.into_iter().collect();
+    // 仅当目标谱完全未声明向量寄存器（>=128 位）时，12 个向量 IR op 由 vector_scalarize 宿主管线承接。
+    let has_vector_regs = m
+        .reg
+        .iter()
+        .any(|(cls, group)| cls.bits() >= 128 || group.views.iter().any(|v| v.bits() >= 128));
+    let scalarize_ops: BTreeSet<&str> = if has_vector_regs {
+        BTreeSet::new()
+    } else {
+        VECTOR_SCALARIZE_OPS.into_iter().collect()
+    };
     let mut gaps = Vec::new();
     let mut n_term = 0;
     let mut n_pipe = 0;
@@ -1024,7 +1075,7 @@ fn op_gap(
         }
         if terminators.contains(op.as_str()) {
             n_term += 1;
-        } else if pipeline.contains(op.as_str()) {
+        } else if pipeline.contains(op.as_str()) || scalarize_ops.contains(op.as_str()) {
             n_pipe += 1;
         } else {
             gaps.push(op.clone());
@@ -1341,13 +1392,13 @@ name = "Ret"
 [[op]]
 name = "Call"
 [[op]]
-name = "VaArg"
+name = "AddrSpaceCast"
 [[op]]
-name = "Resume"
+name = "TlsAddr"
 "#,
         )
         .expect("宿主 op 表");
-        assert_eq!(ops, vec!["Call", "Copy", "Resume", "Ret", "VaArg"]);
+        assert_eq!(ops, vec!["AddrSpaceCast", "Call", "Copy", "Ret", "TlsAddr"]);
 
         let src = SPEC.replace(
             "[family.T]",
@@ -1372,7 +1423,7 @@ name = "Resume"
             .collect();
         assert_eq!(
             names,
-            vec!["Call", "Resume", "VaArg"],
+            vec!["AddrSpaceCast", "Call", "TlsAddr"],
             "只报真缺口：{:?}",
             report.findings
         );
@@ -1487,8 +1538,8 @@ name = "Resume"
         // 同一 op 两条规则，形状相同（只差助记符：`ADD` vs 模板实例 `T1`）⇒ 一条建议。
         let two = SPEC.replace(
             "[family.T]",
-            "[[lower.Iadd]]\nwhen = { eq = [\"rd\", 32] }\ninsts = [\"ADD {out}\"]\n\n\
-             [[lower.Iadd]]\nwhen = { eq = [\"rd\", 16] }\ninsts = [\"T1 {out}\"]\n\n\
+            "[[lower.Iadd]]\nwhen = \"rd == 32\"\ninsts = [\"ADD {out}\"]\n\n\
+             [[lower.Iadd]]\nwhen = \"rd == 16\"\ninsts = [\"T1 {out}\"]\n\n\
              [family.T]",
         );
         let on = LintOpts {
@@ -1515,8 +1566,8 @@ name = "Resume"
         // 形状不同（行数不同）不报。
         let differ = SPEC.replace(
             "[family.T]",
-            "[[lower.Iadd]]\nwhen = { eq = [\"rd\", 32] }\ninsts = [\"ADD {out}\"]\n\n\
-             [[lower.Iadd]]\nwhen = { eq = [\"rd\", 16] }\n\
+            "[[lower.Iadd]]\nwhen = \"rd == 32\"\ninsts = [\"ADD {out}\"]\n\n\
+             [[lower.Iadd]]\nwhen = \"rd == 16\"\n\
              insts = [\"ADD {out}\", \"T1 {out}\"]\n\n[family.T]",
         );
         let report = lint_source_opts(&differ, &on).expect("谱合法");

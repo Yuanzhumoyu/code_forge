@@ -6,19 +6,22 @@
 use std::sync::Mutex;
 
 use crate::IrError;
-use forge_abi::{AbiPlan, Signature};
+use forge_abi::{AbiBinding, AbiPlan, AbiRules, Signature};
 use forge_isa_runtime::machine::target::TargetMachine;
 
 /// 整签名 `AbiPlan` 的请求级缓存。键含**注册表作用域**（目标三元组、前端名）、
-/// 约定名与指针视图。
+/// 约定名、解析后的规则/绑定快照、签名与指针视图。
 ///
 /// 作用域必须进键：同一份规则在不同目标下把抽象名解析成不同的物理约定
 /// （`c` 在 windows-msvc 上是 `win64`、在 linux-gnu 上是 `sysv64`），而
-/// `MachineCompiler`/`CompileContext` 的缓存会跨不同目标的请求共享。
+/// `MachineCompiler`/`CompileContext` 的缓存会跨不同目标与自定义注册表请求共享；
+/// 同名约定在规则或绑定变更（如 sret 改栈传递）时亦不得命中旧计划。
 pub(crate) type AbiPlanCache = Mutex<
     Vec<(
         Option<(String, String)>,
         String,
+        Option<AbiRules>,
+        Option<AbiBinding>,
         Signature,
         forge_abi::TyView,
         AbiPlan,
@@ -74,13 +77,29 @@ impl<'a, M: TargetMachine> Classifier<'a, M> {
             .registry
             .target_scope()
             .map(|(target, frontend)| (target.to_owned(), frontend.to_owned()));
+        let isa = self.machine.isa_info().name();
+        let resolved_conv = self
+            .registry
+            .resolve_conv(isa, conv)
+            .unwrap_or_else(|_| conv.to_string());
+        let rules_snap = self.registry.rules(&resolved_conv).cloned();
+        let binding_snap = self.registry.binding(isa, &resolved_conv).cloned();
         if let Some(cache) = self.cache {
             let cached = cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((_, _, _, _, plan)) = cached.iter().find(|(s, c, sig, pointer, _)| {
-                *s == scope && c == conv && sig == signature && *pointer == self.pointer
-            }) {
+            if let Some((_, _, _, _, _, _, plan)) =
+                cached
+                    .iter()
+                    .find(|(s, c, rules, binding, sig, pointer, _)| {
+                        *s == scope
+                            && c == conv
+                            && *rules == rules_snap
+                            && *binding == binding_snap
+                            && sig == signature
+                            && *pointer == self.pointer
+                    })
+            {
                 return Ok(plan.clone());
             }
         }
@@ -105,6 +124,8 @@ impl<'a, M: TargetMachine> Classifier<'a, M> {
                 .push((
                     scope,
                     conv.to_string(),
+                    rules_snap,
+                    binding_snap,
                     signature.clone(),
                     self.pointer.clone(),
                     plan.clone(),

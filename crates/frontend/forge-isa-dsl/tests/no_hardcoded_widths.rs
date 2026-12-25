@@ -49,17 +49,17 @@ const FORBIDDEN: &[&str] = &[
 #[allow(clippy::type_complexity)]
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
-        "model.rs",
+        "meta_reg.rs",
         "return Ok(RegClass::GPR(32));",
         "`\"gpr\"` 缩写的文档化缺省（RegClass::from_str；显式宽度键才是正路）",
     ),
     (
-        "model.rs",
+        "meta_reg.rs",
         "return Ok(RegClass::FPR(32));",
         "`\"fpr\"` 缩写的文档化缺省",
     ),
     (
-        "model.rs",
+        "meta_reg.rs",
         "return Ok(RegClass::KReg(64));",
         "`\"kreg\"` 缩写的文档化缺省",
     ),

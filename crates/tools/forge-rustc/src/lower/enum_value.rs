@@ -116,6 +116,22 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         }
     }
 
+    /// 检查 MIR `Place` 路径上是否经过 `#[repr(packed)]` 结构体字段；
+    /// 若未经过 packed 投影，则地址至少满足其类型的自然 ABI 对齐。
+    fn place_has_no_packed_projection(&self, place: &mir::Place<'tcx>) -> bool {
+        for (base, elem) in place.iter_projections() {
+            if matches!(elem, mir::ProjectionElem::Field(..)) {
+                let base_ty = base.ty(&self.body.local_decls, self.tcx).ty;
+                if let ty::TyKind::Adt(adt, _) = base_ty.kind()
+                    && adt.repr().packed()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn read_discriminant(
         &mut self,
         place: &mir::Place<'tcx>,
@@ -144,14 +160,22 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
                 let addr = self.byte_offset(addr, offset);
                 let size_ty = self.usize_ty();
                 let endian = self.tag_endian();
-                let raw = super::storage::load_integer(
-                    &mut self.builder,
-                    size_ty,
-                    addr,
-                    tag_ty,
-                    bytes,
-                    endian,
-                );
+                let aligned = matches!(bytes, 1 | 2 | 4 | 8)
+                    && offset % bytes == 0
+                    && layout.align.bytes() >= bytes
+                    && self.place_has_no_packed_projection(place);
+                let raw = if aligned {
+                    self.builder.load(addr, tag_ty)
+                } else {
+                    super::storage::load_integer(
+                        &mut self.builder,
+                        size_ty,
+                        addr,
+                        tag_ty,
+                        bytes,
+                        endian,
+                    )
+                };
                 Ok(match tag_encoding {
                     TagEncoding::Direct => cast_integer(&mut self.builder, raw, result, signed),
                     TagEncoding::Niche {
@@ -175,6 +199,7 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
     /// Aggregate 与 SetDiscriminant 共用唯一编码入口；untagged 变体保留 payload。
     pub(super) fn write_discriminant(
         &mut self,
+        place: &mir::Place<'tcx>,
         addr: Value,
         ty: Ty<'tcx>,
         variant: VariantIdx,
@@ -221,7 +246,15 @@ impl<'tcx, 'f> LowerCtxt<'tcx, 'f> {
         let addr = self.byte_offset(addr, offset);
         let size_ty = self.usize_ty();
         let endian = self.tag_endian();
-        super::storage::store_integer(&mut self.builder, size_ty, addr, value, bytes, endian);
+        let aligned = matches!(bytes, 1 | 2 | 4 | 8)
+            && offset % bytes == 0
+            && layout.align.bytes() >= bytes
+            && self.place_has_no_packed_projection(place);
+        if aligned {
+            self.builder.store(value, addr);
+        } else {
+            super::storage::store_integer(&mut self.builder, size_ty, addr, value, bytes, endian);
+        }
         Ok(())
     }
 }

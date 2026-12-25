@@ -1904,8 +1904,8 @@ fn test_jit_f64_param_via_stack_slot() {
         let (entry, p) = b.create_block_with_params(&[(TypeId::F64, "a")]);
         b.switch_to_block(entry);
         let slot = b.stack_addr(-16);
-        b.fstore(p[0], slot);
-        let v = b.fload(slot, TypeId::F64);
+        b.store(p[0], slot);
+        let v = b.load(slot, TypeId::F64);
         let three = b.constant(3.0f64);
         let gt = b.fcmp(FloatCC::Ogt, v, three);
         let then_b = b.create_block();

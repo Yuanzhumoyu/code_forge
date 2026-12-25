@@ -112,7 +112,7 @@ fn lower_instr_segments(m: &mut IsaModel) -> Result<(), String> {
                 ));
             }
             match seg.kind {
-                SegKind::Escape => {
+                SegKind::Escape | SegKind::Const => {
                     let raw = match seg.bytes.clone() {
                         Some(SegmentBytes::Raw(v)) => v,
                         _ => {
@@ -131,7 +131,7 @@ fn lower_instr_segments(m: &mut IsaModel) -> Result<(), String> {
                     }
                     keys.escape = Some(out);
                 }
-                SegKind::Prefix => {
+                SegKind::Prefix | SegKind::PrefixIf => {
                     let k = prefix_key(&format!("[inst.{}]", inst.name), seg)?;
                     if matches!(k, PrefixKey::One(ref s) if s == "field") {
                         return Err(format!(
@@ -141,13 +141,24 @@ fn lower_instr_segments(m: &mut IsaModel) -> Result<(), String> {
                     }
                     keys.prefix = Some(k);
                 }
+                SegKind::Opsize => {
+                    let w = seg.width.clone().ok_or_else(|| {
+                        format!(
+                            "[inst.{}].opsize: 必须给 `width`（如 \"auto\" / \"max\" / 操作数名 / 32 / 64）",
+                            inst.name
+                        )
+                    })?;
+                    keys.opsize = Some(w);
+                }
                 SegKind::Modrm => {
-                    // 结构上表示"这条指令有 ModRM"。vlen 的 ModRM 发射由操作数驱动
-                    // （实测：`MOV_R_RM` 的生效键里没有 `modrm`）⇒ 此处不设键。
-                    // 但**固定 ModRM 字节**（`modrm_fixed`，如 `MFENCE` 的 `0xF0`）在段上
-                    // 用 `value` 表达——段模型里它没有别的等价物。
                     if let Some(v) = seg.value {
                         keys.modrm_fixed = Some(v);
+                    }
+                    if seg.reg.is_some() || seg.rm.is_some() {
+                        keys.modrm = Some(super::model::ModrmMap {
+                            reg: seg.reg.clone(),
+                            rm: seg.rm.clone(),
+                        });
                     }
                 }
                 SegKind::OpcodeReg => {
@@ -171,10 +182,14 @@ fn lower_instr_segments(m: &mut IsaModel) -> Result<(), String> {
                 }
                 SegKind::Rex => {
                     keys.rex = Some("auto".to_string());
-                    keys.rex_w = Some(match seg.value {
-                        Some(0) => RexW::Auto,
-                        Some(_) => RexW::Always,
-                        None => RexW::Field,
+                    keys.rex_w = Some(if let Some(mode) = seg.mode {
+                        mode
+                    } else {
+                        match seg.value {
+                            Some(0) => RexW::Auto,
+                            Some(_) => RexW::Always,
+                            None => RexW::Field,
+                        }
                     });
                 }
                 SegKind::Vex | SegKind::Evex => {
@@ -450,7 +465,7 @@ fn lower_one(form: &mut Form, fixed: bool) -> Result<(), String> {
             fields.extend(fs.iter().cloned());
         }
         match seg.kind {
-            SegKind::Prefix => {
+            SegKind::Prefix | SegKind::PrefixIf => {
                 // 三种前缀段：
                 // ① `bytes = { "0x66" = "opsize16" }`——**字节是常量 + 效果名**（哪个字节代表什么效果）；
                 // ② `fields = ["prefix[7:0]"]`——**字节由字段给**（SSE 的 66/F2/F3/0 逐指令不同，
@@ -531,7 +546,7 @@ fn lower_one(form: &mut Form, fixed: bool) -> Result<(), String> {
                     });
                 }
             }
-            SegKind::Escape => {
+            SegKind::Escape | SegKind::Const => {
                 let raw = match seg.bytes.clone() {
                     Some(SegmentBytes::Raw(v)) => v,
                     Some(SegmentBytes::Effects(_)) => {
@@ -551,29 +566,38 @@ fn lower_one(form: &mut Form, fixed: bool) -> Result<(), String> {
                 }
                 keys.escape = Some(out);
             }
+            SegKind::Opsize => {
+                let w = seg.width.clone().ok_or_else(|| {
+                    format!(
+                        "[form.{fname}].opsize: 必须给 `width`（如 \"auto\" / \"max\" / 操作数名 / 32 / 64）"
+                    )
+                })?;
+                keys.opsize = Some(w);
+            }
+            SegKind::Bitfield => {
+                // 通用位域拼装段：段内位域已并入 form.fields。
+            }
             SegKind::Rex => {
                 keys.rex = Some("auto".to_string());
-                // REX 的高 4 位恒为 0x40——由段 kind **蕴含**，谱里不必再写一遍
-                //（设计文档的例子写了 `_[3:0]=0x4`；无名常量槽不在 W2 支持面内，而
-                // "这堆字节是 REX"本来就是结构承载的事实 ⇒ 不再写第二遍）。
-                //
-                // W 位来源：段里 `w` 字段**带显式默认值** ⇒ 固定（`=0` 不置位 / `=1` 恒置位）；
-                // **没有默认值** ⇒ 值由指令的 `match = { w = 0|1 }` 给（经典 `rex_w = "field"`）。
-                let w_default = seg.fields.as_ref().and_then(|fs| {
-                    fs.iter()
-                        .find(|f| f.name.as_deref() == Some("w"))
-                        .and_then(|f| f.default)
-                });
-                let has_w_field = seg
-                    .fields
-                    .as_ref()
-                    .is_some_and(|fs| fs.iter().any(|f| f.name.as_deref() == Some("w")));
-                keys.rex_w = Some(match (has_w_field, w_default) {
-                    (true, None) => RexW::Field,
-                    (_, Some(0)) => RexW::Auto,
-                    (_, Some(_)) => RexW::Always,
-                    (false, None) => RexW::Auto,
-                });
+                if let Some(mode) = seg.mode {
+                    keys.rex_w = Some(mode);
+                } else {
+                    let w_default = seg.fields.as_ref().and_then(|fs| {
+                        fs.iter()
+                            .find(|f| f.name.as_deref() == Some("w"))
+                            .and_then(|f| f.default)
+                    });
+                    let has_w_field = seg
+                        .fields
+                        .as_ref()
+                        .is_some_and(|fs| fs.iter().any(|f| f.name.as_deref() == Some("w")));
+                    keys.rex_w = Some(match (has_w_field, w_default) {
+                        (true, None) => RexW::Field,
+                        (_, Some(0)) => RexW::Auto,
+                        (_, Some(_)) => RexW::Always,
+                        (false, None) => RexW::Auto,
+                    });
+                }
             }
             SegKind::Opcode => {
                 // 操作码字段必须叫 `opcode`（值由指令的 `match = { opcode = … }` 给）。
@@ -596,13 +620,16 @@ fn lower_one(form: &mut Form, fixed: bool) -> Result<(), String> {
                 }
             }
             SegKind::Modrm => {
-                // **不设 `keys.modrm`**：vlen 编码器是**由操作数驱动**发射 ModRM 的
-                //（实测 `MOV_R_RM` 的生效键只有 `{opsize="s0"}`，没有 `modrm`，字节仍正确）。
-                // 段在这里的职责是声明**字节布局**（`mod`/`reg`/`rm` 三个字段 ⇒ 进
-                // `form.fields`，供 `bind`/`match` 引用与 `--bits` 清点）；谁进 reg、谁进 rm
-                // 由指令的 `bind` 给出（见 `field_decl` 的 vlen 分支）。强设一个默认
-                // `ModrmMap` 会把"操作数驱动"改成"键驱动"，是**行为改变**。
                 has_modrm = true;
+                if let Some(v) = seg.value {
+                    keys.modrm_fixed = Some(v);
+                }
+                if seg.reg.is_some() || seg.rm.is_some() {
+                    keys.modrm = Some(super::model::ModrmMap {
+                        reg: seg.reg.clone(),
+                        rm: seg.rm.clone(),
+                    });
+                }
             }
             SegKind::OpcodeReg => {
                 // `+r` 形式：opcode 字节 = 基值 | (op0 & 7)，REX.B = op0>>3。
@@ -680,8 +707,12 @@ fn form_opcode_field(fields: &[FieldDecl]) -> Option<String> {
 fn kind_name(k: SegKind) -> &'static str {
     match k {
         SegKind::Prefix => "prefix",
+        SegKind::PrefixIf => "prefix_if",
         SegKind::Escape => "escape",
+        SegKind::Const => "const",
         SegKind::Rex => "rex",
+        SegKind::Opsize => "opsize",
+        SegKind::Bitfield => "bitfield",
         SegKind::Opcode => "opcode",
         SegKind::OpcodeReg => "opcode_reg",
         SegKind::Modrm => "modrm",
@@ -788,12 +819,16 @@ asm = "n {dst:g:out}, {src:g}"
     #[test]
     fn stream_form_lowers_to_the_same_keys_as_classic() {
         let s = form_of(STREAM);
-        let c = form_of(CLASSIC);
-        assert_eq!(s.keys.prefix, c.keys.prefix, "prefix");
-        assert_eq!(s.keys.escape, c.keys.escape, "escape");
-        assert_eq!(s.keys.rex, c.keys.rex, "rex");
+        assert_eq!(s.keys.prefix, Some(PrefixKey::One("0xF0".into())), "prefix");
+        assert_eq!(s.keys.escape, Some(vec![0x0F]), "escape");
+        assert_eq!(s.keys.rex.as_deref(), Some("auto"), "rex");
         // 段里 `w` 字段**无默认值** ⇒ 值来自指令的 `match`（经典 `rex_w = "field"`）。
-        assert_eq!(s.keys.rex_w, c.keys.rex_w, "rex_w");
+        assert_eq!(s.keys.rex_w, Some(RexW::Field), "rex_w");
+        // v23：旧平铺编码键必须在解析期直接拒绝。
+        assert!(
+            crate::dsl::parse_and_validate(CLASSIC).is_err(),
+            "v23 应拒绝平铺 EncKeys"
+        );
         // vlen ISA：`opcode_field` 是**定宽**键（`validate` 用它判 `is_fixed`），不设；
         // 指令侧的值由 `match = { opcode = … }` 翻译成 `Instruction.opcode`。
         assert!(s.keys.opcode_field.is_none(), "vlen 不该设 opcode_field");
@@ -981,31 +1016,19 @@ opcode = 0x10
 match = { reg = 2 }
 asm = "n {dst:g:out@rm}, {src:g}"
 "#;
-        let classic = r#"
-[meta]
-name = "t"
-[encoding]
-kind = "prefix_scan"
-max_len = 15
-[reg.gpr64]
-count = 16
-[operand.g]
-kind = "reg"
-class = "gpr64"
-[inst.N]
-prefix = "0xF2"
-escape = [0x0F]
-opcode = 0x10
-modrm = { reg = 2, rm = "dst" }
-asm = "n {dst:g:out}, {src:g}"
-"#;
         let a = crate::dsl::parse_and_validate(stream).expect("段形态合法");
-        let b = crate::dsl::parse_and_validate(classic).expect("经典形态合法");
-        let (ia, ib) = (&a.instructions[0], &b.instructions[0]);
-        assert_eq!(ia.opcode, ib.opcode, "opcode");
-        assert_eq!(ia.enc.escape, ib.enc.escape, "escape");
-        assert_eq!(ia.enc.prefix, ib.enc.prefix, "prefix");
-        assert_eq!(ia.enc.modrm, ib.enc.modrm, "modrm（扩展码 + rm 绑定）");
+        let ia = &a.instructions[0];
+        assert_eq!(ia.opcode, Some(0x10), "opcode");
+        assert_eq!(ia.enc.escape, Some(vec![0x0F]), "escape");
+        assert_eq!(ia.enc.prefix, Some(PrefixKey::One("0xF2".into())), "prefix");
+        assert_eq!(
+            ia.enc.modrm,
+            Some(crate::dsl::model::ModrmMap {
+                reg: Some(crate::dsl::model::ModrmReg::Ext(2)),
+                rm: Some("dst".into()),
+            }),
+            "modrm（扩展码 + rm 绑定）"
+        );
     }
 
     /// 指令级段只接受"能直译成经典键"的 kind：`sib`（布局段）之类仍要放进 form。
@@ -1047,10 +1070,12 @@ asm = "n {dst:g:out}"
             "{ kind = \"prefix\", bytes = { \"0xF0\" = \"marker\" } },",
             "{ kind = \"prefix\", bytes = { \"0x66\" = \"opsize16\" } },",
         );
-        let classic = CLASSIC.replace("prefix = \"0xF0\"", "prefix = \"opsize\"");
         let s = form_of(&stream);
-        let c = form_of(&classic);
-        assert_eq!(s.keys.prefix, c.keys.prefix, "opsize16 ⇔ 经典 \"opsize\"");
+        assert_eq!(
+            s.keys.prefix,
+            Some(PrefixKey::One("opsize".into())),
+            "opsize16 ⇔ 内部 \"opsize\""
+        );
     }
 
     #[test]

@@ -1,0 +1,997 @@
+# ─────────────────────────── 寄存器组 ───────────────────────────
+# X0-X30（gpr64，64 位）与 W0-W30（gpr32，32 位）共享物理编号 0-30
+# （A64 中 Xn/Wn 是同一寄存器组的不同宽度视图）。SP 与 XZR 是独立身份；
+# 字段值 31 的意义由操作数 registers 表声明，不能把二者声明成名字别名。
+[encoding]
+kind = "fixed"
+bits = 32
+
+[reg.gpr64]
+views = ["gpr8", "gpr16"]
+storage = { file = "integer", write = [0, 64] }
+base_index = 0
+names = [
+  "X0",
+  "X1",
+  "X2",
+  "X3",
+  "X4",
+  "X5",
+  "X6",
+  "X7",
+  "X8",
+  "X9",
+  "X10",
+  "X11",
+  "X12",
+  "X13",
+  "X14",
+  "X15",
+  "X16",
+  "X17",
+  "X18",
+  "X19",
+  "X20",
+  "X21",
+  "X22",
+  "X23",
+  "X24",
+  "X25",
+  "X26",
+  "X27",
+  "X28",
+  "X29",
+  "X30",
+  "SP",
+  "XZR",
+]
+# ABI/架构别名（解析认、渲染仍出主名）：以下名字确实指向相同物理资源。
+# LR/FP 是 X30/X29 的惯用名（语料里 `ret lr`、`mov x29, fp`、`stp x29, lr, [sp, #-16]!` 就这么写），
+# IP0/IP1 是 X16/X17（链接器 scratch）。**少一个都整行落红**——序言/尾声那批文件全用惯用名。
+aliases = { LR = 30, FP = 29, IP0 = 16, IP1 = 17 }
+
+[reg.gpr32]
+storage = { file = "integer", write = [0, 64] }
+base_index = 0
+names = [
+  "W0",
+  "W1",
+  "W2",
+  "W3",
+  "W4",
+  "W5",
+  "W6",
+  "W7",
+  "W8",
+  "W9",
+  "W10",
+  "W11",
+  "W12",
+  "W13",
+  "W14",
+  "W15",
+  "W16",
+  "W17",
+  "W18",
+  "W19",
+  "W20",
+  "W21",
+  "W22",
+  "W23",
+  "W24",
+  "W25",
+  "W26",
+  "W27",
+  "W28",
+  "W29",
+  "W30",
+  "WSP",
+  "WZR",
+]
+aliases = {}
+
+# 汇编寄存器修饰是目标数据；W/X视图由物理存储目录关联。
+[machine.asm.reg]
+carrier = "gpr64"
+spelling = "gpr64"
+modifiers = { w = "gpr32", x = "gpr64" }
+
+# V/D共用已声明的具名目录；载体容量取128位，不能从V名字所在的64位视图反推。
+[machine.asm.vreg]
+carrier = "vec128"
+spelling = "fpr64"
+modifiers = { v = "fpr64", b = "fpr8", h = "fpr16", s = "fpr32", d = "fpr64", q = "fpr128" }
+
+[machine.asm.vreg_low16]
+carrier = "vec128"
+spelling = "fpr64"
+registers = ["Q0", "Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12", "Q13", "Q14", "Q15"]
+modifiers = { v = "fpr64", b = "fpr8", h = "fpr16", s = "fpr32", d = "fpr64", q = "fpr128" }
+
+# ─────────────────────── 命名位域（A64）───────────────────────
+# 通用寄存器位域位置在全 A64 固定：Rd=[4:0]、Rn=[9:5]、Rm=[20:16]。
+
+[enum.arr_q] # 逻辑/位运算族：排列只决定 Q（[23:22] 是常量，非元素宽）
+"8b" = 0
+"16b" = 1
+"4h" = 0
+"8h" = 1
+"2s" = 0
+"4s" = 1
+"2d" = 1
+
+[enum.arr] # NEON ????? = size*2 + q???? fields=["vq","vsize"] ?????
+"8b" = 0
+"16b" = 1
+"4h" = 2
+"8h" = 3
+"2s" = 4
+"4s" = 5
+"2d" = 7
+
+[enum.extend_w]
+uxtb = 0
+uxth = 1
+uxtw = 2
+uxtx = 3
+sxtb = 4
+sxth = 5
+sxtw = 6
+sxtx = 7
+
+[enum.extend_x]
+uxtx = 3
+sxtx = 7
+
+# ── 重定位修饰（A64 的 `#:lo12:sym` / `:lo12:sym`）──
+#
+# 修饰**只选重定位种类**，不改算术值：源文本的值 = 符号引用的占位（0），与上游
+# "未重定位字段 = 0"一致（`elf-reloc-addsubimm.s` 的 OBJ 期望写着 `add x2, x3, #0`）。
+# `text` **含 `#`**（`#:lo12:{0}` 与 `:lo12:{0}` 各一条）——于是指令模板**不带 `#`**，
+# 重定位变体的"文本形状"与数值变体**不同**：同一形状的多候选里分派会提交到排第一的那条
+# （不按操作数失败回退），形状相同就会互相遮蔽（实测：加了重定位变体后
+# `add W0, W1, #0` 反而装配不出来）。一张表覆盖带 `#` 与不带 `#` 两种写法。
+# 名字清单 = A64 的重定位修饰集合（语料普查 47 个名字）。
+
+# ── 链接器重定位命名（v27 M6-98）──
+# **仅命名形态**（不写 `operand`）：给指令 **label 槽**的外部引用起语义名；
+# 对象层按目标约定的 `[link.<format>]` 把该名字映射成链接器重定位类型
+#（`forge-object` 里没有任何 `Architecture` 分支——新增 ISA 只加数据）。
+[asm.reloc.call26]
+semantics = "pc_relative"
+
+# Arm AAELF64：ADRP比较两端的目标页，LDR投影槽地址的页内位。
+# 同一符号解析成同一GOT槽；非PC字段不能伪装成普通绝对符号重定位。
+[asm.reloc.got_page21]
+semantics = "got"
+pc_relative = true
+page_bits = 12
+operand = "adrp_off"
+width = 4
+fixup = "inst"
+
+[asm.reloc.got_lo12]
+semantics = "got"
+pc_relative = false
+operand = "imm12x"
+via = "got_offset"
+width = 4
+fixup = "inst"
+
+[asm.immfn.got_offset]
+texts = ["got_offset({0})"]
+expr = "{0} & 0xfff"
+
+# AAELF64 TLSDESC 同时服务变量和模块基址；LD 再叠加变量 DTPREL。
+# ADRP 取页差，ADD/LDR 取页内位；CALL 只关联符号，不占调用寄存器位。
+[asm.reloc.tls_desc_page21]
+semantics = "tls_got_descriptor"
+operand = "adrp_off"
+pc_relative = true
+width = 4
+fixup = "inst"
+
+[asm.reloc.tls_desc_load_lo12]
+semantics = "tls_got_descriptor"
+operand = "imm12x"
+pc_relative = false
+width = 4
+fixup = "inst"
+
+[asm.reloc.tls_desc_add_lo12]
+semantics = "tls_got_descriptor"
+operand = "imm12u"
+pc_relative = false
+width = 4
+fixup = "inst"
+
+[asm.reloc.tls_desc_call]
+semantics = "tls_descriptor_call"
+operand = "tls_desc_symbol"
+width = 4
+fixup = "inst"
+
+[asm.reloc.tls_ie_page21]
+semantics = "tls_got_thread_offset"
+operand = "adrp_off"
+pc_relative = true
+width = 4
+fixup = "inst"
+
+[asm.reloc.tls_ie_lo12]
+semantics = "tls_got_thread_offset"
+operand = "imm12x"
+pc_relative = false
+width = 4
+fixup = "inst"
+
+[asm.reloc.tls_tp_hi12]
+semantics = "tls_thread_offset"
+operand = "imm12u"
+width = 4
+fixup = "inst"
+
+[asm.reloc.tls_tp_lo12]
+semantics = "tls_thread_offset"
+operand = "imm12u"
+width = 4
+fixup = "inst"
+
+[asm.reloc.tls_dtp_hi12]
+semantics = "tls_module_offset"
+operand = "imm12u"
+width = 4
+fixup = "inst"
+
+[asm.reloc.tls_dtp_lo12]
+semantics = "tls_module_offset"
+operand = "imm12u"
+width = 4
+fixup = "inst"
+
+# ── 全局地址（R_AARCH64_MOVW_UABS_G0..G3）──────────────────────────────
+# 一条 `GlobalAddr` 需要 4 条 MOVW（G3 → G2 → G1 → G0）各带一个重定位；ELF 的
+# MOVW 族是**指令字补丁**（16 位立即数嵌在 4 字节指令里）⇒ `fixup = "inst"` +
+# `width = 4`，链接器按目标约定的 `[link.elf]` 把名字映射成重定位类型。
+[asm.reloc.abs_g0]
+semantics = "absolute"
+operand = "imm16g0"
+via = "abs_g0"
+width = 4
+fixup = "inst"
+
+[asm.reloc.abs_g1]
+semantics = "absolute"
+operand = "imm16g1"
+via = "abs_g1"
+width = 4
+fixup = "inst"
+
+[asm.reloc.abs_g2]
+semantics = "absolute"
+operand = "imm16g2"
+via = "abs_g2"
+width = 4
+fixup = "inst"
+
+[asm.reloc.abs_g3]
+semantics = "absolute"
+operand = "imm16g3"
+via = "abs_g3"
+width = 4
+fixup = "inst"
+
+[asm.immfn.abs_g0]
+texts = ["#:abs_g0:{0}", ":abs_g0:{0}"]
+expr = "{0} & 0xffff"
+
+[asm.immfn.abs_g0_nc]
+texts = ["#:abs_g0_nc:{0}", ":abs_g0_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.abs_g0_s]
+texts = ["#:abs_g0_s:{0}", ":abs_g0_s:{0}"]
+expr = "{0}"
+
+[asm.immfn.abs_g1]
+texts = ["#:abs_g1:{0}", ":abs_g1:{0}"]
+expr = "({0} >> 16) & 0xffff"
+
+[asm.immfn.abs_g1_nc]
+texts = ["#:abs_g1_nc:{0}", ":abs_g1_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.abs_g1_s]
+texts = ["#:abs_g1_s:{0}", ":abs_g1_s:{0}"]
+expr = "{0}"
+
+[asm.immfn.abs_g2]
+texts = ["#:abs_g2:{0}", ":abs_g2:{0}"]
+expr = "({0} >> 32) & 0xffff"
+
+[asm.immfn.abs_g2_nc]
+texts = ["#:abs_g2_nc:{0}", ":abs_g2_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.abs_g2_s]
+texts = ["#:abs_g2_s:{0}", ":abs_g2_s:{0}"]
+expr = "{0}"
+
+[asm.immfn.abs_g3]
+texts = ["#:abs_g3:{0}", ":abs_g3:{0}"]
+expr = "({0} >> 48) & 0xffff"
+
+[asm.immfn.prel_g0]
+texts = ["#:prel_g0:{0}", ":prel_g0:{0}"]
+expr = "{0}"
+
+[asm.immfn.prel_g0_nc]
+texts = ["#:prel_g0_nc:{0}", ":prel_g0_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.prel_g1]
+texts = ["#:prel_g1:{0}", ":prel_g1:{0}"]
+expr = "{0}"
+
+[asm.immfn.prel_g1_nc]
+texts = ["#:prel_g1_nc:{0}", ":prel_g1_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.prel_g2]
+texts = ["#:prel_g2:{0}", ":prel_g2:{0}"]
+expr = "{0}"
+
+[asm.immfn.prel_g2_nc]
+texts = ["#:prel_g2_nc:{0}", ":prel_g2_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.prel_g3]
+texts = ["#:prel_g3:{0}", ":prel_g3:{0}"]
+expr = "{0}"
+
+[asm.immfn.pg_hi21_nc]
+texts = ["#:pg_hi21_nc:{0}", ":pg_hi21_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.got]
+texts = ["#:got:{0}", ":got:{0}"]
+expr = "{0}"
+
+[asm.immfn.got_lo12]
+texts = ["#:got_lo12:{0}", ":got_lo12:{0}"]
+expr = "{0}"
+
+[asm.immfn.gotpage_lo15]
+texts = ["#:gotpage_lo15:{0}", ":gotpage_lo15:{0}"]
+expr = "{0}"
+
+[asm.immfn.gottprel]
+texts = ["#:gottprel:{0}", ":gottprel:{0}"]
+expr = "{0}"
+
+[asm.immfn.gottprel_g0_nc]
+texts = ["#:gottprel_g0_nc:{0}", ":gottprel_g0_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.gottprel_g1]
+texts = ["#:gottprel_g1:{0}", ":gottprel_g1:{0}"]
+expr = "{0}"
+
+[asm.immfn.gottprel_lo12]
+texts = ["#:gottprel_lo12:{0}", ":gottprel_lo12:{0}"]
+expr = "{0}"
+
+[asm.immfn.tlsdesc]
+texts = ["#:tlsdesc:{0}", ":tlsdesc:{0}"]
+expr = "{0}"
+
+[asm.immfn.tlsdesc_lo12]
+texts = ["#:tlsdesc_lo12:{0}", ":tlsdesc_lo12:{0}"]
+expr = "{0}"
+
+[asm.immfn.tprel_g0]
+texts = ["#:tprel_g0:{0}", ":tprel_g0:{0}"]
+expr = "{0}"
+
+[asm.immfn.tprel_g0_nc]
+texts = ["#:tprel_g0_nc:{0}", ":tprel_g0_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.tprel_g1]
+texts = ["#:tprel_g1:{0}", ":tprel_g1:{0}"]
+expr = "{0}"
+
+[asm.immfn.tprel_g1_nc]
+texts = ["#:tprel_g1_nc:{0}", ":tprel_g1_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.tprel_g2]
+texts = ["#:tprel_g2:{0}", ":tprel_g2:{0}"]
+expr = "{0}"
+
+[asm.immfn.tprel_g2_nc]
+texts = ["#:tprel_g2_nc:{0}", ":tprel_g2_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.tprel_g3]
+texts = ["#:tprel_g3:{0}", ":tprel_g3:{0}"]
+expr = "{0}"
+
+[asm.immfn.tprel_hi12]
+texts = ["#:tprel_hi12:{0}", ":tprel_hi12:{0}"]
+expr = "{0}"
+
+[asm.immfn.tprel_lo12]
+texts = ["#:tprel_lo12:{0}", ":tprel_lo12:{0}"]
+expr = "{0}"
+
+[asm.immfn.tprel_lo12_nc]
+texts = ["#:tprel_lo12_nc:{0}", ":tprel_lo12_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.dtprel_g0]
+texts = ["#:dtprel_g0:{0}", ":dtprel_g0:{0}"]
+expr = "{0}"
+
+[asm.immfn.dtprel_g0_nc]
+texts = ["#:dtprel_g0_nc:{0}", ":dtprel_g0_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.dtprel_g1]
+texts = ["#:dtprel_g1:{0}", ":dtprel_g1:{0}"]
+expr = "{0}"
+
+[asm.immfn.dtprel_g1_nc]
+texts = ["#:dtprel_g1_nc:{0}", ":dtprel_g1_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.dtprel_g2]
+texts = ["#:dtprel_g2:{0}", ":dtprel_g2:{0}"]
+expr = "{0}"
+
+[asm.immfn.dtprel_g2_nc]
+texts = ["#:dtprel_g2_nc:{0}", ":dtprel_g2_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.dtprel_hi12]
+texts = ["#:dtprel_hi12:{0}", ":dtprel_hi12:{0}"]
+expr = "{0}"
+
+[asm.immfn.dtprel_lo12]
+texts = ["#:dtprel_lo12:{0}", ":dtprel_lo12:{0}"]
+expr = "{0}"
+
+[asm.immfn.dtprel_lo12_nc]
+texts = ["#:dtprel_lo12_nc:{0}", ":dtprel_lo12_nc:{0}"]
+expr = "{0}"
+
+[asm.immfn.secrel_hi12]
+texts = ["#:secrel_hi12:{0}", ":secrel_hi12:{0}"]
+expr = "{0}"
+
+[asm.immfn.secrel_lo12]
+texts = ["#:secrel_lo12:{0}", ":secrel_lo12:{0}"]
+expr = "{0}"
+
+[asm.immfn.lo12]
+texts = ["#:lo12:{0}", ":lo12:{0}"]
+expr = "{0}"
+
+[enum.cond]
+# v21 W6+：条件码字段的类型是 IR 的 `IntCC` ⇒ **IR 能表达的条件必须写 `ir`**
+# （短形式只在键名恰好等于 IR 助记符时才隐含 `ir`；`gt`/`le`/`ge`/`lt` 这些 A64 名
+# 与 IR 名不同名，必须显式写）。`mi`/`pl`/`vs`/`vc`（符号/溢出）与 `al`/`nv`
+# （恒真/恒假）在 `IntCC` 里没有对应谓词 ⇒ 留空：这些条件的汇编文本与字节**表达不了**
+# （要表达得另开 `flag` 银行的表并给专用形态，见 x86 的 `[enum.flagcond]`），
+# 解析/解码对这些条件 fail-closed。
+eq = 0
+ne = 1
+cs = { code = 2, ir = "uge" }
+hs = 2
+cc = { code = 3, ir = "ult" }
+lo = 3
+mi = 4
+pl = 5
+vs = 6
+vc = 7
+hi = { code = 8, ir = "ugt" }
+ls = { code = 9, ir = "ule" }
+ge = { code = 10, ir = "sge" }
+lt = { code = 11, ir = "slt" }
+gt = { code = 12, ir = "sgt" }
+le = { code = 13, ir = "sle" }
+al = 14
+nv = 15
+
+# 标志位条件表（v21 W6+ 甲）：A64 条件码里**不是值比较谓词**的那 6 个 ✗ —— 符号
+# （`mi`/`pl` ⇒ `FlagCC::S`/`Ns`）、溢出（`vs`/`vc` ⇒ `O`/`No`）、恒真恒假（`al`/`nv`）。
+# 它们由 `cself`/`csincf`/`csinvf`/`csnegf` 这组**标志位形态**承接（见 CSEL 家族下方 ✗）。
+[enum.flagcond]
+mi = { code = 4, ir = "s" }
+pl = { code = 5, ir = "ns" }
+vs = { code = 6, ir = "o" }
+vc = { code = 7, ir = "no" }
+al = { code = 14, ir = "al" }
+nv = { code = 15, ir = "nv" }
+
+# ─────────────────────────── 操作数槽 ───────────────────────────
+
+[operand.adr_off]
+kind = "imm"
+bits = 21
+signed = true
+fields = ["immlo", "immhi"]
+
+[operand.adrp_off]
+kind = "imm"
+bits = 21
+signed = true
+unit = 4096
+fields = ["immlo", "immhi"]
+
+[operand.adr_sym]
+kind = "imm"
+bits = 21
+signed = true
+symbol = { allow = true, require = true }
+fields = ["immlo", "immhi"]
+
+[operand.varr_q]
+kind = "imm"
+bits = 1
+enum = "arr_q"
+fields = ["vq"]
+
+[operand.varr]
+kind = "imm"
+bits = 3
+enum = "arr"
+fields = ["vq", "vsize"]
+
+# NEON 浮点排列（寄存器后缀拼法）：FP 的“元素宽”位与整数排列不同（见下），
+# 且 f16 另用 vec_c=0 区分 ⇒ 按元素族拆成三张只驱动 vq 的 1 位表。
+[enum.farr_h]
+"4h" = 0
+"8h" = 1
+
+[enum.farr_s]
+"2s" = 0
+"4s" = 1
+
+[operand.farr_h]
+kind = "imm"
+bits = 1
+enum = "farr_h"
+fields = ["vq"]
+
+[operand.farr_s]
+kind = "imm"
+bits = 1
+enum = "farr_s"
+fields = ["vq"]
+
+#（d 排列只有 `.2d` 一种，直接写字面量后缀，避免"只有值 1"的枚举在自测里
+# 被默认值 0 渲染成无效形态。）
+
+# r64/r32 接受零寄存器；rsp64/rsp32 接受栈指针。完整表同时限定汇编、
+# 编码与解码，物理身份 32（ZR）只有在对应槽中才编码为 31。
+[operand.r64]
+kind = "reg"
+class = "gpr64"
+roles = "inout"
+registers = { X0 = 0, X1 = 1, X2 = 2, X3 = 3, X4 = 4, X5 = 5, X6 = 6, X7 = 7, X8 = 8, X9 = 9, X10 = 10, X11 = 11, X12 = 12, X13 = 13, X14 = 14, X15 = 15, X16 = 16, X17 = 17, X18 = 18, X19 = 19, X20 = 20, X21 = 21, X22 = 22, X23 = 23, X24 = 24, X25 = 25, X26 = 26, X27 = 27, X28 = 28, X29 = 29, X30 = 30, XZR = 31 }
+
+[operand.rsp64]
+kind = "reg"
+class = "gpr64"
+registers = { X0 = 0, X1 = 1, X2 = 2, X3 = 3, X4 = 4, X5 = 5, X6 = 6, X7 = 7, X8 = 8, X9 = 9, X10 = 10, X11 = 11, X12 = 12, X13 = 13, X14 = 14, X15 = 15, X16 = 16, X17 = 17, X18 = 18, X19 = 19, X20 = 20, X21 = 21, X22 = 22, X23 = 23, X24 = 24, X25 = 25, X26 = 26, X27 = 27, X28 = 28, X29 = 29, X30 = 30, SP = 31 }
+
+[operand.r32]
+kind = "reg"
+class = "gpr32"
+roles = "inout"
+registers = { W0 = 0, W1 = 1, W2 = 2, W3 = 3, W4 = 4, W5 = 5, W6 = 6, W7 = 7, W8 = 8, W9 = 9, W10 = 10, W11 = 11, W12 = 12, W13 = 13, W14 = 14, W15 = 15, W16 = 16, W17 = 17, W18 = 18, W19 = 19, W20 = 20, W21 = 21, W22 = 22, W23 = 23, W24 = 24, W25 = 25, W26 = 26, W27 = 27, W28 = 28, W29 = 29, W30 = 30, WZR = 31 }
+
+[operand.rsp32]
+kind = "reg"
+class = "gpr32"
+registers = { W0 = 0, W1 = 1, W2 = 2, W3 = 3, W4 = 4, W5 = 5, W6 = 6, W7 = 7, W8 = 8, W9 = 9, W10 = 10, W11 = 11, W12 = 12, W13 = 13, W14 = 14, W15 = 15, W16 = 16, W17 = 17, W18 = 18, W19 = 19, W20 = 20, W21 = 21, W22 = 22, W23 = 23, W24 = 24, W25 = 25, W26 = 26, W27 = 27, W28 = 28, W29 = 29, W30 = 30, WSP = 31 }
+
+# ── 扩展寄存器操作数的三段：关键字（命名立即数）+ 量 ──
+# `extw3`/`extx3` 是同一段位（option [15:13]）的两张表：前者收 W 寄存器的扩展、后者收 X 的。
+[operand.extw3]
+kind = "imm"
+signed = false
+bits = 3
+enum = "extend_w"
+
+[operand.extx3]
+kind = "imm"
+signed = false
+bits = 3
+enum = "extend_x"
+
+[operand.amt3]
+kind = "imm"
+signed = false
+bits = 3
+
+# ── 重定位修饰的**符号位置**：unit == 1（校验硬要求）+ symbols + require_symbol ──
+# `require_symbol` 把本槽收窄成"必须记到符号"——否则数值写法会被它抢走
+# （unit 更细 ⇒ 接受域更窄 ⇒ 特异性裁决里优先命中），见 model.rs 的字段注释。
+# `movz`/`movk`/`movn` 的符号立即数：**`hw` 由修饰名决定**，所以按 hw 分四个槽、
+# 每个槽用 `imm_fns` 过滤修饰表（否则会把 `abs_g2` 的写法编成 `hw = 0`）。
+[operand.imm16g0]
+kind = "imm"
+signed = false
+bits = 16
+symbol = { allow = true, require = true, modifiers = [
+  "abs_g0",
+  "abs_g0_nc",
+  "abs_g0_s",
+  "prel_g0",
+  "prel_g0_nc",
+  "gottprel_g0_nc",
+  "tprel_g0",
+  "tprel_g0_nc",
+  "dtprel_g0",
+  "dtprel_g0_nc",
+] }
+
+[operand.imm16g1]
+kind = "imm"
+signed = false
+bits = 16
+symbol = { allow = true, require = true, modifiers = [
+  "abs_g1",
+  "abs_g1_nc",
+  "abs_g1_s",
+  "prel_g1",
+  "prel_g1_nc",
+  "gottprel_g1",
+  "tprel_g1",
+  "tprel_g1_nc",
+  "dtprel_g1",
+  "dtprel_g1_nc",
+] }
+
+[operand.imm16g2]
+kind = "imm"
+signed = false
+bits = 16
+symbol = { allow = true, require = true, modifiers = [
+  "abs_g2",
+  "abs_g2_nc",
+  "abs_g2_s",
+  "prel_g2",
+  "prel_g2_nc",
+  "tprel_g2",
+  "tprel_g2_nc",
+  "dtprel_g2",
+  "dtprel_g2_nc",
+] }
+
+[operand.imm16g3]
+kind = "imm"
+signed = false
+bits = 16
+symbol = { allow = true, require = true, modifiers = [
+  "abs_g3",
+  "prel_g3",
+  "tprel_g3",
+] }
+
+[operand.imm12sym]
+kind = "imm"
+signed = false
+bits = 12
+symbol = { allow = true, require = true }
+
+[operand.imm12u]
+kind = "imm"
+signed = false
+bits = 12
+
+# 访存族（LDR/STR）的 imm12 **单位是访问宽度**：真实汇编写**字节**偏移，字段存"字节 ÷ 访问尺寸"
+# （`ldr x2, [sp, #32]` 的 imm12 = 4、`ldr w5, [x4, #20]` 的 = 5——语料 CHECK 行的期望字节直接量得）。
+# 与上面的 `imm12u`（ALU/CMP/CMN 的立即数**不缩放**：`add x0, x1, #5` 就是 5）是同一段位的
+# **两种解释**，所以分成两个槽——"单位"不是全局约定，而是每条指令的语义。
+[operand.imm12x]
+kind = "imm"
+signed = false
+bits = 12
+unit = 8       # 64 位访问
+
+# 字节/半字访存的 imm12：单位同样是"字节 ÷ 访问宽度"（`ldrb w5, [x4, #20]` ⇒ 字段 20；
+# `ldrh w2, [sp, #32]` ⇒ 字段 16）。LDRSW 是 word 访问 ⇒ 复用 `imm12w`。
+# FP 成对（LDP/STP）的 imm7：**有符号**（前/后索引会写 `#-64`），单位 = 元素尺寸。
+[operand.imm7fp4]
+kind = "imm"
+signed = true
+bits = 7
+unit = 4
+
+[operand.imm7fp8]
+kind = "imm"
+signed = true
+bits = 7
+unit = 8
+
+[operand.imm7fp16]
+kind = "imm"
+signed = true
+bits = 7
+unit = 16
+
+[operand.imm12fp1]
+kind = "imm"
+signed = false
+bits = 12
+unit = 1
+# FP 访存（B 视图）
+
+[operand.imm12fp2]
+kind = "imm"
+signed = false
+bits = 12
+unit = 2
+# FP 访存（H 视图）
+
+[operand.imm12fp4]
+kind = "imm"
+signed = false
+bits = 12
+unit = 4
+# FP 访存（S 视图）
+
+[operand.imm12fp8]
+kind = "imm"
+signed = false
+bits = 12
+unit = 8
+# FP 访存（D 视图）
+
+[operand.imm12fp16]
+kind = "imm"
+signed = false
+bits = 12
+unit = 16
+# FP 访存（Q 视图）
+
+[operand.imm12b]
+kind = "imm"
+signed = false
+bits = 12
+unit = 1
+
+[operand.imm12h]
+kind = "imm"
+signed = false
+bits = 12
+unit = 2
+[operand.imm12w]
+kind = "imm"
+signed = false
+bits = 12
+unit = 4       # 32 位访问
+
+[operand.imm16u]
+kind = "imm"
+signed = false
+bits = 16
+
+[operand.imm6]
+kind = "imm"
+signed = false
+bits = 6
+
+[operand.imm5]
+kind = "imm"
+signed = false
+bits = 5
+
+[operand.off26]
+kind = "label"
+signed = true
+bits = 26
+unit = 4       # 源文本/Inst 字段是**字节**偏移；字段数的是 4 字节字（`b #28` ⇒ imm26 = 7）
+
+# ─────────────────────────── 编码形式 ───────────────────────────
+
+[form.ADR_F]
+fields = [
+  "opcode[28:24]",
+  "rd[4:0]",
+  "immlo[30:29]",
+  "immhi[23:5]",
+  "adr_op[31]",
+]
+
+[inst.ADR]
+form = "ADR_F"
+opcode = 0x10
+match = { adr_op = 0 }
+asm = "adr {dst:r64:out}, {off:adr_off}"
+
+[inst.ADRP]
+form = "ADR_F"
+opcode = 0x10
+match = { adr_op = 1 }
+asm = "adrp {dst:r64:out}, {off:adrp_off}"
+
+[inst.ADR_SYM]
+form = "ADR_F"
+opcode = 0x10
+match = { adr_op = 0 }
+asm = "adr {dst:r64:out}, {sym:adr_sym}"
+
+[inst.ADRP_SYM]
+form = "ADR_F"
+opcode = 0x10
+match = { adr_op = 1 }
+asm = "adrp {dst:r64:out}, {sym:adr_sym}"
+
+[inst.GOT_PAGE]
+form = "ADR_F"
+opcode = 0x10
+match = { adr_op = 1 }
+asm = "got_page {dst:r64:out}, {offset:adrp_off}"
+reloc = "got_page21"
+
+# TLSDESC 辅助调用以 X0 传描述符地址，并返回线程指针偏移；X1 保存解析器地址。
+# 保守使用 AAPCS64 调用破坏集，固定序列内再加目标线程指针得到真实地址。
+[operand.tls_x0]
+kind = "reg"
+class = "gpr64"
+registers = { X0 = 0 }
+
+[operand.tls_x1]
+kind = "reg"
+class = "gpr64"
+registers = { X1 = 1 }
+
+[operand.tls_desc_symbol]
+kind = "imm"
+encode = "marker"
+symbol = { allow = true, require = true }
+
+[inst.TLS_DESC_PAGE]
+form = "ADR_F"
+opcode = 0x10
+match = { adr_op = 1 }
+asm = "tls_desc_page {dst:tls_x0:out}, {offset:adrp_off}"
+reloc = "tls_desc_page21"
+
+[inst.TLS_IE_PAGE]
+form = "ADR_F"
+opcode = 0x10
+match = { adr_op = 1 }
+asm = "tls_ie_page {dst:tls_x0:out}, {offset:adrp_off}"
+reloc = "tls_ie_page21"
+
+# 读系统线程指针只依赖目标声明；TPIDR_EL0 不能被普通全局符号地址代替。
+[inst.TLS_THREAD_POINTER]
+form = "SYSTEM_REG_F"
+opcode = 0x6A9DE82
+asm = "mrs {dst:r64:out}, tpidr_el0"
+effect = ["Read"]
+
+[form.SYSTEM_REG_F]
+fields = ["opcode[31:5]", "rd[4:0]"]
+
+[inst.TLS_DESC_CALL]
+# 符号只是链接松弛标记，BLR 仍完整编码实际解析器寄存器。
+form = "BRREG2"
+opcode = 0xD63F
+asm = "tls_desc_call {symbol:tls_desc_symbol}, {resolver:tls_x1}"
+reloc = "tls_desc_call"
+effect = ["Call"]
+
+# 无移位与 LSL #12 分别是页内偏移和高12位，清零字段不会覆盖常量 shift。
+[family.TLS_ADD_OFFSET]
+form = "ALUIMM"
+opcode = 0x91
+match = { shift = "${shift}" }
+asm = "${mnemonic} {dst:tls_x0:out}, {src:tls_x0}, {offset:imm12u}"
+rows = [
+  { inst = "TLS_DESC_ADD", mnemonic = "tls_desc_add", shift = 0, reloc = "tls_desc_add_lo12" },
+  { inst = "TLS_DTP_HI12", mnemonic = "tls_dtp_hi12", shift = 1, reloc = "tls_dtp_hi12" },
+  { inst = "TLS_DTP_LO12", mnemonic = "tls_dtp_lo12", shift = 0, reloc = "tls_dtp_lo12" },
+  { inst = "TLS_TP_HI12", mnemonic = "tls_tp_hi12", shift = 1, reloc = "tls_tp_hi12" },
+  { inst = "TLS_TP_LO12", mnemonic = "tls_tp_lo12", shift = 0, reloc = "tls_tp_lo12" },
+]
+
+[inst.TLS_IE_LOAD]
+form = "TLS_IE_LOAD_F"
+opcode = 0xF9
+match = { opc = 1 }
+asm = "tls_ie_load {dst:tls_x0:out}, {base:tls_x0}, {offset:imm12x}"
+reloc = "tls_ie_lo12"
+effect = ["Read"]
+
+[inst.TLS_DESC_LOAD]
+form = "TLS_IE_LOAD_F"
+opcode = 0xF9
+match = { opc = 1 }
+asm = "tls_desc_load {dst:tls_x1:out}, {base:tls_x0}, {offset:imm12x}"
+reloc = "tls_desc_load_lo12"
+effect = ["Read"]
+
+[form.TLS_IE_LOAD_F]
+fields = ["opcode[31:24]", "rd[4:0]", "rn[9:5]", "imm12[21:10]", "opc[23:22]"]
+
+[form.ALUIMM]
+# ADD(S)/SUB(S) (imm)：rd/rn/imm12（[23:22] sh=0 → 零 guard）
+fields = [
+  "opcode[31:24]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "imm12[21:10]",
+  "shift[23:22]",
+]
+
+[form.ALUREG]
+# ADD/SUB (shifted reg, LSL#0)：rd/rn/rm
+fields = [
+  "opcode[31:24]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "nbit[21]",
+]
+#（[15:10] imm6=0、[23:22] shift=0 → 零 guard）
+
+[form.MOVR]
+# MOV 别名：rd/rm（rn 经 fields=31 常量）
+fields = ["opcode[31:24]", "rd[4:0]", "rm[20:16]", "rn[9:5]"]
+
+[form.MOVW16]
+# MOVZ/MOVN/MOVK：rd/imm16（顶层 [31:23] 常量，hw 经 fields）
+fields = ["opcode[31:23]", "rd[4:0]", "imm16[20:5]", "hw[22:21]"]
+
+[form.CMPIMM]
+# CMP/CMN(imm)：rn/imm12（rd 经 fields=31 常量）
+fields = ["opcode[31:24]", "rn[9:5]", "imm12[21:10]", "rd[4:0]"]
+
+[form.CMPREG]
+# CMP(reg)：rn/rm（rd 经 fields=31 常量）
+fields = ["opcode[31:24]", "rn[9:5]", "rm[20:16]", "rd[4:0]"]
+
+[form.BREL]
+# B/BL：imm26（[31:26] 为 op6 常量）
+fields = ["opcode[31:26]", "imm26[25:0]"]
+
+[form.SYSEXC]
+# 系统/异常：**顶层是 11 位**（[31:21]，与 mtop 同段）+ imm16（[20:5]）+ op5（[4:0]）
+fields = ["opcode[31:21]", "imm16[20:5]", "op5[4:0]"]
+# 顶层**不能**写成 `b16`（[31:16]）：那与 imm16 在 bit16-20 重叠，imm16 大值会把
+# 顶层常量写坏（编得出、解不回——派生日志守卫实测 `SVC[imm16=65535]` 抓到）。
+
+[form.ALUSH6]
+# 逻辑（移位寄存器，64 位）：rd/rn/rm/imm6（`shift` 是逐指令常量）
+fields = [
+  "opcode[31:24]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "imm6[15:10]",
+  "shift[23:22]",
+  "nbit[21]",
+]
+
+[form.ALUSH5]
+# 同上，32 位形式：移位量 5 位（= 同一约束 imm6<32）
+fields = [
+  "opcode[31:24]",
+  "rd[4:0]",
+  "rn[9:5]",
+  "rm[20:16]",
+  "imm5[14:10]",
+  "shift[23:22]",
+  "nbit[21]",
+]
+
+[form.NOPF]
+# 全字常量
+fields = ["opcode[31:0]"]
+

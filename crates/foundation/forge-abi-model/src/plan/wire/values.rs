@@ -110,6 +110,11 @@ impl Wire for RegClass {
             Self::FPR(bits) => (1, bits),
             Self::VEC(bits) => (2, bits),
             Self::KReg(bits) => (3, bits),
+            Self::Custom { id, bits } => {
+                4u8.write(out)?;
+                bits.write(out)?;
+                return id.write(out);
+            }
         };
         tag.write(out)?;
         bits.write(out)
@@ -122,6 +127,10 @@ impl Wire for RegClass {
             1 => Ok(Self::FPR(bits)),
             2 => Ok(Self::VEC(bits)),
             3 => Ok(Self::KReg(bits)),
+            4 => Ok(Self::Custom {
+                id: u16::read(input)?,
+                bits,
+            }),
             _ => Err(PlanCodecError::Tag),
         }
     }
