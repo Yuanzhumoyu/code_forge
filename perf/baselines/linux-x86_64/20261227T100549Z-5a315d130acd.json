@@ -1,0 +1,1226 @@
+{
+  "schema_version": 1,
+  "run": {
+    "id": "20261227T100549Z-5a315d130acd",
+    "utc": "2026-12-27T10:05:49.109787+00:00",
+    "git_sha": "5a315d130acd9262d122b07dbc1871d8e4426570",
+    "dirty": false,
+    "host": "linux-x86_64-x86_64",
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu": "x86_64",
+    "memory_bytes": 16760315904,
+    "cargo_lock_sha256": "f4e78989e1f1d456a2a101e03ff71bc5cd1b6a1da63e0479431787b3c46166ec",
+    "rustc_identity_sha256": "4adfd4bbb4babd275139dd98d5f486b3fdd0f329aaf12d865007488004237a6e"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.102.0-nightly (8eb778d04 2026-11-12)",
+    "rustc_llvm": "23.1.5",
+    "clang": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+    "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+    "gnu_as": "GNU assembler (GNU Binutils for Ubuntu) 2.42",
+    "cranelift": "…",
+    "llvm_objdump": null,
+    "ld_lld": null,
+    "python": "3.12.16"
+  },
+  "method": {
+    "warmup": 0,
+    "samples": 1,
+    "statistic": "median",
+    "comparison_statistic": "paired median of ratios",
+    "noise_floor_pct": 5,
+    "interleaved": true,
+    "notes": "full run: Forge Criterion + stdlib 双后端 + S3 kernels;未接线 family 显式 unavailable"
+  },
+  "cases": [
+    {
+      "family": "forge",
+      "case": "code_size/complex/size",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 140.34268282828282,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "code_size/many_ops/size",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 250.82063386727688,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "code_size/multi_block/size",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 144.8399140625,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "code_size/simple_add/size",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 81.02462259259258,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/codegen/complex",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 138.47894583333334,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/codegen/loop",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 145.16214628205128,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/codegen/many_ops",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 256.5742016666667,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/codegen/simple_add",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 80.99262962962963,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/opt_o2/complex",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 33.877805012077296,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/opt_o2/loop",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 37.50472371854613,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/opt_o2/many_ops",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 44.229063026906964,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/opt_o2/simple_add",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 11.374515625,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/setup/session",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 67.51258365261813,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/size/complex",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 140.85961114513168,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/size/loop",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 147.60005253623189,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/size/many_ops",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 265.48719256756755,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "comparison/size/simple_add",
+      "opt": "criterion",
+      "status": "ok",
+      "metrics": {
+        "compile_us": {
+          "median": 82.08771207264957,
+          "n": 100
+        }
+      }
+    },
+    {
+      "family": "forge",
+      "case": "kernel:simple_add",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 117373.12100012787,
+          "p10": 115637.22800019605,
+          "p90": 120365.1740006535,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 5497089.0,
+          "p10": 5151737.0,
+          "p90": 5713877.0,
+          "n": 31
+        },
+        "artifact_bytes": 4645104,
+        "text_bytes": 261987,
+        "instructions": 69184,
+        "branches": 12160,
+        "spills": 94,
+        "edits": 753,
+        "peak_live": 13
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/simple_add/O0/forge.exe",
+      "stdout_sha256": "f3a1ebf00deadc117e0ac6ac3d39e203b9b0951f61ee8467b6d88abe0660e63b"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:simple_add",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 74059.58600065787,
+          "p10": 69709.67199958977,
+          "p90": 76096.14400007558,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 5282074.0,
+          "p10": 5033759.0,
+          "p90": 5572753.0,
+          "n": 31
+        },
+        "artifact_bytes": 4631048,
+        "text_bytes": 251299,
+        "instructions": 67089,
+        "branches": 12069
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/simple_add/O0/llvm.exe",
+      "stdout_sha256": "f3a1ebf00deadc117e0ac6ac3d39e203b9b0951f61ee8467b6d88abe0660e63b"
+    },
+    {
+      "family": "gcc",
+      "case": "kernel:simple_add",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 32137.133000105678,
+          "p10": 29950.338000162446,
+          "p90": 32761.54699960898,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 1492456.0,
+          "p10": 1441729.0,
+          "p90": 1640640.0,
+          "n": 31
+        },
+        "artifact_bytes": 16240,
+        "text_bytes": 569,
+        "instructions": 204,
+        "branches": 48
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/simple_add/O0/gcc.exe",
+      "stdout_sha256": "f3a1ebf00deadc117e0ac6ac3d39e203b9b0951f61ee8467b6d88abe0660e63b"
+    },
+    {
+      "family": "forge",
+      "case": "kernel:simple_add",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 135415.8969998025,
+          "p10": 133106.28100043687,
+          "p90": 141824.76400037558,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 1329389.0,
+          "p10": 1217240.0,
+          "p90": 1669243.0,
+          "n": 31
+        },
+        "artifact_bytes": 4636976,
+        "text_bytes": 257571,
+        "instructions": 68111,
+        "branches": 12075,
+        "spills": 86,
+        "edits": 676,
+        "peak_live": 13
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/simple_add/O2/forge.exe",
+      "stdout_sha256": "f3a1ebf00deadc117e0ac6ac3d39e203b9b0951f61ee8467b6d88abe0660e63b"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:simple_add",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 94999.76900042384,
+          "p10": 87409.92699949857,
+          "p90": 97497.04400019255,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 1475770.0,
+          "p10": 1435520.0,
+          "p90": 1649373.0,
+          "n": 31
+        },
+        "artifact_bytes": 4616472,
+        "text_bytes": 247811,
+        "instructions": 66009,
+        "branches": 11893
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/simple_add/O2/llvm.exe",
+      "stdout_sha256": "f3a1ebf00deadc117e0ac6ac3d39e203b9b0951f61ee8467b6d88abe0660e63b"
+    },
+    {
+      "family": "gcc",
+      "case": "kernel:simple_add",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 39293.00100026012,
+          "p10": 36466.597999606165,
+          "p90": 41784.635999647435,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 1541710.0,
+          "p10": 1443642.0,
+          "p90": 1694111.0,
+          "n": 31
+        },
+        "artifact_bytes": 16240,
+        "text_bytes": 521,
+        "instructions": 191,
+        "branches": 44
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/simple_add/O2/gcc.exe",
+      "stdout_sha256": "f3a1ebf00deadc117e0ac6ac3d39e203b9b0951f61ee8467b6d88abe0660e63b"
+    },
+    {
+      "family": "forge",
+      "case": "kernel:many_ops",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 117633.12899984157,
+          "p10": 108718.28299968911,
+          "p90": 120728.00599980837,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 7375277.0,
+          "p10": 7262798.0,
+          "p90": 7720680.0,
+          "n": 31
+        },
+        "artifact_bytes": 4645384,
+        "text_bytes": 262243,
+        "instructions": 69224,
+        "branches": 12162,
+        "spills": 94,
+        "edits": 753,
+        "peak_live": 13
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/many_ops/O0/forge.exe",
+      "stdout_sha256": "cde1108619a2f1306e4d2bed063bb95da700e38699190fa38d856776d4c5fd39"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:many_ops",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 76216.38899945538,
+          "p10": 70650.78600044217,
+          "p90": 78246.72799961263,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 5963293.0,
+          "p10": 5780257.0,
+          "p90": 6119890.0,
+          "n": 31
+        },
+        "artifact_bytes": 4631000,
+        "text_bytes": 251411,
+        "instructions": 67114,
+        "branches": 12069
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/many_ops/O0/llvm.exe",
+      "stdout_sha256": "cde1108619a2f1306e4d2bed063bb95da700e38699190fa38d856776d4c5fd39"
+    },
+    {
+      "family": "gcc",
+      "case": "kernel:many_ops",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 33365.48100014625,
+          "p10": 32907.08599979553,
+          "p90": 33869.713000058255,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 5167561.0,
+          "p10": 5121711.0,
+          "p90": 5240000.0,
+          "n": 31
+        },
+        "artifact_bytes": 16240,
+        "text_bytes": 764,
+        "instructions": 253,
+        "branches": 48
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/many_ops/O0/gcc.exe",
+      "stdout_sha256": "cde1108619a2f1306e4d2bed063bb95da700e38699190fa38d856776d4c5fd39"
+    },
+    {
+      "family": "forge",
+      "case": "kernel:many_ops",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 134702.29700033087,
+          "p10": 125758.45399987884,
+          "p90": 138061.11400026566,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 4792554.0,
+          "p10": 4740134.0,
+          "p90": 4859925.0,
+          "n": 31
+        },
+        "artifact_bytes": 4636928,
+        "text_bytes": 257635,
+        "instructions": 68141,
+        "branches": 12075,
+        "spills": 86,
+        "edits": 676,
+        "peak_live": 13
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/many_ops/O2/forge.exe",
+      "stdout_sha256": "cde1108619a2f1306e4d2bed063bb95da700e38699190fa38d856776d4c5fd39"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:many_ops",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 99885.46299973677,
+          "p10": 97611.50200029078,
+          "p90": 102055.81300033373,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 4603908.0,
+          "p10": 4506020.0,
+          "p90": 4670890.0,
+          "n": 31
+        },
+        "artifact_bytes": 4616568,
+        "text_bytes": 247923,
+        "instructions": 66041,
+        "branches": 11893
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/many_ops/O2/llvm.exe",
+      "stdout_sha256": "cde1108619a2f1306e4d2bed063bb95da700e38699190fa38d856776d4c5fd39"
+    },
+    {
+      "family": "gcc",
+      "case": "kernel:many_ops",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 48891.16699996521,
+          "p10": 47440.684999855876,
+          "p90": 51494.39999968308,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 4573233.0,
+          "p10": 4554003.0,
+          "p90": 4637589.0,
+          "n": 31
+        },
+        "artifact_bytes": 16240,
+        "text_bytes": 629,
+        "instructions": 220,
+        "branches": 44
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/many_ops/O2/gcc.exe",
+      "stdout_sha256": "cde1108619a2f1306e4d2bed063bb95da700e38699190fa38d856776d4c5fd39"
+    },
+    {
+      "family": "forge",
+      "case": "kernel:loop",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 121178.56600070809,
+          "p10": 110510.5779997757,
+          "p90": 126723.84800043801,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 6326472.0,
+          "p10": 6253652.0,
+          "p90": 7234905.0,
+          "n": 31
+        },
+        "artifact_bytes": 4645032,
+        "text_bytes": 262179,
+        "instructions": 69228,
+        "branches": 12163,
+        "spills": 94,
+        "edits": 753,
+        "peak_live": 13
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/loop/O0/forge.exe",
+      "stdout_sha256": "09c024aa3edbdef2fc513230de3ee60d27650c88aaa5072cfe8591982ad67191"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:loop",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 79795.83900032594,
+          "p10": 73274.86099984526,
+          "p90": 81142.75400021143,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 6206480.0,
+          "p10": 6140761.0,
+          "p90": 6454155.0,
+          "n": 31
+        },
+        "artifact_bytes": 4630736,
+        "text_bytes": 251379,
+        "instructions": 67104,
+        "branches": 12071
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/loop/O0/llvm.exe",
+      "stdout_sha256": "09c024aa3edbdef2fc513230de3ee60d27650c88aaa5072cfe8591982ad67191"
+    },
+    {
+      "family": "gcc",
+      "case": "kernel:loop",
+      "opt": "O0",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 34509.6699993519,
+          "p10": 34015.732000625576,
+          "p90": 34935.22300050245,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 4953517.0,
+          "p10": 4845564.0,
+          "p90": 5014889.0,
+          "n": 31
+        },
+        "artifact_bytes": 16232,
+        "text_bytes": 620,
+        "instructions": 218,
+        "branches": 50
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/loop/O0/gcc.exe",
+      "stdout_sha256": "09c024aa3edbdef2fc513230de3ee60d27650c88aaa5072cfe8591982ad67191"
+    },
+    {
+      "family": "forge",
+      "case": "kernel:loop",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 129868.2890001146,
+          "p10": 124975.06399995473,
+          "p90": 138445.17199959228,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 3663067.0,
+          "p10": 3613061.0,
+          "p90": 3778200.0,
+          "n": 31
+        },
+        "artifact_bytes": 4636728,
+        "text_bytes": 257571,
+        "instructions": 68128,
+        "branches": 12077,
+        "spills": 86,
+        "edits": 676,
+        "peak_live": 13
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/loop/O2/forge.exe",
+      "stdout_sha256": "09c024aa3edbdef2fc513230de3ee60d27650c88aaa5072cfe8591982ad67191"
+    },
+    {
+      "family": "llvm",
+      "case": "kernel:loop",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 101042.11399993801,
+          "p10": 97658.67599980993,
+          "p90": 106426.86900064291,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 3687123.0,
+          "p10": 3661214.0,
+          "p90": 3777400.0,
+          "n": 31
+        },
+        "artifact_bytes": 4616520,
+        "text_bytes": 247907,
+        "instructions": 66035,
+        "branches": 11894
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/loop/O2/llvm.exe",
+      "stdout_sha256": "09c024aa3edbdef2fc513230de3ee60d27650c88aaa5072cfe8591982ad67191"
+    },
+    {
+      "family": "gcc",
+      "case": "kernel:loop",
+      "opt": "O2",
+      "status": "ok",
+      "reason": "",
+      "metrics": {
+        "compile_us": {
+          "median": 41576.70099993993,
+          "p10": 41361.96699982975,
+          "p90": 42908.1349993794,
+          "n": 9
+        },
+        "runtime_ns_per_iter": {
+          "median": 3745652.0,
+          "p10": 3710898.0,
+          "p90": 3828787.0,
+          "n": 31
+        },
+        "artifact_bytes": 16232,
+        "text_bytes": 562,
+        "instructions": 202,
+        "branches": 45
+      },
+      "artifact": "/home/runner/work/code_forge/code_forge/target/perf/kernels/loop/O2/gcc.exe",
+      "stdout_sha256": "09c024aa3edbdef2fc513230de3ee60d27650c88aaa5072cfe8591982ad67191"
+    }
+  ],
+  "comparisons": [
+    {
+      "a": "forge/simple_add/O0",
+      "b": "llvm/simple_add/O0",
+      "metric": "compile_us",
+      "ratio": 1.5782142827327954,
+      "ci95": [
+        1.5312621602419734,
+        1.6412807381772687
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/simple_add/O0",
+      "b": "llvm/simple_add/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.0396481799105495,
+      "ci95": [
+        0.9998098318686536,
+        1.0747754965253398
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/simple_add/O0",
+      "b": "gcc/simple_add/O0",
+      "metric": "compile_us",
+      "ratio": 3.635659658845944,
+      "ci95": [
+        3.4479992924405694,
+        3.866580003183151
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "forge/simple_add/O0",
+      "b": "gcc/simple_add/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 3.6814110432736373,
+      "ci95": [
+        3.4567580624862133,
+        3.721328739644662
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "llvm/simple_add/O0",
+      "b": "gcc/simple_add/O0",
+      "metric": "compile_us",
+      "ratio": 2.304486402082424,
+      "ci95": [
+        2.2517367580582732,
+        2.3644330420021156
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "llvm/simple_add/O0",
+      "b": "gcc/simple_add/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 3.5229624121192686,
+      "ci95": [
+        3.4252976345542647,
+        3.6145373361930413
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "forge/simple_add/O2",
+      "b": "llvm/simple_add/O2",
+      "metric": "compile_us",
+      "ratio": 1.4321644373601905,
+      "ci95": [
+        1.4011221543059016,
+        1.54920501192707
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/simple_add/O2",
+      "b": "llvm/simple_add/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 0.8792461553435857,
+      "ci95": [
+        0.8469767682112179,
+        0.8973656228748625
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/simple_add/O2",
+      "b": "gcc/simple_add/O2",
+      "metric": "compile_us",
+      "ratio": 3.412973623465285,
+      "ci95": [
+        3.231871063818801,
+        3.7493459423438877
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "forge/simple_add/O2",
+      "b": "gcc/simple_add/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 0.8740307405346717,
+      "ci95": [
+        0.8437423380532006,
+        0.8948300325272015
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "llvm/simple_add/O2",
+      "b": "gcc/simple_add/O2",
+      "metric": "compile_us",
+      "ratio": 2.38159509689618,
+      "ci95": [
+        2.3332239630144396,
+        2.4678757444684374
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "llvm/simple_add/O2",
+      "b": "gcc/simple_add/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 0.9595680369560347,
+      "ci95": [
+        0.9460870702438092,
+        0.9852831192651552
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "forge/many_ops/O0",
+      "b": "llvm/many_ops/O0",
+      "metric": "compile_us",
+      "ratio": 1.574893028904493,
+      "ci95": [
+        1.518324510651152,
+        1.5906764031836957
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/many_ops/O0",
+      "b": "llvm/many_ops/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.242692823862109,
+      "ci95": [
+        1.2296732944792461,
+        1.2647501235042147
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/many_ops/O0",
+      "b": "gcc/many_ops/O0",
+      "metric": "compile_us",
+      "ratio": 3.5323221209166857,
+      "ci95": [
+        3.4677419987364018,
+        3.6374649150418503
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "forge/many_ops/O0",
+      "b": "gcc/many_ops/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.429494148185518,
+      "ci95": [
+        1.41653101428163,
+        1.4525469205548254
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "llvm/many_ops/O0",
+      "b": "gcc/many_ops/O0",
+      "metric": "compile_us",
+      "ratio": 2.280222978043457,
+      "ci95": [
+        2.262466503744525,
+        2.3102270751298675
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "llvm/many_ops/O0",
+      "b": "gcc/many_ops/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.1505994726209692,
+      "ci95": [
+        1.1339526466374736,
+        1.171064742221044
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "forge/many_ops/O2",
+      "b": "llvm/many_ops/O2",
+      "metric": "compile_us",
+      "ratio": 1.3309809401714767,
+      "ci95": [
+        1.2674701340282408,
+        1.4143939102571579
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/many_ops/O2",
+      "b": "llvm/many_ops/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.0510650672674064,
+      "ci95": [
+        1.0360849956167673,
+        1.0575850643580167
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/many_ops/O2",
+      "b": "gcc/many_ops/O2",
+      "metric": "compile_us",
+      "ratio": 2.639759803251375,
+      "ci95": [
+        2.4908984814555866,
+        2.8393834743478115
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "forge/many_ops/O2",
+      "b": "gcc/many_ops/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.050726271314056,
+      "ci95": [
+        1.0437656211058883,
+        1.0528707774214228
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "llvm/many_ops/O2",
+      "b": "gcc/many_ops/O2",
+      "metric": "compile_us",
+      "ratio": 1.9871785121266867,
+      "ci95": [
+        1.9397344759886805,
+        2.085210831651412
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "llvm/many_ops/O2",
+      "b": "gcc/many_ops/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.0010284898416817,
+      "ci95": [
+        0.9951615440495197,
+        1.0047559371662693
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "forge/loop/O0",
+      "b": "llvm/loop/O0",
+      "metric": "compile_us",
+      "ratio": 1.519277517251413,
+      "ci95": [
+        1.5013596824469553,
+        1.5617395485505436
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/loop/O0",
+      "b": "llvm/loop/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.017213777034214,
+      "ci95": [
+        1.009746024755114,
+        1.0211918072802257
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/loop/O0",
+      "b": "gcc/loop/O0",
+      "metric": "compile_us",
+      "ratio": 3.5114379825418167,
+      "ci95": [
+        3.2652382889953415,
+        3.6273948501377946
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "forge/loop/O0",
+      "b": "gcc/loop/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.2850803614914228,
+      "ci95": [
+        1.273363843713549,
+        1.2902753964996716
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "llvm/loop/O0",
+      "b": "gcc/loop/O0",
+      "metric": "compile_us",
+      "ratio": 2.3110767180662637,
+      "ci95": [
+        2.1541462344099394,
+        2.342276757163157
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "llvm/loop/O0",
+      "b": "gcc/loop/O0",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 1.2699715085350411,
+      "ci95": [
+        1.261778284382893,
+        1.2752070715714716
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "forge/loop/O2",
+      "b": "llvm/loop/O2",
+      "metric": "compile_us",
+      "ratio": 1.2913809624039583,
+      "ci95": [
+        1.1857078362323117,
+        1.401083651127382
+      ],
+      "n": 9,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/loop/O2",
+      "b": "llvm/loop/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 0.9927701054940906,
+      "ci95": [
+        0.9843727261714967,
+        1.0018602700251396
+      ],
+      "n": 31,
+      "verdict": "forge/llvm 同源 Rust 内核,比值 = forge/llvm"
+    },
+    {
+      "a": "forge/loop/O2",
+      "b": "gcc/loop/O2",
+      "metric": "compile_us",
+      "ratio": 3.0153473682920486,
+      "ci95": [
+        2.886550137913138,
+        3.3432609479249265
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "forge/loop/O2",
+      "b": "gcc/loop/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 0.9710673493605355,
+      "ci95": [
+        0.9674231588633613,
+        0.9874776940783605
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = forge/gcc"
+    },
+    {
+      "a": "llvm/loop/O2",
+      "b": "gcc/loop/O2",
+      "metric": "compile_us",
+      "ratio": 2.417026749786221,
+      "ci95": [
+        2.3272431862503162,
+        2.492522072194424
+      ],
+      "n": 9,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    },
+    {
+      "a": "llvm/loop/O2",
+      "b": "gcc/loop/O2",
+      "metric": "runtime_ns_per_iter",
+      "ratio": 0.9850630905009036,
+      "ci95": [
+        0.9766801852126076,
+        0.9895151365049984
+      ],
+      "n": 31,
+      "verdict": "跨语言等价内核(C),比值 = llvm-rustc/gcc"
+    }
+  ],
+  "unavailable": [
+    {
+      "tool": "llvm_objdump",
+      "reason": "llvm-objdump 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "llvm_readobj",
+      "reason": "llvm-readobj 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "llvm_objcopy",
+      "reason": "llvm-objcopy 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "llvm_size",
+      "reason": "llvm-size 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "ld_lld",
+      "reason": "ld.lld 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "lld_link",
+      "reason": "lld-link 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "qemu_system_aarch64",
+      "reason": "qemu-system-aarch64 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "qemu_system_riscv64",
+      "reason": "qemu-system-riscv64 不在 PATH、显式目录或 FORGE_* 覆盖中"
+    },
+    {
+      "tool": "stdlib",
+      "reason": "stdlib.py 退出 1"
+    },
+    {
+      "tool": "cranelift-harness",
+      "reason": "perf/harness 未构建:先 cargo build --release --manifest-path perf/harness/Cargo.toml"
+    },
+    {
+      "tool": "asm",
+      "reason": "family 尚未接线：见 comparison-methodology §1 第 4 行"
+    }
+  ]
+}
